@@ -89,21 +89,29 @@ A call or tuple operation must never shift later entries. Never rebuild an
 instruction-count array merely to change one entry: the runtime's bump allocator
 keeps every discarded copy for the compiler process's lifetime.
 
-Control-flow edges are strictly forward. Conditional branches snapshot the
-operand stack and local types at their target; short-circuit branches retain
-their boolean on the taken edge and pop it on the expression-evaluation edge.
+Control-flow edges go forward, but for a loop's unconditional branches back to
+its top (its body's end and each `continue`): merging the state that arrives there
+into the one recorded when the walk passed the top must leave the recorded one as it
+was (the body's own locals are unknown there and stay so). Conditional branches
+snapshot the operand stack and local types at their target; short-circuit branches
+retain their boolean on the taken edge and pop it on the expression-evaluation edge.
 At each instruction, merge only reachable predecessors. A local is definitely
 initialized only if every reaching predecessor initializes it. Unconditional
 BR and RET have no fallthrough; a returning arm cannot contaminate the types of
-the continuing arm. The shared `stmt_ends_return` predicate recognizes exhaustive
-nested conditionals for both lowering and inference. A conditional without an
-else cannot establish a definite return.
+the continuing arm. The shared `stmt_ends_return` predicate recognizes `return`,
+`break`, `continue` and exhaustive nested conditionals of them for both lowering
+and inference. A conditional without an else cannot establish a definite return,
+and a loop never does.
 
 Branch snapshots are separate from frame layout. Each local slot records its
 stored types for layout even when its path returns before the final instruction;
 that slot still needs storage. The existing supported rebinding rules keep its
-flattened width stable: every `let` allocates a fresh slot, scope exit never reuses
-it, and assignments resolve a binding whose declaration dominates the store.
+flattened width stable: every `let` allocates a fresh slot, and so do a `for`'s names
+and its hidden items, next and stop; scope exit never reuses a slot, and assignments
+resolve a binding whose declaration dominates the store.
+So a `for` keeps a little more on the stack than the same `while` (one function that calls
+itself from inside the loop: 104 bytes a call against 88); measure the stack again after
+converting a loop in a function that recurses.
 Frame layout takes the last stored type under those invariants; any future slot
 reuse must revisit layout width validation rather than assuming that remains
 safe. The unknown type ID marks an uninitialized local; initialized values with

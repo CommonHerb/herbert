@@ -48,7 +48,7 @@ Linux and the desktop's display server and drivers are the host services Herbert
 
 - Whole numbers from zero up only (64-bit, wrapping): no negative numbers or decimals.
 - Memory is not given back while a program runs; long-lived programs build their storage once and reuse it.
-- One loop form, `while`, with no `for`, `break` or `continue`; `==` does not work on true/false values or on text.
+- `==` does not work on true/false values or on text.
 
 Every rule and limit, with its error number, is in [the language guide](docs/LANGUAGE.md); its G items are the ones
 people hit first. The editor's own limits are in [the Notes guide](examples/notes.md).

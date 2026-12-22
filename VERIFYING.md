@@ -31,7 +31,7 @@ the one byte can then not be set.
 ## make answers (about 45 seconds): the checks written in Herbert
 
 `checks/run.herb` is the runner. The committed seed builds it, and it holds a compiler (the seed, or
-`make answers COMPILER=/absolute/path` for a candidate) to every case in six files:
+`make answers COMPILER=/absolute/path` for a candidate) to every case in seven files:
 
 - `checks/rebuild.cases`: the compiler compiles its own source and what it writes must be the committed seed, byte for
   byte, using at most 128 MiB.
@@ -123,6 +123,31 @@ the one byte can then not be set.
   Several of these programs run themselves a second time, to give that run a closed input, a pipe or a limit. They
   need `/dev/full`, a pipe with a name made in the runner's folder, stop and continue signals and a hard stack limit
   of at least 1 MiB, and expect not to be run by the administrator.
+- `checks/loops.cases`: 170 cases of `for`, `break` and `continue`, each answer worked out by hand from the language
+  guide (Iteration). 77 run: ranges, an empty one, one up to the largest number, and START and STOP any ints, two
+  names among them, worked out once and in order; the items of arrays (of numbers, texts, tuples, records, arrays and
+  bools), strings and buffers, with their places and without, and none at all; items added, replaced or taken away
+  during the loop, and a buffer filled again in its own; a reference record changed through the loop's name; one
+  function given an array, a string and a buffer; records, locals and calls whose types a function further down gives,
+  in each part of a header, in a body, in an `else` and in each of the six builtins that give nothing back (`add`,
+  `set`, `append`, `flogger`, `fwriter`, `process_exit`); a call whose type is settled only by one part of what stands
+  below it (START, STOP, the items, a body, a `while`'s condition; `append`, `set`, `flogger`, `fwriter`,
+  `process_exit`); `in`, `until` and `to` as ordinary names; loops in loops, each `break` and `continue` its own
+  loop's, also as a body's last word and on every path of an `if`; what follows either in a body left untyped, as
+  after `return`; what a name hidden by a `let` holds after the block; input read once in a header and in a body; a
+  tail call a million deep from inside a `for`; a helper that always faults, and each part of a loop that makes it one
+  that does not, START and STOP among them; 2,000 levels of nesting with a `for` outermost; the guide's Iteration
+  example and its Example 3; the parsed tree; and, on hand-built code, the back end's guard against a conditional
+  branch to the next instruction (ERR 415). 93 are refused: a wrong header (216, 217, 219, 204, 214); a `for`,
+  `while`, `if` or `func` whose header is cut short but whose `end` is there, above a record, told at its own line and
+  not where the record's name is used; a missing `end` (203), `break` and `continue` outside a loop (218), a word of
+  the language as a name (216, 212, 202), a loop's name assigned (450), things that are not items (451, and 424 for a
+  helper that never returns), a name already taken (452), these three also in a program whose types take a second
+  attempt, a name used after the loop (404), a wrong type or a record of another kind in each part of a loop and in
+  `set` (430), a class not the entry's at the end, at a `break` or at a `continue` (430); 219, 430 at the end, 450 on
+  a field, 451 and 452 also at the right line of a header or a statement written over several; one level too many
+  (405), operators mixed (442), a second input operation or one in a helper (411, 404), a function whose only `return`
+  is in a loop (406), and a record, of either kind, written inside a function (206, 211).
 - `checks/libraries.cases`: 253 cases for the support libraries, each written from the library's documented contract
   before it was run:
   - the text buffer behind Notes (53: edits, the cursor, selection, undo and redo, find, word-wrap rows), saving,
@@ -226,7 +251,7 @@ that holds the first's program byte for byte; otherwise the case fails with `the
 programs`, or `the other compiler did not build it` and what it said on standard error. Then the first's program is
 put back (an empty folder the second left in its place removed) and run. A refused case is judged on the first
 compiler alone, and the second's marker, error output after a success and memory are not held. The runner's last line
-counts the programs compared and those that differed: with a copy of the seed as the second, 930 of the 1,491 cases,
+counts the programs compared and those that differed: with a copy of the seed as the second, 1,008 of the 1,661 cases,
 none differing, in about 72 seconds (2026-12-22). That line is the proof the comparison ran; a run given `SAME` that
 ends without it did not compare. Without `SAME` nothing changes. The runner is given a copy of the second compiler
 made executable, so the committed seed itself may be named. A second compiler that is not a plain file the runner may
