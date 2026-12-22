@@ -1,103 +1,33 @@
 # UTF-8 text support
 
-The language's strings and buffers retain their byte-addressed semantics.
-These Herbert libraries add explicit decoding, grapheme boundaries and bounded
-editing for applications. They do not change the compiler or introduce a foreign
-runtime, graphics library, font service or network dependency into emitted programs.
+Herbert's strings and buffers are bytes. These libraries add decoding, character boundaries and drawing; the compiler
+knows nothing of them.
 
-## Encoding and editing
+- **`utf8.herb`**: strict [RFC 3629](https://www.rfc-editor.org/rfc/rfc3629). `utf8_decode(bytes, offset, limit)` gives
+  `(scalar, next_offset)`, or `(-EILSEQ, offset)`. `utf8_width(scalar)` is 1 to 4, or 0. `utf8_store` checks the scalar
+  and the room before writing and gives the next offset, `-EILSEQ` or `-EFBIG`. `utf8_text_allowed` is the rule for
+  prose: tab, newline and everything outside C0, DEL and C1. Nothing allocates or normalizes.
+- **`unicode_grapheme.herb`**: default extended grapheme clusters of
+  [Unicode 18, UAX #29](https://www.unicode.org/reports/tr29/tr29-49.html), GB9c included. `unicode_grapheme_next` and
+  `_previous` scan from the start, so they are for short text (a search query); in a document use `text_next`,
+  `text_previous` and `text_seek`, which keep the boundaries ([the text buffer](../lib/README.md)).
+- **`unicode_display.herb`**: our own bitmap letters, one cell a cluster, 12 by 20 pixels at scale 2. Glyphs: printable
+  ASCII; printable Latin-1 but U+00AD; quotes U+2018/U+2019/U+201A/U+201C/U+201D/U+201E, dashes U+2013/U+2014, bullet
+  U+2022, ellipsis U+2026, euro U+20AC, arrows U+2190–2194, minus U+2212 and comparisons U+2260/U+2264/U+2265. The
+  combining marks U+0300, U+0301, U+0302, U+0303, U+0308, U+030A and U+0327 go on a Latin letter (ASCII, one of
+  Æ Ð Ø Þ ß æ ð ø þ, or an accented Latin-1 letter, which counts as its letter with that mark): at most one above and
+  one cedilla below, and not a ring with a cedilla. `unicode_display_supported` is the exact answer. Anything else is
+  one boxed marker, its bytes kept.
 
-`utf8.herb` implements strict [RFC 3629](https://www.rfc-editor.org/rfc/rfc3629):
-valid Unicode scalar values, shortest encoding, no surrogates, and no replacement
-decoding. `utf8_decode(bytes, offset, limit)` returns `(scalar, next_offset)`;
-an invalid sequence returns `(-EILSEQ, original_offset)`. `utf8_width(scalar)`
-returns 1–4 or zero for an invalid scalar. `utf8_store` validates scalar and space
-before writing anything; success returns the next offset, failure `-EILSEQ` or
-`-EFBIG`. It never allocates.
+Not supported: shaping of complex scripts, right-to-left layout, emoji pictures, input methods and compose keys. Notes
+also takes a scalar by its number (Ctrl+Shift+U).
 
-`utf8_text_allowed` is a separate prose policy: allow TAB/LF and scalar values
-outside C0/DEL/C1. Notes additionally accepts uniform CRLF, rejects bare CR and
-mixed LF/CRLF, and retains the original style. Format characters, a byte order
-mark and noncharacters are retained exactly; unsupported visible forms receive
-the font's explicit marker. No normalization, character substitution, byte order
-mark or trailing newline is introduced.
+## The tables
 
-`unicode_grapheme.herb` implements default extended grapheme boundaries from
-[Unicode 18.0.0, UAX #29 revision49](https://www.unicode.org/reports/tr29/tr29-49.html).
-This includes its changed Indic-conjunct rule GB9c, not the older Unicode17 rule.
-Grapheme grouping does not promise full script shaping or bidirectional layout.
-The library handles controls independently of Notes' narrower prose policy.
-
-`text_buffer` caches boundaries after loads and edits. Positions remain logical
-UTF-8 byte offsets. `text_seek` rounds down; `text_next`/`text_previous` move to
-adjacent boundaries. Left/Right and deletion treat extended grapheme clusters as
-units. Insertion accepts a scalar, and moves to the first boundary at or after
-its encoded bytes; insertion can join neighboring clusters. Undo/redo restores
-recorded byte spans and cursor positions, including an inserted combining mark
-that joined a pre-existing letter.
-
-Each grapheme uses one display column; TAB uses four-column stops. Whole-file
-serialization preserves LF/CRLF with a disk-byte capacity bound. Byte-exact,
-case-sensitive search requires start and end grapheme boundaries; canonically
-equivalent encodings are not implicitly equated. Raw `unicode_grapheme_next` and
-`unicode_grapheme_previous` scan from the start to preserve context and are meant
-for short inputs such as the 64-byte search query. Use the cached text APIs for
-document traversal.
-
-All text, serialization, boundary and history storage is allocated at
-construction. History holds up to 256 records and `capacity` inserted/deleted
-payload bytes. It evicts complete oldest records to fit; one deletion can hold a
-cluster as long as the entire document. No partial cluster is saved in history. A capacity-sized deletion consumes the
-whole payload budget and the next accepted edit evicts that deletion record.
-New successful edits discard redo, while rejected edits leave it intact. This is
-bounded application storage, not general heap reclamation.
-
-## Display and input
-
-`unicode_display.herb` contains original bitmap artwork authored for Herbert.
-It preserves the existing ASCII UI renderer and adds 12-by-20-pixel document
-cells at scale2. Supported glyphs are printable ASCII, printable Latin-1 excluding
-U+00AD, typographic quotes U+2018/U+2019/U+201A/U+201C/U+201D/U+201E, en/em dashes U+2013/U+2014, bullet U+2022,
-ellipsis U+2026, euro U+20AC, arrows U+2190–2194, minus U+2212 and comparisons
-U+2260/U+2264/U+2265. Exact individual support is checked by
-`unicode_display_supported`; ranges here are limited to the named glyphs in
-source, not a claim of general block coverage.
-
-The combining marks U+0300, U+0301, U+0302, U+0303, U+0308, U+030A and U+0327
-can accompany a Latin letter (an ASCII letter, one of the nine Latin-1 letters
-Æ Ð Ø Þ ß æ ð ø þ, or a precomposed Latin-1 accented letter such as é or ç, which
-counts as its ASCII letter with the mark it already carries): at most one above
-mark and one cedilla below in all.
-Ring plus cedilla does not fit and is unsupported. Latin-1 precomposed accents
-share the decomposed rendering while their original UTF-8 bytes remain distinct.
-The document/query font distinguishes a three-pixel hyphen, four-pixel en dash
-and five-pixel em dash; the older ASCII UI font retains its own five-pixel hyphen.
-SPACE and NBSP deliberately share blank ink. Unsupported clusters are one boxed
-marker; Notes labels that limitation when such glyphs are visible. Complex-script
-shaping, bidirectional layout and full emoji artwork remain unsupported.
-
-The X11 helper maps Latin-1 and direct Unicode keysyms from its existing two-column
-core keymap. Notes also supports Ctrl+Shift+U hexadecimal scalar entry. Legacy
-script-specific keysyms, compose/IME and full XKB translation are not implemented.
-
-## Data, provenance and regeneration
-
-Unicode property data and the segmentation test oracle are external standardized
-data, distributed under the [retained Unicode license](UNICODE-LICENSE.txt).
-The decoder, segmentation algorithm, editor and renderer are Herbert source.
-`unicode_tables.herb` is a mechanical merge of the three property files below,
-with exact arithmetic for Hangul syllables. Its compact hexadecimal range format
-and property bits are documented in its source header.
-
-The generator that made `unicode_tables.herb` from the three property files, and
-the check that ran the decoder and segmentation against all of
-`GraphemeBreakTest.txt` and pinned the table's SHA256, were Python. They left with
-the Python checks on 2026-11-25 and are in git at the tag
-`python-checks-2026-11-25`; moving to a new Unicode version needs a generator
-written in Herbert first. Normal builds and checks need neither the property
-files nor a network. The cases in `checks/libraries.cases` hold UTF-8 decoding,
-grapheme boundaries and what can be drawn on chosen text, not on the whole
-oracle. The pinned inputs were:
+`unicode_tables.herb` was made from the three property files below; its header explains the format. The program that
+made it is Python, at the tag `python-checks-2026-11-25`: a newer Unicode needs a generator written in Herbert first.
+So was the check against the whole of `GraphemeBreakTest.txt`; the cases in `checks/libraries.cases` hold chosen text
+only. Unicode's data is used under [its license](UNICODE-LICENSE.txt).
 
 | Input | SHA256 |
 | --- | --- |

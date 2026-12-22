@@ -67,7 +67,6 @@ people hit first. The editor's own limits are in [the Notes guide](examples/note
 - [lib/README.md](lib/README.md): the support libraries (the everyday one, Linux, X11, text).
 - [VERIFYING.md](VERIFYING.md): the tests, what each proves, and CI.
 - [ROADMAP.md](ROADMAP.md): where the project is going.
-- [docs/native-ecosystem.md](docs/native-ecosystem.md): what counts as Herbert's own code.
 - [bootstrap/seed/README.md](bootstrap/seed/README.md): the committed seed and re-seeding.
 
 ## Layout
