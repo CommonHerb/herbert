@@ -1,0 +1,321 @@
+-- election: adds up precinct results and prints a table for each race, most
+-- votes first, with each share, the lead, and how many precincts are in.
+--   election RESULTS.csv [COUNTY]
+-- With nothing named it reads what is piped into it. examples/election.md is
+-- the guide; make election builds it.
+--
+-- The first line of the results is race,county,precinct,candidate,votes and
+-- every line after it is one of those; votes stay empty until the precinct
+-- reports. Capitals and the number of blanks make no difference to a name. A
+-- line it cannot read, one that counts a precinct's votes for a candidate
+-- twice, or a precinct with votes for some of a race's candidates and an empty
+-- field for another ends the program and is named: no table is better than a
+-- wrong one.
+--
+-- This is written in the language as it is today, on lib/text.herb, files.herb
+-- and program.herb. Maps, for and an order for arrays are on their way, and
+-- with them most of place, ahead and put_in_order below goes.
+
+-- One candidate in one race.
+ref record Row:
+    name: string
+    votes: int
+end
+
+-- One precinct in one race. rows is the places of the candidates it has a line
+-- for, counted whether any of those has votes. The first without is blank, at
+-- line; line is 0 when there is none.
+ref record Precinct:
+    name: string
+    rows: array(int)
+    counted: bool
+    blank: string
+    line: int
+end
+
+-- names and places are the names of the rows and the precincts, in their order,
+-- as key_of has them; county is that of the race's first line.
+ref record Race:
+    name: string
+    county: string
+    names: array(string)
+    rows: array(Row)
+    places: array(string)
+    precincts: array(Precinct)
+end
+
+-- The races, and their names as key_of has them.
+ref record Results:
+    names: array(string)
+    races: array(Race)
+end
+
+func refuse(line, what): return linux_fail(concat("line ", decimal(line), ": ", what)) end
+
+-- A name as names are told apart here: in small letters, a blank in front of
+-- each word. The two bytes are the blank that does not break, which looks like
+-- any other and comes along with a name copied from a page.
+func key_of(name):
+    let key = new_buffer()
+    let parts = text_split(text_lower(name), "\xc2\xa0")
+    let i = 0
+    while i < count(parts):
+        let words = text_words(get(parts, i))
+        let j = 0
+        while j < count(words):
+            do extend(key, " ", get(words, j))
+            j = j + 1
+        end
+        i = i + 1
+    end
+    return freeze(key)
+end
+
+-- Where what is among the things, or their count when it is not there. From the
+-- last back, since a results file stays with one precinct for a few lines.
+func place(texts, what):
+    let i = count(texts)
+    while i > 0:
+        i = i - 1
+        if equal(get(texts, i), what): return i end
+    end
+    return count(texts)
+end
+
+func holds(numbers, what):
+    let i = 0
+    while i < count(numbers) and get(numbers, i) != what: i = i + 1 end
+    return i < count(numbers)
+end
+
+-- Whether nothing is in a line: a spreadsheet saves an empty row as its commas.
+func nothing_in(text):
+    let i = 0
+    while i < length(text) and (text_blank(index(text, i)) or index(text, i) == ','): i = i + 1 end
+    return i == length(text)
+end
+
+-- The five fields of a line and then the first four of them again as key_of has
+-- them, or a refusal. Empty ones after the fifth are left out, for a
+-- spreadsheet saves those of an empty column too.
+func fields_of(text, line):
+    if text_count(text, '"') > 0: do refuse(line, "quote marks cannot be read yet; take them out, and any comma between them") end
+    if text_count(text, ',') == 0 and text_count(text, ';') > 0: do refuse(line, "semicolons stand between the fields here; save the file with commas") end
+    let fields = new_array(string)
+    let pieces = text_split(text, ",")
+    let i = 0
+    let more = false
+    while i < count(pieces):
+        let piece = text_trim(get(pieces, i))
+        if i < 5: do add(fields, piece) else: more = more or length(piece) > 0 end
+        i = i + 1
+    end
+    if count(fields) < 5 or more: do refuse(line, "this should be race,county,precinct,candidate,votes with four commas and no more") end
+    i = 0
+    while i < 4:
+        do add(fields, key_of(get(fields, i)))
+        if length(get(fields, 5 + i)) == 0: do refuse(line, "the race, the county, the precinct and the candidate must all be there") end
+        i = i + 1
+    end
+    return fields
+end
+
+-- The votes in a field that is not empty.
+func votes_in(field, line):
+    if not text_is_whole(field) or text_to_whole(field) > 99999999: do refuse(line, concat("these are not a precinct's votes: ", field)) end
+    return text_to_whole(field)
+end
+
+-- One line's votes into its race.
+func take(results, fields, line):
+    let key = get(fields, 5)
+    let at = place(results.names, key)
+    if at == count(results.names):
+        do add(results.names, key)
+        do add(results.races, Race(get(fields, 0), get(fields, 1), new_array(string), new_array(Row), new_array(string), new_array(Precinct)))
+    end
+    let race = get(results.races, at)
+    key = get(fields, 8)
+    let who = place(race.names, key)
+    if who == count(race.names):
+        do add(race.names, key)
+        do add(race.rows, Row(get(fields, 3), 0))
+    end
+    let row = get(race.rows, who)
+    key = concat(get(fields, 6), ",", get(fields, 7))
+    at = place(race.places, key)
+    if at == count(race.places):
+        do add(race.places, key)
+        do add(race.precincts, Precinct(concat(get(fields, 1), " ", get(fields, 2)), new_array(int), false, "", 0))
+    end
+    let precinct = get(race.precincts, at)
+    if holds(precinct.rows, who): do refuse(line, concat(row.name, " already has votes from ", precinct.name)) end
+    do add(precinct.rows, who)
+    if length(get(fields, 4)) > 0:
+        precinct.counted = true
+        row.votes = row.votes + votes_in(get(fields, 4), line)
+    elif precinct.line == 0:
+        precinct.blank = row.name
+        precinct.line = line
+    end
+    return 0
+end
+
+-- Refuses a precinct that is half in: an empty field would count as 0 votes.
+func check_whole(results):
+    let i = 0
+    while i < count(results.races):
+        let precincts = get(results.races, i).precincts
+        let j = 0
+        while j < count(precincts):
+            let precinct = get(precincts, j)
+            if precinct.counted and precinct.line > 0: do refuse(precinct.line, concat(precinct.name, " has votes for others and none for ", precinct.blank, "; write 0 if there were none")) end
+            j = j + 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+-- The races in the lines, those of one county alone when only, as key_of has
+-- it, names one. The lines of the others are held to the same rules.
+func races_in(lines, only):
+    if count(lines) == 0: do linux_fail("there is nothing in the results") end
+    let heading = text_split("race,county,precinct,candidate,votes", ",")
+    let first = fields_of(get(lines, 0), 1)
+    let i = 0
+    while i < 5:
+        if not equal(text_lower(get(first, i)), get(heading, i)): do refuse(1, "the first line must be race,county,precinct,candidate,votes") end
+        i = i + 1
+    end
+    let wanted = Results(new_array(string), new_array(Race))
+    let others = Results(new_array(string), new_array(Race))
+    i = 1
+    while i < count(lines):
+        if not nothing_in(get(lines, i)):
+            let fields = fields_of(get(lines, i), i + 1)
+            let into = others
+            if length(only) == 0 or equal(get(fields, 6), only): into = wanted end
+            do take(into, fields, i + 1)
+        end
+        i = i + 1
+    end
+    do check_whole(wanted)
+    do check_whole(others)
+    return wanted.races
+end
+
+-- Whether row a goes above row b: more votes, or as many and a name that comes
+-- first, letter by letter.
+func ahead(a, b):
+    if a.votes != b.votes: return a.votes > b.votes end
+    let i = 0
+    while i < length(a.name) and i < length(b.name):
+        if index(a.name, i) != index(b.name, i): return index(a.name, i) < index(b.name, i) end
+        i = i + 1
+    end
+    return length(a.name) < length(b.name)
+end
+
+-- Each row in turn moves up past those it is ahead of.
+func put_in_order(rows):
+    let i = 1
+    while i < count(rows):
+        let row = get(rows, i)
+        let at = i
+        while at > 0 and ahead(row, get(rows, at - 1)):
+            do set(rows, at, get(rows, at - 1))
+            at = at - 1
+        end
+        do set(rows, at, row)
+        i = i + 1
+    end
+    return 0
+end
+
+-- part of all in tenths of a percent, a half rounding up, and those as 12.3%.
+func tenths(part, all): return (part * 1000 + all / 2) / all end
+
+func percent(n): return concat(decimal(n / 10), ".", decimal(n % 10), "%") end
+
+-- A share of the votes; "-" when there are none.
+func share(part, all):
+    if all == 0: return "-" end
+    return percent(tenths(part, all))
+end
+
+-- How many precincts are in, as people say it on the air: never 100.0% while
+-- one is out, and never 0.0% once one is in.
+func share_in(part, all):
+    let n = tenths(part, all)
+    if n == 1000 and part < all: n = 999 end
+    if n == 0 and part > 0: n = 1 end
+    return percent(n)
+end
+
+func counted_in(precincts):
+    let n = 0
+    let i = 0
+    while i < count(precincts):
+        if get(precincts, i).counted: n = n + 1 end
+        i = i + 1
+    end
+    return n
+end
+
+func add_race(out, race, name):
+    let rows = race.rows
+    do put_in_order(rows)
+    let total = 0
+    let wide = 22
+    let i = 0
+    while i < count(rows):
+        total = total + get(rows, i).votes
+        if text_letters(get(rows, i).name) > wide: wide = text_letters(get(rows, i).name) end
+        i = i + 1
+    end
+    let counted = counted_in(race.precincts)
+    let all = count(race.precincts)
+    do extend(out, name, ": ", text_commas(counted), " of ", text_commas(all), " precincts in (", share_in(counted, all), ")\n")
+    i = 0
+    while i < count(rows):
+        let row = get(rows, i)
+        do extend(out, "  ", text_left(row.name, wide), text_right(text_commas(row.votes), 12), text_right(share(row.votes, total), 8), "\n")
+        i = i + 1
+    end
+    do extend(out, "  ", text_left("Total", wide), text_right(text_commas(total), 12), "\n")
+    if total > 0 and count(rows) > 1:
+        let first = get(rows, 0)
+        let lead = first.votes - get(rows, 1).votes
+        if lead == 0: do extend(out, "  Tied at the top\n") else: do extend(out, "  ", first.name, " leads by ", text_commas(lead), " (", share(lead, total), ")\n") end
+    end
+    return extend(out, "\n")
+end
+
+func main():
+    let given = program_arguments()
+    let help = count(given) == 1 and (equal(get(given, 0), "--help") or equal(get(given, 0), "-h"))
+    if help or count(given) > 2 or (count(given) == 0 and not program_piped()): return program_usage("RESULTS.csv [COUNTY]") end
+    let only = ""
+    if count(given) == 2:
+        only = key_of(get(given, 1))
+        if length(only) == 0: return linux_fail("the county's name is empty; leave it out for every county") end
+    end
+    let lines = new_array(string)
+    if count(given) == 0: lines = program_lines() else: lines = files_lines(get(given, 0)) end
+    let races = races_in(lines, only)
+    if count(races) == 0 and length(only) > 0: return linux_fail(concat("no results for ", get(given, 1))) end
+    if count(races) == 0: return linux_fail("no results yet") end
+    let out = new_buffer()
+    let i = 0
+    while i < count(races):
+        let race = get(races, i)
+        let name = race.name
+        -- One county's part must not be taken for the whole race.
+        if length(only) > 0: name = concat(name, ", ", race.county) end
+        do add_race(out, race, name)
+        i = i + 1
+    end
+    do linux_print(out)
+    return linux_done("")
+end

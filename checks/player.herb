@@ -1,0 +1,552 @@
+-- The player: election and snake as a person meets them, started at a terminal
+-- with arguments and keys. Needs lib/linux.herb, text.herb, files.herb and
+-- program.herb in front.
+--
+--   player ELECTION SNAKE RESULTS
+--
+-- ELECTION and SNAKE are the built programs, RESULTS is examples/election.csv,
+-- all absolute paths. The check asks Linux for a terminal of its own
+-- (/dev/ptmx: one end is the program's, the other the check's), starts a
+-- program on it, reads what it writes and presses its keys. For snake it keeps
+-- the screen as a person would see it, from the few codes snake writes, steers
+-- towards the food by what stands there, and plays again after a crash, until
+-- the score is 3; so it needs no quick machine, only a snake that hears its
+-- keys. Keys that must reach the snake before its next step are written
+-- together with the one that starts it. Nothing is left on the disk.
+--
+-- Exit status 0 when every check gave its answer, 1 when one did not, 2 when
+-- the check could not do its own work.
+
+-- The terminal and the program on it. ours and theirs are the terminal's two
+-- ends, before its settings when the program started. screen is the letters on
+-- it, 100 to a line and 40 lines; row and column where the next one goes; code
+-- how far into an Escape code the reading is, first and number its numbers.
+-- said is what was written since the screen beside was last left (or all of it),
+-- held how many of the three changes snake makes with codes still stand, and
+-- green how many parts of the snake the last drawing had. head is where the
+-- snake's head is in the last whole drawing and from where it was in the one
+-- before, 4000 for nowhere; lines how many of the three lines below the board
+-- are drawn, the third being a drawing's end; leaps how often the head moved by
+-- anything but one cell, which is two letters wide. high is how many lines the
+-- window has: what is written below the last lands on it. deaf is whether the
+-- next program is started with signal 17 ignored, as some programs leave it.
+ref record Player:
+    ours: int
+    theirs: int
+    program: int
+    before: buffer
+    room: buffer
+    screen: buffer
+    row: int
+    column: int
+    code: int
+    first: int
+    number: int
+    said: buffer
+    held: int
+    green: int
+    drawn: int
+    lines: int
+    head: int
+    from: int
+    leaps: int
+    high: int
+    deaf: bool
+    passed: int
+    failed: int
+end
+
+func player_lost(why):
+    do stderr_write(concat("player checks: ", why, "\n"))
+    do process_exit(2)
+    return 0
+end
+
+func player_control(fd, number, b): return linux_syscall6(16, fd, number, buffer_address(b), 0, 0, 0) end
+
+-- A new terminal of wide columns and high lines. 1074025521 unlocks the end
+-- that programs use, 2147767344 gives its number and 21524 sets its size.
+func player_terminal(p, wide, high):
+    p.ours = linux_open(linux_cstring("/dev/ptmx"), 258 | linux_o_cloexec(), 0)
+    do linux_put64(p.room, 0, 0)
+    if linux_error(player_control(p.ours, 1074025521, p.room)) or linux_error(player_control(p.ours, 2147767344, p.room)): do player_lost("Linux gives no terminal") end
+    p.theirs = linux_open(linux_cstring(concat("/dev/pts/", decimal(linux_u32(p.room, 0)))), 258 | linux_o_cloexec(), 0)
+    do player_size(p, wide, high)
+    if linux_error(player_control(p.theirs, 21505, p.before)): do player_lost("the terminal cannot be read") end
+    return 0
+end
+
+-- The window made another size, and wiped, so that what is seen from here on is
+-- drawn in it.
+func player_size(p, wide, high):
+    do linux_put16(p.room, 0, high)
+    do linux_put16(p.room, 2, wide)
+    if linux_error(player_control(p.theirs, 21524, p.room)): do player_lost("the terminal's size cannot be set") end
+    p.high = high
+    return player_blank(p, 0, 4000)
+end
+
+-- The end of a program that is still there, and of all it started itself (they
+-- are one group, and 62 with the group's number below zero is for all of it),
+-- so that a snake that failed its check does not play on.
+func player_stop(p):
+    if p.program == 0: return 0 end
+    do linux_syscall6(62, 0 - p.program, 9, 0, 0, 0, 0)
+    do linux_syscall6(61, p.program, 0, 0, 0, 0, 0)
+    do linux_close(p.ours)
+    do linux_close(p.theirs)
+    p.program = 0
+    return 0
+end
+
+-- The program at path started on a new terminal with the arguments given, as
+-- the terminal's own (112, setsid; 21518), with a core limit of one byte.
+func player_start(p, path, given, wide, high):
+    do player_stop(p)
+    do player_terminal(p, wide, high)
+    do shorten(p.said, 0)
+    p.code = 0
+    p.held = 0
+    p.head = 4000
+    p.leaps = 0
+    let argv = linux_buffer(8 * (count(given) + 2))
+    do linux_put64(argv, 0, buffer_address(linux_cstring(path)))
+    let i = 0
+    while i < count(given):
+        do linux_put64(argv, 8 * (i + 1), buffer_address(linux_cstring(get(given, i))))
+        i = i + 1
+    end
+    p.program = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux_error(p.program): do player_lost("Linux starts no new process") end
+    if p.program == 0:
+        do linux_syscall6(112, 0, 0, 0, 0, 0, 0)
+        do linux_syscall6(16, p.theirs, 21518, 0, 0, 0, 0)
+        do linux_syscall6(33, p.theirs, 0, 0, 0, 0, 0)
+        do linux_syscall6(33, p.theirs, 1, 0, 0, 0, 0)
+        do linux_syscall6(33, p.theirs, 2, 0, 0, 0, 0)
+        let action = linux_buffer(32)
+        do linux_put64(action, 0, 1)
+        if p.deaf: do linux_syscall6(13, 17, buffer_address(action), 0, 8, 0, 0) end
+        do linux_put64(p.room, 0, 1)
+        do linux_put64(p.room, 8, 1)
+        do linux_syscall6(160, 4, buffer_address(p.room), 0, 0, 0, 0)
+        do linux_syscall6(59, buffer_address(linux_cstring(path)), buffer_address(argv), 0, 0, 0, 0)
+        do process_exit(127)
+    end
+    return 0
+end
+
+func player_blank(p, from, stop):
+    while from < stop:
+        do buffer_set(p.screen, from, ' ')
+        from = from + 1
+    end
+    return 0
+end
+
+-- One byte the program wrote, put where a terminal would put it. A code is
+-- Escape, [, numbers with ; between them, and a letter.
+func player_see(p, c):
+    if p.code == 1:
+        p.code = 2
+        p.first = 0
+        p.number = 0
+    elif p.code == 2 and text_digit(c):
+        p.number = p.number * 10 + c - '0'
+    elif p.code == 2 and c == ';':
+        p.first = p.number
+        p.number = 0
+    elif p.code == 2 and c != '?':
+        p.code = 0
+        do player_obey(p, c)
+    elif c == 27:
+        p.code = 1
+    elif p.code == 0 and c != '\r':
+        do append(p.said, c)
+        if c != '\n' and p.row < 40 and p.column < 100:
+            do buffer_set(p.screen, p.row * 100 + p.column, c)
+            p.column = p.column + 1
+        end
+    end
+    return 0
+end
+
+func player_obey(p, letter):
+    if letter == 'H':
+        p.row = p.first - 1
+        if p.row >= p.high: p.row = p.high - 1 end
+        p.column = p.number - 1
+        if p.row == 0:
+            p.drawn = 0
+            p.lines = 0
+        end
+    end
+    if letter == 'K':
+        do player_blank(p, p.row * 100 + p.column, p.row * 100 + 100)
+        p.lines = p.lines + 1
+        if p.lines == 3: do player_look(p) end
+    end
+    if letter == 'J': do player_blank(p, 0, 4000) end
+    if letter == 'm' and p.number == 42: p.drawn = p.drawn + 1 end
+    if (letter == 'h' and p.number == 1049) or (letter == 'l' and p.number != 1049): p.held = p.held + 1 end
+    if (letter == 'l' and p.number == 1049) or (letter == 'h' and p.number != 1049): p.held = p.held - 1 end
+    if letter == 'l' and p.number == 1049: do shorten(p.said, 0) end
+    return 0
+end
+
+-- What the program writes in the next ms milliseconds, or up to the first of it.
+func player_read(p, ms):
+    let ready = linux_poll(p.ours, p.room, 1, ms)
+    if ready == 0 or linux_error(ready): return 0 end
+    let b = p.room
+    let got = linux_read(p.ours, b, 16, 4096)
+    if linux_error(got): return 0 end
+    let i = 0
+    while i < got:
+        do player_see(p, buffer_get(b, 16 + i))
+        i = i + 1
+    end
+    return 0
+end
+
+func player_press(p, keys): return linux_write(p.ours, linux_cstring(keys), 0, length(keys)) end
+
+-- Where text stands on the screen, or 4000 when it does not.
+func player_find(p, text):
+    let at = 0
+    while at < 4000 and not text_starts(p.screen, at, 4000, text): at = at + 1 end
+    return at
+end
+
+func player_sees(p, text): return player_find(p, text) < 4000 end
+
+-- Reads until text stands on the screen: false when it has not in 20 seconds.
+func player_wait(p, text):
+    let stop = linux_clock_ms(p.room) + 20000
+    while not player_sees(p, text):
+        if linux_clock_ms(p.room) > stop: return false end
+        do player_read(p, 100)
+    end
+    return true
+end
+
+func player_score(p): return text_whole(p.screen, player_find(p, "Score ") + 6, 4000).1 end
+
+-- Which side of a is b on: 0 neither, 1 further on, 2 back.
+func player_side(a, b):
+    if a == b: return 0 end
+    if b > a: return 1 end
+    return 2
+end
+
+-- What a whole drawing shows of the snake. A dead one has another face, and so
+-- no head here.
+func player_look(p):
+    p.green = p.drawn
+    p.from = p.head
+    p.head = player_find(p, ":)")
+    if p.head == 4000: p.head = player_find(p, ":D") end
+    let far = p.head - p.from
+    if p.from > p.head: far = p.from - p.head end
+    if p.from < 4000 and p.head < 4000 and far != 0 and far != 2 and far != 100: p.leaps = p.leaps + 1 end
+    return 0
+end
+
+-- One key towards the food, once for each move of the head. The snake goes on
+-- while that brings it nearer, turns to the food when it does not, and turns
+-- aside, to the wider side, when the food is right behind it.
+func player_steer(p):
+    let head = p.head
+    let food = player_find(p, "()")
+    let from = p.from
+    p.from = head
+    if head == 4000 or food == 4000 or from == 4000 or head == from: return 0 end
+    let across = player_side(head % 100, food % 100)
+    let along = player_side(head / 100, food / 100)
+    if from / 100 == head / 100:
+        if across == player_side(from, head): return 0 end
+        if along == 0: along = 1 + head / 100 / 6 end
+        if along == 1: return player_press(p, "\x1b[B") end
+        return player_press(p, "\x1b[A")
+    end
+    if along == player_side(from, head): return 0 end
+    if across == 0: across = 1 + head % 100 / 15 end
+    if across == 1: return player_press(p, "\x1b[C") end
+    return player_press(p, "\x1b[D")
+end
+
+-- Waits for the program's end: (0, status), (1, signal), or (2, 0) when it has
+-- not come in 20 seconds.
+func player_end(p):
+    let stop = linux_clock_ms(p.room) + 20000
+    let status = linux_buffer(8)
+    while linux_syscall6(61, p.program, buffer_address(status), 1, 0, 0, 0) == 0:
+        do player_read(p, 20)
+        if linux_clock_ms(p.room) > stop: return (2, 0) end
+    end
+    p.program = 0
+    while linux_poll(p.ours, p.room, 1, 0) == 1: do player_read(p, 0) end
+    let st = linux_u32(status, 0)
+    if (st & 127) != 0: return (1, (st & 127)) end
+    return (0, st >> 8)
+end
+
+-- Whether the program ended by itself with the status wanted and left the
+-- terminal as it was: "" or what is wrong.
+func player_judge(p, wanted):
+    let ended = player_end(p)
+    if ended.0 == 2:
+        do player_stop(p)
+        return "it did not end"
+    end
+    let after = linux_buffer(60)
+    do player_control(p.theirs, 21505, after)
+    do linux_close(p.ours)
+    do linux_close(p.theirs)
+    if ended.0 == 1: return "it was stopped by a signal" end
+    if ended.1 != wanted: return concat("its exit status is ", decimal(ended.1)) end
+    if not text_is(after, 0, 60, text_string(p.before, 0, 60)): return "the terminal's settings are not put back" end
+    if p.held != 0: return "the terminal's screen is not put back" end
+    return ""
+end
+
+-- The same, and that its last words were words.
+func player_words(p, wanted, words):
+    let why = player_judge(p, wanted)
+    if length(why) > 0 or equal(freeze(p.said), words): return why end
+    return concat("it said something else:\n", freeze(p.said))
+end
+
+-- Counts a check: why is "" when it gave its answer. A planted one must find
+-- what is planted, named by how the finding begins.
+func player_tally(p, name, why, planted):
+    if equal(why, planted) or (length(planted) > 0 and text_begins(why, planted)):
+        p.passed = p.passed + 1
+    else:
+        p.failed = p.failed + 1
+        do flogger(concat("FAIL ", name, ": ", why, "\n"))
+    end
+    return 0
+end
+
+-- A run that needs no keys, its arguments parted by |.
+func player_run(p, path, given, wanted, words):
+    let arguments = new_array(string)
+    if length(given) > 0: arguments = text_split(given, "|") end
+    do player_start(p, path, arguments, 100, 40)
+    return player_words(p, wanted, words)
+end
+
+-- A file that holds text and lies in memory alone (319, memfd_create), and the
+-- path a program started from here opens it by.
+func player_file(text):
+    let fd = linux_syscall6(319, buffer_address(linux_cstring("results")), 0, 0, 0, 0, 0)
+    if linux_error(fd) or linux_write_all(fd, linux_cstring(text), 0, length(text)) != 0: do player_lost("Linux gives no file in memory") end
+    return concat("/proc/self/fd/", decimal(fd))
+end
+
+-- 2,001 precincts of two races, with votes from all but one in the first and
+-- from one alone in the second, and what election says of them.
+func player_many(p, election):
+    let results = new_buffer()
+    do extend(results, "race,county,precinct,candidate,votes\n")
+    let i = 0
+    while i <= 2000:
+        let votes = ",1\n"
+        let none = ",\n"
+        if i == 7:
+            votes = none
+            none = ",1\n"
+        end
+        do extend(results, "Mayor,Ashby,", decimal(i), ",Bo", votes, "Clerk,Ashby,", decimal(i), ",Bo", none)
+        i = i + 1
+    end
+    return player_run(p, election, player_file(freeze(results)), 0, concat("Mayor: 2,000 of 2,001 precincts in (99.9%)\n",
+                      "  Bo                           2,000  100.0%\n",
+                      "  Total                        2,000\n\n",
+                      "Clerk: 1 of 2,001 precincts in (0.1%)\n",
+                      "  Bo                               1  100.0%\n",
+                      "  Total                            1\n\n"))
+end
+
+-- Snake, playing game number in a window of that size: its board drawn, waiting
+-- to be steered.
+func player_snake(p, path, number, wide, high):
+    do player_start(p, path, text_split(number, "|"), wide, high)
+    if not player_wait(p, "Steer to start") or not player_wait(p, "Q: quit"): do player_lost("snake drew no board") end
+    return 0
+end
+
+-- Plays until the score is 3, goes on into the wall, starts one more game and
+-- leaves it.
+func player_play(p, path):
+    do player_snake(p, path, "48392", 30, 14)
+    let stop = linux_clock_ms(p.room) + 120000
+    while player_score(p) < 3 and linux_clock_ms(p.room) < stop:
+        do player_read(p, 100)
+        do player_steer(p)
+        if player_sees(p, "Steer to start"): do player_press(p, "\x1b[C") end
+        if player_sees(p, "Ouch!"): do player_press(p, "\n") end
+    end
+    if player_score(p) < 3: return "it did not come to a score of 3 in two minutes" end
+    if not player_wait(p, "Ouch! But a new best!") or not player_wait(p, "Enter: again"): return "it did not end at the wall, with a new best" end
+    let score = player_score(p)
+    if p.green != score + 2: return "the snake is not as long as its score says" end
+    if p.leaps > 0: return "the snake leapt" end
+    do player_press(p, "\n")
+    if not player_wait(p, "Steer to start") or player_score(p) != 0: return "Enter started no new game" end
+    do player_press(p, "q")
+    let why = player_judge(p, 0)
+    if length(why) > 0: return why end
+    let said = freeze(p.said)
+    let last = concat("Score 0, best ", decimal(score), " in game ")
+    if not text_begins(said, last) or text_count(said, ';') != 1: return concat("it said something else:\n", said) end
+    let number = text_before(text_after(said, "game "), ";")
+    if not equal(said, concat(last, number, "; snake ", number, " plays it again.\n")): return concat("it said something else:\n", said) end
+    return ""
+end
+
+func player_goodbye(): return "Score 0, best 0 in game 7; snake 7 plays it again.\n" end
+
+-- Leaves game 7 by key: where its first food was, and what was wrong.
+func player_leave(p, path, key):
+    do player_snake(p, path, "7", 30, 14)
+    let food = player_find(p, "()")
+    do player_press(p, key)
+    return (food, player_words(p, 0, player_goodbye()))
+end
+
+-- Game 7 steered, and paused by key before its first step: the snake lies still
+-- until the next key, which leaves the game or goes on with it. The one that
+-- goes on is steered to the left, and has turned round where it lay.
+func player_pause(p, path, key, leaving):
+    do player_snake(p, path, "7", 100, 40)
+    let head = p.head
+    if leaving:
+        do player_press(p, concat("\x1b[A", key))
+    else:
+        do player_press(p, concat("\x1b[D", key))
+        head = head - 4
+    end
+    if not player_wait(p, "Paused") or not player_wait(p, "Space: go on"): return "it did not pause" end
+    if p.head != head or p.green != 2: return "it does not lie where it should" end
+    let stop = linux_clock_ms(p.room) + 600
+    while linux_clock_ms(p.room) < stop: do player_read(p, 100) end
+    if p.head != head or not player_sees(p, "Paused"): return "it did not stay paused" end
+    if not leaving:
+        do player_press(p, " ")
+        if not player_wait(p, "Speed 1"): return "it did not go on" end
+        key = "\x03"
+        -- Four steps on it is still two parts and a head, one cell after another.
+        p.leaps = 0
+        stop = linux_clock_ms(p.room) + 20000
+        while p.head + 8 > head and not player_sees(p, "Ouch!") and linux_clock_ms(p.room) < stop: do player_read(p, 100) end
+        if p.green != 2 or p.leaps > 0: return "the snake came apart" end
+    end
+    do player_press(p, key)
+    return player_words(p, 0, player_goodbye())
+end
+
+-- Game 7 in a window made too low for its board, and as large as it was again.
+func player_lower(p, path):
+    do player_snake(p, path, "7", 60, 24)
+    do player_size(p, 60, 15)
+    if not player_wait(p, "Steer to start") or not player_sees(p, "Score 0"): return "the lines below the board are not seen" end
+    do player_press(p, "\x1b[A")
+    if not player_wait(p, "Make the window larger") or not player_wait(p, "Q: quit"): return "it does not say that the window is too small" end
+    do player_size(p, 60, 24)
+    if not player_wait(p, "Paused"): return "it is not paused in the larger window" end
+    do player_press(p, "q")
+    return player_words(p, 0, player_goodbye())
+end
+
+-- Game 7 ended from outside: the game's own process killed (9), or the one that
+-- waits for it asked to stop (15).
+func player_kill(p, path, inner):
+    do player_snake(p, path, "7", 30, 14)
+    let program = concat(decimal(p.program))
+    if inner:
+        let game = text_to_whole(text_trim(files_read(concat("/proc/", program, "/task/", program, "/children"))))
+        do linux_syscall6(62, game, 9, 0, 0, 0, 0)
+    else:
+        do linux_syscall6(62, p.program, 15, 0, 0, 0, 0)
+    end
+    return player_words(p, 1, "snake: the game was stopped before its end\n")
+end
+
+-- This program as a stand-in that leaves the terminal wrong on purpose: its
+-- settings (no echo, 8), or its screen.
+func player_stand_in(settings):
+    let b = linux_buffer(60)
+    if settings:
+        do player_control(0, 21505, b)
+        do linux_put32(b, 12, linux_u32(b, 12) & (~8))
+        do player_control(0, 21506, b)
+        return linux_done("")
+    end
+    return linux_done("\x1b[?25l")
+end
+
+func main():
+    let given = program_arguments()
+    if count(given) == 1 and equal(get(given, 0), "--settings"): return player_stand_in(true) end
+    if count(given) == 1 and equal(get(given, 0), "--screen"): return player_stand_in(false) end
+    if count(given) != 3: do player_lost("usage: player ELECTION SNAKE RESULTS") end
+    let election = get(given, 0)
+    let snake = get(given, 1)
+    let results = get(given, 2)
+    let p = Player(0, 0, 0, linux_buffer(60), linux_buffer(4112), linux_buffer(4000), 0, 0, 0, 0, 0, linux_buffer(8192), 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0)
+    let bell = concat("Sheriff, Bell: 1 of 2 precincts in (50.0%)\n",
+                      "  Harlan Voss                    633   47.9%\n",
+                      "  Dana Pruitt                    598   45.2%\n",
+                      "  José Okafor                     91    6.9%\n",
+                      "  Total                        1,322\n",
+                      "  Harlan Voss leads by 35 (2.6%)\n\n",
+                      "School levy, Bell: 1 of 2 precincts in (50.0%)\n",
+                      "  Against                        655   50.0%\n",
+                      "  For the levy                   655   50.0%\n",
+                      "  Total                        1,310\n",
+                      "  Tied at the top\n\n")
+    do player_tally(p, "election: one county of a file, its name in small letters", player_run(p, election, concat(results, "|bell"), 0, bell), "")
+    do player_tally(p, "election: a county nobody votes in", player_run(p, election, concat(results, "|Nowhere"), 1, "election: no results for Nowhere\n"), "")
+    do player_tally(p, "election: a file that is not there", player_run(p, election, "/nowhere/r.csv", 1, "election: cannot read /nowhere/r.csv: there is no such file or folder\n"), "")
+    do player_tally(p, "election: nothing named, at a keyboard", player_run(p, election, "", 1, "usage: election RESULTS.csv [COUNTY]\n"), "")
+    do player_tally(p, "election: three names", player_run(p, election, "a|b|c", 1, "usage: election RESULTS.csv [COUNTY]\n"), "")
+    do player_tally(p, "election: a county with an empty name", player_run(p, election, concat(results, "|"), 1, "election: the county's name is empty; leave it out for every county\n"), "")
+    let two = player_file("race,county,precinct,candidate,votes\nSheriff,Bell,1,Voss,5\nSheriff,Ashby,1,Voss,oops\n")
+    do player_tally(p, "election: a line of another county than the one named that cannot be read", player_run(p, election, concat(two, "|Bell"), 1, "election: line 3: these are not a precinct's votes: oops\n"), "")
+    let half = player_file("race,county,precinct,candidate,votes\nSheriff,Bell,1,Voss,5\nSheriff,Ashby,1,Voss,7\nSheriff,Ashby,1,Pruitt,\n")
+    do player_tally(p, "election: a precinct half in, in another county than the one named", player_run(p, election, concat(half, "|Bell"), 1, "election: line 4: Ashby 1 has votes for others and none for Pruitt; write 0 if there were none\n"), "")
+    do player_tally(p, "election: one precinct of 2,001 out is not 100.0% in, and one in is not 0.0%", player_many(p, election), "")
+    do player_tally(p, "election: asked how it is used", player_run(p, election, "--help", 1, "usage: election RESULTS.csv [COUNTY]\n"), "")
+    do player_tally(p, "snake: asked how it is used", player_run(p, snake, "-h", 1, "usage: snake [GAME]\n"), "")
+    do player_tally(p, "snake: played to a score of 3, into the wall, again, and left with q", player_play(p, snake), "")
+    let first = player_leave(p, snake, "q")
+    let second = player_leave(p, snake, "\x03")
+    do player_tally(p, "snake: left at once with q", first.1, "")
+    do player_tally(p, "snake: left with Ctrl-C", second.1, "")
+    let same = ""
+    if first.0 != second.0: same = "the food was somewhere else" end
+    do player_tally(p, "snake: the same game has its food in the same place", same, "")
+    do player_tally(p, "snake: Q while it moves only pauses, and a second Q leaves", player_pause(p, snake, "q", true), "")
+    do player_tally(p, "snake: started to the left, paused with Space, going on with Space, left with Ctrl-C", player_pause(p, snake, " ", false), "")
+    do player_tally(p, "snake: a window made lower, and larger again", player_lower(p, snake), "")
+    p.deaf = true
+    do player_tally(p, "snake: started by a program that ignores its children's ends", player_leave(p, snake, "q").1, "")
+    p.deaf = false
+    do player_tally(p, "snake: the game killed", player_kill(p, snake, true), "")
+    do player_tally(p, "snake: asked from outside to stop", player_kill(p, snake, false), "")
+    do player_start(p, snake, text_split("7", "|"), 23, 14)
+    do player_tally(p, "snake: a terminal too small", player_words(p, 1, "snake: the terminal is too small: it needs 24 columns and 11 lines\n"), "")
+    do player_tally(p, "snake: a game that is no number", player_run(p, snake, "seven", 1, "snake: this is not a whole number: \"seven\"\n"), "")
+    do player_tally(p, "planted: a program that leaves the terminal's settings changed", player_run(p, "/proc/self/exe", "--settings", 0, ""), "the terminal's settings are not put back")
+    do player_tally(p, "planted: a program that leaves the cursor hidden", player_run(p, "/proc/self/exe", "--screen", 0, ""), "the terminal's screen is not put back")
+    do player_tally(p, "planted: a page with one figure other than expected", player_run(p, election, results, 0, bell), "it said something else")
+    do player_tally(p, "planted: another exit status than expected", player_run(p, election, "", 2, ""), "its exit status is 1")
+    do player_stop(p)
+    let line = concat(decimal(p.passed + p.failed), " player checks, ", decimal(p.passed), " gave their answers")
+    if p.failed > 0: line = concat(line, ", ", decimal(p.failed), " did not") end
+    do flogger(concat(line, "\n"))
+    if p.failed > 0: do process_exit(1) end
+    return linux_done("")
+end

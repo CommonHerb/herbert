@@ -1,8 +1,9 @@
 # Verifying Herbert
 
 Each command proves only what it runs. Run the checks that cover what you changed; `make verify-local` runs them all:
-`make check`, `answers`, `cli`, `hands`, `seeds` and `helper`, each a Herbert program the committed seed builds. The
-Python and shell checks that came before them left on 2026-11-25; they are in git at the tag `python-checks-2026-11-25`.
+`make check`, `answers`, `cli`, `hands`, `seeds`, `helper` and `player`, each a Herbert program the committed seed
+builds. The Python and shell checks that came before them left on 2026-11-25; they are in git at the tag
+`python-checks-2026-11-25`.
 
 Everything here builds and runs Linux programs, so it needs Linux/x86-64. QEMU-emulated x86-64 Linux (on Apple
 Silicon, say) can reproduce a failure but may be too slow for the time limits; CI or real Linux/x86-64 hardware is the
@@ -35,9 +36,10 @@ the one byte can then not be set.
 
 - `checks/rebuild.cases`: the compiler compiles its own source and what it writes must be the committed seed, byte for
   byte, using at most 128 MiB.
-- `checks/first.cases`: thirty-nine small programs covering the basics, each with the output it must print (three of
-  them the native-today examples in `examples/`, and twenty-four the rundown sheet, `examples/rundown_sheet.herb`:
-  eight shows it times and sixteen it must refuse).
+- `checks/first.cases`: seventy small programs covering the basics, each with the output it must print (three of them
+  the native-today examples in `examples/`; twenty-four the rundown sheet, `examples/rundown_sheet.herb`: eight shows
+  it times and sixteen it must refuse; and thirty-one the election, `examples/election.herb`: eleven tables and
+  twenty files it must refuse, naming the line).
 - `checks/language.cases`: 1,078 cases of what the compiler accepts and refuses: a program with the output, error output
   and exit status it must give, or the exact words the compiler must refuse it in. 588 came from the Python checks'
   conformance corpus. The other 490 were written by hand from [the language guide](docs/LANGUAGE.md): 316 for what
@@ -273,7 +275,7 @@ that holds the first's program byte for byte; otherwise the case fails with `the
 programs`, or `the other compiler did not build it` and what it said on standard error. Then the first's program is
 put back (an empty folder the second left in its place removed) and run. A refused case is judged on the first
 compiler alone, and the second's marker, error output after a success and memory are not held. The runner's last line
-counts the programs compared and those that differed: with a copy of the seed as the second, 987 of the 1,548 cases,
+counts the programs compared and those that differed: with a copy of the seed as the second, 1,018 of the 1,579 cases,
 none differing, in about 80 seconds (2026-12-22). That line is the proof the comparison ran; a run given `SAME` that
 ends without it did not compare. Without `SAME` nothing changes. The runner is given a copy of the second compiler
 made executable, so the committed seed itself may be named. A second compiler that is not a plain file the runner may
@@ -645,33 +647,71 @@ What it does not check: the flags of each accept and send (non-blocking, close-o
 that a connection is never read, which need the system calls watched; an accept failed by a signal (EINTR), which
 takes the same branch as the two failures it makes; and the command lines it refuses with status 2.
 
+## make player (about 6 seconds): election and snake at a terminal, checked in Herbert
+
+`checks/player.herb` asks Linux for a terminal of its own (`/dev/ptmx`), starts `build/election` and `build/snake` on
+it (built by the committed seed), reads what they write and presses keys. It writes nothing on the disk: a results
+file it makes itself lies in memory. 27 checks:
+
+- **Election's command line** (10): the table of one county of `examples/election.csv`, its name in small letters, the
+  county in each heading; a county with no results, one with an empty name, a file that is not there, a line that cannot
+  be read and a precinct half in though they are another county's, nothing named at a keyboard, three names, and
+  `--help`, each in its words with status 1. And 2,001 precincts: all but one in are 99.9%, one in is 0.1%. Its other
+  tables and its refusals are held by `checks/first.cases`.
+- **Snake played** (1): the check keeps the screen as a person sees it, starts the snake, steers it towards the food by
+  its arrow keys, plays again after a crash, and goes on until the score is 3; then on into the wall. The snake must
+  have moved a cell at a time and be as long as its score says, the best score must be called one, Enter must bring a
+  new game at 0, and Q leave with the best score and the number of the game it was made in, in its last line.
+- **Snake left** (5): before its first step with Q, with Ctrl-C and with Q when whoever started it ignores its
+  children's ends (all status 0), its own process killed, and the one that waits for it asked to stop (both status 1, in
+  words). After each of these, and after every other game here, the terminal's settings must be what they were, byte for
+  byte, and the screen, the cursor and the wrapping of lines put back.
+- **Snake held** (3): Q while it moves pauses, the snake lies still, and a second Q leaves; Space pauses and goes on,
+  also with a snake started to the left, which turns round where it lies, and Ctrl-C leaves while it moves; a window
+  made too low for the board says so on the lines there are, and is paused when it is as large as before.
+- **The rest** (4): a game's number played twice has its first food in the same place; a terminal too small and a game
+  that is no number are refused in words, the terminal as it was; and `-h`.
+- **Four planted failures**: a program that leaves the settings changed, one that leaves the cursor hidden, a table with
+  one figure other than expected, another exit status.
+
+It needs no quick machine: nothing is timed but by 20 seconds for each thing waited for, and two minutes for the
+score; keys that must be there before the snake's next step are written together with the one that starts it. A program
+that fails its check is stopped with all it started. It prints one `FAIL` line for each check that did not give its
+answer, then the count; status 0, 1, or 2 when it could not do its own work. `make verify-local` and CI run it.
+
+What it does not check: colours, how the board is laid out, how the game feels, its speeds, WASD, the signals HUP, INT
+and QUIT from outside, a window made narrower, a board filled to the end, and a terminal that goes away. Each was tried
+from scratch when the game was written or mended.
+
 ## make verify-local
 
-It runs `check`, `answers`, `cli`, `hands`, `seeds` and `helper`: every check above, in about four minutes. `make
-reseed` asks for it after a new seed. Two things are not run by any check: `make program` (its own guards are in its
-recipe, [docs/BUILDING.md](docs/BUILDING.md)) and `make reseed` itself, which `make seeds` runs on small checkouts of
-its own.
+It runs `check`, `answers`, `cli`, `hands`, `seeds`, `helper` and `player`: every check above, in about four minutes.
+`make reseed` asks for it after a new seed. Two things are not run by any check: `make program` (its own guards are in
+its recipe, [docs/BUILDING.md](docs/BUILDING.md)) and `make reseed` itself, which `make seeds` runs on small checkouts
+of its own.
 
 ## Bite proofs
 
 A check that cannot fail proves nothing, so each check carries failures planted on purpose, and each planted failure
 passes only on exactly the finding it plants: the runner's seventeen (`checks/planted.cases`) and twenty-seven more that
 `make cli` plants with a stand-in compiler, beside its nine for its own judge; the scanner's ten; the seed maker's
-forty-eight; the window check's eight. Every case and check written to replace the Python and shell checks was also
-shown to fail on a one-line fault planted in the code it holds, and the faults the old checks refused were tried on
-it. `make answers COMPILER=/absolute/path` and `make cli COMPILER=/absolute/path` hold another compiler, such as an
-old seed or a mutant, to the same cases, and `make answers SAME=/absolute/path` holds two compilers to the same bytes.
+forty-eight; the window check's eight; the player's four. Every case and check written to replace the Python and shell
+checks was also shown to fail on a one-line fault planted in the code it holds, and the faults the old checks refused
+were tried on it. `make answers COMPILER=/absolute/path` and `make cli COMPILER=/absolute/path` hold another compiler,
+such as an old seed or a mutant, to the same cases, and `make answers SAME=/absolute/path` holds two compilers to the
+same bytes.
 
-`make cli`, `make seeds` and the scanner's check compare whole files with the language's own `equal`, so they see no
-better than the seed that built them compares; that is why `make answers` holds `equal` on long strings, and why the
-first two plant a long file that is wrong in its last byte alone. The runner compares with a loop of its own.
+`make cli`, `make seeds` and the scanner's check compare whole files, and `make player` a program's page, with the
+language's own `equal`, so they see no better than the seed that built them compares; that is why `make answers` holds
+`equal` on long strings, and why the first two plant a long file that is wrong in its last byte alone. The runner
+compares with a loop of its own.
 
 ## CI
 
 `.github/workflows/check.yml` runs on every push and pull request, on `ubuntu-26.04`. It installs make and Xvfb, logs
 the OS and their versions, lets unprivileged users make private namespaces (Ubuntu's AppArmor stops them by default,
-and the seed maker's checks need them), then runs `make check`, `answers`, `hands`, `seeds`, `cli` and `helper`: all of
-`verify-local`. The runner image is not a lock on every package; the logged versions identify each run's
+and the seed maker's checks need them), then runs `make check`, `answers`, `hands`, `seeds`, `cli`, `helper` and
+`player`: all of `verify-local`. The runner image is not a lock on every package; the logged versions identify each run's
 environment. What a failed check leaves under `/tmp` is packed and uploaded as `hosted-application-evidence`, also when
 the run fails.
 

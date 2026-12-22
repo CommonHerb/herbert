@@ -29,6 +29,9 @@ make scope && ./build/scope
   checked every 5 seconds.
 - [The word counter](examples/wordcount.md) counts lines, words and bytes on standard input, and is a good first
   program to read.
+- [Snake](examples/snake.md) is the old game, in a terminal: `make snake && ./build/snake`.
+- [Election](examples/election.md) adds up precinct results and prints who leads each race, by how much, and how much
+  of the vote is in: `make election && ./build/election examples/election.csv`.
 - [Knock](examples/knock.md) asks whether a computer answers at an IPv4 address and port (`./build/knock 127.0.0.1 22`).
 - [The rundown sheet](examples/rundown_sheet.herb) times a show, story by story; its first comment says how to run it.
 

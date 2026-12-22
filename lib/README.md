@@ -4,8 +4,8 @@ These are Herbert source units, with no `main`. The Makefile concatenates the
 selected units before their application, then the Herbert seed compiles the
 result. This is explicit source composition, not a new import/module system or
 another language. Names use prefixes because the current function namespace is
-flat. The fixed `make first-steps`, `make maze`, `make notes`, `make scope`, `make scope-helper`
-and `make knock` targets report locations in the combined source kept in their build directories.
+flat. The fixed `make first-steps`, `make maze`, `make notes`, `make scope`, `make scope-helper`, `make knock`,
+`make election` and `make snake` targets report locations in the combined source kept in their build directories.
 The developer [`make program` workflow](../docs/BUILDING.md) maps checked compiler rejections
 back to original files and lines. A fault while the program runs still names a line
 of the units and the program joined, and `make program` says how many lines stand in front of your
@@ -31,16 +31,17 @@ say why.
   from the heap, the writers nothing while the buffer has room, and what makes a new string (`text_string`,
   `text_upper`, `text_clock`, `text_duration`) takes heap every call. And, for [the everyday
   library](#the-everyday-library), text looked for in a text, taken apart into arrays of pieces, lines or words, and
-  made in columns, small letters or with commas. Requires `linux.herb`. Used by the rundown sheet, knock, Scope
-  and Scope's helper, by the seed maker, the allowlist scanner and the checks, and by `net.herb`, `figures.herb`,
-  `files.herb` and `program.herb`, which need it.
+  made in columns, small letters or with commas. Requires `linux.herb`. Used by the rundown sheet, election, snake,
+  knock, Scope and Scope's helper, by the seed maker, the allowlist scanner and the checks, and by `net.herb`,
+  `figures.herb`, `files.herb` and `program.herb`, which need it.
 - `files.herb`: files by name, whole: read as text or as lines, saved whole or not at all, added to, looked for,
   listed, and checksummed, [tabled below](#filesherb). A file it cannot read or write ends the program with a line that
   names the file and the reason. Requires `linux.herb` and `text.herb`, and `sha256.herb` for `files_checksum` alone.
+  Used by election, snake and their check, `checks/player.herb`.
 - `program.herb`: what a program is given, its arguments and what is typed or piped into it,
-  [tabled below](#programherb). Requires `linux.herb`, `text.herb` and `files.herb`.
+  [tabled below](#programherb). Requires `linux.herb`, `text.herb` and `files.herb`. Used by the same three.
 - `random.herb`: chance: a fair number below another, one thing picked, an array shuffled, and the same run again from
-  the same seed, [tabled below](#randomherb). Requires `linux.herb`.
+  the same seed, [tabled below](#randomherb). Requires `linux.herb`. Used by snake.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
   the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
   `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
@@ -364,6 +365,9 @@ instead, the first line becomes:
 - **Not here yet,** and coming to the language or to this library: order (a program sorts for itself, and `files_names`
   and `files_under` give none), maps to count by name, `find` and `join` for arrays, numbers with a point (count money
   in cents), and the date and the time of day ([linux.herb](#linuxherb) shows how to print the time in UTC).
+
+Two programs written on it, to read or to start from: [election](../examples/election.md) and
+[snake](../examples/snake.md).
 
 ## Function tables
 

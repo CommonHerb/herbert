@@ -59,6 +59,16 @@ hands: notes scope maze first-steps $(BUILD)/hands $(BUILD)/stand-in
 helper: $(BUILD)/scope-helper $(BUILD)/helper
 	@$(BUILD)/helper "$(CURDIR)/$(BUILD)/scope-helper" "$${TMPDIR:-/tmp}"
 
+# Election and Snake as a person meets them, written in Herbert
+# (checks/player.herb). The committed seed builds the two and the check; the
+# check asks Linux for a terminal of its own, starts them on it with arguments,
+# plays Snake by its arrow keys until it scores, and looks at how each leaves
+# the terminal. It writes nothing on the disk. VERIFYING.md says what it holds
+# them to.
+.PHONY: player
+player: election snake $(BUILD)/player
+	@$(BUILD)/player "$(CURDIR)/$(BUILD)/election" "$(CURDIR)/$(BUILD)/snake" "$(CURDIR)/examples/election.csv"
+
 # The seed maker's checks, written in Herbert (checks/seeds.herb). The committed
 # seed builds the seed maker, the check runner, the check and a stand-in
 # compiler; the check runs the seed maker on small checkouts of its own, in a
@@ -201,6 +211,10 @@ notes_SOURCES := $(DESKTOP_LIBS) lib/x11_clipboard.herb lib/utf8.herb lib/unicod
 scope_SOURCES := $(DESKTOP_LIBS) lib/text.herb lib/net.herb lib/figures.herb examples/scope.herb
 scope-helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb examples/scope_helper.herb
 knock_SOURCES := lib/linux.herb lib/text.herb lib/net.herb examples/knock.herb
+EVERYDAY_LIBS := lib/linux.herb lib/text.herb lib/files.herb lib/program.herb
+election_SOURCES := $(EVERYDAY_LIBS) examples/election.herb
+snake_SOURCES := $(EVERYDAY_LIBS) lib/random.herb examples/snake.herb
+player_SOURCES := $(EVERYDAY_LIBS) checks/player.herb
 hands_SOURCES := lib/linux.herb lib/text.herb lib/x11.herb checks/hands.herb
 stand-in_SOURCES := lib/linux.herb lib/x11.herb checks/stand_in.herb
 SEED_LIBS := lib/linux.herb lib/text.herb lib/sha256.herb lib/folder.herb lib/child.herb
@@ -210,14 +224,16 @@ seeds_SOURCES := $(SEED_LIBS) checks/seeds.herb
 seed-stand-in_SOURCES := lib/linux.herb lib/text.herb checks/seed_stand_in.herb
 cli_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb checks/cli.herb
 helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb lib/fault.herb checks/helper.herb
-.PHONY: first-steps maze notes scope scope-helper knock hosted-apps
+.PHONY: first-steps maze notes scope scope-helper knock election snake hosted-apps
 first-steps: $(BUILD)/first-steps
 maze: $(BUILD)/maze
 notes: $(BUILD)/notes
 scope: $(BUILD)/scope
 scope-helper: $(BUILD)/scope-helper
 knock: $(BUILD)/knock
-hosted-apps: first-steps maze notes scope scope-helper knock
+election: $(BUILD)/election
+snake: $(BUILD)/snake
+hosted-apps: first-steps maze notes scope scope-helper knock election snake
 
 $(BUILD)/first-steps: $(first-steps_SOURCES)
 $(BUILD)/maze: $(maze_SOURCES)
@@ -225,6 +241,9 @@ $(BUILD)/notes: $(notes_SOURCES)
 $(BUILD)/scope: $(scope_SOURCES)
 $(BUILD)/scope-helper: $(scope-helper_SOURCES)
 $(BUILD)/knock: $(knock_SOURCES)
+$(BUILD)/election: $(election_SOURCES)
+$(BUILD)/snake: $(snake_SOURCES)
+$(BUILD)/player: $(player_SOURCES)
 $(BUILD)/hands: $(hands_SOURCES)
 $(BUILD)/stand-in: $(stand-in_SOURCES)
 $(BUILD)/run: $(run_SOURCES)
@@ -235,7 +254,7 @@ $(BUILD)/cli: $(cli_SOURCES)
 $(BUILD)/helper: $(helper_SOURCES)
 $(BUILD)/scans: $(scans_SOURCES)
 $(SCANNER): $(scan_SOURCES)
-$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/scans $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
+$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(BUILD)/election $(BUILD)/snake $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/scans $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
 	@cd bootstrap/seed && sha256sum -c gen1.seed.sha256
 	@set -eu; \
 	  mkdir -p $@-work; \
@@ -320,7 +339,7 @@ reseed: compiler-source-check $(BUILD)/reseed $(BUILD)/run
 	@$(BUILD)/reseed "$(CURDIR)" "$(CURDIR)/$(BUILD)/run" "$${TMPDIR:-/tmp}" $(addprefix $(CURDIR)/,$(filter-out checks/rebuild.cases,$(ANSWERS)))
 
 # Every check, all written in Herbert; VERIFYING.md says what each holds.
-verify-local: check answers cli hands seeds helper
+verify-local: check answers cli hands seeds helper player
 
 clean:
 	rm -rf $(BUILD)
