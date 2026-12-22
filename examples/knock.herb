@@ -7,8 +7,9 @@
 -- answer, 5 unreachable, 6 error. A malformed command line prints why on
 -- stderr and exits 2 before any socket is made. (1 is left to Herbert's own
 -- faults, such as a used-up heap.)
--- The line is built in one fixed buffer and written with write(2), so the
--- test mode below, which knocks thousands of times, allocates nothing per knock.
+-- The line is built in one buffer made with room for it, shortened and extended
+-- again for each line, and written with write(2), so the test mode below, which
+-- knocks thousands of times, allocates nothing per knock.
 
 -- All count bytes of b to descriptor fd; partial writes and EINTR go on.
 func knock_write(fd, b, count):
@@ -25,29 +26,21 @@ end
 
 -- "<outcome>: A.B.C.D port P in N ms", then for unreachable and error
 -- " (<what Linux said>, errno E)", and for an answer that was then reset
--- " (then <what Linux said>, errno E)".
+-- " (then <what Linux said>, errno E)". It replaces what b held; the count of
+-- its bytes. knock_report's line is written the same way.
 func knock_line(b, address, port, st):
-    let at = text_put(b, 0, net_outcome_name(st.outcome))
-    at = text_put(b, at, ": ")
-    at = net_put_address(b, at, address)
-    at = text_put(b, at, " port ")
-    at = text_put_whole(b, at, port)
-    at = text_put(b, at, " in ")
-    at = text_put_whole(b, at, st.elapsed)
-    at = text_put(b, at, " ms")
+    do shorten(b, 0)
+    do extend(b, net_outcome_name(st.outcome), ": ")
+    do net_add_address(b, address)
+    do extend(b, " port ", decimal(port), " in ", decimal(st.elapsed), " ms")
     if st.outcome == 3 or st.outcome == 4 or (st.outcome == 0 and st.error != 0):
-        at = text_put(b, at, " (")
-        if st.outcome == 0: at = text_put(b, at, "then ") end
+        do extend(b, " (")
+        if st.outcome == 0: do extend(b, "then ") end
         let name = net_error_name(st.error)
-        if length(name) > 0:
-            at = text_put(b, at, name)
-            at = text_put(b, at, ", ")
-        end
-        at = text_put(b, at, "errno ")
-        at = text_put_whole(b, at, st.error)
-        at = text_put(b, at, ")")
+        if length(name) > 0: do extend(b, name, ", ") end
+        do extend(b, "errno ", decimal(st.error), ")")
     end
-    return text_put(b, at, "\n")
+    return extend(b, "\n")
 end
 
 func knock_status(outcome):
@@ -102,15 +95,10 @@ end
 -- knock --parse ADDRESS PORT [MILLISECONDS]: what the command line means,
 -- "address A.B.C.D port P limit L", and no knock. For the tests.
 func knock_parse(target):
-    let line = linux_buffer(256)
-    let at = text_put(line, 0, "address ")
-    at = net_put_address(line, at, target.0)
-    at = text_put(line, at, " port ")
-    at = text_put_whole(line, at, target.1)
-    at = text_put(line, at, " limit ")
-    at = text_put_whole(line, at, target.2)
-    at = text_put(line, at, "\n")
-    do knock_write(1, line, at)
+    let line = new_buffer()
+    do extend(line, "address ")
+    do net_add_address(line, target.0)
+    do knock_write(1, line, extend(line, " port ", decimal(target.1), " limit ", decimal(target.2), "\n"))
     do process_exit(0)
     return 0
 end
@@ -128,19 +116,10 @@ end
 -- "round R answered A refused B no-answer C unreachable D error E", the
 -- counts so far, from the five 64-bit counters in counts.
 func knock_report(line, round, counts):
-    let at = text_put(line, 0, "round ")
-    at = text_put_whole(line, at, round)
-    at = text_put(line, at, " answered ")
-    at = text_put_whole(line, at, linux_u64(counts, 0))
-    at = text_put(line, at, " refused ")
-    at = text_put_whole(line, at, linux_u64(counts, 8))
-    at = text_put(line, at, " no-answer ")
-    at = text_put_whole(line, at, linux_u64(counts, 16))
-    at = text_put(line, at, " unreachable ")
-    at = text_put_whole(line, at, linux_u64(counts, 24))
-    at = text_put(line, at, " error ")
-    at = text_put_whole(line, at, linux_u64(counts, 32))
-    return text_put(line, at, "\n")
+    do shorten(line, 0)
+    do extend(line, "round ", decimal(round), " answered ", decimal(linux_u64(counts, 0)), " refused ", decimal(linux_u64(counts, 8)))
+    do extend(line, " no-answer ", decimal(linux_u64(counts, 16)), " unreachable ", decimal(linux_u64(counts, 24)))
+    return extend(line, " error ", decimal(linux_u64(counts, 32)), "\n")
 end
 
 -- knock --rounds ROUNDS EVERY ADDRESS PORT MS [ADDRESS PORT MS ...]: for the

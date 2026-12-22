@@ -51,8 +51,9 @@ source; the retained source map identifies its original units.
   knocks without waiting too and, once the connection is taken, reads what the
   computer sends into the Net's fixed 256-byte reply buffer, never waiting,
   until it closes the connection, 256 bytes have come or the time limit
-  passes. `net_sockaddr` fills a sockaddr_in and `net_put_address` writes an
-  address in the dotted form `net_ipv4` reads. Requires `text.herb`. Used by
+  passes. `net_sockaddr` fills a sockaddr_in; `net_put_address` writes an
+  address in the dotted form `net_ipv4` reads at an offset, and
+  `net_add_address` adds it to a buffer's end. Requires `text.herb`. Used by
   knock, Scope and Scope's helper.
 - `figures.herb`: a computer's figures, [tabled below](#figuresherb): its
   processor and memory counts from `/proc/stat` and `/proc/meminfo`, and the

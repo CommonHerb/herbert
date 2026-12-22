@@ -122,11 +122,11 @@ the one byte can then not be set.
   Several of these programs run themselves a second time, to give that run a closed input, a pipe or a limit. They
   need `/dev/full`, a pipe with a name made in the runner's folder, stop and continue signals and a hard stack limit
   of at least 1 MiB, and expect not to be run by the administrator.
-- `checks/libraries.cases`: 203 cases for the support libraries, each written from the library's documented contract
+- `checks/libraries.cases`: 204 cases for the support libraries, each written from the library's documented contract
   before it was run:
   - the text buffer behind Notes (53: edits, the cursor, selection, undo and redo, find, word-wrap rows), saving,
     rescuing and recovering files (31), text and numbers (15), UTF-8, graphemes and what can be drawn (26), Scope's
-    figures (8), network addresses, maps, lettering and the Linux helpers (14);
+    figures (8), network addresses, maps, lettering and the Linux helpers (15);
   - what the seed maker stands on (10): SHA-256 checksums against the standard's own examples and against `sha256sum`
     at each side of a block's edge; a folder of the program's own, also under a folder reached through a link, and
     removing a folder with everything under it while what its links point at stays; and running another program to
@@ -219,7 +219,7 @@ that holds the first's program byte for byte; otherwise the case fails with `the
 programs`, or `the other compiler did not build it` and what it said on standard error. Then the first's program is
 put back (an empty folder the second left in its place removed) and run. A refused case is judged on the first
 compiler alone, and the second's marker, error output after a success and memory are not held. The runner's last line
-counts the programs compared and those that differed: with a copy of the seed as the second, 871 of the 1,432 cases,
+counts the programs compared and those that differed: with a copy of the seed as the second, 872 of the 1,433 cases,
 none differing, in about 64 seconds (2026-12-21). That line is the proof the comparison ran; a run given `SAME` that
 ends without it did not compare. Without `SAME` nothing changes. The runner is given a copy of the second compiler
 made executable, so the committed seed itself may be named. A second compiler that is not a plain file the runner may
