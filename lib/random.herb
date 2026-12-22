@@ -1,0 +1,72 @@
+-- Chance: numbers for games, samples and shuffles. Requires lib/linux.herb; no
+-- main.
+--
+--   let dice = random_new()
+--   let roll = random_below(dice, 6) + 1
+--
+-- A Random gives one long run of numbers that its seed settles: random_new()
+-- takes its seed from Linux, a different one each time, and keeps it in
+-- dice.seed; random_seeded(dice.seed) gives the very same run again, which is
+-- how a game is played a second time. Never for a password or a key: whoever
+-- knows the seed, or enough of the numbers, knows all the rest.
+--
+-- The numbers are SplitMix64's (Steele, Lea and Flood, 2014): the state goes
+-- up by one fixed odd number each time, and is stirred by two multiplications.
+-- The three fixed numbers are above 2^63 and are written here by what they
+-- lack of 2^64, taken away instead of added.
+
+ref record Random:
+    seed: int
+    state: int
+end
+
+func random_seeded(seed): return Random(seed, seed) end
+
+-- 318 is getrandom.
+func random_new():
+    let b = linux_buffer(8)
+    let got = linux_syscall6(318, buffer_address(b), 8, 0, 0, 0, 0)
+    if got != 8: do linux_fail("Linux gives no random numbers") end
+    return random_seeded(linux_u64(b, 0) >> 2)
+end
+
+-- The next 64 bits.
+func random_bits(r):
+    r.state = r.state - 7046029254386353131
+    let z = r.state
+    z = 0 - (z ^ (z >> 30)) * 4658895280553007687
+    z = 0 - (z ^ (z >> 27)) * 7723592293110705685
+    return z ^ (z >> 31)
+end
+
+-- A number from 0 up to n, n left out, each as likely as any other. n is 1 to
+-- 2^62, or the program ends. 62 bits are taken; when n does not go into 2^62
+-- evenly, the few numbers left over at the top would favour the small ones, so
+-- those are thrown away and others taken.
+func random_below(r, n):
+    let all = 4611686018427387904
+    if n < 1 or n > all: do linux_fail(concat("random_below wants a number from 1 to 4611686018427387904, not ", decimal(n))) end
+    let bits = random_bits(r) >> 2
+    while bits >= all - all % n: bits = random_bits(r) >> 2 end
+    return bits % n
+end
+
+-- One of the things in the array a, which stays as it is. Nothing to pick from
+-- ends the program.
+func random_pick(r, a):
+    if count(a) == 0: do linux_fail("random_pick was given an empty array") end
+    return get(a, random_below(r, count(a)))
+end
+
+-- The array a put in another order, every order as likely as any other. 0.
+func random_shuffle(r, a):
+    let left = count(a)
+    while left > 1:
+        let at = random_below(r, left)
+        left = left - 1
+        let last = get(a, left)
+        do set(a, left, get(a, at))
+        do set(a, at, last)
+    end
+    return 0
+end

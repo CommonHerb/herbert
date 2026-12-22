@@ -40,9 +40,10 @@ make program SOURCE=my-program.herb
 ```
 
 [docs/BUILDING.md](docs/BUILDING.md) covers support libraries, output names and source-file diagnostics, and
-[lib/README.md](lib/README.md) the reusable Herbert code the programs share. The windowed programs need an X11 or
-XWayland desktop: Herbert speaks the X11 protocol itself, and no graphics library or foreign runtime is linked in.
-Linux and the desktop's display server and drivers are the host services Herbert relies on.
+[lib/README.md](lib/README.md) the reusable Herbert code the programs share. For a small tool of your own start with
+[the everyday library](lib/README.md#the-everyday-library): files, arguments, text and chance. The windowed programs
+need an X11 or XWayland desktop: Herbert speaks the X11 protocol itself, and no graphics library or foreign runtime is
+linked in. Linux and the desktop's display server and drivers are the host services Herbert relies on.
 
 ## What it cannot do yet
 
@@ -60,7 +61,7 @@ people hit first. The editor's own limits are in [the Notes guide](examples/note
 - [docs/BUILDING.md](docs/BUILDING.md): building a program with `make program`.
 - [docs/COMPILER.md](docs/COMPILER.md): the compiler's source stages and how to change it.
 - [docs/UNICODE.md](docs/UNICODE.md): UTF-8 text, grapheme boundaries and the bitmap font.
-- [lib/README.md](lib/README.md): the support libraries (Linux, X11, files, text).
+- [lib/README.md](lib/README.md): the support libraries (the everyday one, Linux, X11, text).
 - [VERIFYING.md](VERIFYING.md): the tests, what each proves, and CI.
 - [ROADMAP.md](ROADMAP.md): where the project is going.
 - [docs/native-ecosystem.md](docs/native-ecosystem.md): what counts as Herbert's own code.

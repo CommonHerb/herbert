@@ -8,29 +8,44 @@ flat. The fixed `make first-steps`, `make maze`, `make notes`, `make scope`, `ma
 and `make knock` targets report locations in the combined source kept in their build directories.
 The developer [`make program` workflow](../docs/BUILDING.md) maps checked compiler rejections
 back to original files and lines. A fault while the program runs still names a line
-of the units and the program joined: `make program` ends by naming its evidence folder, whose
-`source-map.tsv` has a row for each file, its first and last joined line and its path. When your
-file's row starts at 941, `herbert: line 945` is your line 5 (945 - 941 + 1).
+of the units and the program joined, and `make program` says how many lines stand in front of your
+own: with 940 of them, `herbert: line 945` is your line 5. For a line inside a unit, look in the
+evidence folder it names last: `source-map.tsv` has a row for each file, its first and last joined
+line and its path.
+
+For a program that runs once and ends (a report, a sorter, a small game) start with [the everyday
+library](#the-everyday-library): its arguments, its files, its text and chance, in calls that stop by themselves and
+say why.
 
 - `linux.herb`: fixed byte buffers and endian fields; bounded file/environment
   reading; startup command-line arguments and their count; printing all of a buffer, and ending the program with a
   last line or an error message; unsigned decimal formatting; hostname; monotonic clock;
   polling one descriptor or several at once; complete socket transfers with
   partial-transfer, EINTR, EOF, broken-peer and deadline handling; and the system calls and flags the programs here
-  use most, by name (`linux_open`, `linux_read`, `linux_statfs`, `linux_socket`, `linux_o_cloexec()`, ...). Writing a
-  file and the time of day have no names yet. Its functions are tabled [below](#linuxherb).
+  use most, by name (`linux_open`, `linux_read`, `linux_statfs`, `linux_socket`, `linux_o_cloexec()`, ...). Files are
+  written by name with `files.herb`; the time of day has no name yet. Its functions are tabled [below](#linuxherb).
 - `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator,
   by words, or whole as a number or a time; trimmed, cut to its first letters, made capitals; columns filled by
   letters or with a number, and a clock or a length written; a span of a buffer read for a byte, a field or a number
   with the 2^64 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
   from the heap, the writers nothing while the buffer has room, and what makes a new string (`text_string`,
-  `text_upper`, `text_clock`, `text_duration`) takes heap every call. Requires `linux.herb`. Used by the rundown sheet, knock, Scope
-  and Scope's helper, by the seed maker, the allowlist scanner and the checks, and by `net.herb` and `figures.herb`,
-  which need it.
+  `text_upper`, `text_clock`, `text_duration`) takes heap every call. And, for [the everyday
+  library](#the-everyday-library), text looked for in a text, taken apart into arrays of pieces, lines or words, and
+  made in columns, small letters or with commas. Requires `linux.herb`. Used by the rundown sheet, knock, Scope
+  and Scope's helper, by the seed maker, the allowlist scanner and the checks, and by `net.herb`, `figures.herb`,
+  `files.herb` and `program.herb`, which need it.
+- `files.herb`: files by name, whole: read as text or as lines, saved whole or not at all, added to, looked for,
+  listed, and checksummed, [tabled below](#filesherb). A file it cannot read or write ends the program with a line that
+  names the file and the reason. Requires `linux.herb` and `text.herb`, and `sha256.herb` for `files_checksum` alone.
+- `program.herb`: what a program is given, its arguments and what is typed or piped into it,
+  [tabled below](#programherb). Requires `linux.herb`, `text.herb` and `files.herb`.
+- `random.herb`: chance: a fair number below another, one thing picked, an array shuffled, and the same run again from
+  the same seed, [tabled below](#randomherb). Requires `linux.herb`.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
   the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
   `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
-  one out allocates nothing. Requires `linux.herb`. Used by the seed maker (`tools/reseed.herb`) and its checks.
+  one out allocates nothing. Requires `linux.herb`. Used by the seed maker (`tools/reseed.herb`) and its checks, and by
+  `files_checksum`.
 - `folder.herb`: a folder a program makes for its own work, and the removing of it, [tabled below](#folderherb).
   `folder_own` makes a new folder, named for the process, that only its owner may look in, and keeps open the folder
   it made it in. `folder_remove` removes one name inside an open folder with everything under it and reaches nothing
@@ -256,6 +271,100 @@ Already queued keys retain their symbols. This is not an atomic layout switch
 while typing. Drawing requests flush bounded batches into the retained pixmap;
 `x11_present` copies the finished frame into the window.
 
+## The everyday library
+
+Four units, `text`, `files`, `program` and `random`, and the two they stand on, for a program that runs once and ends.
+Build with all six, in this order; what a program does not call adds nothing to it. `OUTPUT` is the program to make, and
+the name its stops go by:
+
+```sh
+make program SOURCE=raffle.herb OUTPUT=build/raffle SUPPORT="linux text sha256 files program random"
+./build/raffle < tickets.txt
+```
+
+This one reads a line for each person, `name: tickets`, prints the tickets in columns and draws a winner:
+
+```herbert
+func main():
+    let lines = program_lines()
+    let hat = new_array(string)
+    let i = 0
+    while i < count(lines):
+        let name = text_trim(text_before(get(lines, i), ":"))
+        let tickets = text_to_whole(text_trim(text_after(get(lines, i), ":")))
+        do flogger(concat(text_left(name, 12), text_right(text_commas(tickets), 6), "\n"))
+        while tickets > 0:
+            do add(hat, name)
+            tickets = tickets - 1
+        end
+        i = i + 1
+    end
+    let chance = random_seeded(2026)
+    do flogger(concat(text_repeat("-", 18), "\n", random_pick(chance, hat), " wins\n"))
+    return linux_done("")
+end
+```
+
+Given `Ann: 3`, `Bo Lee: 1200` and `Dvořák: 40`, a line each, on standard input, it prints:
+
+```
+Ann              3
+Bo Lee       1,200
+Dvořák          40
+------------------
+Bo Lee wins
+```
+
+`random_new()` in place of `random_seeded(2026)` draws afresh each time. To read a file named on the command line
+instead, the first line becomes:
+
+```herbert
+    let given = program_arguments()
+    if count(given) != 1: return program_usage("TICKETS.txt") end
+    let lines = files_lines(get(given, 0))
+```
+
+- **A stop.** A function here that cannot do its work ends the program with status 1 and one line on standard error,
+  the program's own name in front: `raffle: cannot read tickets.txt: there is no such file or folder`, or
+  `raffle: there is no ":" in "Ann 3"`. A program says its own the same way, `linux_fail("no tickets sold")`. The
+  compiler does not know that this never comes back: `return linux_fail(...)` fits `main` and a function that gives a
+  number, and one that gives anything else needs a `return` of its own after it:
+
+  ```herbert
+  func owner(line):
+      if text_count(line, ':') != 1: do linux_fail(concat("not name: tickets: ", line)) end
+      return text_trim(text_before(line, ":"))
+  end
+  ```
+- **When the compiler refuses** a line of a file in `lib/`, one of your own calls gave the function there the wrong kind
+  of value; [how to find it](#function-tables). Most often a number went in where a text is wanted (`text_commas(n)` or
+  `concat(decimal(n))` makes one), or a mark is written the other way: a text, `","`, for `text_split`, `text_before`
+  and `text_after`; one byte, `','`, for `text_count`, `text_piece` and `text_nth`.
+- **When it stops at a line.** `herbert: line N: division by zero` counts the library's lines in front of yours too.
+  `make program` says how many to take off.
+- **What a program prints** goes out with `flogger`, one text, its newline written; a page is built in a buffer with
+  `extend`, `text_add_left`, `text_add_right` and `text_add_number` and printed once with `linux_print`.
+  `return linux_done("")` ends `main` with nothing more said and status 0.
+- **A text that grows** in a loop goes into a buffer. `concat` makes the whole text again each time round, which for
+  15,000 lines uses up all the memory there is. So, to put the lines of a file back after a change:
+
+  ```herbert
+  let page = new_buffer()
+  let i = 0
+  while i < count(lines):
+      do extend(page, get(lines, i), "\n")
+      i = i + 1
+  end
+  do files_save("todo.txt", freeze(page))
+  ```
+- **Numbers do not go below zero:** 500 - 620 is 18446744073709551496, commas or not. Compare before you take away.
+- **Memory.** Nothing is given back during a run (3.5 GiB in all). A file read as text takes twice its size, and its
+  lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
+  A program that runs for days keeps to the calls that are not marked *allocates*; [text.herb](#textherb) shows one.
+- **Not here yet,** and coming to the language or to this library: order (a program sorts for itself, and `files_names`
+  and `files_under` give none), maps to count by name, `find` and `join` for arrays, numbers with a point (count money
+  in cents), and the date and the time of day ([linux.herb](#linuxherb) shows how to print the time in UTC).
+
 ## Function tables
 
 Results in parentheses are tuples, read with `.0`, `.1`, .... "-errno" is Linux's raw error, which `linux_error`
@@ -265,10 +374,10 @@ to `stop`, `stop` not included. A *path* is a NUL-terminated buffer (`linux_cstr
 ever.
 
 **A compiler error at a line of a library file means that one of your calls gave that function the wrong kind of
-value.** `lib/text.herb:155: ... (ERR 430)` names no line of yours: open that line to see which function it is, then
-look at your calls to it. ERR 430 is a value of another kind than the one wanted: a number for a string, `"|"` for the
-byte `'|'`, a string for a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer where a string
-is wanted.
+value.** `lib/text.herb:N: ... (ERR 430)` names no line of yours: open line N there to see which function it is, then
+look at your calls to it, or to one that uses it (`text_split` is made of `text_place`, `text_left` of `text_add_left`).
+ERR 430 is a value of another kind than the one wanted: a number for a string, `"|"` for the byte `'|'`, a string for a
+buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer where a string is wanted.
 
 ### linux.herb
 
@@ -309,6 +418,9 @@ is wanted.
 | `linux_print(b)` | 0; all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message, as `flogger`'s does |
 | `linux_input(read, message)` | the text that was read: `linux_input(stdin_read(), message)` in `main`; a failed read ends the program as `linux_die(message)` does |
 | `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0; after `linux_print`, `return linux_done("")` ends `main` with no result shown. A write that fails ends it with status 1 and no message, as `flogger`'s does. In a function of your own it is written as `linux_die` is |
+| `linux_fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. In a function of your own it is written as `linux_die` is |
+| `linux_program_name()` | the name the program was started by, without its folders; *allocates* |
+| `linux_one_line(s)` | `s` with its newlines, tabs and escape codes written out (`\n`, `\x1b`), as `linux_fail` shows every message; *allocates* |
 | `linux_close(fd)` | close(2): 0 or -errno |
 | `linux_fstat(fd, answer)` | fstat(2) into `answer` (144 bytes; st_mode is `linux_u32(answer, 24)`): 0 or -errno |
 | `linux_statfs(path, answer)` | statfs(2) into `answer` (120 bytes): 0 or -errno |
@@ -320,9 +432,10 @@ is wanted.
 
 `linux_transfer`, `linux_read_file_loop`, `linux_name_matches` and `linux_string_loop` are its internal steps.
 
-Two things have no name here yet. `linux_open(linux_cstring(name), 1089, 420)` opens a file to add to its end, made if
-it is not there; `linux_write_all` then adds to it. And this prints the time of day, in UTC (nothing here knows the
-local time):
+Files are written by name with `files_save` and `files_add_to` ([files.herb](#filesherb)), which end the program when
+they cannot. One that must go on after a failure adds to a file by hand: `linux_open(linux_cstring(name), 1089, 420)`
+opens it to add to its end, made if it is not there, and `linux_write_all` then adds to it. The time of day has no name
+yet. This prints it, in UTC (nothing here knows the local time):
 
 ```
     let b = linux_buffer(16)
@@ -332,8 +445,8 @@ local time):
 
 ### text.herb
 
-It reads two kinds of text. What `stdin_read` and `linux_argument` give is a *string*. What `linux_read` fills is a
-*buffer*, and a span is a part of a buffer, never of a string.
+It reads two kinds of text. What `stdin_read`, `linux_argument`, `files_read` and `program_lines` give is a *string*,
+or an array of them. What `linux_read` fills is a *buffer*, and a span is a part of a buffer, never of a string.
 
 **Reading a string**
 
@@ -360,6 +473,25 @@ It reads two kinds of text. What `stdin_read` and `linux_argument` give is a *st
 | `text_upper(s)` | `s` in capitals, a to z and à to þ; the rest stays, so `Dvořák` is `DVOřÁK`. It has as many bytes as `s`, so a place found in the one is the same place in the other |
 | `text_clock(seconds)` | `seconds` written as a time of day, `18:00:00`. It does not turn over at midnight: 86400 is `24:00:00`, so give it `seconds % 86400` |
 | `text_duration(seconds)` | `seconds` written as a length, `1:30` for 90. It never shows hours: 3661 is `61:01` |
+
+**Taking a string apart and making one to show**, for a program that runs once ([the everyday
+library](#the-everyday-library)). A *mark* is a string of one letter or more (`", "`), where a *byte* above is one byte
+(`','`); an empty mark stops the program. Those that give an array or a new string *allocate*.
+
+| Function | Gives |
+| --- | --- |
+| `text_split(s, mark)` | an array of the pieces of `s` between the marks, empty ones kept, one more than there are marks: `"a,b,,"` at `","` is `a`, `b`, and two empty; `""` is one empty piece |
+| `text_lines(s)` | an array of the lines of `s`, as `text_line` reads them |
+| `text_words(s)` | an array of the words of `s`, as `text_word` reads them: `count(text_words(s))` is how many |
+| `text_place(s, mark, at)` | where `mark` first comes in `s` from `at` on, or `length(s)` when it does not: `text_place(s, mark, 0) < length(s)` is true when it is in `s` at all |
+| `text_before(s, mark)`, `text_after(s, mark)` | what stands before, after the first mark; stops when it is not in `s` |
+| `text_trim_end(s)` | `s` without the spaces and tabs at its end |
+| `text_is_whole(s)` | true when all of `s` is a whole number below 2^64, as `text_number` reads it |
+| `text_to_whole(s)` | that number; stops when it is not one, or too large. Commas are not read (`1,500`). Where a program can name the line, it asks `text_is_whole` first |
+| `text_lower(s)` | `s` in small letters, the letters `text_upper` knows |
+| `text_commas(n)` | `n` with its commas: `1,234,567` |
+| `text_repeat(s, n)` | `s` `n` times over; stops when that could never be held |
+| `text_left(s, width)`, `text_right(s, width)` | `s` with spaces after it (a name), before it (a figure), to `width` letters; a longer `s` is whole |
 
 **Adding to a buffer's end** (nothing from the heap while the buffer has room)
 
@@ -394,17 +526,19 @@ It reads two kinds of text. What `stdin_read` and `linux_argument` give is a *st
 | `text_put_padded(b, at, n, width)` | the offset after `n` with zeros in front to `width` digits (`07`) |
 | `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3` (`unit` 1 to 2^60) |
 
-`text_gap`, `text_continues` and `text_digits` are its internal steps.
+`text_gap`, `text_continues`, `text_digits`, `text_marked` and `text_shown` are its internal steps.
 
 A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two) though a
 screen gives it two columns. A width that is worked out must not go below zero: `30 - 36` is a number near 2^64, and
 that many spaces end the program, out of memory.
 
-Nothing here looks for a text inside a text: `text_begins(slice(s, at, length(s)), p)` says whether `p` is at `at`, so
-step `at` through `s`.
+`text_place` looks for a text inside a text. Whether `p` stands at `at` itself is
+`text_begins(slice(s, at, length(s)), p)`.
 
-Lines are walked with `while at < length(s)`, for a newline at the end starts no line; fields with `<=`, or an empty
-last one is lost. This one prints each field of a line, then the seconds and the parts `text_time` reads in it:
+A program that runs once has all lines, fields or words at once from `text_lines`, `text_split` and `text_words`. To
+step through them without taking heap, lines are walked with `while at < length(s)`, for a newline at the end starts no
+line; fields with `<=`, or an empty last one is lost. This one prints each field of a line, then the seconds and the
+parts `text_time` reads in it:
 
 ```herbert
 func main():
@@ -512,6 +646,62 @@ end
 
 prints `up 2 days, 6:05` and then `main`'s `0` (built with `SUPPORT="linux text"`).
 
+### files.herb
+
+Paths are strings, of at most 4,095 bytes. Every function that cannot do its work stops the program and names the file
+and the reason. All allocate.
+
+| Function | Gives |
+| --- | --- |
+| `files_read(path)` | all of the file as text, byte for byte; a link is followed. Any size up to 1,878,999,999 bytes that the heap still has room for twice; past that it stops and says so, or the program ends out of memory |
+| `files_lines(path)` | an array of its lines, without their newlines (or a carriage return just before one), and without the byte order mark, three bytes nobody sees, that a spreadsheet may put in front of the first |
+| `files_save(path, s)` | 0; the file is now `s`, whole or not at all: `s` goes into a new file in the same folder, onto the disk, and then takes the name in one step. What it keeps and where it stops is below |
+| `files_add_to(path, s)` | 0; `s` at the end of the file, which is made when it is not there. `s` brings its own `\n`. Programs that add with this go one after another. Stops at a link, a folder and a file this user may not write; a part that was written is taken out again, or the stop says that it is there, and a file it had to make stays, empty |
+| `files_there(path)` | true when a file or folder is there, false when nothing is; stops when Linux will not say |
+| `files_names(path)` | an array of the names in the folder, in no order: files, and folders and links too, which `files_read` or `files_save` may stop at. To work through files, take `files_under` |
+| `files_under(path)` | an array of `FilesFound` (`path`, `size` in bytes), one for each plain file in the folder and the folders inside it, in no order; links, and what goes away meanwhile, are left out. A folder it may not read stops it |
+| `files_checksum(path)` | the file's SHA-256 checksum, 64 hex digits; needs `sha256.herb`; read in steps, so a file of any size (about 15 MB a second) |
+
+**What a save keeps.** An old file's owner, group and permissions, those given to people by name (an ACL) too; a second
+name (a hard link) keeps the old bytes. Not kept: other marks a program may have hung on the file (extended attributes).
+Because it is a new file that takes the old one's place, a save stops, where `files_add_to` would go on, in a folder
+this user may not write in and at a file that belongs to someone else or to a group this user is not in, for the new one
+could not be theirs. It stops too at a link, a folder, anything else that is not a plain file, and a file this user may
+not write. The old file then stays as it was, and nothing is left beside it; also not when the program is stopped half
+way, by Ctrl-C or `kill -9`, but for the instant between the new file's getting a name and its taking the old one's
+place. On a disk that has no files without a name (some network and USB disks) a program stopped half way leaves
+`.herbert-save-NUMBERS.tmp`.
+
+`files_take(fd, name)` is `files_read` for a descriptor already open, `files_unmarked(s)` is `s` without a byte order
+mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, `files_refuse`, `files_fail`,
+`files_path`, `files_look`, `files_kind`, `files_size`, `files_open`, `files_await`, `files_target`, `files_no_signal`,
+`files_folder`, `files_put`, `files_permit`, `files_list`, `files_sort_out` and `files_digest` are its internal steps.
+
+### program.herb
+
+| Function | Gives |
+| --- | --- |
+| `program_arguments()` | an array of what was typed after the program's name |
+| `program_usage(wants)` | never returns: `usage: NAME wants` on standard error, status 1 |
+| `program_lines()` | an array of all the lines of standard input, up to its end, as `files_lines` gives a file's; a second call finds none left |
+| `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. What comes after the line is still there to read |
+| `program_piped()` | true when standard input is a file or another program, false at a keyboard |
+
+Standard input that cannot be read stops the program with the reason. All allocate.
+
+### random.herb
+
+| Function | Gives |
+| --- | --- |
+| `random_new()` | a `Random` with a seed from Linux, another each time, kept in its field `seed`; *allocates* |
+| `random_seeded(seed)` | a `Random` whose every number the seed settles: the same seed, the same run; *allocates* |
+| `random_below(r, n)` | a number from 0 up to `n`, `n` left out, each as likely as any other; stops when `n` is 0 or past 2^62 |
+| `random_pick(r, a)` | one of the things in the array `a`; stops when it is empty |
+| `random_shuffle(r, a)` | 0; `a` itself put in another order, each as likely as any other |
+
+For games, samples and draws, never for a password: whoever knows the seed knows the run. `random_bits` is its
+internal step.
+
 ### sha256.herb
 
 | Function | Gives |
@@ -522,7 +712,8 @@ prints `up 2 days, 6:05` and then `main`'s `0` (built with `SUPPORT="linux text"
 | `sha256_put_hex(s, out, at)` | the offset after those 64 digits, written into `out` at `at` |
 | `sha256_byte(s, i)` | byte `i`, 0 to 31, of the checksum last worked out |
 
-`sha256_four`, `sha256_turn` and `sha256_block` are its internal steps. The checksum of a file read with
+`sha256_four`, `sha256_turn` and `sha256_block` are its internal steps, and `sha256_start` and `sha256_finish` the two
+ends of a checksum taken in steps, as `files_checksum` takes it. The checksum of a file read with
 `linux_read_file` (built with `SUPPORT="linux sha256"`):
 
 ```herbert

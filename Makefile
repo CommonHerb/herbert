@@ -152,6 +152,7 @@ program:
 	  chmod u+x "$$work/compiler"; \
 	  : > "$$work/source.herb"; : > "$$work/source-map.tsv"; first=1; index=0; \
 	  for unit in "$${units[@]}"; do \
+	    before=$$((first - 1)); \
 	    cp -- "$$unit" "$$work/input.$$index.herb"; \
 	    lines=$$(wc -l < "$$work/input.$$index.herb"); eof=$$((lines + 1)); \
 	    cat -- "$$work/input.$$index.herb" >> "$$work/source.herb"; \
@@ -187,7 +188,8 @@ program:
 	  sha256sum "$$work/a.out" > "$$work/image.sha256"; \
 	  cp -- "$$work/a.out" "$$work/publish"; chmod u+x "$$work/publish"; \
 	  mv -T -- "$$work/publish" "$$output"; \
-	  printf 'Built %s\n' "$$output"
+	  printf 'Built %s\n' "$$output"; \
+	  if (( before > 0 )); then printf 'If it stops at a line N, that is line N - %s of %s\n' "$$before" "$$source"; fi
 
 # Native Linux desktop checkpoint. These .herb library units are concatenated
 # as source, then compiled ONLY by the committed Herbert seed. No host compiler,

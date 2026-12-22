@@ -32,7 +32,8 @@ Each source unit gets a final newline if it lacks one. This keeps a final commen
 from swallowing the next file. The recorded source map accounts for those exact
 bytes and maps end-of-file diagnostics to the original file’s EOF line. Located compiler rejections such as `line 12: ...`
 are displayed with the original source path and line; internal diagnostics such as
-`herbert: line N: ...` remain unchanged. The original compiler stderr is retained.
+`herbert: line N: ...` remain unchanged. The original compiler stderr is retained. A stop while the program runs
+(`herbert: line N: ...` too) counts the support units' lines; the build says how many to take off, after `Built`.
 Paths with spaces are supported; tabs and newlines in paths are rejected.
 
 A build publishes only after the compiler exits 0, writes exactly `0\n` to stdout,

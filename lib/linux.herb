@@ -14,7 +14,8 @@ end
 -- The caller includes any desired newline; messages must never contain secrets.
 -- It never comes back, which the compiler does not know: in a function that
 -- gives an int, write return linux_die(message); in one that gives anything
--- else, do linux_die(message) and then a return of its own. So for linux_done.
+-- else, do linux_die(message) and then a return of its own. So for linux_done
+-- and linux_fail.
 func linux_die(message):
     do stderr_write(message)
     do process_exit(1)
@@ -540,4 +541,48 @@ func linux_done(text):
     do flogger(text)
     do process_exit(0)
     return 0
+end
+
+-- The name this program was started by, without the folders in front of it:
+-- "election" for ./build/election. "" when Linux will not say. Allocates.
+func linux_program_name():
+    let b = linux_buffer(4096)
+    let fd = linux_open(linux_cstring("/proc/self/cmdline"), linux_o_cloexec(), 0)
+    do linux_read(fd, b, 0, 4096)
+    do linux_close(fd)
+    let stop = linux_nul_end(b, 0, 4096)
+    let from = stop
+    while from > 0 and buffer_get(b, from - 1) != '/': from = from - 1 end
+    return linux_string_loop(b, from, stop, new_buffer())
+end
+
+-- What an everyday program says when it cannot go on: "NAME: message" and a
+-- newline on standard error, NAME being the program's own, and the end of the
+-- program with status 1. The stops of text.herb, files.herb, program.herb and
+-- random.herb all go through it.
+func linux_fail(message): return linux_die(concat(linux_one_line(concat(linux_program_name(), ": ", message)), "\n")) end
+
+-- s on one line, whatever is in it: a byte that a screen would obey and not
+-- show (below 32, and 127) is written as the language writes it, \n or \x1b, so
+-- a stop that shows a line of a file cannot clear the screen or go on for
+-- lines. Allocates.
+func linux_one_line(s):
+    let b = new_buffer()
+    let i = 0
+    while i < length(s):
+        let c = index(s, i)
+        if c == '\n':
+            do extend(b, "\\n")
+        elif c == '\r':
+            do extend(b, "\\r")
+        elif c == '\t':
+            do extend(b, "\\t")
+        elif c < 32 or c == 127:
+            do extend(b, "\\x", slice("0123456789abcdef", c / 16, c / 16 + 1), slice("0123456789abcdef", c % 16, c % 16 + 1))
+        else:
+            do append(b, c)
+        end
+        i = i + 1
+    end
+    return freeze(b)
 end

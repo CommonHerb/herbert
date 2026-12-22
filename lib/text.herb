@@ -17,8 +17,10 @@
 --   Writers at the end (text_add...) add to what a buffer holds, as the
 --   language's extend does: nothing while it fits, so a program may use them
 --   for weeks on a buffer made once with room; a buffer too small grows.
---   Makers (text_string, text_upper, text_clock, text_duration) give a new
---   string: heap every call, so not in a loop that runs as long as the program.
+--   Makers (text_string, text_upper, text_clock, text_duration, and at the end
+--   of the file text_split, text_left and others of the everyday words) give a
+--   new string or array: heap every call, so not in a loop that runs as long as
+--   the program.
 --
 -- Lines, fields, words and times are read from a string: what stdin_read gives
 -- is one, and so is an argument. A line that lies in a buffer must be made a
@@ -420,3 +422,150 @@ end
 func text_clock(seconds): return concat(decimal(seconds / 3600, 2), ":", decimal(seconds / 60 % 60, 2), ":", decimal(seconds % 60, 2)) end
 
 func text_duration(seconds): return concat(decimal(seconds / 60), ":", decimal(seconds % 60, 2)) end
+
+-- The everyday words: text taken apart into arrays, and text made to show. A
+-- mark is a text of one byte or more (", "), where the readers above take one
+-- byte ('|'). Those that stop say what they were given, by way of linux_fail.
+-- What they take from the heap: the arrays 16 bytes a piece and what growing
+-- leaves behind, the pieces in them nothing, for each is a cut of s; those that
+-- give a new text about twice that text; and those that only look or cut
+-- (text_place, text_before, text_after, text_trim_end, text_is_whole and
+-- text_to_whole) nothing.
+
+-- Where mark first comes in s from at on: its place, or length(s) when it does
+-- not come, so text_place(s, mark, 0) < length(s) says whether it is in s.
+func text_place(s, mark, at):
+    if length(mark) == 0: do linux_fail("a mark to look for must have at least one letter") end
+    while at < length(s):
+        if index(s, at) == index(mark, 0) and text_begins(slice(s, at, length(s)), mark): return at end
+        at = at + 1
+    end
+    return length(s)
+end
+
+-- The pieces of s between the marks: "a,b,," at "," is "a", "b", "" and "".
+-- Always one more piece than there are marks, so "" is one empty piece.
+func text_split(s, mark):
+    let pieces = new_array(string)
+    let from = 0
+    let at = text_place(s, mark, 0)
+    while at < length(s):
+        do add(pieces, slice(s, from, at))
+        from = at + length(mark)
+        at = text_place(s, mark, from)
+    end
+    do add(pieces, slice(s, from, length(s)))
+    return pieces
+end
+
+-- The lines of s, as text_line reads them: without their newlines (or a
+-- carriage return just before one); a newline that ends s starts no line.
+func text_lines(s):
+    let lines = new_array(string)
+    let at = 0
+    while at < length(s):
+        let line = text_line(s, at)
+        do add(lines, line.0)
+        at = line.1
+    end
+    return lines
+end
+
+-- The words of s, as text_word reads them: any run of spaces, tabs and line
+-- ends stands between two. None is empty, so "" and "  " have none.
+func text_words(s):
+    let words = new_array(string)
+    let word = text_word(s, 0)
+    while length(word.0) > 0:
+        do add(words, word.0)
+        word = text_word(s, word.1)
+    end
+    return words
+end
+
+-- What a text shows as in a stop's message: in quotes, a long one cut.
+func text_shown(s):
+    if text_letters(s) > 60: return concat("\"", text_first(s, 60), "...\"") end
+    return concat("\"", s, "\"")
+end
+
+-- What stands before the first mark in s, and what stands after it. Both stop
+-- the program when the mark is not in s: ask text_place, or text_count for a
+-- mark of one byte, when it may be missing.
+func text_before(s, mark): return slice(s, 0, text_marked(s, mark)) end
+
+func text_after(s, mark): return slice(s, text_marked(s, mark) + length(mark), length(s)) end
+
+func text_marked(s, mark):
+    let at = text_place(s, mark, 0)
+    if at == length(s): do linux_fail(concat("there is no ", text_shown(mark), " in ", text_shown(s))) end
+    return at
+end
+
+-- s without the blanks (spaces and tabs) at its end; those in front stay.
+func text_trim_end(s):
+    let stop = length(s)
+    while stop > 0 and text_blank(index(s, stop - 1)): stop = stop - 1 end
+    return slice(s, 0, stop)
+end
+
+-- s in small letters: A to Z, and À to Þ except ×, the letters text_upper makes
+-- capitals of. Other letters (Ř) stay as they are, and s keeps its length.
+func text_lower(s):
+    let b = new_buffer()
+    do extend(b, s)
+    let before = 0
+    let i = 0
+    while i < length(s):
+        let c = index(s, i)
+        if (c >= 'A' and c <= 'Z') or (before == 195 and c >= 128 and c <= 158 and c != 151): do buffer_set(b, i, c + 32) end
+        before = c
+        i = i + 1
+    end
+    return freeze(b)
+end
+
+-- Whether all of s is a whole number that fits, and that number: text_number
+-- in two calls. text_to_whole stops the program when it is not one. Commas are
+-- not read: "1,500" is no number here.
+func text_is_whole(s): return text_number(s).0 end
+
+func text_to_whole(s):
+    let n = text_number(s)
+    if n.0: return n.1 end
+    let digits = 0
+    while digits < length(s) and text_digit(index(s, digits)): digits = digits + 1 end
+    if digits > 0 and digits == length(s): do linux_fail(concat("this number is too large: ", text_shown(s))) end
+    return linux_fail(concat("this is not a whole number: ", text_shown(s)))
+end
+
+-- s n times over, end to end. More than the heap could ever hold is refused
+-- before it is multiplied out, where it could go round past 2^64 and come out
+-- small.
+func text_repeat(s, n):
+    if length(s) > 0 and n > 4000000000 / length(s): do linux_fail(concat("there is no room for ", text_shown(s), " ", decimal(n), " times over")) end
+    let b = linux_buffer(n * length(s))
+    let at = 0
+    while at < buffer_length(b): at = text_put(b, at, s) end
+    return freeze(b)
+end
+
+-- s in a column of width letters, as text_add_left and text_add_right set it:
+-- at the column's left (a name) or its right (a figure). A longer s is whole.
+func text_left(s, width):
+    let b = new_buffer()
+    do text_add_left(b, s, width)
+    return freeze(b)
+end
+
+func text_right(s, width):
+    let b = new_buffer()
+    do text_add_right(b, s, width)
+    return freeze(b)
+end
+
+-- n with a comma at each thousand: 1,234,567.
+func text_commas(n):
+    if n < 1000: return concat(decimal(n)) end
+    return concat(text_commas(n / 1000), ",", decimal(n % 1000, 3))
+end

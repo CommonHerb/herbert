@@ -1,0 +1,402 @@
+-- Files by name, whole: read, saved, added to, listed. Requires lib/linux.herb
+-- and lib/text.herb, and files_checksum lib/sha256.herb too; no main.
+--
+-- For programs that run once, or keep to a few files: a path and a file's text
+-- are strings, and each call takes heap for what it gives. Every function that
+-- cannot do its work ends the program with status 1 and one line on standard
+-- error that names the file and says why:
+--   election: cannot read results.csv: there is no such file or folder
+-- A program that must go on after a failure uses lib/linux.herb's calls, which
+-- give the error back.
+
+-- Why Linux refused, in words, for its raw -errno.
+func files_reason(error):
+    let n = 0 - error
+    if n == 1 or n == 13: return "you are not allowed to" end
+    if n == 2: return "there is no such file or folder" end
+    if n == 5: return "the disk gave an error" end
+    if n == 17: return "something of that name is in the way" end
+    if n == 20: return "part of that path is not a folder" end
+    if n == 21: return "it is a folder" end
+    if n == 23 or n == 24: return "too many files are open" end
+    if n == 26: return "it is a program that is running" end
+    if n == 27: return "it would be larger than is allowed here" end
+    if n == 28: return "the disk is full" end
+    if n == 30: return "the disk can only be read" end
+    if n == 36: return "the name is too long" end
+    if n == 40: return "its links lead round in a circle" end
+    if n == 122: return "your share of the disk is used up" end
+    return concat("Linux gives error ", decimal(n))
+end
+
+-- The same for a file that is to be made: 2 and 13 are then its folder's.
+func files_new_reason(error):
+    if error == 0 - 2: return "the folder it should go in is not there" end
+    if error == 0 - 13: return "you may not make files in its folder" end
+    return files_reason(error)
+end
+
+-- The end of the program: it cannot DOING (read, save, ...) the file at path.
+func files_refuse(doing, path, why): return linux_fail(concat("cannot ", doing, " ", path, ": ", why)) end
+
+func files_fail(doing, path, error): return files_refuse(doing, path, files_reason(error)) end
+
+-- path as Linux wants it, ended by a NUL. An empty one, or one with a NUL
+-- inside, which Linux would cut short there and take for another file, ends
+-- the program.
+func files_path(doing, path):
+    if length(path) == 0: do linux_fail(concat("cannot ", doing, " a file with no name")) end
+    if text_count(path, 0) > 0: do files_refuse(doing, path, "a name cannot have the byte 0 in it") end
+    return linux_cstring(path)
+end
+
+-- What Linux says of path, into facts (144 bytes): of the link itself when it
+-- is one (6, lstat), or of what it leads to (4, stat). 0 or raw -errno.
+func files_look(call, path, facts):
+    return linux_syscall6(call, buffer_address(path), buffer_address(facts), 0, 0, 0, 0)
+end
+
+-- What facts tell of: 32768 a plain file, 16384 a folder, 40960 a link.
+func files_kind(facts): return linux_u32(facts, 24) & 61440 end
+
+func files_size(facts): return linux_u64(facts, 48) end
+
+func files_open(doing, path, flags):
+    let name = files_path(doing, path)
+    let fd = linux_open(name, flags | linux_o_cloexec(), 0)
+    if fd == 0 - 20 and files_look(4, name, linux_buffer(144)) == 0: do files_refuse(doing, path, "it is not a folder") end
+    if linux_error(fd): do files_fail(doing, path, fd) end
+    return fd
+end
+
+-- Reading.
+
+-- As linux_read, but one that a signal interrupts (4) is tried again, and when
+-- nothing has come yet (11: another program left this input set not to wait)
+-- it waits for what comes.
+func files_await(fd, b, at, most):
+    let got = linux_read(fd, b, at, most)
+    while got == 0 - 4 or got == 0 - 11:
+        if got == 0 - 11: do linux_poll(fd, linux_buffer(8), 1, 0 - 1) end
+        got = linux_read(fd, b, at, most)
+    end
+    return got
+end
+
+-- All there is to read from the open fd, called name when it cannot be read.
+-- A plain file says its size, and gets room for that and the byte that finds
+-- its end; anything else (a pipe, /proc) gets more room as it needs it. The
+-- text is a copy, so a file takes twice its size from the 3.5 GiB there are.
+func files_take(fd, name):
+    let facts = linux_buffer(144)
+    let room = 4096
+    if linux_fstat(fd, facts) == 0 and files_kind(facts) == linux_s_ifreg() and files_size(facts) > 0: room = files_size(facts) + 1 end
+    if room > 1879000000: do files_refuse("read", name, concat("it is too large, ", text_commas(room - 1), " bytes, and only 1,878,999,999 can be held")) end
+    let b = linux_buffer(room)
+    let used = 0
+    let got = 1
+    while got != 0:
+        if used == buffer_length(b): do buffer_fill(b, used, 0) end
+        got = files_await(fd, b, used, buffer_length(b) - used)
+        if linux_error(got): do files_fail("read", name, got) end
+        used = used + got
+    end
+    do shorten(b, used)
+    return freeze(b)
+end
+
+-- All of the file at path as text, byte for byte. A link is followed.
+func files_read(path):
+    let fd = files_open("read", path, 0)
+    let s = files_take(fd, path)
+    do linux_close(fd)
+    return s
+end
+
+-- Its lines, as text_line reads them: without their newlines (or a carriage
+-- return just before one), and no empty line after a last newline.
+func files_lines(path): return text_lines(files_unmarked(files_read(path))) end
+
+-- s without a byte order mark, the three bytes a spreadsheet puts in front of
+-- its text ("CSV UTF-8"). Nobody sees them, and left on they would make the
+-- first name in a file equal to no other.
+func files_unmarked(s):
+    if text_begins(s, "\xef\xbb\xbf"): return slice(s, 3, length(s)) end
+    return s
+end
+
+-- Whether path leads to something, a file or a folder. False only when Linux
+-- says that nothing is there; when it will not say, the program ends, so that
+-- a file that cannot be looked at is never taken for one that is not there.
+func files_there(path):
+    let looked = files_look(4, files_path("look for", path), linux_buffer(144))
+    if looked == 0 - 2 or looked == 0 - 20: return false end
+    if linux_error(looked): do files_fail("look for", path, looked) end
+    return true
+end
+
+-- Writing.
+
+-- What is at path now, before it is written to: its facts, all 0 when nothing
+-- is there yet. Only a plain file that this user may write is written to. A
+-- link is refused, not followed: it may lead anywhere, and a save would put a
+-- file in the link's place and leave what it leads to as it was.
+func files_target(doing, path):
+    let name = files_path(doing, path)
+    let facts = linux_buffer(144)
+    let looked = files_look(6, name, facts)
+    if looked == 0 - 2 and text_ends(path, "/"): do files_refuse(doing, path, "a name that ends in / is a folder's") end
+    if looked == 0 - 2: return linux_buffer(144) end
+    if linux_error(looked): do files_fail(doing, path, looked) end
+    if files_kind(facts) == 40960: do files_refuse(doing, path, "it is a link; give the name of the file it leads to") end
+    if files_kind(facts) == 16384: do files_refuse(doing, path, "it is a folder") end
+    if files_kind(facts) != linux_s_ifreg(): do files_refuse(doing, path, "it is not a plain file") end
+    let allowed = linux_syscall6(21, buffer_address(name), 2, 0, 0, 0, 0)
+    if linux_error(allowed): do files_fail(doing, path, allowed) end
+    return facts
+end
+
+-- From here on a file past the size this program is allowed is an error
+-- (EFBIG) like a full disk, not the signal SIGXFSZ (25), which would end the
+-- program half way: the signal's action is set to 1, ignore.
+func files_no_signal():
+    let action = linux_buffer(32)
+    do linux_put64(action, 0, 1)
+    return linux_syscall6(13, 25, buffer_address(action), 0, 8, 0, 0)
+end
+
+-- path up to and with its last slash, or "" when it has none.
+func files_folder(path):
+    let at = length(path)
+    while at > 0 and index(path, at - 1) != '/': at = at - 1 end
+    return slice(path, 0, at)
+end
+
+-- All of s into fd, at most 1 MiB at a time, so that a large text takes 1 MiB
+-- of heap and not its own size: (how many bytes went in, 0 or raw -errno).
+func files_put(fd, s):
+    let b = new_buffer()
+    let done = 0
+    while done < length(s):
+        let stop = length(s)
+        if stop - done > 1048576: stop = done + 1048576 end
+        do shorten(b, 0)
+        do extend(b, slice(s, done, stop))
+        let put = linux_write(fd, b, 0, stop - done)
+        if put == 0: return (done, 0 - 5) end
+        if not linux_error(put):
+            done = done + put
+        elif put != 0 - 4:
+            return (done, put)
+        end
+    end
+    return (done, 0)
+end
+
+-- s as the whole of the file at path, new or in place of what was there: whole
+-- or not at all. s goes into a new file in the same folder and onto the disk
+-- (74, fsync), and then takes the name in one step, so whoever reads path finds
+-- the old file or the new one, never a part. The new file has no name until all
+-- of s is in it (4259841, O_TMPFILE; 265, linkat, gives it one), so a program
+-- stopped half way leaves nothing behind. Not every disk has files without a
+-- name: there it is .herbert-save-NUMBERS.tmp from the start, and a program
+-- stopped half way leaves it. A failure leaves the old file and nothing else.
+-- The old file's owner, group and permissions are kept, those given to people
+-- by name too, and a second name (a hard link) keeps the old bytes. Returns 0.
+func files_save(path, s):
+    let old = files_target("save", path)
+    do files_no_signal()
+    let folder = files_folder(path)
+    let fresh = linux_cstring(concat(folder, ".herbert-save-", decimal(linux_syscall6(39, 0, 0, 0, 0, 0, 0)), "-", decimal(linux_clock_us(linux_buffer(16))), ".tmp"))
+    -- In an old file's place the new one is private until it has its permissions.
+    let replacing = files_kind(old) != 0
+    let mode = 438
+    if replacing: mode = 384 end
+    let fd = linux_open(linux_cstring(concat(folder, ".")), 4259841 | linux_o_cloexec(), mode)
+    let named = linux_error(fd)
+    if named: fd = linux_open(fresh, 131265 | linux_o_cloexec(), mode) end
+    if linux_error(fd): do files_refuse("save", path, files_new_reason(fd)) end
+    let why = ""
+    let error = files_put(fd, s).1
+    if error == 0 and replacing:
+        error = linux_syscall6(93, fd, linux_u32(old, 28), linux_u32(old, 32), 0, 0, 0)
+        if error == 0 - 1: why = "it belongs to another user or group, and a save could not keep that; save under another name" end
+        if error == 0: error = files_permit(fd, linux_cstring(path), (linux_u32(old, 24) & 4095)) end
+        -- Linux takes some permissions back without a word (that of a group this user is not in, 1024).
+        let now = linux_buffer(144)
+        do linux_fstat(fd, now)
+        if error == 0 and linux_u32(now, 24) != linux_u32(old, 24):
+            error = 0 - 1
+            why = "a save could not keep its permissions; save under another name"
+        end
+    end
+    if error == 0: error = linux_syscall6(74, fd, 0, 0, 0, 0, 0) end
+    if error == 0 and not named:
+        error = linux_syscall6(265, 0 - 100, buffer_address(linux_cstring(concat("/proc/self/fd/", decimal(fd)))), 0 - 100, buffer_address(fresh), 1024, 0)
+        named = error == 0
+    end
+    let closed = linux_close(fd)
+    if error == 0: error = closed end
+    if error == 0: error = linux_syscall6(82, buffer_address(fresh), buffer_address(linux_cstring(path)), 0, 0, 0, 0) end
+    if error != 0:
+        if named: do linux_syscall6(87, buffer_address(fresh), 0, 0, 0, 0, 0) end
+        if length(why) == 0: why = files_reason(error) end
+        do files_refuse("save", path, why)
+    end
+    return 0
+end
+
+-- The permissions of the old file at path onto the new one, fd: 0 or raw
+-- -errno. mode is the nine letters of ls -l and what goes with them (91). What
+-- was given to people by name (setfacl) Linux keeps beside it, under the name
+-- here: 192 reads it, 190 writes it, and 199 takes it off, since a folder may
+-- give every new file some of its own. 61 says that the old file has none, and
+-- 95 that this disk keeps none.
+func files_permit(fd, path, mode):
+    let name = linux_cstring("system.posix_acl_access")
+    let size = linux_syscall6(192, buffer_address(path), buffer_address(name), 0, 0, 0, 0)
+    let error = 0
+    if size == 0 - 61:
+        error = linux_syscall6(199, fd, buffer_address(name), 0, 0, 0, 0)
+        if error == 0 - 61: error = 0 end
+    elif linux_error(size):
+        if size != 0 - 95: error = size end
+    else:
+        let people = linux_buffer(size)
+        error = linux_syscall6(192, buffer_address(path), buffer_address(name), buffer_address(people), size, 0, 0)
+        if not linux_error(error): error = linux_syscall6(190, fd, buffer_address(name), buffer_address(people), error, 0, 0) end
+    end
+    if error == 0: error = linux_syscall6(91, fd, mode, 0, 0, 0, 0) end
+    return error
+end
+
+-- s at the end of the file at path, which is made when it is not there. s goes
+-- in as it is, so a line ends with its own "\n". Programs that add at once with
+-- this take turns (73, flock; 2, alone), so their texts do not mix. When only a
+-- part fits, it is taken out again (77, ftruncate) and the program ends; not
+-- when somebody else's text has come behind it, or could while it is taken out
+-- because the disk knows no locks, for that would go too: then the stop says
+-- that the part is there. Not waited onto the disk. Returns 0.
+func files_add_to(path, s):
+    let old = files_target("add to", path)
+    do files_no_signal()
+    let fd = linux_open(linux_cstring(path), 132161 | linux_o_cloexec(), 438)
+    if linux_error(fd) and files_kind(old) == 0: do files_refuse("add to", path, files_new_reason(fd)) end
+    if linux_error(fd): do files_fail("add to", path, fd) end
+    let locked = linux_syscall6(73, fd, 2, 0, 0, 0, 0) == 0
+    -- 8 is lseek: to where the file ends (2), and gives that place.
+    let from = linux_syscall6(8, fd, 0, 2, 0, 0, 0)
+    let put = files_put(fd, s)
+    if put.1 != 0:
+        let why = files_reason(put.1)
+        do linux_fstat(fd, old)
+        if put.0 > 0 and (not locked or files_size(old) != from + put.0 or linux_syscall6(77, fd, from, 0, 0, 0, 0) != 0): why = concat(why, "; a part of the text is in it") end
+        do files_refuse("add to", path, why)
+    end
+    let closed = linux_close(fd)
+    if closed != 0: do files_refuse("add to", path, concat(files_reason(closed), "; some or all of the text may be in it")) end
+    return 0
+end
+
+-- Folders.
+
+-- The names in the folder open as fd, "." and ".." left out. room is 32 KiB
+-- for Linux to answer in (217, getdents64).
+func files_list(fd, path, room):
+    let names = new_array(string)
+    let got = 1
+    while got != 0:
+        got = linux_syscall6(217, fd, buffer_address(room), buffer_length(room), 0, 0, 0)
+        if linux_error(got): do files_fail("list", path, got) end
+        let at = 0
+        while at < got:
+            let stop = linux_nul_end(room, at + 19, got)
+            if not text_is(room, at + 19, stop, ".") and not text_is(room, at + 19, stop, ".."): do add(names, text_string(room, at + 19, stop)) end
+            at = at + linux_u16(room, at + 16)
+        end
+    end
+    do linux_close(fd)
+    return names
+end
+
+-- The names of all that is in the folder at path, files, folders and links, in
+-- the order Linux gives them, which is no order.
+func files_names(path): return files_list(files_open("list", path, 65536), path, linux_buffer(32768)) end
+
+-- One file under a folder: the path to open it by, and its size in bytes.
+record FilesFound:
+    path: string
+    size: int
+end
+
+-- Every plain file under the folder at path, however deep, in no order: an
+-- array of FilesFound. Links are neither followed nor listed (path itself may
+-- be one). What goes away meanwhile, or is no longer a folder (20; 40, a link
+-- now), is left out; a folder that cannot be read ends the program.
+func files_under(path):
+    let found = new_array(FilesFound)
+    let folders = new_array(string)
+    let room = linux_buffer(32768)
+    let facts = linux_buffer(144)
+    do files_sort_out(path, files_names(path), found, folders, facts)
+    let i = 0
+    while i < count(folders):
+        let folder = get(folders, i)
+        let fd = linux_open(linux_cstring(folder), 196608 | linux_o_cloexec(), 0)
+        if fd != 0 - 2 and fd != 0 - 20 and fd != 0 - 40:
+            if linux_error(fd): do files_fail("list", folder, fd) end
+            do files_sort_out(folder, files_list(fd, folder, room), found, folders, facts)
+        end
+        i = i + 1
+    end
+    return found
+end
+
+-- The names in folder, each put with the files found or the folders to read.
+func files_sort_out(folder, names, found, folders, facts):
+    if not text_ends(folder, "/"): folder = concat(folder, "/") end
+    let i = 0
+    while i < count(names):
+        let path = concat(folder, get(names, i))
+        let looked = files_look(6, linux_cstring(path), facts)
+        if looked == 0 and files_kind(facts) == linux_s_ifreg(): do add(found, FilesFound(path, files_size(facts))) end
+        if looked == 0 and files_kind(facts) == 16384: do add(folders, path) end
+        if looked != 0 and looked != 0 - 2 and looked != 0 - 20: do files_fail("look at", path, looked) end
+        i = i + 1
+    end
+    return 0
+end
+
+-- The SHA-256 checksum of the file at path, 64 hex digits as the tool
+-- sha256sum prints them: the same for two files only when they hold the same
+-- bytes. Read 16 KiB at a time, so a file of any size takes little heap.
+func files_checksum(path):
+    let fd = files_open("read", path, 0)
+    let sum = sha256_new()
+    let b = linux_buffer(16384)
+    let total = 0
+    let used = 0
+    let got = 1
+    do sha256_start(sum)
+    while got != 0:
+        got = files_await(fd, b, used, 16384 - used)
+        if linux_error(got): do files_fail("read", path, got) end
+        total = total + got
+        used = files_digest(sum, b, used + got)
+    end
+    do linux_close(fd)
+    do sha256_finish(sum, b, 0, used, total)
+    return sha256_hex(sum)
+end
+
+-- The whole blocks of the first used bytes of b into sum; the bytes left over,
+-- under 64, are moved to b's start: how many they are.
+func files_digest(sum, b, used):
+    let at = 0
+    while used - at >= 64:
+        do sha256_block(sum, b, at)
+        at = at + 64
+    end
+    do buffer_copy(b, 0, b, at, used - at)
+    return used - at
+end

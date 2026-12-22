@@ -148,7 +148,7 @@ the one byte can then not be set.
   a field, 451 and 452 also at the right line of a header or a statement written over several; one level too many
   (405), operators mixed (442), a second input operation or one in a helper (411, 404), a function whose only `return`
   is in a loop (406), and a record, of either kind, written inside a function (206, 211).
-- `checks/libraries.cases`: 253 cases for the support libraries, each written from the library's documented contract
+- `checks/libraries.cases`: 310 cases for the support libraries, each written from the library's documented contract
   before it was run:
   - the text buffer behind Notes (53: edits, the cursor, selection, undo and redo, find, word-wrap rows), saving,
     rescuing and recovering files (31), text and numbers (50), UTF-8, graphemes and what can be drawn (26), Scope's
@@ -158,6 +158,27 @@ the one byte can then not be set.
     guide's Example 8; of the 29, fourteen hold `linux_print`, `linux_write_all`, `linux_input`, `linux_done` and the
     buffer `linux_read_file` gives: a write of three million bytes, one taken in parts, interrupted, refused or taking
     nothing, and an output that is closed or takes no more;
+  - the everyday library (57): every function a program calls, at its edges and at its stop, in the words it stops with.
+    Text (14): a mark of any length looked for, and a text split at it, into lines and words, before and after a mark,
+    small letters, whole numbers and commas, columns; the pieces are cuts and take no heap for their letters. What a
+    program is given (7): arguments past 200,000 bytes, an empty one kept; lines through a slow pipe and through one set
+    not to wait, asked for one at a time, a byte order mark in front of them, and input that cannot be read; asking
+    whether there is a terminal leaves its settings alone. Files (24): bytes back as they went, a pipe and a `/proc`
+    file read whole, a byte order mark, nine reasons a file cannot be read, a disk that gives an error half way and a
+    read that signals interrupt, and the words for every reason; nothing written through a link, into a pipe or a
+    device, over a file its user may not write or where the folder will not have it; a save that keeps the rights given
+    to people by name (an ACL) and gives nobody any; one that fails at its write, owner, permissions, sync, naming,
+    closing or rename (`lib/fault.herb`), on a disk that has files without a name and on one that has not, or at a
+    file-size limit, or is killed half way, leaves the old file and nothing beside it; a large one takes 1 MiB of heap;
+    two programs adding to one file, one waiting for the other, and a part that cannot be taken out again, or not
+    safely; names over several answers from Linux; a tree with links, a pipe, a folder that may not be read and one that
+    goes away meanwhile; checksums as `sha256sum` gives them; and no call that leaves a file open. Chance (6):
+    SplitMix64's published numbers, the numbers thrown away so that none is favoured, a shuffle's order and the count of
+    each order from a fixed seed, worked out by a separate model. The stop itself (2): the name in front, and one line
+    whatever is in it. And what `lib/README.md` and the guide's Example 9 show (4). Not held: a disk that is really
+    full, a file that belongs to somebody else (its refusal is made with `lib/fault.herb`), another program's text
+    coming in behind a part that did not fit, that a waiting for input ends as soon as some has come, a file that goes
+    away while a tree is walked, and how large a file fits (one byte too many is refused by the size alone);
   - what the seed maker stands on (10): SHA-256 checksums against the standard's own examples and against `sha256sum`
     at each side of a block's edge; a folder of the program's own, also under a folder reached through a link, and
     removing a folder with everything under it while what its links point at stays; and running another program to
@@ -200,11 +221,12 @@ the one byte can then not be set.
     at once with EHOSTUNREACH, EACCES or EBADMSG ends unreachable, error and error, its socket closed.
 
   No case can mount a disk, so `folder_remove` stopping at one is not held by a case. A case's program runs in the
-  runner's scratch folder and may make files there. Nothing in these cases opens a window; the knock cases connect
-  only on this computer, to addresses in 127.77.0.0/16 at ports 47700 to 47799 where they listen themselves (the
-  knocks leave from 127.0.0.1). They expect an ordinary umask (022, 002 or 077), a user who is not the administrator
-  (a mode-000 copy must be unreadable), Linux's seccomp filters (stock Ubuntu and GitHub's runners have them), a
-  file clock that moves within 20 ms, and a file system that allows a position past 8 GiB.
+  runner's scratch folder and may make files there. Nothing in these cases opens a window; the knock cases connect only
+  on this computer, to addresses in 127.77.0.0/16 at ports 47700 to 47799 where they listen themselves (the knocks leave
+  from 127.0.0.1). One asks Linux for a terminal of its own (`/dev/ptmx`). They expect an ordinary umask (022, 002 or
+  077), a user who is not the administrator (a mode-000 copy must be unreadable), Linux's seccomp filters (stock Ubuntu
+  and GitHub's runners have them), a file clock that moves within 20 ms, and a file system that allows a position past 8
+  GiB and keeps ACLs (ext4 does, and so does Ubuntu's `/tmp` in memory).
 - `checks/fragments.cases`: 101 cases in two parts. The first holds the compiler to the large programs written in
   Herbert in `stack/`: the lexer, parser, evaluator and bytecode-machine fragments, each printing its probe's answer as
   its key says; the emitter returning its 482-line bytecode listing as `main`'s string (shown in double quotes, each
@@ -251,8 +273,8 @@ that holds the first's program byte for byte; otherwise the case fails with `the
 programs`, or `the other compiler did not build it` and what it said on standard error. Then the first's program is
 put back (an empty folder the second left in its place removed) and run. A refused case is judged on the first
 compiler alone, and the second's marker, error output after a success and memory are not held. The runner's last line
-counts the programs compared and those that differed: with a copy of the seed as the second, 1,008 of the 1,661 cases,
-none differing, in about 72 seconds (2026-12-22). That line is the proof the comparison ran; a run given `SAME` that
+counts the programs compared and those that differed: with a copy of the seed as the second, 987 of the 1,548 cases,
+none differing, in about 80 seconds (2026-12-22). That line is the proof the comparison ran; a run given `SAME` that
 ends without it did not compare. Without `SAME` nothing changes. The runner is given a copy of the second compiler
 made executable, so the committed seed itself may be named. A second compiler that is not a plain file the runner may
 run stops it before the first case, even a run whose every case is refused, and one Linux will not start stops it at
