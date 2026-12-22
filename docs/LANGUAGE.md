@@ -6,8 +6,9 @@ same checkout; the seed integrity pin lives in `bootstrap/seed/gen1.seed.sha256`
 every malformed program is diagnosed cleanly. What the tests check, and their limits, is in
 [VERIFYING.md](../VERIFYING.md).
 
-Sections 1–7 cover hosted programs, and every example in them is a complete program for the hosted compiler. Section 8
-covers a first line that starts `-- emit: `: the `ast-dump` inspection route, and the refusal of any other route name.
+Sections 1–7 cover hosted programs, and every example in them is a complete program for the hosted compiler (Example 8
+with two library units in front). Section 8 covers a first line that starts `-- emit: `: the `ast-dump` inspection
+route, and the refusal of any other route name.
 
 ## 1. What Herbert is
 
@@ -170,17 +171,17 @@ Create a buffer and fill its full initialized capacity once (`buffer_fill`, or a
 
 | kind | operations | heap |
 |---|---|---|
-| Look | `length`, `index`, `equal`, `buffer_length`, `buffer_get` | never |
-| Cut | `slice` | never; a cut lives as long as its string, the whole run (strings only: part of a buffer stays the buffer and two positions) |
-| Write | `shorten` then `extend` into a buffer made once with room; `buffer_set`, `buffer_copy`, lib `text_put*` | never while the text fits; a buffer made too small grows to its peak, then never again |
-| Make | `concat`, `freeze`, `new_buffer`, `new_array`, a `ref record`, lib `text_string` | every call: `concat` exactly the result, `freeze` all of the buffer (at least 1 byte) |
+| Look | `length`, `index`, `equal`, `buffer_length`, `buffer_get`, lib `text_count`, `text_letters`, `text_begins`, `text_ends`, `text_number`, `text_time` and its readers of a buffer | never |
+| Cut | `slice`, lib `text_line`, `text_piece`, `text_nth`, `text_word`, `text_trim`, `text_first` | never; a cut lives as long as its string, the whole run (strings only: part of a buffer stays the buffer and two positions) |
+| Write | `shorten` then `extend` into a buffer made once with room; `buffer_set`, `buffer_copy`, lib `text_put*`, `text_add*`, `linux_print` | never while the text fits; a buffer made too small grows to its peak, then never again |
+| Make | `concat`, `freeze`, `new_buffer`, `new_array`, a `ref record`, lib `text_string`, `text_upper`, `text_clock`, `text_duration` | every call: `concat`, `text_clock` and `text_duration` exactly the result, `freeze` all of the buffer (at least 1 byte), `text_string` and `text_upper` 26 bytes and twice the text (from 4 bytes up) |
 | Read | `clogger`, `stdin_read` (one per program) | once, to hold the input |
-| Grow | `append`, `add`, `buffer_fill`, `extend` past the capacity, lib `text_add*` | on growth; the old storage is left behind |
+| Grow | `append`, `add`, `buffer_fill`, `extend` and lib `text_add*` past the capacity | on growth; the old storage is left behind |
 | Kept text that changes | a buffer made once; its `buffer_length` is the text's own count, with no separate field | once, then as Write |
 
 A builtin not named here takes none, and neither does a tuple or a value record.
 
-**The loop rule: read strings, write buffers.** Code that runs as long as the program does (a frame, a timer, a connection) makes its buffers before its loop: `let b = new_buffer()`, `do buffer_fill(b, N, 0)` with `N` the longest text `b` will hold, `do shorten(b, 0)`. In the loop it writes with `do shorten(b, 0)` then `do extend(b, …)`, whose pieces are literals, slices and `decimal`, and it never calls `concat`, `freeze`, `new_buffer`, `text_string` or `text_add` there. The bytes go out by address and length, with no copy: `linux_syscall6(1, 1, buffer_address(b), buffer_length(b), 0, 0, 0)` writes them to stdout (Example 7), as lib `linux_write(1, b, 0, buffer_length(b))` does after a range check. Neither ends the program when a write fails or stops short, as `flogger` does: each gives back the count written or an error, and under `do` nobody sees it, so compare the result with `buffer_length(b)` as Example 7 does. A program that runs once (a report, a tool, a message before it exits) uses `concat` freely.
+**The loop rule: read strings, write buffers.** Code that runs as long as the program does (a frame, a timer, a connection) makes its buffers before its loop: `let b = new_buffer()`, `do buffer_fill(b, N, 0)` with `N` the longest text `b` will hold, `do shorten(b, 0)`. In the loop it writes with `do shorten(b, 0)` then `do extend(b, …)`, whose pieces are literals, slices and `decimal`, or lib `text_add_left` and `text_add_right`, which set a string in a column, `text_add_number`, which sets a number in one, and `text_add_span`, which adds part of another buffer. It never calls `concat`, `freeze`, `new_buffer`, `text_string`, `text_upper`, `text_clock` or `text_duration` there: a time of day is `do extend(b, decimal(s / 3600, 2), ":", decimal(s / 60 % 60, 2), ":", decimal(s % 60, 2))`, and a length `do extend(b, decimal(s / 60), ":", decimal(s % 60, 2))`. [lib/README.md](../lib/README.md#textherb) has a whole program that reads a pipe for ever this way. The bytes go out by address and length, with no copy: lib `linux_print(b)` writes all of them to stdout, and ends the program with status 1 when it cannot, as `flogger` does. Without the library, `linux_syscall6(1, 1, buffer_address(b), buffer_length(b), 0, 0, 0)` writes them (Example 7), as lib `linux_write` does after a range check. Neither of those two ends the program when a write fails or stops short: each gives back the count written or an error, and under `do` nobody sees it, so compare the result with `buffer_length(b)` as Example 7 does. A program that runs once (a report, a tool, a message before it exits) uses `concat` freely.
 
 **One buffer, one style.** `buffer_set`, `buffer_copy` and the library's fixed-offset writers and readers (`text_put*`, `linux_read`) reach only the bytes below `buffer_length`: after `shorten(b, 0)` any of them that reaches a byte of `b` stops the program. So a buffer that is shortened is written at its end, with `extend`, `append` (one byte given as a number) or `buffer_fill` (a run of one byte, such as spaces up to a column), and in place only below its current length. To add another buffer's bytes, `buffer_fill(b, n, 0)` adds `n` bytes, then `buffer_copy(b, at, src, from, n)`, `at` being the length before the fill, fills them. A buffer written at fixed offsets (`text_put*`) or read into by system calls keeps its full length and is never shortened.
 
@@ -253,7 +254,7 @@ func main():
 end
 ```
 
-**Files and the command line.** The language itself reads only standard input. Files, the command line, the environment and Linux's other services come from the support unit `lib/linux.herb`, joined in front of a program with `make program SOURCE=my-program.herb SUPPORT=linux` ([BUILDING.md](BUILDING.md)); `SUPPORT="linux text"` adds `lib/text.herb`, which reads whole numbers and fields and writes text and numbers into fixed buffers. [lib/README.md](../lib/README.md) tables both units' functions with their arguments and results, among them `linux_read_file(path, cap)`, `linux_arguments()`, `linux_argument(args, k)` (`""` for a missing argument and an empty one alike) and `linux_argument_count(args)`, which tells the two apart.
+**Files and the command line.** The language itself reads only standard input. Files, the command line, the environment and Linux's other services come from the support unit `lib/linux.herb`, joined in front of a program with `make program SOURCE=my-program.herb SUPPORT=linux` ([BUILDING.md](BUILDING.md)); `SUPPORT="linux text"` adds `lib/text.herb`, which reads lines, fields, words, numbers and times out of a string, trims and cuts it by letters, and writes capitals, times and columns (Example 8). [lib/README.md](../lib/README.md) tables both units' functions with their arguments and results, among them `linux_read_file(path, cap)`, `linux_arguments()`, `linux_argument(args, k)` (`""` for a missing argument and an empty one alike) and `linux_argument_count(args)`, which tells the two apart.
 
 **Print a line and exit 0.** `flogger` writes the line and `process_exit(0)` ends the program before `main`'s result is rendered; the `return` after it is never reached but must be there (d):
 
@@ -264,7 +265,7 @@ func main():
     return 0
 end
 ```
-**stdout:** `up 2 days\n`, once, and status 0. Without the `process_exit`, `main`'s `0` would follow the line (`up 2 days\n0\n`).
+**stdout:** `up 2 days\n`, once, and status 0. Without the `process_exit`, `main`'s `0` would follow the line (`up 2 days\n0\n`). With `lib/linux.herb` in front, `return linux_done("up 2 days\n")` is the whole body.
 
 ## 5. THE COMPILE + RUN COMMAND
 
@@ -275,6 +276,7 @@ make program SOURCE=my-program.herb
 ./build/program
 ```
 
+It needs a git checkout: in a copy without its `.git` it stops with git's `not a git repository`.
 The [build guide](BUILDING.md) covers library composition, output paths and
 source-file diagnostics. This target invokes the committed native seed and
 preserves prior output on failure. The direct compiler interface follows.
@@ -316,7 +318,7 @@ The compiler checks input errors before generating any output. The complete enve
 - **G10 — Syntax shape.** `func name(args):` … `end`; `if cond:` / `elif cond:` / `else:` … `end`; `let x = …`; entry point `func main():`. No unary minus. Char literals `'K'`, `'\n'` are int byte values. Strings and chars take the escapes `\n` `\t` `\r` `\0` `\\`, plus `\"` in a string and `\'` in a char, and `\x` followed by exactly two hex digits (`0`–`9`, `a`–`f`, `A`–`F`, either case), which is that byte: `"\xc3\xa9"` is the two bytes of é, `'\xff'` is 255, and `"\x5cn"` is a backslash and an `n` (a byte written this way escapes nothing). When the two bytes after `\x` are not both hex digits, whatever they are (a quote, a newline, the end of the source), the literal is refused with `line N: \x needs two hex digits (ERR 111)`; a capital `\X` is an unknown escape (ERR 104). `main`'s rendered string shows a tab, carriage return or NUL as the raw byte, and a newline, double quote or backslash as `\n`, `\"` or `\\`. Comments are `-- …`. Blank space is the space, tab, carriage return and newline bytes only. A name starts with a letter or `_` and goes on with letters, digits and `_`. The two-byte operators are `==` `!=` `<=` `>=` `<<` `>>`; any other operator followed by `=` or by itself is two operators.
 - **G11 — Known size limits of the compiler.** Nesting is counted in levels: a bare name or literal is level 1, and each operator, call, field or tuple access, tuple or record construction, `if` and `while` around it adds one (a type name, such as the `int` in `new_array(int)`, adds nothing). Every node is counted, including code in a function nothing calls and statements after a `return`. Past 2,000 levels the program is refused with `ERR 405` at the first node past the limit: a flat sum of 2,000 terms compiles and 2,001 terms does not, and 1,999 nested `if t:` around `return 7` compile where 2,000 do not (a comparison in the condition, or a deeper innermost statement, is a level more). The check runs before the function-table, record and type checks, so such a program gets `ERR 405` even when it has another fault as well. The `ast-dump` emit mode, which only prints the tree, does not apply the limit. The limit assumes the 8 MiB default stack (type inference recurses once per level, and 1,999 nested `if`s compile with a 6.5 MiB stack but not with 6 MiB); on a smaller stack the compiler can still die with a bare SIGSEGV below the limit. The parser runs before the check and recurses too, so far deeper nesting still kills the compiler with a bare SIGSEGV and no message: from about 8,800 nested calls, 9,700 nested `if`s, 11,100 nested `while`s or 12,400 parentheses (balanced or unclosed, even around one literal); parentheses and calls draw on the same parser stack, so calls whose arguments are also parenthesised die from about 5,200. A flat sum does not nest that way: 1,000,000 terms are refused with `ERR 405`. Also not caught by a message yet: about 36,000 statements in one function body (assignments or `let`s; 36,000 `let`s compile, using about 1.2 GB of memory, and 36,500 do not), or an `elif` chain of about 39,000 arms, kill the compiler with a bare SIGSEGV. For calls with many arguments nested deep with the nested call as the last argument (measured: eight arguments nested 1,999 deep, or 32 nested 1,000 deep; eight nested 1,500 deep compile, and so do the same calls nested as the first argument), the compiler uses up its own 3.5 GiB heap and stops with `herbert: out of memory (the 3.5 GiB heap is used up)` and exit status 1, leaving any previous `a.out` in place. Some shapes are slow rather than refused: nested tuple literals, nested record construction and deeply nested type annotations take about 8x longer per doubling of depth (a tuple literal 3.4 s at 400 deep and 29 s at 800; a type annotation 3,000 deep does not finish in two minutes). A chain of functions, each returning a call of the next, takes time that grows nearly with the cube of its length when the first call's result is returned or bound as it is: 200, 400 and 800 functions take 0.25, 1.3 and 8.3 s (5x and 6.6x per doubling), and 3,000 do not finish in two minutes. Using that result in arithmetic avoids the cost: with `return f799(7) + 0` the same 800 functions compile in 0.09 s (binding it first with `let` does not help). A program may have at most 4,096 function instances, `main` and each copy of a polymorphic function counted: 4,096 compile, and 4,097 or more are refused at once with `ERR 441`, whose message, `polymorphic instantiation does not terminate`, does not name the limit. A copy whose argument types grow along the chain of copies that led to it (each call wrapping its argument in one more tuple, say) is refused with the same `ERR 441` at once, at the growing call's line, without waiting for the limit. (Times are from one development machine.)
 - **G12 — No `==` or `!=` on `true`/`false`.** Comparing two bools, or a bool with `true` or `false`, is refused with `line N: native-subset: structural type conflict (ERR 430)` at the comparison's line, as for strings, tuples and records. For "a equals b" write `(a and b) or (not a and not b)`, for "a differs from b" `(a and not b) or (not a and b)`, or branch with `if a:`. Supporting the operators waits on a rework of the compiler's type inference.
-- **G13 — A number in text is `decimal(n)`.** A piece must be a string, so `concat("n=", n)` is refused with `line N: native-subset: structural type conflict (ERR 430)`; write `concat("n=", decimal(n))`. `decimal` exists only directly inside `concat` or `extend`: `let s = decimal(n)` is `ERR 449`, and `concat(decimal(n))` is the number as a string.
+- **G13 — A number in text is `decimal(n)`.** A piece must be a string, so `concat("n=", n)` is refused with `line N: native-subset: structural type conflict (ERR 430)`; write `concat("n=", decimal(n))`. `decimal` exists only directly inside `concat` or `extend`: `let s = decimal(n)` is `ERR 449`, and `concat(decimal(n))` is the number as a string. An error at a line of a library file (`lib/text.herb:151: …`) is about one of your calls to that function: it was given the wrong kind of value, such as `"|"` for the byte `'|'` ([lib/README.md](../lib/README.md#function-tables)).
 - **G14 — `do shorten(b, 0)` before rewriting a reused buffer.** `extend` adds to the end, so without it each pass keeps the text of the passes before: the buffer grows every time, and every earlier line shows again on the first repeat.
 
 ## 7. WORKED EXAMPLES (full source + exact stdout — all proven through the seed)
@@ -472,6 +474,49 @@ func main():
 end
 ```
 **stdout:** `01 cold open\n02 weather\n03 sports\n3 stories in 24 bytes\n0\n`  *(the loop follows the loop rule: each line is written into the one buffer made before the loop and goes out by its address and length, with no copy, and a write that fails or stops short ends the program with status 1, as `flogger` would; the summary line is one `concat`, made once)*
+
+### Example 8 — a news tool: how long each story reads
+Built with `make program SOURCE=readtime.herb SUPPORT="linux text"`. A line of the input is `slug|copy`, read at three words a second, rounded up.
+```herbert
+func read_time(copy):
+    let words = 0
+    let word = text_word(copy, 0)
+    while length(word.0) > 0:
+        words = words + 1
+        word = text_word(copy, word.1)
+    end
+    return (words + 2) / 3
+end
+
+func main():
+    let s = linux_input(stdin_read(), "readtime: cannot read standard input\n")
+    let out = new_buffer()
+    let total = 0
+    let at = 0
+    while at < length(s):
+        let line = text_line(s, at)
+        at = line.1
+        if text_count(line.0, '|') != 1: return linux_die(concat("readtime: not slug|copy: ", line.0, "\n")) end
+        let seconds = read_time(text_nth(line.0, 1, '|'))
+        total = total + seconds
+        do text_add_left(out, text_first(text_upper(text_trim(text_nth(line.0, 0, '|'))), 12), 14)
+        do text_add_right(out, text_duration(seconds), 5)
+        do extend(out, "\n")
+    end
+    do text_add_left(out, "TOTAL", 14)
+    do text_add_right(out, text_duration(total), 5)
+    do extend(out, "\n")
+    do linux_print(out)
+    return linux_done("")
+end
+```
+Given `council vote|The council votes tonight on the new water rate. It would rise four percent.` and ` weather |Rain by six, then clearing.`, a line each, it prints:
+```
+COUNCIL VOTE   0:05
+WEATHER        0:02
+TOTAL          0:07
+```
+*(a program that runs once: each line, field and word is a cut of the one input, and only the capitals, the times and the page take heap. Every library function is tabled in [lib/README.md](../lib/README.md).)*
 
 ### Bonus — raw stdout via flogger (I/O idiom)
 ```herbert

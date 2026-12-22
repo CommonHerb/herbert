@@ -12,6 +12,9 @@ func linux_error(r):
 end
 
 -- The caller includes any desired newline; messages must never contain secrets.
+-- It never comes back, which the compiler does not know: in a function that
+-- gives an int, write return linux_die(message); in one that gives anything
+-- else, do linux_die(message) and then a return of its own. So for linux_done.
 func linux_die(message):
     do stderr_write(message)
     do process_exit(1)
@@ -230,22 +233,25 @@ func linux_read_file_loop(fd, b, used, cap):
     return (0, 0)
 end
 
--- Startup whole-file reader for regular files and /proc/self/environ.
--- Returns (status, fixed buffer of cap+1 bytes, actual bytes read). The spare
--- byte probes EOF at exact capacity; oversize is -EFBIG (27), never truncation.
+-- Startup whole-file reader for regular files and /proc/self/environ; path is a
+-- string. Returns (status, buffer, count), the buffer holding the count bytes
+-- read and no more, so linux_print and freeze give the file as it is. A file
+-- that opens takes cap + 1 bytes of heap, however small it is: the spare byte
+-- probes EOF at exact capacity; oversize is -EFBIG (27), never truncation.
 -- Errors preserve count for diagnosis, but content is usable only on status 0.
 -- This bounds memory, not blocking duration; do not use it for sockets/FIFOs.
 func linux_read_file(path, cap):
     if cap >= 0 - 4095:
         return (0 - 22, new_buffer(), 0)
     end
-    let b = linux_buffer(cap + 1)
     let pathname = linux_cstring(path)
     let fd = linux_syscall6(2, buffer_address(pathname), 524288, 0, 0, 0, 0)
     if linux_error(fd):
-        return (fd, b, 0)
+        return (fd, new_buffer(), 0)
     end
+    let b = linux_buffer(cap + 1)
     let incoming = linux_read_file_loop(fd, b, 0, cap)
+    do shorten(b, incoming.1)
     let closed = linux_syscall6(3, fd, 0, 0, 0, 0, 0)
     if incoming.0 != 0:
         return (incoming.0, b, incoming.1)
@@ -256,7 +262,7 @@ func linux_read_file(path, cap):
 end
 
 -- Read the exec-time environment once. Never print these potentially secret
--- bytes. Remaining zero-filled capacity terminates lookup after the last entry.
+-- bytes.
 func linux_environment():
     let incoming = linux_read_file("/proc/self/environ", 1048576)
     if incoming.0 != 0:
@@ -491,4 +497,47 @@ end
 func linux_sleep(timespec):
     do linux_require_range(timespec, 0, 16)
     return linux_syscall6(35, buffer_address(timespec), 0, 0, 0, 0, 0)
+end
+
+-- write(2) until all count bytes of b from at are written to fd: 0, or raw
+-- -errno, and then some of them may have been written. EINTR and a part
+-- written go on; a write that takes nothing is -EIO (5), as stderr_write has
+-- it. A span outside b stops the program before a byte is written; a count
+-- of 0 writes nothing, asks nothing and is 0 wherever at is. Nothing is
+-- allocated.
+func linux_write_all(fd, b, at, count):
+    while count != 0:
+        let n = linux_write(fd, b, at, count)
+        if n == 0: return 0 - 5 end
+        if not linux_error(n):
+            at = at + n
+            count = count - n
+        elif n != 0 - 4:
+            return n
+        end
+    end
+    return 0
+end
+
+-- All that buffer b holds to standard output, with no copy: 0. A write that
+-- fails ends the program with status 1 and no message, as flogger's does.
+func linux_print(b):
+    if linux_write_all(1, b, 0, buffer_length(b)) != 0: do process_exit(1) end
+    return 0
+end
+
+-- What stdin_read() gave, as its text: linux_input(stdin_read(), message) in
+-- main. A read that failed ends the program as linux_die(message) does.
+func linux_input(read, message):
+    if read.0 != 0: do linux_die(message) end
+    return read.1
+end
+
+-- text to standard output, then the end of the program with status 0: linux_die
+-- for a program that is done. Return its 0 from main. A write that fails ends
+-- the program with status 1 and no message, as flogger's does.
+func linux_done(text):
+    do flogger(text)
+    do process_exit(0)
+    return 0
 end

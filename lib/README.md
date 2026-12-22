@@ -7,21 +7,26 @@ another language. Names use prefixes because the current function namespace is
 flat. The fixed `make first-steps`, `make maze`, `make notes`, `make scope`, `make scope-helper`
 and `make knock` targets report locations in the combined source kept in their build directories.
 The developer [`make program` workflow](../docs/BUILDING.md) maps checked compiler rejections
-back to original files and lines. Runtime bounds faults still refer to combined
-source; the retained source map identifies its original units.
+back to original files and lines. A fault while the program runs still names a line
+of the units and the program joined: `make program` ends by naming its evidence folder, whose
+`source-map.tsv` has a row for each file, its first and last joined line and its path. When your
+file's row starts at 941, `herbert: line 945` is your line 5 (945 - 941 + 1).
 
 - `linux.herb`: fixed byte buffers and endian fields; bounded file/environment
-  reading; startup command-line arguments and their count; unsigned decimal formatting; hostname; monotonic clock;
+  reading; startup command-line arguments and their count; printing all of a buffer, and ending the program with a
+  last line or an error message; unsigned decimal formatting; hostname; monotonic clock;
   polling one descriptor or several at once; complete socket transfers with
   partial-transfer, EINTR, EOF, broken-peer and deadline handling; and the system calls and flags the programs here
-  use, by name (`linux_open`, `linux_read`, `linux_statfs`, `linux_socket`, `linux_o_cloexec()`, ...), so no
-  program passes Linux a bare number. Its functions are tabled [below](#linuxherb).
-- `text.herb`: text in and out, [tabled below](#textherb): whether a byte is a digit or a blank, a whole number
-  read from a span of a buffer or a string with the 2^64 check (zeros in front allowed, or refused), the next field
-  of a line split on spaces and tabs, a span compared with a string, and text, whole numbers, numbers padded with
-  zeros and tenths written into a fixed buffer at an offset, each writer returning the offset after it. None of
-  these allocates; the four growing writers at its end (`text_add`, ...) do, for output made once. Requires
-  `linux.herb`. Used by knock, Scope and Scope's helper, and by `net.herb` and `figures.herb`, which need it.
+  use most, by name (`linux_open`, `linux_read`, `linux_statfs`, `linux_socket`, `linux_o_cloexec()`, ...). Writing a
+  file and the time of day have no names yet. Its functions are tabled [below](#linuxherb).
+- `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator,
+  by words, or whole as a number or a time; trimmed, cut to its first letters, made capitals; columns filled by
+  letters or with a number, and a clock or a length written; a span of a buffer read for a byte, a field or a number
+  with the 2^64 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
+  from the heap, the writers nothing while the buffer has room, and what makes a new string (`text_string`,
+  `text_upper`, `text_clock`, `text_duration`) takes heap every call. Requires `linux.herb`. Used by knock,
+  Scope and Scope's helper, by the seed maker and the checks, and by `folder.herb`, `net.herb` and `figures.herb`,
+  which need it.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
   the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
   `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
@@ -254,17 +259,23 @@ while typing. Drawing requests flush bounded batches into the retained pixmap;
 ## Function tables
 
 Results in parentheses are tuples, read with `.0`, `.1`, .... "-errno" is Linux's raw error, which `linux_error`
-tells from a result; Herbert integers are unsigned, so never test it with `< 0`. A *span* is `b` from `at` up to
-`stop`, `stop` not included. A *path* is a NUL-terminated buffer (`linux_cstring(s)` makes one). Functions marked
+tells from a result; Herbert integers are unsigned, so never test it with `< 0`. A *span* is the buffer `b` from `at` up
+to `stop`, `stop` not included. A *path* is a NUL-terminated buffer (`linux_cstring(s)` makes one). Functions marked
 *allocates* make new storage each call: call them at startup or in output made once, never in a loop that runs for
 ever.
+
+**A compiler error at a line of a library file means that one of your calls gave that function the wrong kind of
+value.** `lib/text.herb:151: ... (ERR 430)` names no line of yours: open that line to see which function it is, then
+look at your calls to it. ERR 430 is a value of another kind than the one wanted: a number for a string, `"|"` for the
+byte `'|'`, a string for a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer where a string
+is wanted.
 
 ### linux.herb
 
 | Function | Gives |
 | --- | --- |
 | `linux_error(r)` | true when `r` is a raw -errno (`r >= 0 - 4095`) |
-| `linux_die(message)` | writes `message` (a string; include the newline) to stderr and exits 1; never returns |
+| `linux_die(message)` | writes `message` (a string; include the newline) to stderr and exits 1; never returns. The compiler does not know that: `return linux_die(m)` fits `main` and a function that gives an int; in one that gives anything else write `do linux_die(m)`, then a `return` of its own |
 | `linux_buffer(size)` | a buffer of `size` zero bytes; *allocates* |
 | `linux_range(b, offset, size)` | true when `size` bytes from `offset` lie inside `b` |
 | `linux_require_range(b, offset, size)` | 0, or stops the program with `linux: byte-buffer range is outside its allocation` |
@@ -275,14 +286,14 @@ ever.
 | `linux_cstring(s)` | a path: `s` and a NUL; *allocates* |
 | `linux_decimal(b, offset, n)` | the offset after `n` written in decimal (the same as `text_put_whole`) |
 | `linux_nul_end(b, from, limit)` | the first NUL at or after `from`, or `limit` |
-| `linux_read_file(path, cap)` | (status, buffer, count): the whole file at `path`, a string, of at most `cap` bytes; status 0, -errno, or -27 when larger; *allocates* |
-| `linux_environment()` | the environment as a buffer, read once; *allocates* |
+| `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno, or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. *Allocates* `cap` bytes, however small the file |
+| `linux_environment()` | the environment as a buffer, read once; *allocates* 1 MiB |
 | `linux_env(env, name)` | the value of `name` in `env`, `""` when absent or empty; *allocates* |
 | `linux_hostname()` | the host name; *allocates* |
-| `linux_arguments()` | (buffer, size): the command line, read once; *allocates* |
+| `linux_arguments()` | (buffer, size): the command line, read once; *allocates* 64 KiB |
 | `linux_argument(args, k)` | argument `k` (0 is the program) as a string, `""` when missing or empty; *allocates* |
 | `linux_argument_count(args)` | how many arguments there are, the program included (1 when none was given) |
-| `linux_clock_ms(clockbuf)`, `linux_clock_us(clockbuf)` | milliseconds, microseconds, on the monotonic clock (`clockbuf` at least 16 bytes), or -errno |
+| `linux_clock_ms(clockbuf)`, `linux_clock_us(clockbuf)` | milliseconds, microseconds, on the monotonic clock (`clockbuf` at least 16 bytes), or -errno. It counts from no fixed moment: it is for lengths of time, never for the time of day |
 | `linux_poll(fd, pollbuf, events, timeout)` | the events ready on `fd`, 0 after `timeout` ms, or -errno (`pollbuf` 8 bytes) |
 | `linux_poll_entry(pollbuf, i, fd, events)`, `linux_poll_many(pollbuf, count, timeout)` | entry `i` written, `i + 1`; then how many of `count` entries are ready, 0, or -errno |
 | `linux_send_all(fd, b, offset, count, pollbuf, clockbuf)`, `linux_read_exact(...)` | 0 once all `count` bytes moved on a connected socket within 5 s, or -errno |
@@ -294,6 +305,10 @@ ever.
 | `linux_open(path, flags, mode)` | open(2): a descriptor, or -errno |
 | `linux_read(fd, b, at, count)` | read(2) into `b` at `at`: the count read, 0 at the end, or -errno |
 | `linux_write(fd, b, at, count)` | write(2) from `b` at `at`: the count written, or -errno (`linux_write(1, b, 0, n)` prints `n` bytes) |
+| `linux_write_all(fd, b, at, count)` | 0 once all `count` bytes are written, going on after a part or an interruption, or -errno, when some may have been; a `count` of 0 is 0 and `at` is not looked at |
+| `linux_print(b)` | 0; all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message, as `flogger`'s does |
+| `linux_input(read, message)` | the text that was read: `linux_input(stdin_read(), message)` in `main`; a failed read ends the program as `linux_die(message)` does |
+| `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0; after `linux_print`, `return linux_done("")` ends `main` with no result shown. A write that fails ends it with status 1 and no message, as `flogger`'s does. In a function of your own it is written as `linux_die` is |
 | `linux_close(fd)` | close(2): 0 or -errno |
 | `linux_fstat(fd, answer)` | fstat(2) into `answer` (144 bytes; st_mode is `linux_u32(answer, 24)`): 0 or -errno |
 | `linux_statfs(path, answer)` | statfs(2) into `answer` (120 bytes): 0 or -errno |
@@ -305,31 +320,182 @@ ever.
 
 `linux_transfer`, `linux_read_file_loop`, `linux_name_matches` and `linux_string_loop` are its internal steps.
 
+Two things have no name here yet. `linux_open(linux_cstring(name), 1089, 420)` opens a file to add to its end, made if
+it is not there; `linux_write_all` then adds to it. And this prints the time of day, in UTC (nothing here knows the
+local time):
+
+```
+    let b = linux_buffer(16)
+    do linux_syscall6(228, 0, buffer_address(b), 0, 0, 0, 0)
+    do flogger(text_clock(linux_u64(b, 0) % 86400))
+```
+
 ### text.herb
+
+It reads two kinds of text. What `stdin_read` and `linux_argument` give is a *string*. What `linux_read` fills is a
+*buffer*, and a span is a part of a buffer, never of a string.
+
+**Reading a string**
 
 | Function | Gives |
 | --- | --- |
-| `text_digit(byte)` | true for `0` to `9` |
-| `text_blank(byte)` | true for a space or a tab |
-| `text_fits(value, digit)` | true when `value * 10 + digit` is below 2^64 |
+| `text_line(s, at)` | (line, next): the line of string `s` from `at`, without its newline and a carriage return just before it |
+| `text_piece(s, at, byte)` | (piece, next): `s` from `at` up to the next `byte` (`'\|'`) or the end; `next` is `length(s) + 1` after the last piece, so look at it before it goes into a `slice` |
+| `text_nth(s, n, byte)` | piece `n` of `s`, from 0; `""` when there is none |
+| `text_count(s, byte)` | how many times `byte` is in `s`, one less than its pieces |
+| `text_word(s, at)` | (word, next): the next word; words are parted by any run of spaces, tabs, newlines and carriage returns; `""` when none is left |
+| `text_trim(s)` | `s` without the spaces and tabs at either end |
+| `text_first(s, most)` | the first `most` letters of `s`, none of them split |
+| `text_letters(s)` | how many letters `s` has |
+| `text_begins(s, p)`, `text_ends(s, p)` | true when the string `s` begins, ends with the string `p` |
+| `text_number(s)` | (ok, value): all of `s` as a whole number, zeros in front allowed; (false, 0) for anything else, a blank included, so trim a typed field first |
+| `text_time(s)` | reads a time: (ok, seconds, parts), parts 2 for `:ss` and `m:ss`, 3 for `h:mm:ss`; (false, 0, 0) for anything else. `18:00` is 18 minutes: a time of day has 3 parts and is under 86400 |
+| `text_string_whole(s, at, stop)`, `text_string_whole_strict(s, at, stop)` | `text_whole` and `text_whole_strict` (below) for part of a string |
+
+**Making a string** (each *allocates*, every call)
+
+| Function | Gives |
+| --- | --- |
+| `text_string(b, from, stop)` | the bytes of buffer `b` from `from` to `stop` as a string |
+| `text_upper(s)` | `s` in capitals, a to z and à to þ; the rest stays, so `Dvořák` is `DVOřÁK`. It has as many bytes as `s`, so a place found in the one is the same place in the other |
+| `text_clock(seconds)` | `seconds` written as a time of day, `18:00:00`. It does not turn over at midnight: 86400 is `24:00:00`, so give it `seconds % 86400` |
+| `text_duration(seconds)` | `seconds` written as a length, `1:30` for 90. It never shows hours: 3661 is `61:01` |
+
+**Adding to a buffer's end** (nothing from the heap while the buffer has room)
+
+| Function | Gives |
+| --- | --- |
+| `text_add_left(b, s, width)` | the new length of buffer `b`; the string `s` added at the left of a column of `width` letters, the spaces after it; a longer `s` is whole |
+| `text_add_right(b, s, width)` | the same with `s` at the column's right, the spaces before it |
+| `text_add_number(b, n, width)` | the same with the number `n` in decimal at the column's right, as figures stand |
+| `text_add(out, s)`, `text_add_span(out, b, from, count)`, `text_add_whole(out, n)` | 0; `s`, `count` bytes of buffer `b`, or `n` in decimal added to the end of `out` |
+
+**Reading a span of a buffer**
+
+| Function | Gives |
+| --- | --- |
+| `text_until(b, at, stop, byte)` | the first `byte` from `at`, or `stop`: a line of a buffer ends at `text_until(b, at, stop, '\n')`, and a carriage return before that newline is still in it (`text_line` drops it, this does not) |
 | `text_skip(b, at, stop)` | the first byte from `at` that is not a blank, or `stop` |
-| `text_field(b, at, stop)` | (start, after): the next field, blanks skipped; (stop, stop) when none is left |
-| `text_whole(b, at, stop)` | (ok, value, next): the digits from `at`, zeros in front allowed; ok false with no digit or past 2^64 - 1; `next == stop` when the span is all number |
+| `text_field(b, at, stop)` | (start, after): the next run of bytes that are not blanks; (stop, stop) when none is left. Only spaces and tabs part these, not a newline and not a separator: for `\|` it is `text_until` here, `text_piece` or `text_nth` for a string |
+| `text_whole(b, at, stop)` | (ok, value, next): the digits from `at`, zeros in front allowed; `next == stop` when the span is all number. ok false with no digit or past 2^64 - 1, `next` then being the digit that did not fit: look at ok before reading on |
 | `text_whole_strict(b, at, stop)` | the same, refusing a zero in front of another digit (`07`) |
-| `text_string_whole(s, at, stop)`, `text_string_whole_strict(s, at, stop)` | the same two for a string, such as an argument |
 | `text_starts(b, at, stop, s)` | true when the bytes of string `s` come at `at` |
 | `text_is(b, at, stop, s)` | true when the span is exactly `s` |
+| `text_digit(byte)`, `text_blank(byte)` | true for `0` to `9`; true for a space or a tab |
+| `text_fits(value, digit)` | true when `value * 10 + digit` is below 2^64 |
+
+**Writing at an offset**, into a buffer that already has the room (`linux_buffer(n)`; past its end, or in an empty
+`new_buffer()`, the program stops with `linux: byte-buffer range is outside its allocation`)
+
+| Function | Gives |
+| --- | --- |
 | `text_put(b, at, s)` | the offset after string `s`, written at `at` |
 | `text_put_whole(b, at, n)` | the offset after `n` in decimal |
 | `text_put_padded(b, at, n, width)` | the offset after `n` with zeros in front to `width` digits (`07`) |
 | `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3` (`unit` 1 to 2^60) |
-| `text_add(out, s)`, `text_add_span(out, b, from, count)`, `text_add_whole(out, n)` | 0; `s`, `count` bytes of `b`, or `n` in decimal added to the end of `out`; *allocates* as `out` grows |
-| `text_string(b, from, stop)` | the bytes from `from` to `stop` as a string; *allocates* |
+
+`text_gap`, `text_continues` and `text_digits` are its internal steps.
+
+A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two) though a
+screen gives it two columns. A width that is worked out must not go below zero: `30 - 36` is a number near 2^64, and
+that many spaces end the program, out of memory.
+
+Nothing here looks for a text inside a text: `text_begins(slice(s, at, length(s)), p)` says whether `p` is at `at`, so
+step `at` through `s`.
+
+Lines are walked with `while at < length(s)`, for a newline at the end starts no line; fields with `<=`, or an empty
+last one is lost. This one prints each field of a line, then the seconds and the parts `text_time` reads in it:
+
+```herbert
+func main():
+    let s = "18:00:00|18:00| Dvořák at the museum |"
+    let out = new_buffer()
+    let at = 0
+    while at <= length(s):
+        let field = text_piece(s, at, '|')
+        at = field.1
+        let time = text_time(field.0)
+        do text_add_left(out, text_first(text_upper(text_trim(field.0)), 12), 14)
+        do extend(out, decimal(time.1), " ", decimal(time.2), "\n")
+    end
+    do linux_print(out)
+    return linux_done("")
+end
+```
+
+```
+18:00:00      64800 3
+18:00         1080 2
+DVOřÁK AT TH  0 0
+              0 0
+```
+
+**A program that reads for ever** (a pipe, a socket) keeps what it reads in one buffer and goes over it by positions.
+A line made a string costs `text_string` every time, 26 bytes of heap and twice its length: 186 for a line of 80
+bytes, so some 20 million lines use the heap up. This one reads lines `name|number` from standard input for as long as
+they come and takes nothing from the heap after it has started:
+
+```herbert
+-- One line of input, from at up to stop: name|number.
+func row(out, input, at, stop):
+    if stop > at and buffer_get(input, stop - 1) == '\r': stop = stop - 1 end
+    let bar = text_until(input, at, stop, '|')
+    let n = text_whole(input, bar + 1, stop)
+    if not n.0 or n.2 != stop: return stderr_write("votes: a line that is not name|number\n") end
+    do shorten(out, 0)
+    do text_add_number(out, n.1, 8)
+    do extend(out, "  ")
+    do text_add_span(out, input, at, bar - at)
+    do extend(out, "\n")
+    return linux_print(out)
+end
+
+func main():
+    let input = linux_buffer(256)
+    let out = new_buffer()
+    do buffer_fill(out, 300, 0)
+    let have = 0
+    while true:
+        let got = linux_read(0, input, have, buffer_length(input) - have)
+        if linux_error(got): return linux_die("votes: cannot read standard input\n") end
+        if got == 0:
+            if have > 0: do row(out, input, 0, have) end
+            return linux_done("")
+        end
+        have = have + got
+        let at = 0
+        let stop = text_until(input, 0, have, '\n')
+        while stop < have:
+            do row(out, input, at, stop)
+            at = stop + 1
+            stop = text_until(input, at, have, '\n')
+        end
+        have = have - at
+        do buffer_copy(input, 0, input, at, have)
+        if have == buffer_length(input): return linux_die("votes: a line is longer than 255 bytes\n") end
+    end
+    return 0
+end
+```
+
+`Lee|87` comes out as `      87  Lee`. The last line may come without a newline, a line may come in two reads, and
+the carriage return of a line that ends CR LF is taken off by hand. The column writers take a string or a number, not a
+span: here the name goes last on its row, where it needs no column. A name that must fill one is `text_add_span`, then
+`buffer_fill(out, width - letters, ' ')` when it has fewer letters than `width`, its letters being its bytes less those
+from 128 to 191.
+
+**Tenths in a column**: work them out as a whole number first. `votes` of `total`, in percent:
+
+```
+    let tenths = (votes * 1000 + total / 2) / total
+    do text_add_number(out, tenths / 10, 4)
+    do extend(out, ".", decimal(tenths % 10), "%\n")
+```
 
 A line made of strings and whole numbers is shorter with the language's own `extend` and `concat`
-([the language guide](../docs/LANGUAGE.md), Text). These writers are for a buffer written at fixed offsets, for tenths,
-and for a padding width the program works out. A line is built by passing each writer's result on, then printed
-without allocating:
+([the language guide](../docs/LANGUAGE.md), Text). The `text_put` writers are for a buffer written at fixed offsets,
+for tenths, and for a padding width the program works out. A line is built by passing each writer's result on, then
+printed without allocating:
 
 ```herbert
 func main():

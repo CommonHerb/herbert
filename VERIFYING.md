@@ -35,9 +35,9 @@ the one byte can then not be set.
 
 - `checks/rebuild.cases`: the compiler compiles its own source and what it writes must be the committed seed, byte for
   byte, using at most 128 MiB.
-- `checks/first.cases`: thirty-three small programs covering the basics, each with the output it must print (three of
-  them the native-today examples in `examples/`, and eighteen the rundown sheet, `examples/rundown_sheet.herb`: seven
-  shows it times and eleven it must refuse).
+- `checks/first.cases`: thirty-five small programs covering the basics, each with the output it must print (three of
+  them the native-today examples in `examples/`, and twenty the rundown sheet, `examples/rundown_sheet.herb`: seven
+  shows it times and thirteen it must refuse).
 - `checks/language.cases`: 1,077 cases of what the compiler accepts and refuses: a program with the output, error output
   and exit status it must give, or the exact words the compiler must refuse it in. 588 came from the Python checks'
   conformance corpus. The other 489 were written by hand from [the language guide](docs/LANGUAGE.md): 316 for what
@@ -122,11 +122,16 @@ the one byte can then not be set.
   Several of these programs run themselves a second time, to give that run a closed input, a pipe or a limit. They
   need `/dev/full`, a pipe with a name made in the runner's folder, stop and continue signals and a hard stack limit
   of at least 1 MiB, and expect not to be run by the administrator.
-- `checks/libraries.cases`: 204 cases for the support libraries, each written from the library's documented contract
+- `checks/libraries.cases`: 253 cases for the support libraries, each written from the library's documented contract
   before it was run:
   - the text buffer behind Notes (53: edits, the cursor, selection, undo and redo, find, word-wrap rows), saving,
-    rescuing and recovering files (31), text and numbers (15), UTF-8, graphemes and what can be drawn (26), Scope's
-    figures (8), network addresses, maps, lettering and the Linux helpers (15);
+    rescuing and recovering files (31), text and numbers (50), UTF-8, graphemes and what can be drawn (26), Scope's
+    figures (8), network addresses, maps, lettering and the Linux helpers (29). Of the 50, 35 hold what reads a string
+    (lines, fields, words, letters, numbers and times on both sides of 2^64), columns, capitals and the times written,
+    at their edges, with the heap each takes, a span that goes past its buffer, the examples in `lib/README.md` and the
+    guide's Example 8; of the 29, fourteen hold `linux_print`, `linux_write_all`, `linux_input`, `linux_done` and the
+    buffer `linux_read_file` gives: a write of three million bytes, one taken in parts, interrupted, refused or taking
+    nothing, and an output that is closed or takes no more;
   - what the seed maker stands on (10): SHA-256 checksums against the standard's own examples and against `sha256sum`
     at each side of a block's edge; a folder of the program's own, also under a folder reached through a link, and
     removing a folder with everything under it while what its links point at stays; and running another program to
@@ -154,9 +159,9 @@ the one byte can then not be set.
     capacity is read only to one byte past it; a folder of 1,500 names is scanned over several reads; a FIFO at the
     document's name is refused at once; 160 seeded runs of 300 random edits on wrapped accents, CJK and emoji leave the
     cursor on a character's first byte; a 400-round session at the full capacity, a letter typed and backspaced each
-    round, takes no heap and no descriptor, nor do `text.herb`'s readers and writers over 100,000 rounds; UTF-8 is
-    stored as RFC 3629's own bytes at each edge; earlier sessions' unusual folders are left as they were; and a
-    60,002-byte paste over everything is one undo step;
+    round, takes no heap and no descriptor, nor do `text.herb`'s readers of a buffer and its writers at an offset over
+    100,000 rounds; UTF-8 is stored as RFC 3629's own bytes at each edge; earlier sessions' unusual folders are left
+    as they were; and a 60,002-byte paste over everything is one undo step;
   - Scope's knocks and replies (10): an empty reply is refused; no drive sensor gives `none`, and a drive reading
     emptied or removed while running reads n/a; an address with a part past 2^64 or an empty last part is refused; an
     Xauthority file whose field claims more bytes than it holds is refused in words that never show its bytes; a map
@@ -193,11 +198,12 @@ the one byte can then not be set.
   escapes in characters and a string with more tokens after each, and one holding `\x` characters that touch the next
   token, so a scan that runs past a character's closing quote takes that token with it. They hold the scan only that
   route uses, and fail when that scan changes in the checkout, as under `make reseed`.
-- `checks/planted.cases`: two cases that must pass and fifteen failures planted on purpose (a wrong answer, an answer
-  one byte short, an output that stops short of its answer, an empty output, a wrong status, a fault, a signal, a
-  program that never ends, a refusal in other words, a compiler that writes something else, a compiler held to
-  10 MiB). Each planted case names the exact finding the runner must report and passes only on that finding. A runner
-  that passed everything would fail all fifteen, and one that failed a case for another reason would fail it too.
+- `checks/planted.cases`: two cases that must pass and seventeen failures planted on purpose (a wrong answer, one
+  wrong in its first byte alone and one in its last, an answer one byte short, an output that stops short of its
+  answer, an empty output, a wrong status, a fault, a signal, a program that never ends, a refusal in other words, a
+  compiler that writes something else, a compiler held to 10 MiB). Each planted case names the exact finding the runner
+  must report and passes only on that finding. A runner that passed everything would fail all seventeen, and one that
+  failed a case for another reason would fail it too.
 
 A case is plain text: its name, the program (or the file it is in), and its answer; the top of `checks/run.herb` gives
 the format, with a form for cases written by hand and a counted form for text of any bytes. A refused case passes when
@@ -219,8 +225,8 @@ that holds the first's program byte for byte; otherwise the case fails with `the
 programs`, or `the other compiler did not build it` and what it said on standard error. Then the first's program is
 put back (an empty folder the second left in its place removed) and run. A refused case is judged on the first
 compiler alone, and the second's marker, error output after a success and memory are not held. The runner's last line
-counts the programs compared and those that differed: with a copy of the seed as the second, 872 of the 1,433 cases,
-none differing, in about 64 seconds (2026-12-21). That line is the proof the comparison ran; a run given `SAME` that
+counts the programs compared and those that differed: with a copy of the seed as the second, 925 of the 1,486 cases,
+none differing, in about 73 seconds (2026-12-22). That line is the proof the comparison ran; a run given `SAME` that
 ends without it did not compare. Without `SAME` nothing changes. The runner is given a copy of the second compiler
 made executable, so the committed seed itself may be named. A second compiler that is not a plain file the runner may
 run stops it before the first case, even a run whose every case is refused, and one Linux will not start stops it at
@@ -595,7 +601,7 @@ its own.
 ## Bite proofs
 
 A check that cannot fail proves nothing, so each check carries failures planted on purpose, and each planted failure
-passes only on exactly the finding it plants: the runner's fifteen (`checks/planted.cases`) and twenty-seven more that
+passes only on exactly the finding it plants: the runner's seventeen (`checks/planted.cases`) and twenty-seven more that
 `make cli` plants with a stand-in compiler, beside its seven for its own judge; the scanner's ten; the seed maker's
 forty-seven; the window check's eight. Every case and check written to replace the Python and shell checks was also
 shown to fail on a one-line fault planted in the code it holds, and the faults the old checks refused were tried on
