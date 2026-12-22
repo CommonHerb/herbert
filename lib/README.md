@@ -265,7 +265,7 @@ to `stop`, `stop` not included. A *path* is a NUL-terminated buffer (`linux_cstr
 ever.
 
 **A compiler error at a line of a library file means that one of your calls gave that function the wrong kind of
-value.** `lib/text.herb:151: ... (ERR 430)` names no line of yours: open that line to see which function it is, then
+value.** `lib/text.herb:155: ... (ERR 430)` names no line of yours: open that line to see which function it is, then
 look at your calls to it. ERR 430 is a value of another kind than the one wanted: a number for a string, `"|"` for the
 byte `'|'`, a string for a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer where a string
 is wanted.
@@ -415,7 +415,7 @@ func main():
         let field = text_piece(s, at, '|')
         at = field.1
         let time = text_time(field.0)
-        do text_add_left(out, text_first(text_upper(text_trim(field.0)), 12), 14)
+        do text_add_left(out, text_upper(text_first(text_trim(field.0), 12)), 14)
         do extend(out, decimal(time.1), " ", decimal(time.2), "\n")
     end
     do linux_print(out)
