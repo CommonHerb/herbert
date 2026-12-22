@@ -188,9 +188,7 @@ ref record Sock:
 end
 
 func hands_die(message):
-    do stderr_write("window checks: ")
-    do stderr_write(message)
-    do stderr_write("\n")
+    do stderr_write(concat("window checks: ", message, "\n"))
     do process_exit(2)
     return 0
 end
@@ -198,43 +196,19 @@ end
 -- The same once the check's own folder is made: it says where that folder is,
 -- since it stays.
 func hands_lost(h, message):
-    do stderr_write("window checks: ")
-    do stderr_write(message)
-    do stderr_write("\nwindow checks: what the run left is in ")
-    do stderr_write(h.work)
-    do stderr_write("\n")
+    do stderr_write(concat("window checks: ", message, "\nwindow checks: what the run left is in ", h.work, "\n"))
     do process_exit(2)
     return 0
 end
 
 -- work/tail as a path Linux can take (NUL-terminated).
-func hands_path(work, tail):
-    let b = new_buffer()
-    do text_add(b, work)
-    do text_add(b, "/")
-    do text_add(b, tail)
-    do append(b, 0)
-    return b
-end
+func hands_path(work, tail): return linux_cstring(hands_join(work, tail)) end
 
 -- work/tail as text.
-func hands_join(work, tail):
-    let b = new_buffer()
-    do text_add(b, work)
-    do text_add(b, "/")
-    do text_add(b, tail)
-    return freeze(b)
-end
+func hands_join(work, tail): return concat(work, "/", tail) end
 
 -- name=value as one entry of an environment.
-func hands_setting(name, value):
-    let b = new_buffer()
-    do text_add(b, name)
-    do text_add(b, "=")
-    do text_add(b, value)
-    do append(b, 0)
-    return b
-end
+func hands_setting(name, value): return linux_cstring(concat(name, "=", value)) end
 
 func hands_now(h): return linux_clock_ms(h.clock) end
 
@@ -406,9 +380,7 @@ func hands_display(h, xvfb, log):
     let reader = linux_u32(h.pipe, 0)
     let writer = linux_u32(h.pipe, 4)
     do linux_syscall6(72, reader, 2, 1, 0, 0, 0)
-    let number = new_buffer()
-    do text_add_whole(number, writer)
-    do append(number, 0)
+    let number = linux_cstring(concat(decimal(writer)))
     let a1 = linux_cstring("-displayfd")
     let a3 = linux_cstring("-screen")
     let a4 = linux_cstring("0")
@@ -456,11 +428,7 @@ func hands_connect(work, number):
     let idle = X11Clip(false, false, 0, 0, 0, 0, 0, 0, 0, 0, new_buffer(), 0, new_buffer(), 0, false, 0, false, 0, 0, 0, 0, 0, 0, new_buffer(), 0, 0, false)
     let c = X11(X11State(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, false, false, 0, 0, 0, false, idle, false), linux_buffer(131072), linux_buffer(65536), linux_buffer(8), linux_buffer(16), linux_buffer(256), linux_buffer(1024), linux_buffer(1024), linux_buffer(4096))
     let st = c.state
-    let home = new_buffer()
-    do text_add(home, "HOME=")
-    do text_add(home, work)
-    do text_add(home, "/home")
-    do buffer_fill(home, 2, 0)
+    let home = hands_setting("HOME", hands_join(work, "home"))
     st.fd = x11_connect(number, c.poll, c.clock)
     do x11_setup(c, home, number)
     do x11_keyboard(c)
@@ -797,9 +765,7 @@ func hands_entries(h, path):
         else:
             let at = 0
             while at < r:
-                let dot = buffer_get(h.got, at + 19) == 46
-                let own = dot and (buffer_get(h.got, at + 20) == 0 or (buffer_get(h.got, at + 20) == 46 and buffer_get(h.got, at + 21) == 0))
-                if not own: total = total + 1 end
+                if not text_starts(h.got, at + 19, r, ".\0") and not text_starts(h.got, at + 19, r, "..\0"): total = total + 1 end
                 at = at + linux_u16(h.got, at + 16)
             end
         end
@@ -812,19 +778,7 @@ end
 -- edits a file there, with tail after it ("" for the folder itself). number
 -- is 1 unless a folder of that name was there already (Notes then takes the
 -- next number), and counts on with each further file the same Notes edits.
-func hands_copy_path(h, folder, pid, number, tail):
-    let b = new_buffer()
-    do text_add(b, h.work)
-    do text_add(b, "/")
-    do text_add(b, folder)
-    do text_add(b, "/.herbert-notes-")
-    do text_add_whole(b, pid)
-    do text_add(b, "-")
-    do text_add_whole(b, number)
-    do text_add(b, tail)
-    do append(b, 0)
-    return b
-end
+func hands_copy_path(h, folder, pid, number, tail): return hands_path(h.work, concat(hands_copy_tail(folder, pid, number), tail)) end
 
 -- The same for WORK/desk, where the first Notes check works.
 func hands_session(h, pid, number, tail): return hands_copy_path(h, "desk", pid, number, tail) end
@@ -832,19 +786,19 @@ func hands_session(h, pid, number, tail): return hands_copy_path(h, "desk", pid,
 -- Whether the path b ends with ".txt".
 func hands_txt(b):
     let n = buffer_length(b)
-    return n >= 6 and buffer_get(b, n - 5) == 46 and buffer_get(b, n - 4) == 116 and buffer_get(b, n - 3) == 120 and buffer_get(b, n - 2) == 116
+    return n >= 6 and text_is(b, n - 5, n, ".txt\0")
+end
+
+-- How many of the count bytes of a from at are those of b from from, up to the
+-- first that differs: the spans are the same when it is count.
+func hands_agree(a, at, b, from, count):
+    let n = 0
+    while n < count and buffer_get(a, at + n) == buffer_get(b, from + n): n = n + 1 end
+    return n
 end
 
 -- Whether the buffers a and b hold the same bytes.
-func hands_same(a, b):
-    if buffer_length(a) != buffer_length(b): return false end
-    let i = 0
-    while i < buffer_length(a):
-        if buffer_get(a, i) != buffer_get(b, i): return false end
-        i = i + 1
-    end
-    return true
-end
+func hands_same(a, b): return buffer_length(a) == buffer_length(b) and hands_agree(a, 0, b, 0, buffer_length(a)) == buffer_length(a) end
 
 -- The path of a name in WORK/folder that begins with prefix and ends with
 -- ".txt", other than the path skip (h.none to skip none); h.none when there
@@ -864,17 +818,7 @@ func hands_name(h, folder, prefix, skip):
             let at = 0
             while at < r and more:
                 if text_starts(h.got, at + 19, r, prefix):
-                    let b = new_buffer()
-                    do text_add(b, h.work)
-                    do text_add(b, "/")
-                    do text_add(b, folder)
-                    do text_add(b, "/")
-                    let i = at + 19
-                    while buffer_get(h.got, i) != 0:
-                        do append(b, buffer_get(h.got, i))
-                        i = i + 1
-                    end
-                    do append(b, 0)
+                    let b = hands_path(h.work, concat(folder, "/", text_string(h.got, at + 19, linux_nul_end(h.got, at + 19, r))))
                     if hands_txt(b) and not hands_same(b, skip):
                         hit = b
                         more = false
@@ -918,12 +862,7 @@ func hands_write(h, tail, b, n, mode):
     let path = hands_path(h.work, tail)
     let fd = linux_open(path, 524865, 384)
     if linux_error(fd): do hands_lost(h, "the check's own folder cannot be written in") end
-    let done = 0
-    while done < n:
-        let r = linux_write(fd, b, done, n - done)
-        if linux_error(r) and r != 0 - 4: do hands_lost(h, "the check's own folder cannot be written in") end
-        if not linux_error(r): done = done + r end
-    end
+    if linux_write_all(fd, b, 0, n) != 0: do hands_lost(h, "the check's own folder cannot be written in") end
     do linux_close(fd)
     do linux_syscall6(90, buffer_address(path), mode, 0, 0, 0, 0)
     return hands_keep(h, path, false)
@@ -1111,21 +1050,11 @@ end
 -- written"); "" when why is.
 func hands_at(step, why):
     if length(why) == 0: return "" end
-    let b = new_buffer()
-    do text_add(b, step)
-    do text_add(b, ": ")
-    do text_add(b, why)
-    return freeze(b)
+    return concat(step, ": ", why)
 end
 
 -- The start of the name Notes gives a rescue copy made by the process pid.
-func hands_rescue(pid):
-    let b = new_buffer()
-    do text_add(b, "herbert-rescue-")
-    do text_add_whole(b, pid)
-    do text_add(b, "-")
-    return freeze(b)
-end
+func hands_rescue(pid): return concat("herbert-rescue-", decimal(pid), "-") end
 
 -- Ask Notes, as another program would, for the clipboard, into this check's
 -- own window (an event sent to Notes' window alone, so Notes answers whether
@@ -1240,7 +1169,7 @@ end
 
 -- What this check answers when asked for its clipboard: the text s.
 func hands_offer(h, s):
-    do linux_copy(h.offer, 0, linux_cstring(s), 0, length(s))
+    do linux_text(h.offer, 0, s)
     h.offered = length(s)
     h.offering = 2
     return 0
@@ -1510,20 +1439,12 @@ func hands_tally(h, name, why, planted):
         h.mark = count(h.made)
     end
     h.failed = h.failed + 1
-    let line = new_buffer()
-    do text_add(line, "FAIL ")
-    do text_add(line, name)
-    do text_add(line, ": ")
-    if length(planted) == 0:
-        do text_add(line, why)
-    elif length(why) == 0:
-        do text_add(line, "this failure was planted and the check did not catch it")
-    else:
-        do text_add(line, "this failure was planted and the check found something else: ")
-        do text_add(line, why)
+    if length(planted) != 0 and length(why) == 0:
+        why = "this failure was planted and the check did not catch it"
+    elif length(planted) != 0:
+        why = concat("this failure was planted and the check found something else: ", why)
     end
-    do text_add(line, "\n")
-    do flogger(freeze(line))
+    do flogger(concat("FAIL ", name, ": ", why, "\n"))
     return 0
 end
 
@@ -1581,28 +1502,16 @@ func hands_line_one(): return "herbert-scope 1 10000 1500 16384000 4096000\n" en
 
 -- What a listener of role sends on its n-th connection (from 0).
 func hands_reply(role, n):
-    let b = new_buffer()
-    if role == 1:
-        do text_add(b, "herbert-scope 2 ")
-        do text_add_whole(b, 200 * n)
-        do text_add(b, " ")
-        do text_add_whole(b, 200 * n)
-        do text_add(b, " 1 0 1 0 999999 0\n")
-    elif role == 3:
-        do text_add(b, hands_line_one())
-        while buffer_length(b) < 257: do append(b, 32) end
-    elif role == 4:
-        do text_add(b, "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n")
-    elif role == 5:
-        do text_add(b, hands_line_one())
-    elif role == 7:
-        do text_add(b, "herbert-scope 1 ")
-        do text_add_whole(b, 10000 + 1000 * n)
-        do text_add(b, " ")
-        do text_add_whole(b, 1500 + 400 * n)
-        do text_add(b, " 16384000 4096000\n")
+    if role == 1: return concat("herbert-scope 2 ", decimal(200 * n), " ", decimal(200 * n), " 1 0 1 0 999999 0\n") end
+    if role == 3:
+        let b = new_buffer()
+        do text_add_left(b, hands_line_one(), 257)
+        return freeze(b)
     end
-    return freeze(b)
+    if role == 4: return "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n" end
+    if role == 5: return hands_line_one() end
+    if role == 7: return concat("herbert-scope 1 ", decimal(10000 + 1000 * n), " ", decimal(1500 + 400 * n), " 16384000 4096000\n") end
+    return ""
 end
 
 -- A connection's place in socks: a closed connection's, or a new one.
@@ -1705,26 +1614,10 @@ func hands_serve(h):
 end
 
 -- One line of a list of computers: name, this run's address and port.
-func hands_computer(b, h, name, port):
-    do text_add(b, name)
-    do text_add(b, " ")
-    do text_add(b, h.near)
-    do text_add(b, " ")
-    do text_add_whole(b, port)
-    do text_add(b, "\n")
-    return 0
-end
+func hands_computer(h, name, port): return concat(name, " ", h.near, " ", decimal(port), "\n") end
 
 -- /proc/PID/tail as a path.
-func hands_proc(pid, tail):
-    let b = new_buffer()
-    do text_add(b, "/proc/")
-    do text_add_whole(b, pid)
-    do text_add(b, "/")
-    do text_add(b, tail)
-    do append(b, 0)
-    return b
-end
+func hands_proc(pid, tail): return linux_cstring(concat("/proc/", decimal(pid), "/", tail)) end
 
 -- The whole file at path into b, up to its room: how many bytes, or 0 - 1
 -- when it cannot be read.
@@ -1763,8 +1656,7 @@ func hands_figure(h, path, label):
             if v.0: return v.1 end
             return 0 - 1
         end
-        while at < n and buffer_get(h.got, at) != 10: at = at + 1 end
-        at = at + 1
+        at = text_until(h.got, at, n, '\n') + 1
     end
     return 0 - 1
 end
@@ -1798,10 +1690,7 @@ func hands_descriptors(h, pid):
             while at < r:
                 let name = text_whole(h.got, at + 19, r)
                 if name.0 and buffer_get(h.got, name.2) == 0:
-                    let link = new_buffer()
-                    do text_add(link, "fd/")
-                    do text_add_whole(link, name.1)
-                    let n = linux_syscall6(89, buffer_address(hands_proc(pid, freeze(link))), buffer_address(h.link), 256, 0, 0, 0)
+                    let n = linux_syscall6(89, buffer_address(hands_proc(pid, concat("fd/", decimal(name.1)))), buffer_address(h.link), 256, 0, 0, 0)
                     if not linux_error(n) and text_starts(h.link, 0, n, "socket:["):
                         let number = text_whole(h.link, 8, n).1
                         if name.1 < lowest:
@@ -1842,10 +1731,7 @@ func hands_aim(h, tail, target):
         do linux_syscall6(87, buffer_address(link), 0, 0, 0, 0, 0)
         return 0
     end
-    let b = new_buffer()
-    do text_add(b, tail)
-    do text_add(b, ".new")
-    let spare = hands_path(h.work, freeze(b))
+    let spare = hands_path(h.work, concat(tail, ".new"))
     do linux_syscall6(87, buffer_address(spare), 0, 0, 0, 0, 0)
     if linux_error(linux_syscall6(88, buffer_address(linux_cstring(target)), buffer_address(spare), 0, 0, 0, 0)): do hands_lost(h, "the check could not make a link in its own folder") end
     if linux_error(linux_syscall6(82, buffer_address(spare), buffer_address(link), 0, 0, 0, 0)): do hands_lost(h, "the check could not make a link in its own folder") end
@@ -1906,10 +1792,7 @@ func hands_refused(h, notes, tail, text, outside, limit):
         kept = outside
     end
     let before = hands_stat(h, file)
-    let b = new_buffer()
-    do text_add(b, "zz")
-    do text_add(b, text)
-    let edited = freeze(b)
+    let edited = concat("zz", text)
     do hands_type(h, "zz")
     do hands_press(h, 115, true)
     do hands_press(h, 83, true)
@@ -1993,10 +1876,7 @@ func hands_switch(h, notes, limit):
     do hands_dir(h, "open/sub")
     let first = hands_put(h, "open/a.txt", "first file\n", 384)
     let second = hands_put(h, "open/sub/b.txt", "second\r\nfile\r\n", 384)
-    let bytes = new_buffer()
-    do append(bytes, 255)
-    do append(bytes, 10)
-    let bad = hands_write(h, "open/sub/bad.txt", bytes, 2, 384)
+    let bad = hands_put(h, "open/sub/bad.txt", "\xff\n", 384)
     let why = hands_at("opening a file", hands_show(h, notes, first, h.none, limit))
     if length(why) != 0: return why end
     let pid = h.app
@@ -2012,7 +1892,7 @@ func hands_switch(h, notes, limit):
     do hands_press(h, 115, true)
     why = hands_at("a save after Ctrl+O was refused", hands_expect_file(h, first, "Cfirst file\n", limit))
     if length(why) != 0: return why end
-    if hands_file(h, bad, freeze(bytes)) != 0: return "the file Notes refused to open was written" end
+    if hands_file(h, bad, "\xff\n") != 0: return "the file Notes refused to open was written" end
     do hands_press(h, 111, true)
     do hands_type(h, "sub/b.txt\nB")
     do hands_press(h, 115, true)
@@ -2037,15 +1917,7 @@ func hands_switch(h, notes, limit):
 end
 
 -- WORK/folder/.herbert-notes-PID-NUMBER as a name in WORK.
-func hands_copy_tail(folder, pid, number):
-    let b = new_buffer()
-    do text_add(b, folder)
-    do text_add(b, "/.herbert-notes-")
-    do text_add_whole(b, pid)
-    do text_add(b, "-")
-    do text_add_whole(b, number)
-    return freeze(b)
-end
+func hands_copy_tail(folder, pid, number): return concat(folder, "/.herbert-notes-", decimal(pid), "-", decimal(number)) end
 
 -- Send what is waiting, then wait at most limit ms for the program to end
 -- by itself with a status that says something went wrong (not 0, and not a
@@ -2164,31 +2036,21 @@ end
 -- place, and nothing else changed.
 func hands_inserted(got, n, base, m, mark):
     if n != m + length(mark): return false end
-    let p = 0
-    while p < m and buffer_get(got, p) == buffer_get(base, p): p = p + 1 end
+    let p = hands_agree(got, 0, base, 0, m)
     let i = 0
     while i < length(mark):
         if buffer_get(got, p + i) != index(mark, i): return false end
         i = i + 1
     end
-    while p < m:
-        if buffer_get(got, p + length(mark)) != buffer_get(base, p): return false end
-        p = p + 1
-    end
-    return true
+    return hands_agree(got, p + length(mark), base, p, m - p) == m - p
 end
 
 -- Whether got (n bytes) is base (m bytes) with cut bytes taken out at one
 -- place, and nothing else changed.
 func hands_removed(got, n, base, m, cut):
     if n + cut != m: return false end
-    let p = 0
-    while p < n and buffer_get(got, p) == buffer_get(base, p): p = p + 1 end
-    while p < n:
-        if buffer_get(got, p) != buffer_get(base, p + cut): return false end
-        p = p + 1
-    end
-    return true
+    let p = hands_agree(got, 0, base, 0, n)
+    return hands_agree(got, p, base, p + cut, n - p) == n - p
 end
 
 -- Send the keys that are waiting, then wait at most limit ms for the file
@@ -2228,10 +2090,7 @@ func hands_long_line(h, notes, limit):
     let at = 0
     let k = 0
     while at < size:
-        do buffer_set(base, at, 119)
-        at = linux_decimal(base, at + 1, k)
-        do buffer_set(base, at, 32)
-        at = at + 1
+        at = text_put(base, linux_decimal(base, text_put(base, at, "w"), k), " ")
         k = k + 1
     end
     let file = hands_write(h, "line/words.txt", base, size, 384)
@@ -2294,11 +2153,7 @@ func hands_fields(h, notes, limit):
     do hands_press(h, 85, true)
     do hands_type(h, "0000e90\n")
     do hands_press(h, 115, true)
-    let want = new_buffer()
-    do append(want, 195)
-    do append(want, 169)
-    do text_add(want, "fields\n")
-    why = hands_at("after both fields were filled and pushed past", hands_expect_file(h, file, freeze(want), limit))
+    why = hands_at("after both fields were filled and pushed past", hands_expect_file(h, file, "\xc3\xa9fields\n", limit))
     if length(why) != 0: return why end
     do hands_press(h, 65307, false)
     return hands_at("closing", hands_expect_close(h, limit))
@@ -2326,6 +2181,7 @@ func hands_notes_memory(h, notes, limit):
     let high = 0
     let files = 0
     let k = 0
+    let typed = ""
     while k < 12:
         do hands_keep_copy(h, "memory", pid, n + k)
         do hands_type(h, "ab")
@@ -2365,20 +2221,14 @@ func hands_notes_memory(h, notes, limit):
         do hands_button(h, 1, false)
         do hands_point(h, 450, 300)
         do hands_press(h, 115, true)
-        let path = x
-        let want = new_buffer()
-        i = 0
-        while i <= k / 2:
-            do text_add(want, "ab")
-            i = i + 1
-        end
+        let path = y
+        let rest = "y file\n"
         if k % 2 == 0:
-            do text_add(want, "x file\n")
-        else:
-            path = y
-            do text_add(want, "y file\n")
+            typed = concat(typed, "ab")
+            path = x
+            rest = "x file\n"
         end
-        why = hands_at("a round of edits, saved", hands_expect_file(h, path, freeze(want), limit))
+        why = hands_at("a round of edits, saved", hands_expect_file(h, path, concat(typed, rest), limit))
         if length(why) != 0: return why end
         if k >= 3 and k % 2 == 1:
             let m = hands_memory(h, pid)
@@ -2444,7 +2294,7 @@ func hands_clipboard(h, notes, limit):
     if not hands_halt(h): return hands_at("stopping Notes", hands_how_ended(h)) end
     let a = hands_find(h.c, 97).0
     let typed = new_buffer()
-    do text_add(typed, "copy me\n")
+    do extend(typed, "copy me\n")
     let gone = hands_vanish(h)
     do hands_ask(h, gone, h.pinging, 0)
     do hands_press(h, 99, true)
@@ -2487,13 +2337,13 @@ func hands_clipboard(h, notes, limit):
     do hands_resume(h)
     if not fine: return "the display refused what the check sent" end
     do hands_press(h, 115, true)
-    do text_add(typed, "copy me\n")
+    do extend(typed, "copy me\n")
     why = hands_at("Ctrl+V and a change of the keyboard's map together", hands_expect_file(h, file, freeze(typed), limit))
     if length(why) != 0: return why end
     do hands_vanished(h)
     do hands_type(h, "!")
     do hands_press(h, 115, true)
-    do append(typed, 33)
+    do extend(typed, "!")
     why = hands_at("requests from a program that went away", hands_expect_file(h, file, freeze(typed), limit))
     if length(why) != 0: return why end
     why = hands_at("four seconds idle", hands_expect_running(h, 4000))
@@ -2501,7 +2351,7 @@ func hands_clipboard(h, notes, limit):
     do hands_vanished(h)
     do hands_type(h, "?")
     do hands_press(h, 115, true)
-    do append(typed, 63)
+    do extend(typed, "?")
     why = hands_at("requests from a program that went away, after 65,536 requests of Notes' own", hands_expect_file(h, file, freeze(typed), limit))
     if length(why) != 0: return why end
     do hands_owner(h, h.c.state.window)
@@ -2509,24 +2359,20 @@ func hands_clipboard(h, notes, limit):
     do hands_press(h, 118, true)
     do hands_type(h, "Q")
     do hands_press(h, 115, true)
-    do append(typed, 81)
+    do extend(typed, "Q")
     why = hands_at("Ctrl+V when the clipboard's owner never answers", hands_expect_file(h, file, freeze(typed), 6000))
     if length(why) != 0: return why end
     do hands_offer(h, "ok")
     do hands_press(h, 118, true)
     do hands_press(h, 115, true)
-    do text_add(typed, "ok")
+    do extend(typed, "ok")
     why = hands_at("Ctrl+V of another program's text", hands_expect_file(h, file, freeze(typed), limit))
     if length(why) != 0: return why end
-    let odd = new_buffer()
-    do append(odd, 97)
-    do append(odd, 1)
-    do append(odd, 98)
-    do hands_offer(h, freeze(odd))
+    do hands_offer(h, "a\x01b")
     do hands_press(h, 118, true)
     do hands_type(h, "R")
     do hands_press(h, 115, true)
-    do append(typed, 82)
+    do extend(typed, "R")
     why = hands_at("Ctrl+V of text holding a control character", hands_expect_file(h, file, freeze(typed), limit))
     if length(why) != 0: return why end
     let big = new_buffer()
@@ -2535,7 +2381,7 @@ func hands_clipboard(h, notes, limit):
     do hands_press(h, 118, true)
     do hands_type(h, "T")
     do hands_press(h, 115, true)
-    do append(typed, 84)
+    do extend(typed, "T")
     why = hands_at("Ctrl+V of 70,000 bytes", hands_expect_file(h, file, freeze(typed), limit))
     if length(why) != 0: return why end
     h.offering = 0
@@ -2599,16 +2445,10 @@ func hands_scope_lists(h, scope, limit):
     let shut = hands_listen(h, 9, 0, 0)
     let one = hands_listen(h, 7, 64, 0)
     let two = hands_listen(h, 1, 64, 0)
-    let b = new_buffer()
-    do text_add(b, "\n# made by the window checks\nnot understood\n")
-    do hands_computer(b, h, "abcdefghijklmnopqrstuvwx", silent.port)
-    do hands_computer(b, h, "hole", hole.port)
-    do hands_computer(b, h, "shut", shut.port)
-    do text_add(b, "here 127.0.0.1 9\n")
-    do hands_computer(b, h, "one", one.port)
-    do hands_computer(b, h, "two", two.port)
-    do hands_computer(b, h, "seventh", silent.port)
-    do hands_put(h, tail, freeze(b), 384)
+    let list_text = concat("\n# made by the window checks\nnot understood\n", hands_computer(h, "abcdefghijklmnopqrstuvwx", silent.port),
+                           hands_computer(h, "hole", hole.port), hands_computer(h, "shut", shut.port), "here 127.0.0.1 9\n",
+                           hands_computer(h, "one", one.port), hands_computer(h, "two", two.port), hands_computer(h, "seventh", silent.port))
+    do hands_put(h, tail, list_text, 384)
     return hands_at("with a list of every kind of line", hands_scope_run(h, scope, none, envp, 65307, 6000, limit))
 end
 
@@ -2635,14 +2475,9 @@ func hands_scope_knocks(h, scope, limit):
     let drip = hands_listen(h, 5, 64, 0)
     let silent = hands_listen(h, 6, 64, 0)
     let hole = hands_hole(h)
-    let b = new_buffer()
-    do hands_computer(b, h, "widest", widest.port)
-    do hands_computer(b, h, "long", long.port)
-    do hands_computer(b, h, "banner", banner.port)
-    do hands_computer(b, h, "drip", drip.port)
-    do hands_computer(b, h, "silent", silent.port)
-    do hands_computer(b, h, "hole", hole.port)
-    do hands_put(h, "knock/computers.txt", freeze(b), 384)
+    let computers = concat(hands_computer(h, "widest", widest.port), hands_computer(h, "long", long.port), hands_computer(h, "banner", banner.port),
+                           hands_computer(h, "drip", drip.port), hands_computer(h, "silent", silent.port), hands_computer(h, "hole", hole.port))
+    do hands_put(h, "knock/computers.txt", computers, 384)
     let w = h.work
     let args = hands_words("--test", hands_join(w, "knock/stat"), hands_join(w, "knock/meminfo"), hands_join(w, "knock/hostname"), "200", hands_join(w, "knock/computers.txt"), "500", "2000", "", "")
     let why = hands_at("opening", hands_launch(h, scope, args, h.envp, limit))
@@ -2751,13 +2586,9 @@ func hands_scope_long(h, scope, limit):
     let silent = hands_listen(h, 6, 64, 0)
     let shut = hands_listen(h, 9, 0, 0)
     let hole = hands_hole(h)
-    let b = new_buffer()
-    do hands_computer(b, h, "one", one.port)
-    do hands_computer(b, h, "two", two.port)
-    do hands_computer(b, h, "silent", silent.port)
-    do hands_computer(b, h, "shut", shut.port)
-    do hands_computer(b, h, "hole", hole.port)
-    do hands_put(h, "run/computers.txt", freeze(b), 384)
+    let computers = concat(hands_computer(h, "one", one.port), hands_computer(h, "two", two.port), hands_computer(h, "silent", silent.port),
+                           hands_computer(h, "shut", shut.port), hands_computer(h, "hole", hole.port))
+    do hands_put(h, "run/computers.txt", computers, 384)
     let args = hands_words("--test", hands_join(w, "run/stat"), hands_join(w, "run/meminfo"), hands_join(w, "run/hostname"), "10", hands_join(w, "run/computers.txt"), "20", "10", hands_join(w, "run/hwmon"), hands_join(w, "run/disk"))
     let why = hands_at("opening", hands_launch(h, scope, args, h.envp, limit))
     if length(why) != 0: return why end
@@ -2868,10 +2699,7 @@ func hands_first_steps(h, first, xvfb, limit):
     let other = hands_display(h, xvfb, "display2.log")
     let mine = h.c
     h.c = hands_connect(h.work, other.1)
-    let screen = new_buffer()
-    do text_add(screen, "DISPLAY=:")
-    do text_add(screen, other.1)
-    do append(screen, 0)
+    let screen = hands_setting("DISPLAY", concat(":", other.1))
     let envp = linux_buffer(16)
     do linux_put64(envp, 0, buffer_address(screen))
     why = hands_launch(h, first, new_array(buffer), envp, limit)
@@ -2891,7 +2719,7 @@ end
 -- An argument that must be an absolute path.
 func hands_argument(args, k):
     let s = linux_argument(args, k)
-    if length(s) == 0 or index(s, 0) != 47: do hands_die("usage: hands NOTES SCOPE MAZE FIRST-STEPS STAND-IN UNDER [XVFB] (absolute paths)") end
+    if not text_begins(s, "/"): do hands_die("usage: hands NOTES SCOPE MAZE FIRST-STEPS STAND-IN UNDER [XVFB] (absolute paths)") end
     return s
 end
 
@@ -2916,16 +2744,10 @@ func hands_work(under):
     let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
     let k = 1
     while k <= 20:
-        let place = new_buffer()
-        do text_add(place, under)
-        do text_add(place, "/herbert-hands-")
-        do text_add_whole(place, me)
-        if k > 1:
-            do text_add(place, "-")
-            do text_add_whole(place, k)
-        end
-        let made = linux_syscall6(83, buffer_address(linux_cstring(freeze(place))), 448, 0, 0, 0, 0)
-        if made == 0: return freeze(place) end
+        let place = concat(under, "/herbert-hands-", decimal(me))
+        if k > 1: place = concat(place, "-", decimal(k)) end
+        let made = linux_syscall6(83, buffer_address(linux_cstring(place)), 448, 0, 0, 0, 0)
+        if made == 0: return place end
         if made != 0 - 17: do hands_die("the check's own folder cannot be made under the folder given") end
         k = k + 1
     end
@@ -2984,11 +2806,7 @@ func main():
     let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
     let third = 1 + (me / 250) % 250
     let fourth = 1 + me % 250
-    let near = new_buffer()
-    do text_add(near, "127.88.")
-    do text_add_whole(near, third)
-    do text_add(near, ".")
-    do text_add_whole(near, fourth)
+    let near = concat("127.88.", decimal(third), ".", decimal(fourth))
     -- Until the display is up and this check is connected to it, c is a
     -- connection to nothing; nothing uses it before then.
     let idle = X11Clip(false, false, 0, 0, 0, 0, 0, 0, 0, 0, new_buffer(), 0, new_buffer(), 0, false, 0, false, 0, 0, 0, 0, 0, 0, new_buffer(), 0, 0, false)
@@ -2997,7 +2815,7 @@ func main():
                   linux_buffer(16), linux_buffer(16), linux_buffer(256), linux_buffer(65536), 65536,
                   hands_path(work, "programs.log"), linux_cstring("/dev/null"), linux_cstring(""), linux_buffer(16),
                   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, linux_cstring(""), linux_cstring(""), linux_cstring(""), 0, 0,
-                  new_array(buffer), new_array(bool), 0, 0, new_array(Sock), linux_buffer(512), freeze(near),
+                  new_array(buffer), new_array(bool), 0, 0, new_array(Sock), linux_buffer(512), near,
                   linux_buffer(8), linux_buffer(16), linux_buffer(8), linux_buffer(1024), linux_buffer(144),
                   linux_buffer(256), linux_buffer(70016), 0, 0, 100, 0, false, 0, 0, 0, linux_cstring(""), third, fourth)
     do linux_put64(h.core, 0, 1)
@@ -3012,14 +2830,8 @@ func main():
     do linux_close(fd)
     let display = hands_display(h, xvfb, "display.log")
     h.server = display.0
-    let screen = new_buffer()
-    do text_add(screen, ":")
-    do text_add(screen, display.1)
-    h.screen = hands_setting("DISPLAY", freeze(screen))
-    let home = new_buffer()
-    do text_add(home, work)
-    do text_add(home, "/home")
-    let e2 = hands_setting("HOME", freeze(home))
+    h.screen = hands_setting("DISPLAY", concat(":", display.1))
+    let e2 = hands_setting("HOME", hands_join(work, "home"))
     do linux_put64(h.envp, 0, buffer_address(h.screen))
     do linux_put64(h.envp, 8, buffer_address(e2))
     h.c = hands_connect(work, display.1)
@@ -3072,25 +2884,14 @@ func main():
     do hands_tally(h, "planted: something left behind", hands_left(h, false), "the run left something no check expected")
     do linux_syscall6(87, buffer_address(stray), 0, 0, 0, 0, 0)
     do hands_stop(h, h.server, 15)
-    let line = new_buffer()
-    do text_add_whole(line, h.passed + h.failed)
-    do text_add(line, " window checks, ")
-    do text_add_whole(line, h.passed)
-    do text_add(line, " gave their answers")
-    if h.failed != 0:
-        do text_add(line, ", ")
-        do text_add_whole(line, h.failed)
-        do text_add(line, " did not")
-    end
-    do text_add(line, "\n")
-    do flogger(freeze(line))
+    let missed = ""
+    if h.failed != 0: missed = concat(", ", decimal(h.failed), " did not") end
+    do flogger(concat(decimal(h.passed + h.failed), " window checks, ", decimal(h.passed), " gave their answers", missed, "\n"))
     if h.failed == 0:
         if hands_tidy(h): do process_exit(0) end
         do stderr_write("window checks: every check passed, and the check's own folder could not be removed\n")
     end
-    do stderr_write("window checks: what the run left is in ")
-    do stderr_write(work)
-    do stderr_write("\n")
+    do stderr_write(concat("window checks: what the run left is in ", work, "\n"))
     do process_exit(1)
     return 0
 end

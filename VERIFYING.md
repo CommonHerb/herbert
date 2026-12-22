@@ -17,14 +17,14 @@ the one byte can then not be set.
 - Builds the allowlist scanner `tools/scan.herb` with the committed seed (no C compiler is involved) and checks that
   the tracked files whose names do not end in `.herb` match `BOOTSTRAP-ALLOWLIST` exactly, in both directions.
   Adding, removing or renaming such a file needs its allowlist row in the same commit. Before trusting the scanner,
-  `checks/scans.herb` (built by the seed too) runs it on 36 checks with hand-written answers, each in a folder of its
-  own under `$TMPDIR` (or `/tmp`) that is removed when every check passes: matches, unlisted and stale paths,
-  byte-order sorting (bytes above 127 last), CRLF and several CRs, comments, whitespace, duplicates, `.herb`
-  look-alikes, a NUL, a path over 4095 bytes, lists larger than its first read (one through a pipe it can read only
-  once), and the refusals (status 2, nothing on standard output, a message on standard error) for no argument, two
-  arguments, an empty one, and a list or allowlist that is missing or a folder. Each run has 30 seconds (60 for the
-  large lists); one that runs past them fails. Ten planted failures, one for each thing its judge can find, keep the
-  judge honest.
+  `checks/scans.herb` (built by the seed too) runs it on 37 checks with hand-written answers, each in a folder of its
+  own under `$TMPDIR` (or `/tmp`) that is removed when every check passes: matches, unlisted and stale paths, a path
+  that begins another, byte-order sorting (bytes above 127 last), CRLF and several CRs, comments, whitespace,
+  duplicates, `.herb` look-alikes, a NUL, a path over 4095 bytes, lists larger than its first read (one through a pipe
+  it can read only once), and the refusals (status 2, nothing on standard output, a message on standard error) for no
+  argument, two arguments, an empty one, and a list or allowlist that is missing or a folder. Each run has 30 seconds
+  (60 for the large lists); one that runs past them fails. Ten planted failures keep its judge honest: one for each of
+  the nine things it can find, and a second for a wrong output.
 - Checks that `stack/native_compile_fragment.herb` is exactly the ordered stage files under `stack/compiler/`
   ([docs/COMPILER.md](docs/COMPILER.md)). `make compiler-source` refreshes it; no check regenerates it for you.
 
@@ -38,10 +38,11 @@ the one byte can then not be set.
 - `checks/first.cases`: thirty-nine small programs covering the basics, each with the output it must print (three of
   them the native-today examples in `examples/`, and twenty-four the rundown sheet, `examples/rundown_sheet.herb`:
   eight shows it times and sixteen it must refuse).
-- `checks/language.cases`: 1,077 cases of what the compiler accepts and refuses: a program with the output, error output
+- `checks/language.cases`: 1,078 cases of what the compiler accepts and refuses: a program with the output, error output
   and exit status it must give, or the exact words the compiler must refuse it in. 588 came from the Python checks'
-  conformance corpus. The other 489 were written by hand from [the language guide](docs/LANGUAGE.md): 316 for what
-  the Python and shell checks held and these did not, 36 for `slice`, 32 for `\x` and 105 for joining text:
+  conformance corpus. The other 490 were written by hand from [the language guide](docs/LANGUAGE.md): 316 for what
+  the Python and shell checks held and these did not, 36 for `slice`, 32 for `\x`, 105 for joining text, and one that
+  holds `equal` to the first and the last byte of strings of 300, 70,000 and 1,200,000 bytes:
   - **Memory, output and Linux** (78): the out-of-memory message where a fill's count wraps and where input is larger
     than the heap left (with input that still fits beside it), the heap that cannot be reserved under an
     address-space limit, a result that cannot be written (a full device, a closed output, and a reader gone with the
@@ -225,8 +226,8 @@ that holds the first's program byte for byte; otherwise the case fails with `the
 programs`, or `the other compiler did not build it` and what it said on standard error. Then the first's program is
 put back (an empty folder the second left in its place removed) and run. A refused case is judged on the first
 compiler alone, and the second's marker, error output after a success and memory are not held. The runner's last line
-counts the programs compared and those that differed: with a copy of the seed as the second, 929 of the 1,490 cases,
-none differing, in about 73 seconds (2026-12-22). That line is the proof the comparison ran; a run given `SAME` that
+counts the programs compared and those that differed: with a copy of the seed as the second, 930 of the 1,491 cases,
+none differing, in about 72 seconds (2026-12-22). That line is the proof the comparison ran; a run given `SAME` that
 ends without it did not compare. Without `SAME` nothing changes. The runner is given a copy of the second compiler
 made executable, so the committed seed itself may be named. A second compiler that is not a plain file the runner may
 run stops it before the first case, even a run whose every case is refused, and one Linux will not start stops it at
@@ -414,8 +415,8 @@ stand-in compiler (`checks/seed_stand_in.herb`), a program that copies itself wh
 fails on purpose as its one-line source asks. Each check runs the seed maker on a small checkout of its own (a seed,
 its checksum, a compiler's source) and judges how it ended, its words, what the three files hold afterwards and what
 it left behind: after a refusal that came once it had made its folder, that folder, a line saying where it is, and
-in it the seed, checksum and source as they were; otherwise nothing. Nothing is written in the real checkout. 123 checks
-(115 where Linux will not let an ordinary user make namespaces of their own; see "A rename that fails"):
+in it the seed, checksum and source as they were; otherwise nothing. Nothing is written in the real checkout. 124 checks
+(116 where Linux will not let an ordinary user make namespaces of their own; see "A rename that fails"):
 
 - **A seed that is current** (4): a seed that builds its source into itself is left alone, the stand-in and the real
   seed with the compiler's real source alike, and is never held to the cases: a case that leaves a mark if any
@@ -464,11 +465,12 @@ in it the seed, checksum and source as they were; otherwise nothing. Nothing is 
   compile. The seed maker must end by that signal and say nothing, leave the checkout as it was and its folder
   holding the seed, checksum and source as they were, and the compiler it had started must be killed with it (for
   that one run the check is Linux's subreaper, so it can wait for that compiler and see how it ended).
-- **Forty-seven planted failures**: a finished run is judged again with one thing wrong on purpose, in the answer
+- **Forty-eight planted failures**: a finished run is judged again with one thing wrong on purpose, in the answer
   expected or in what the run left, once for each thing each judge can find and once more for each other way it can
-  come to find it: the run's judge 23 (three for the folder left, four for what must be found where a file was
-  twisted), the stopped run's 12, the watched runs' 6 and the failed renames' 6. Each passes only on exactly that
-  finding. Each return line and each `or` of the four judges, taken out one at a time, makes the check fail.
+  come to find it: the run's judge 24 (one a new seed wrong in its last byte alone, three for the folder left, four for
+  what must be found where a file was twisted), the stopped run's 12, the watched runs' 6 and the failed renames' 6.
+  Each passes only on exactly that finding. Each return line and each `or` of the four judges, taken out one at a
+  time, makes the check fail.
 
 The check works in a folder it makes, `herbert-seeds-NUMBER` under `$TMPDIR` (or `/tmp`); a run in which every check
 passed removes it, and a run with a failure leaves it, each check's small checkout and output in a numbered folder,
@@ -488,12 +490,13 @@ with the seed maker (it gets the same death signal as the compiler, which is che
 its last look at the checkout and the two renames, which is why it wants to be the only writer. A program the check
 runner had started may run on until its own time limit. Two limits of the check itself: another program that opens
 the three files while the two watched runs go (an indexer watching `$TMPDIR`, say) makes them fail, and a machine out
-of inotify instances ends the check with status 2.
+of inotify instances ends the check with status 2. And one gap: no checksum file here is wrong in its last byte alone,
+so a seed maker that did not compare that byte would pass. A refusal said twice, or after a blank line, passes too.
 
 ## make cli (about a minute): the compiler's command-line checks, written in Herbert
 
 `checks/cli.herb` starts the compiler itself (a copy of the seed, or `make cli COMPILER=/absolute/path`), in states
-the runner never sets up, and holds it to `docs/LANGUAGE.md` sections 4(e), G9, G11 and 8. 47 checks:
+the runner never sets up, and holds it to `docs/LANGUAGE.md` sections 4(e), G9, G11 and 8. 49 checks:
 
 - **Publishing `a.out`**: a good compile writes a plain-file x86-64 program, mode 0644 under umask 022 and 0600 under
   077; it replaces a plain `a.out` (its old 0755 mode reset), a link (what it pointed at untouched) and a second hard
@@ -510,14 +513,17 @@ the runner never sets up, and holds it to `docs/LANGUAGE.md` sections 4(e), G9, 
   Linux's own way): the whole program published, its words, status 1 and not a signal.
 - **Pipes**: the source through a nonblocking pipe, and through a pipe in 4,096-byte pieces (the compiler's own source,
   and a 270 KB source refused at line 5,002), gives what a file gives.
-- **The ast-dump route**: alone, a known tree, and over the compiler's own source.
+- **The ast-dump route**: alone, a known tree, and over the compiler's own source, of whose tree only the start and
+  the last bracket are looked at.
 - **Five memory shapes**: 2,000 calls, 2,000 tuple projections, 2,000 array operations with a buffer, and 200 and 500
   locals across as many branches. Each compiles within 128 MiB (64 MiB for 500) and runs within 128 MiB with its
   answer, under a 4 GiB address-space limit, 20 seconds of processor and 30 in all.
 - **The runner's 19 planted cases**, run with a stand-in compiler (the check itself, run with no arguments): a compile
   past 60 seconds; an error status; words on standard error; a marker without its newline, with a carriage return, or
-  missing; no program; a script; a link; a program whose ELF header is wrong at any byte the runner reads; a program
-  Linux will not start; a signal; and a refusal that leaves a link named `a.out` that leads nowhere.
+  missing; no program; a script; a link; a program whose ELF header is wrong at any byte the runner reads but the
+  first; a program Linux will not start; a signal; and a refusal that leaves a link named `a.out` that leads nowhere.
+  No case plants a program wrong at that first byte, or the marker `1` where `0` is asked for: a runner that took
+  either would pass every check here.
 - **The runner with a second compiler** (`run --same`), a copy of the stand-in named `other`: seven planted cases, a
   program that differs from the first compiler's in its last byte alone (today past the runner's first 64 KiB piece),
   one a byte short, and a second compiler that writes the same program but ends with status 7, or ends with status 0
@@ -531,7 +537,8 @@ the runner never sets up, and holds it to `docs/LANGUAGE.md` sections 4(e), G9, 
   seed's). It must end with make's status 2, its runner's last line counting every program compared as differing, and
   leave what it made under the `TMPDIR` it was given. A Makefile that does not hand `SAME` on, or hands on the seed or
   `COMPILER` in its place, compares nothing or finds nothing differing, and fails this check.
-- **Seven planted judge checks.**
+- **Nine planted judge checks**, one of them a file of more than 64 KiB whose last byte alone is wrong, and one for
+  the comparison behind the looks at `a.out`.
 
 The `fwriter` failures (getrandom, a write, fsync, the temporary's close, the rename, and every interrupted call tried
 again) are held by the `lib/fault.herb` cases of `make answers`, not here. The check works in a folder it makes,
@@ -602,11 +609,15 @@ its own.
 
 A check that cannot fail proves nothing, so each check carries failures planted on purpose, and each planted failure
 passes only on exactly the finding it plants: the runner's seventeen (`checks/planted.cases`) and twenty-seven more that
-`make cli` plants with a stand-in compiler, beside its seven for its own judge; the scanner's ten; the seed maker's
-forty-seven; the window check's eight. Every case and check written to replace the Python and shell checks was also
+`make cli` plants with a stand-in compiler, beside its nine for its own judge; the scanner's ten; the seed maker's
+forty-eight; the window check's eight. Every case and check written to replace the Python and shell checks was also
 shown to fail on a one-line fault planted in the code it holds, and the faults the old checks refused were tried on
 it. `make answers COMPILER=/absolute/path` and `make cli COMPILER=/absolute/path` hold another compiler, such as an
 old seed or a mutant, to the same cases, and `make answers SAME=/absolute/path` holds two compilers to the same bytes.
+
+`make cli`, `make seeds` and the scanner's check compare whole files with the language's own `equal`, so they see no
+better than the seed that built them compares; that is why `make answers` holds `equal` on long strings, and why the
+first two plant a long file that is wrong in its last byte alone. The runner compares with a loop of its own.
 
 ## CI
 

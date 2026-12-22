@@ -65,33 +65,20 @@ ref record Chk:
 end
 
 func chk_die(message):
-    do stderr_write("helper checks: ")
-    do stderr_write(message)
-    do stderr_write("\n")
+    do stderr_write(concat("helper checks: ", message, "\n"))
     do process_exit(2)
     return 0
 end
 
 -- The same once WORK is made: it says where WORK is, since it stays.
 func chk_lost(c, message):
-    do stderr_write("helper checks: ")
-    do stderr_write(message)
-    do stderr_write("\nhelper checks: what the run left is in ")
-    do stderr_write(c.work)
-    do stderr_write("\n")
+    do stderr_write(concat("helper checks: ", message, "\nhelper checks: what the run left is in ", c.work, "\n"))
     do process_exit(2)
     return 0
 end
 
 -- WORK/tail as a path Linux can take (NUL-terminated).
-func chk_path(c, tail):
-    let b = new_buffer()
-    do text_add(b, c.work)
-    do text_add(b, "/")
-    do text_add(b, tail)
-    do append(b, 0)
-    return b
-end
+func chk_path(c, tail): return linux_cstring(concat(c.work, "/", tail)) end
 
 func chk_now(c): return linux_clock_ms(c.clock) end
 
@@ -147,14 +134,8 @@ func chk_start(c, name, args, files, filter):
         i = i + 1
     end
     do linux_put64(c.argv, i * 8 + 8, 0)
-    let out = new_buffer()
-    do text_add(out, name)
-    do text_add(out, ".out")
-    let o_path = chk_path(c, freeze(out))
-    let err = new_buffer()
-    do text_add(err, name)
-    do text_add(err, ".err")
-    let e_path = chk_path(c, freeze(err))
+    let o_path = chk_path(c, concat(name, ".out"))
+    let e_path = chk_path(c, concat(name, ".err"))
     do linux_put64(c.limits, 0, files)
     do linux_put64(c.limits, 8, 64)
     let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
@@ -263,13 +244,7 @@ func chk_stop(c, name):
         return "the helper did not stop within a second of being asked"
     end
     if c.ended != 2 or c.value != 15: return "the helper did not end by the signal that asked it to stop" end
-    let out = new_buffer()
-    do text_add(out, name)
-    do text_add(out, ".out")
-    let err = new_buffer()
-    do text_add(err, name)
-    do text_add(err, ".err")
-    if chk_bytes(c, freeze(out)) != 0 or chk_bytes(c, freeze(err)) != 0: return "the helper wrote something" end
+    if chk_bytes(c, concat(name, ".out")) != 0 or chk_bytes(c, concat(name, ".err")) != 0: return "the helper wrote something" end
     return ""
 end
 
@@ -356,15 +331,7 @@ func chk_ask(c, source):
 end
 
 -- /proc/PID/tail for the helper, as a path.
-func chk_proc(c, tail):
-    let b = new_buffer()
-    do text_add(b, "/proc/")
-    do text_add_whole(b, c.pid)
-    do text_add(b, "/")
-    do text_add(b, tail)
-    do append(b, 0)
-    return b
-end
+func chk_proc(c, tail): return linux_cstring(concat("/proc/", decimal(c.pid), "/", tail)) end
 
 -- The helper's file /proc/PID/tail into c.got: how many bytes.
 func chk_read(c, tail):
@@ -398,8 +365,7 @@ func chk_number(c, tail, name):
     let at = 0
     while at < n:
         if text_starts(c.got, at, n, name): return text_whole(c.got, text_skip(c.got, at + length(name), n), n).1 end
-        while at < n and buffer_get(c.got, at) != 10: at = at + 1 end
-        at = at + 1
+        at = text_until(c.got, at, n, '\n') + 1
     end
     return chk_unread(c, "the check could not read the helper's figures in /proc")
 end
@@ -427,16 +393,8 @@ end
 -- Whether the helper's descriptor whose name (NUL-terminated) is at c.got
 -- from at is a socket: its link in /proc/PID/fd reads socket:[NUMBER].
 func chk_socket(c, at):
-    let b = new_buffer()
-    do text_add(b, "/proc/")
-    do text_add_whole(b, c.pid)
-    do text_add(b, "/fd/")
-    while buffer_get(c.got, at) != 0:
-        do append(b, buffer_get(c.got, at))
-        at = at + 1
-    end
-    do append(b, 0)
-    let n = linux_syscall6(89, buffer_address(b), buffer_address(c.link), buffer_length(c.link), 0, 0, 0)
+    let path = chk_proc(c, concat("fd/", text_string(c.got, at, linux_nul_end(c.got, at, buffer_length(c.got)))))
+    let n = linux_syscall6(89, buffer_address(path), buffer_address(c.link), buffer_length(c.link), 0, 0, 0)
     return not linux_error(n) and text_starts(c.link, 0, n, "socket:")
 end
 
@@ -517,21 +475,9 @@ func chk_whom(c):
     do add(others, "127.77.1.1")
     let i = 0
     while i < 4:
-        if not chk_line(c, chk_ask(c, get(allowed, i))):
-            let b = new_buffer()
-            do text_add(b, "a connection from ")
-            do text_add(b, get(allowed, i))
-            do text_add(b, ", which it was given, did not get one whole reply line and then the end")
-            return freeze(b)
-        end
+        if not chk_line(c, chk_ask(c, get(allowed, i))): return concat("a connection from ", get(allowed, i), ", which it was given, did not get one whole reply line and then the end") end
         let got = chk_ask(c, get(others, i))
-        if got.0 != 0 or got.1 != 0:
-            let b = new_buffer()
-            do text_add(b, "a connection from ")
-            do text_add(b, get(others, i))
-            do text_add(b, ", which it was not given, did not get the end without a byte")
-            return freeze(b)
-        end
+        if got.0 != 0 or got.1 != 0: return concat("a connection from ", get(others, i), ", which it was not given, did not get the end without a byte") end
         i = i + 1
     end
     return ""
@@ -549,23 +495,13 @@ func chk_where(c):
         let fd = chk_dial(c, chk_ip("127.77.0.1"), chk_ip(get(to, i)), c.port)
         if fd != 0 - 111:
             if not linux_error(fd): do linux_close(fd) end
-            let b = new_buffer()
-            do text_add(b, "its port at ")
-            do text_add(b, get(to, i))
-            do text_add(b, ", an address it was not given, was not refused")
-            return freeze(b)
+            return concat("its port at ", get(to, i), ", an address it was not given, was not refused")
         end
         i = i + 1
     end
     let sockets = chk_fds(c, true)
     if chk_gone(c): return chk_how(c) end
-    if sockets != 1:
-        let b = new_buffer()
-        do text_add(b, "it holds ")
-        do text_add_whole(b, sockets)
-        do text_add(b, " sockets between connections, not one")
-        return freeze(b)
-    end
+    if sockets != 1: return concat("it holds ", decimal(sockets), " sockets between connections, not one") end
     return ""
 end
 
@@ -706,21 +642,10 @@ func chk_long(c, total):
         k = k + 1
     end
     if chk_gone(c): return chk_how(c) end
-    let b = new_buffer()
-    if wrong != 0:
-        do text_add(b, "connection ")
-        do text_add_whole(b, wrong)
-        do text_add(b, ", from ")
-        do text_add(b, get(sources, wrong % 5))
-        do text_add(b, ", did not get what it should")
-    elif changed != 0:
-        do text_add(b, "its size or its open descriptors changed")
-    elif high - low > 64:
-        do text_add(b, "its resident memory grew by ")
-        do text_add_whole(b, high - low)
-        do text_add(b, " KiB")
-    end
-    return freeze(b)
+    if wrong != 0: return concat("connection ", decimal(wrong), ", from ", get(sources, wrong % 5), ", did not get what it should") end
+    if changed != 0: return "its size or its open descriptors changed" end
+    if high - low > 64: return concat("its resident memory grew by ", decimal(high - low), " KiB") end
+    return ""
 end
 
 -- The helper was started at a port where this check already listens: it must
@@ -752,23 +677,19 @@ func chk_paused(c):
     do chk_wait(c, 1500)
     let used = chk_stat(c, 14) + chk_stat(c, 15) - first
     let pauses = chk_number(c, "status", "voluntary_ctxt_switches:") - waited
-    let b = new_buffer()
+    let why = ""
     if chk_gone(c):
-        do text_add(b, chk_how(c))
+        why = chk_how(c)
     elif linux_poll(fd, c.poll, 1, 0) != 0:
-        do text_add(b, "the client was answered while every accept should have failed, so this check proves nothing")
+        why = "the client was answered while every accept should have failed, so this check proves nothing"
     elif used > 5:
-        do text_add(b, "the helper used ")
-        do text_add_whole(b, used)
-        do text_add(b, " ticks of processor time in 1.5 seconds while it could not accept")
+        why = concat("the helper used ", decimal(used), " ticks of processor time in 1.5 seconds while it could not accept")
     elif pauses < 5:
-        do text_add(b, "the helper paused ")
-        do text_add_whole(b, pauses)
-        do text_add(b, " times in 1.5 seconds while it could not accept: it stopped trying")
+        why = concat("the helper paused ", decimal(pauses), " times in 1.5 seconds while it could not accept: it stopped trying")
     end
-    if buffer_length(b) == 0: return ("", fd) end
+    if length(why) == 0: return ("", fd) end
     do linux_close(fd)
-    return (freeze(b), 0 - 1)
+    return (why, 0 - 1)
 end
 
 -- The helper was started with a limit of four open files, so that its
@@ -814,13 +735,7 @@ func chk_tally(c, name, why):
         return 0
     end
     c.failed = c.failed + 1
-    let line = new_buffer()
-    do text_add(line, "FAIL ")
-    do text_add(line, name)
-    do text_add(line, ": ")
-    do text_add(line, why)
-    do text_add(line, "\n")
-    do flogger(freeze(line))
+    do flogger(concat("FAIL ", name, ": ", why, "\n"))
     return 0
 end
 
@@ -834,16 +749,11 @@ func chk_args(c, plain, at, port, allowed):
         do add(a, "--test-all")
         do add(a, "/proc/stat")
         do add(a, "/proc/meminfo")
-        let hw = new_buffer()
-        do text_add(hw, c.work)
-        do text_add(hw, "/hwmon")
-        do add(a, freeze(hw))
+        do add(a, concat(c.work, "/hwmon"))
         do add(a, "/")
     end
     do add(a, at)
-    let p = new_buffer()
-    do text_add_whole(p, port)
-    do add(a, freeze(p))
+    do add(a, concat(decimal(port)))
     let i = 0
     while i < count(allowed):
         do add(a, get(allowed, i))
@@ -855,7 +765,7 @@ end
 -- An argument that must be an absolute path.
 func chk_argument(args, k):
     let s = linux_argument(args, k)
-    if length(s) == 0 or index(s, 0) != 47: do chk_die("usage: helper HELPER UNDER (absolute paths)") end
+    if not text_begins(s, "/"): do chk_die("usage: helper HELPER UNDER (absolute paths)") end
     return s
 end
 
@@ -866,16 +776,10 @@ func chk_work(under):
     let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
     let k = 1
     while k <= 20:
-        let place = new_buffer()
-        do text_add(place, under)
-        do text_add(place, "/herbert-helper-")
-        do text_add_whole(place, me)
-        if k > 1:
-            do text_add(place, "-")
-            do text_add_whole(place, k)
-        end
-        let made = linux_syscall6(83, buffer_address(linux_cstring(freeze(place))), 448, 0, 0, 0, 0)
-        if made == 0: return freeze(place) end
+        let place = concat(under, "/herbert-helper-", decimal(me))
+        if k > 1: place = concat(place, "-", decimal(k)) end
+        let made = linux_syscall6(83, buffer_address(linux_cstring(place)), 448, 0, 0, 0, 0)
+        if made == 0: return place end
         if made != 0 - 17: do chk_die("the check's own folder cannot be made under the folder given") end
         k = k + 1
     end
@@ -987,25 +891,14 @@ func main():
     do chk_start(c, "abort", chk_args(c, false, "127.77.0.9", c.port, allowed), 0, filter)
     do chk_tally(c, "while every accept fails as when a client gave up first, it waits and carries on", chk_abort(c))
     do chk_tally(c, "it stops when asked while its accepts fail, and has written nothing", chk_stop(c, "abort"))
-    let line = new_buffer()
-    do text_add_whole(line, c.passed + c.failed)
-    do text_add(line, " helper checks, ")
-    do text_add_whole(line, c.passed)
-    do text_add(line, " gave their answers")
-    if c.failed != 0:
-        do text_add(line, ", ")
-        do text_add_whole(line, c.failed)
-        do text_add(line, " did not")
-    end
-    do text_add(line, "\n")
-    do flogger(freeze(line))
+    let missed = ""
+    if c.failed != 0: missed = concat(", ", decimal(c.failed), " did not") end
+    do flogger(concat(decimal(c.passed + c.failed), " helper checks, ", decimal(c.passed), " gave their answers", missed, "\n"))
     if c.failed == 0:
         if chk_tidy(c): do process_exit(0) end
         do stderr_write("helper checks: every check passed, and the check's own folder could not be removed\n")
     end
-    do stderr_write("helper checks: what the run left is in ")
-    do stderr_write(work)
-    do stderr_write("\n")
+    do stderr_write(concat("helper checks: what the run left is in ", work, "\n"))
     do process_exit(1)
     return 0
 end

@@ -121,9 +121,7 @@ ref record Check:
 end
 
 func check_die(message):
-    do stderr_write("check runner: ")
-    do stderr_write(message)
-    do stderr_write("\n")
+    do stderr_write(concat("check runner: ", message, "\n"))
     do process_exit(2)
     return 0
 end
@@ -145,29 +143,40 @@ func check_fill(fd, b, cap):
     return (true, used)
 end
 
--- count bytes of b from from, all of them, to fd.
-func check_write_all(fd, b, from, count):
-    let done = 0
-    while done < count:
-        let r = linux_write(fd, b, from + done, count - done)
-        if linux_error(r):
-            if r != 0 - 4: return false end
-        else:
-            done = done + r
-        end
-    end
-    return true
-end
-
 -- A new file at path holding count bytes of b from from; an old one of that
 -- name is removed first.
 func check_write(path, b, from, count):
     do linux_syscall6(87, buffer_address(path), 0, 0, 0, 0, 0)
     let fd = linux_open(path, 577, 384)
     if linux_error(fd): return false end
-    let ok = check_write_all(fd, b, from, count)
+    let ok = linux_write_all(fd, b, from, count) == 0
     do linux_close(fd)
     return ok
+end
+
+-- The runner's own two comparisons of bytes: whatever it judges byte by byte
+-- goes through one of them. They use nothing from lib/text.herb, whose cases it
+-- runs, so that a mistake there cannot blind the runner meant to find it.
+
+-- Whether the n bytes of a from at are the n bytes of b from from.
+func check_spans_same(a, at, b, from, n):
+    let i = 0
+    while i < n:
+        if buffer_get(a, at + i) != buffer_get(b, from + i): return false end
+        i = i + 1
+    end
+    return true
+end
+
+-- Whether the bytes of b from at to stop are exactly the string s.
+func check_is(b, at, stop, s):
+    if stop - at != length(s): return false end
+    let i = 0
+    while i < length(s):
+        if buffer_get(b, at + i) != index(s, i): return false end
+        i = i + 1
+    end
+    return true
 end
 
 -- Whether anything at all has the name path: a file of any kind, a folder,
@@ -187,9 +196,7 @@ func check_program(c, path):
     let r = check_fill(fd, c.got, 20)
     do linux_close(fd)
     if not r.0 or r.1 != 20: return false end
-    if buffer_get(c.got, 0) != 127 or buffer_get(c.got, 1) != 69 or buffer_get(c.got, 2) != 76: return false end
-    if buffer_get(c.got, 3) != 70 or buffer_get(c.got, 4) != 2 or buffer_get(c.got, 5) != 1: return false end
-    return buffer_get(c.got, 18) == 62 and buffer_get(c.got, 19) == 0
+    return check_is(c.got, 0, 6, "\x7fELF\x02\x01") and check_is(c.got, 18, 20, "\x3e\x00")
 end
 
 -- Keep the start of a result file, the first n bytes of c.got, to show.
@@ -217,11 +224,7 @@ func check_file_same(c, path, from, count):
         if r.1 > count - seen:
             same = false
         else:
-            let i = 0
-            while same and i < r.1:
-                if buffer_get(c.got, i) != buffer_get(c.data, from + seen + i): same = false end
-                i = i + 1
-            end
+            same = check_spans_same(c.got, 0, c.data, from + seen, r.1)
             seen = seen + r.1
         end
         if r.1 < c.cap or not same: more = false end
@@ -242,12 +245,7 @@ func check_file_text(c, path, s):
     do linux_close(fd)
     if not r.0: do check_die("a result file in WORK cannot be read") end
     do check_keep(c, r.1)
-    if r.1 != length(s): return false end
-    let i = 0
-    while i < length(s):
-        if buffer_get(c.got, i) != index(s, i): return false end
-        i = i + 1
-    end
+    if not check_is(c.got, 0, r.1, s): return false end
     c.show = false
     return true
 end
@@ -270,15 +268,7 @@ func check_files_same(c, made, named, missing):
         let x = check_fill(fm, c.got, c.cap)
         let y = check_fill(fn, c.want, c.cap)
         if not x.0 or not y.0: do check_die("a file to compare cannot be read") end
-        if x.1 != y.1:
-            same = false
-        else:
-            let i = 0
-            while same and i < x.1:
-                if buffer_get(c.got, i) != buffer_get(c.want, i): same = false end
-                i = i + 1
-            end
-        end
+        same = x.1 == y.1 and check_spans_same(c.got, 0, c.want, 0, x.1)
         if x.1 < c.cap or not same: more = false end
     end
     do linux_close(fm)
@@ -348,27 +338,11 @@ func check_spawn(c, path, in_path, out_path, err_path, limit):
     return (0, ((st >> 8) & 255))
 end
 
--- Where the line starting at at ends: its newline's offset, or c.size.
-func check_line_end(c, at):
-    while at < c.size and buffer_get(c.data, at) != 10: at = at + 1 end
-    return at
-end
-
--- Whether the n bytes of c.data at a and at b are the same.
-func check_spans_same(c, a, b, n):
-    let i = 0
-    while i < n:
-        if buffer_get(c.data, a + i) != buffer_get(c.data, b + i): return false end
-        i = i + 1
-    end
-    return true
-end
-
 -- The field called name (written with its space, "source ") at at, counted or
 -- closed by its "until" line: (true, where its bytes start, how many, the
 -- offset after it), or (false, 0, 0, at) when the line at at is not that field.
 func check_field(c, at, name):
-    let stop = check_line_end(c, at)
+    let stop = text_until(c.data, at, c.size, '\n')
     if not text_starts(c.data, at, stop, name): return (false, 0, 0, at) end
     let value = at + length(name)
     let from = stop + 1
@@ -378,8 +352,8 @@ func check_field(c, at, name):
         if size == 0: do check_die("cases file: 'until' needs the line that closes the field") end
         let line = from
         while line < c.size:
-            let stops = check_line_end(c, line)
-            if stops - line == size and check_spans_same(c, line, mark, size): return (true, from, line - from, stops + 1) end
+            let stops = text_until(c.data, line, c.size, '\n')
+            if stops - line == size and check_spans_same(c.data, line, c.data, mark, size): return (true, from, line - from, stops + 1) end
             line = stops + 1
         end
         do check_die("cases file: a field's closing line is missing")
@@ -395,7 +369,7 @@ end
 -- (true, where the value starts, where it stops, the offset after the line),
 -- or (false, 0, 0, at).
 func check_line(c, at, name):
-    let stop = check_line_end(c, at)
+    let stop = text_until(c.data, at, c.size, '\n')
     if not text_starts(c.data, at, stop, name): return (false, 0, 0, at) end
     return (true, at + length(name), stop, stop + 1)
 end
@@ -409,14 +383,7 @@ end
 
 -- ROOT/before + the name at from..stop in c.data + after, NUL-terminated.
 func check_root_path(c, before, from, stop, after):
-    let b = new_buffer()
-    do text_add(b, c.root)
-    do text_add(b, "/")
-    do text_add(b, before)
-    do text_add_span(b, c.data, from, stop - from)
-    do text_add(b, after)
-    do append(b, 0)
-    return b
+    return linux_cstring(concat(c.root, "/", before, text_string(c.data, from, stop), after))
 end
 
 -- All of the file at path, which must be there, added to fd.
@@ -426,7 +393,7 @@ func check_copy(c, fd, path, missing):
     let more = true
     while more:
         let r = check_fill(from, c.got, c.cap)
-        if not r.0 or not check_write_all(fd, c.got, 0, r.1): do check_die("a file could not be copied into WORK") end
+        if not r.0 or linux_write_all(fd, c.got, 0, r.1) != 0: do check_die("a file could not be copied into WORK") end
         if r.1 < c.cap: more = false end
     end
     do linux_close(from)
@@ -446,7 +413,7 @@ func check_put_source(c, libs, file, from, count):
     end
     if file:
         do check_copy(c, fd, check_root_path(c, "", from, from + count, ""), "cases file: 'source-file' names a file that cannot be read")
-    elif not check_write_all(fd, c.data, from, count):
+    elif linux_write_all(fd, c.data, from, count) != 0:
         do check_die("WORK cannot be written in")
     end
     do linux_close(fd)
@@ -526,16 +493,10 @@ end
 -- comparison of text failed (the first 400 bytes of it at most).
 func check_say_fail(c, from, stop, why, more):
     let line = new_buffer()
-    do text_add(line, "FAIL ")
-    do text_add_span(line, c.data, from, stop - from)
-    do text_add(line, ": ")
-    do text_add(line, why)
-    do text_add(line, more)
-    do text_add(line, "\n")
+    do extend(line, "FAIL ", text_string(c.data, from, stop), ": ", why, more, "\n")
     if c.show:
-        do text_add(line, "  it gave: ")
-        do text_add_span(line, c.first, 0, c.count)
-        if c.count == 0 or buffer_get(c.first, c.count - 1) != 10: do text_add(line, "\n") end
+        do extend(line, "  it gave: ", text_string(c.first, 0, c.count))
+        if c.count == 0 or buffer_get(c.first, c.count - 1) != '\n': do append(line, '\n') end
     end
     do flogger(freeze(line))
     return 0
@@ -573,13 +534,13 @@ func check_case(c, at):
     if seconds == 0 or seconds > 86400: do check_die("cases file: a limit is 1 to 86400 seconds") end
     let ceiling = 0
     if memory.0: ceiling = check_number(c, memory) end
-    let stop = check_line_end(c, limit.3)
+    let stop = text_until(c.data, limit.3, c.size, '\n')
     if not text_is(c.data, limit.3, stop, "end"): do check_die("cases file: 'end' expected, or a field out of order") end
     if refused.0 and (input.0 or out.0 or err.0 or wanted.0 or builds.0 or memory.0 or limit.0): do check_die("cases file: a refused case names its source and the refusal, nothing else") end
     if not refused.0 and not out.0 and not builds.0: do check_die("cases file: a case needs refused, stdout or builds") end
     if not out.0 and (input.0 or err.0 or wanted.0 or limit.0): do check_die("cases file: stdin, stderr, status and limit need stdout") end
     let why = check_judge(c, libs, file.0, from, count, input, refused, out, err, status, builds, memory.0, ceiling, seconds)
-    if planted.0 and text_is(c.data, planted.1, planted.2, why):
+    if planted.0 and check_is(c.data, planted.1, planted.2, why):
         c.passed = c.passed + 1
     elif planted.0 and length(why) == 0:
         c.failed = c.failed + 1
@@ -656,24 +617,10 @@ func main():
         do check_file(c, check_path(args, k))
         k = k + 1
     end
-    let line = new_buffer()
-    do text_add_whole(line, c.passed + c.failed)
-    do text_add(line, " cases, ")
-    do text_add_whole(line, c.passed)
-    do text_add(line, " gave their answers")
-    if c.failed != 0:
-        do text_add(line, ", ")
-        do text_add_whole(line, c.failed)
-        do text_add(line, " did not")
-    end
-    do text_add(line, "\n")
-    if c.same:
-        do text_add_whole(line, c.compared)
-        do text_add(line, " programs compared with the other compiler's, ")
-        do text_add_whole(line, c.differed)
-        do text_add(line, " differed\n")
-    end
-    do flogger(freeze(line))
+    let rest = "\n"
+    if c.failed != 0: rest = concat(", ", decimal(c.failed), " did not\n") end
+    if c.same: rest = concat(rest, decimal(c.compared), " programs compared with the other compiler's, ", decimal(c.differed), " differed\n") end
+    do flogger(concat(decimal(c.passed + c.failed), " cases, ", decimal(c.passed), " gave their answers", rest))
     if c.failed != 0: do process_exit(1) end
     do process_exit(0)
     return 0

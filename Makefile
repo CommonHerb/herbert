@@ -6,7 +6,7 @@ BUILD   := build
 # apps, below), so make check needs no C compiler.
 SCANNER := $(BUILD)/scan
 TRACKED := $(BUILD)/tracked.txt
-scan_SOURCES := lib/linux.herb tools/scan.herb
+scan_SOURCES := lib/linux.herb lib/text.herb tools/scan.herb
 # The scanner's own checks, written in Herbert (checks/scans.herb): it runs the
 # scanner on lists it makes, in a folder of its own under the one given here.
 scans_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb lib/child.herb checks/scans.herb
@@ -205,7 +205,7 @@ SEED_LIBS := lib/linux.herb lib/text.herb lib/sha256.herb lib/folder.herb lib/ch
 run_SOURCES := lib/linux.herb lib/text.herb checks/run.herb
 reseed_SOURCES := $(SEED_LIBS) tools/reseed.herb
 seeds_SOURCES := $(SEED_LIBS) checks/seeds.herb
-seed-stand-in_SOURCES := lib/linux.herb checks/seed_stand_in.herb
+seed-stand-in_SOURCES := lib/linux.herb lib/text.herb checks/seed_stand_in.herb
 cli_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb checks/cli.herb
 helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb lib/fault.herb checks/helper.herb
 .PHONY: first-steps maze notes scope scope-helper knock hosted-apps

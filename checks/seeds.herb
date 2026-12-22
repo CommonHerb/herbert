@@ -89,72 +89,42 @@ ref record Seeds:
 end
 
 func seeds_die(message):
-    do stderr_write("seed checks: ")
-    do stderr_write(message)
-    do stderr_write("\n")
+    do stderr_write(concat("seed checks: ", message, "\n"))
     do process_exit(2)
     return 0
 end
 
 -- The same once WORK is made: it says where WORK is, since it stays.
 func seeds_lost(s, message):
-    do stderr_write("seed checks: ")
-    do stderr_write(message)
-    do stderr_write("\nseed checks: what the run left is in ")
-    do stderr_write(s.work)
-    do stderr_write("\n")
+    do stderr_write(concat("seed checks: ", message, "\nseed checks: what the run left is in ", s.work, "\n"))
     do process_exit(2)
     return 0
-end
-
--- a and then b, as one string.
-func seeds_join(a, b):
-    let out = new_buffer()
-    do text_add(out, a)
-    do text_add(out, b)
-    return freeze(out)
 end
 
 -- s as a path Linux can take (NUL-terminated).
 func seeds_path(s): return linux_cstring(s) end
 
--- A file's bytes are passed around as (the bytes, how many). These make one
--- from a text, from bytes and then a text, from a text and then bytes, and
--- from bytes with the one at at changed to value.
-func seeds_text(t): return (linux_cstring(t), length(t)) end
+-- What a path must hold is passed around as (bytes, 0) for a file of those
+-- bytes, and as ("", KIND) for what is not one, KIND being one of the three
+-- numbers below zero that seeds_kind gives. These make the first: from a text,
+-- from such a file and a text after its bytes, and from such a file with the
+-- byte at at replaced by the text byte, one byte long.
+func seeds_text(t): return (t, 0) end
 
-func seeds_then(f, t):
-    let b = linux_buffer(f.1 + length(t))
-    do buffer_copy(b, 0, f.0, 0, f.1)
-    do linux_text(b, f.1, t)
-    return (b, f.1 + length(t))
-end
+func seeds_then(f, t): return seeds_text(concat(f.0, t)) end
 
-func seeds_after(t, f):
-    let b = linux_buffer(length(t) + f.1)
-    do linux_text(b, 0, t)
-    do buffer_copy(b, length(t), f.0, 0, f.1)
-    return (b, length(t) + f.1)
-end
+func seeds_with_byte(f, at, byte): return seeds_text(concat(slice(f.0, 0, at), byte, slice(f.0, at + 1, length(f.0)))) end
 
-func seeds_with_byte(f, at, value):
-    let b = linux_buffer(f.1)
-    do buffer_copy(b, 0, f.0, 0, f.1)
-    do buffer_set(b, at, value)
-    return (b, f.1)
-end
-
--- The file at path, of 64 MiB at most: (true, its bytes, how many), or
--- (false, an empty buffer, 0) when it is not there or cannot be read. A link
--- is followed, and nothing is waited for: a pipe nobody writes to reads as
--- an empty file.
+-- The file at path, of 64 MiB at most: (true, its bytes), or (false, "") when
+-- it is not there or cannot be read. A link is followed, and nothing is waited
+-- for: a pipe nobody writes to reads as an empty file.
 func seeds_file(path):
     let fd = linux_open(path, 526336, 0)
-    if linux_error(fd): return (false, new_buffer(), 0) end
+    if linux_error(fd): return (false, "") end
     let stat = linux_buffer(144)
     if linux_error(linux_fstat(fd, stat)) or linux_u64(stat, 48) > 67108864:
         do linux_close(fd)
-        return (false, new_buffer(), 0)
+        return (false, "")
     end
     let size = linux_u64(stat, 48)
     let b = linux_buffer(size + 1)
@@ -176,8 +146,9 @@ func seeds_file(path):
         end
     end
     do linux_close(fd)
-    if not fine or used > size: return (false, new_buffer(), 0) end
-    return (true, b, used)
+    if not fine or used > size: return (false, "") end
+    do shorten(b, used)
+    return (true, freeze(b))
 end
 
 -- What is at path, a NUL-terminated buffer, if it is not a file of bytes:
@@ -195,26 +166,18 @@ func seeds_kind(path):
     return 0
 end
 
--- Whether the file at path holds exactly the bytes f. Three counts below
--- zero stand for what is not a file of bytes, as seeds_kind names them: (an
--- empty buffer, 0 - 1) for nothing there, 0 - 2 for an empty folder and 0 - 3
--- for a pipe.
+-- Whether path holds f: a file of exactly its bytes, or what its KIND names
+-- (nothing there, an empty folder or a pipe).
 func seeds_holds(path, f):
-    if f.1 == 0 - 1 or f.1 == 0 - 2 or f.1 == 0 - 3: return seeds_kind(path) == f.1 end
+    if f.1 != 0: return seeds_kind(path) == f.1 end
     let got = seeds_file(path)
-    if not got.0 or got.2 != f.1: return false end
-    let i = 0
-    while i < f.1:
-        if buffer_get(got.1, i) != buffer_get(f.0, i): return false end
-        i = i + 1
-    end
-    return true
+    return got.0 and equal(got.1, f.0)
 end
 
 -- Whether the files at a and at b hold the same bytes; both must be there.
 func seeds_alike(a, b):
     let got = seeds_file(a)
-    return got.0 and seeds_holds(b, (got.1, got.2))
+    return got.0 and seeds_holds(b, seeds_text(got.1))
 end
 
 -- A new file at path holding the bytes f, with the permissions mode. What is
@@ -223,15 +186,7 @@ func seeds_put(s, path, f, mode):
     do linux_syscall6(87, buffer_address(path), 0, 0, 0, 0, 0)
     let fd = linux_open(path, 655553, mode)
     if linux_error(fd): do seeds_lost(s, "the check's own folder cannot be written in") end
-    let done = 0
-    while done < f.1:
-        let n = linux_write(fd, f.0, done, f.1 - done)
-        if linux_error(n):
-            if n != 0 - 4: do seeds_lost(s, "the check's own folder cannot be written in") end
-        else:
-            done = done + n
-        end
-    end
+    if linux_write_all(fd, linux_cstring(f.0), 0, length(f.0)) != 0: do seeds_lost(s, "the check's own folder cannot be written in") end
     do linux_syscall6(91, fd, mode, 0, 0, 0, 0)
     do linux_close(fd)
     return 0
@@ -283,32 +238,28 @@ end
 -- SHA-256, two spaces, name and a newline. name is "gen1.seed" in a right one.
 func seeds_pin(f, name):
     let h = sha256_new()
-    do sha256_of(h, f.0, 0, f.1)
-    return seeds_text(seeds_join(seeds_join(sha256_hex(h), "  "), seeds_join(name, "\n")))
+    do sha256_of(h, linux_cstring(f.0), 0, length(f.0))
+    return seeds_text(concat(sha256_hex(h), "  ", name, "\n"))
 end
 
 -- The folder of the next check, made new: WORK/N, with the folders of its
 -- small checkout and the folder its seed maker works under. Its path.
 func seeds_stage(s):
     s.count = s.count + 1
-    let b = new_buffer()
-    do text_add(b, s.work)
-    do text_add(b, "/")
-    do text_add_whole(b, s.count)
-    let d = freeze(b)
+    let d = concat(s.work, "/", decimal(s.count))
     do seeds_folder(s, d)
-    do seeds_folder(s, seeds_join(d, "/tree"))
-    do seeds_folder(s, seeds_join(d, "/tree/bootstrap"))
-    do seeds_folder(s, seeds_join(d, "/tree/bootstrap/seed"))
-    do seeds_folder(s, seeds_join(d, "/tree/stack"))
-    do seeds_folder(s, seeds_join(d, "/under"))
+    do seeds_folder(s, concat(d, "/tree"))
+    do seeds_folder(s, concat(d, "/tree/bootstrap"))
+    do seeds_folder(s, concat(d, "/tree/bootstrap/seed"))
+    do seeds_folder(s, concat(d, "/tree/stack"))
+    do seeds_folder(s, concat(d, "/under"))
     return d
 end
 
 -- Where the three files are in the check's folder d.
-func seeds_seed_path(d): return seeds_path(seeds_join(d, "/tree/bootstrap/seed/gen1.seed")) end
-func seeds_pin_path(d): return seeds_path(seeds_join(d, "/tree/bootstrap/seed/gen1.seed.sha256")) end
-func seeds_source_path(d): return seeds_path(seeds_join(d, "/tree/stack/native_compile_fragment.herb")) end
+func seeds_seed_path(d): return seeds_path(concat(d, "/tree/bootstrap/seed/gen1.seed")) end
+func seeds_pin_path(d): return seeds_path(concat(d, "/tree/bootstrap/seed/gen1.seed.sha256")) end
+func seeds_source_path(d): return seeds_path(concat(d, "/tree/stack/native_compile_fragment.herb")) end
 
 -- Put the three files into the small checkout of d, and beside it a copy of
 -- each as it is put there, which is what the seed maker's folder must hold
@@ -317,16 +268,16 @@ func seeds_tree(s, d, seed, pin, source):
     do seeds_put(s, seeds_seed_path(d), seed, 420)
     do seeds_put(s, seeds_pin_path(d), pin, 420)
     do seeds_put(s, seeds_source_path(d), source, 420)
-    do seeds_put(s, seeds_path(seeds_join(d, "/placed.seed")), seed, 420)
-    do seeds_put(s, seeds_path(seeds_join(d, "/placed.sha256")), pin, 420)
-    do seeds_put(s, seeds_path(seeds_join(d, "/placed.source")), source, 420)
+    do seeds_put(s, seeds_path(concat(d, "/placed.seed")), seed, 420)
+    do seeds_put(s, seeds_path(concat(d, "/placed.sha256")), pin, 420)
+    do seeds_put(s, seeds_path(concat(d, "/placed.source")), source, 420)
     return 0
 end
 
 -- Make what is at path, a file or a folder, a link: the thing itself moves
 -- to d/aside, outside the small checkout, and a link to it takes its place.
 func seeds_link(s, d, path):
-    let aside = seeds_path(seeds_join(d, "/aside"))
+    let aside = seeds_path(concat(d, "/aside"))
     if linux_error(linux_syscall6(82, buffer_address(path), buffer_address(aside), 0, 0, 0, 0)): do seeds_lost(s, "the check's own folder cannot be written in") end
     if linux_error(linux_syscall6(88, buffer_address(aside), buffer_address(path), 0, 0, 0, 0)): do seeds_lost(s, "the check's own folder cannot be written in") end
     return 0
@@ -339,49 +290,34 @@ func seeds_run(s, d, c1, c2, c3, c4):
     let none = s.child.none
     let argv = child_arguments(8)
     do child_argument(argv, 0, s.tool)
-    do child_argument(argv, 1, seeds_path(seeds_join(d, "/tree")))
+    do child_argument(argv, 1, seeds_path(concat(d, "/tree")))
     do child_argument(argv, 2, s.runner)
-    do child_argument(argv, 3, seeds_path(seeds_join(d, "/under")))
+    do child_argument(argv, 3, seeds_path(concat(d, "/under")))
     do child_argument(argv, 4, c1)
     if buffer_get(c2, 0) != 0: do child_argument(argv, 5, c2) end
     if buffer_get(c3, 0) != 0: do child_argument(argv, 6, c3) end
     if buffer_get(c4, 0) != 0: do child_argument(argv, 7, c4) end
-    let ran = child_run(s.child, none, s.tool, argv, none, seeds_path(seeds_join(d, "/out")), seeds_path(seeds_join(d, "/err")), 300)
+    let ran = child_run(s.child, none, s.tool, argv, none, seeds_path(concat(d, "/out")), seeds_path(concat(d, "/err")), 300)
     s.how = ran.0
     s.value = ran.1
     return 0
 end
 
--- Where the line that starts at at in f ends: its newline, or the end.
-func seeds_line_end(f, at):
-    while at < f.1 and buffer_get(f.0, at) != 10: at = at + 1 end
-    return at
-end
-
 -- Whether the file at path holds the line given, as a whole line.
 func seeds_has_line(path, line):
-    let got = seeds_file(path)
-    if not got.0: return false end
-    let f = (got.1, got.2)
-    let at = 0
-    while at < f.1:
-        let stop = seeds_line_end(f, at)
-        if text_is(f.0, at, stop, line): return true end
-        at = stop + 1
-    end
-    return false
+    let n = seeds_lines(path, line)
+    return n != 0 and n != 0 - 1
 end
 
 -- Whether a line of the file at path starts with the words given.
 func seeds_has_start(path, words):
     let got = seeds_file(path)
     if not got.0: return false end
-    let f = (got.1, got.2)
     let at = 0
-    while at < f.1:
-        let stop = seeds_line_end(f, at)
-        if text_starts(f.0, at, stop, words): return true end
-        at = stop + 1
+    while at < length(got.1):
+        let row = text_piece(got.1, at, '\n')
+        if text_begins(row.0, words): return true end
+        at = row.1
     end
     return false
 end
@@ -393,13 +329,12 @@ end
 func seeds_said(path, said):
     let got = seeds_file(path)
     if not got.0: return false end
-    if length(said) == 0: return got.2 == 0 end
-    let f = (got.1, got.2)
+    if length(said) == 0: return length(got.1) == 0 end
     let at = 0
-    while at < f.1:
-        let stop = seeds_line_end(f, at)
-        if text_starts(f.0, at, stop, "reseed: "): return text_is(f.0, at, stop, said) end
-        at = stop + 1
+    while at < length(got.1):
+        let row = text_piece(got.1, at, '\n')
+        if text_begins(row.0, "reseed: "): return equal(row.0, said) end
+        at = row.1
     end
     return false
 end
@@ -419,26 +354,26 @@ end
 func seeds_judge(s, d, status, said, line, seed, pin, source, kept, unrun):
     if s.how == 1: return "the seed maker was stopped by a signal" end
     if s.how != 0: return "the seed maker could not be started" end
-    let err = seeds_path(seeds_join(d, "/err"))
+    let err = seeds_path(concat(d, "/err"))
     if not seeds_said(err, said): return "the seed maker's words on standard error are not the ones expected" end
     if s.value != status: return "the seed maker's exit status is wrong" end
-    if length(line) != 0 and not seeds_has_line(seeds_path(seeds_join(d, "/out")), line): return "the seed maker did not say what it did" end
+    if length(line) != 0 and not seeds_has_line(seeds_path(concat(d, "/out")), line): return "the seed maker did not say what it did" end
     if not seeds_holds(seeds_seed_path(d), seed): return "the seed is not the one expected" end
     if not seeds_holds(seeds_pin_path(d), pin): return "the seed's checksum is not the one expected" end
     if not seeds_holds(seeds_source_path(d), source): return "the compiler's source is not as it was" end
-    if seeds_names(seeds_join(d, "/tree/bootstrap/seed")).0 != seeds_count_wanted(seed, pin) + s.beside: return "the seed's folder holds more than the seed and its checksum" end
-    let left = seeds_names(seeds_join(d, "/under"))
+    if seeds_names(concat(d, "/tree/bootstrap/seed")).0 != seeds_count_wanted(seed, pin) + s.beside: return "the seed's folder holds more than the seed and its checksum" end
+    let left = seeds_names(concat(d, "/under"))
     if kept and left.0 != 1: return "the seed maker left no folder after its refusal" end
     if not kept and left.0 != 0: return "the seed maker left its folder behind" end
     if kept:
-        let folder = seeds_join(seeds_join(d, "/under/"), left.1)
-        if not seeds_has_line(err, seeds_join("reseed: what the run left is in ", folder)): return "the seed maker did not say where it left its folder" end
+        let folder = concat(d, "/under/", left.1)
+        if not seeds_has_line(err, concat("reseed: what the run left is in ", folder)): return "the seed maker did not say where it left its folder" end
         let wrong = seeds_left(d, folder)
         if length(wrong) != 0: return wrong end
     elif seeds_has_start(err, "reseed: what the run left is in "):
         return "the seed maker spoke of a folder it did not leave"
     end
-    if unrun and seeds_file(seeds_path(seeds_join(d, "/ran"))).0: return "a compiler was run" end
+    if unrun and seeds_file(seeds_path(concat(d, "/ran"))).0: return "a compiler was run" end
     return ""
 end
 
@@ -455,9 +390,9 @@ end
 -- must hold: the seed, its checksum and the compiler's source as they were
 -- put into the checkout. "" when it does, or the first thing it does not.
 func seeds_left(d, folder):
-    if not seeds_alike(seeds_path(seeds_join(d, "/placed.seed")), seeds_path(seeds_join(folder, "/previous.seed"))): return "the folder left does not hold the seed and its checksum as they were" end
-    if not seeds_alike(seeds_path(seeds_join(d, "/placed.sha256")), seeds_path(seeds_join(folder, "/previous.sha256"))): return "the folder left does not hold the seed and its checksum as they were" end
-    if not seeds_alike(seeds_path(seeds_join(d, "/placed.source")), seeds_path(seeds_join(folder, "/source.herb"))): return "the folder left does not hold the compiler's source as it was" end
+    if not seeds_alike(seeds_path(concat(d, "/placed.seed")), seeds_path(concat(folder, "/previous.seed"))): return "the folder left does not hold the seed and its checksum as they were" end
+    if not seeds_alike(seeds_path(concat(d, "/placed.sha256")), seeds_path(concat(folder, "/previous.sha256"))): return "the folder left does not hold the seed and its checksum as they were" end
+    if not seeds_alike(seeds_path(concat(d, "/placed.source")), seeds_path(concat(folder, "/source.herb"))): return "the folder left does not hold the compiler's source as it was" end
     return ""
 end
 
@@ -471,14 +406,14 @@ end
 -- by the signal nothing can ignore (9), as s.gone_how and s.gone_value say.
 func seeds_stopped(s, d, seed, pin, source):
     if s.how != 1 or s.value != 15: return "the seed maker did not end by the signal that stopped it" end
-    if not seeds_holds(seeds_path(seeds_join(d, "/out")), seeds_text("")) or not seeds_holds(seeds_path(seeds_join(d, "/err")), seeds_text("")): return "the seed maker said something when it was stopped" end
+    if not seeds_holds(seeds_path(concat(d, "/out")), seeds_text("")) or not seeds_holds(seeds_path(concat(d, "/err")), seeds_text("")): return "the seed maker said something when it was stopped" end
     if not seeds_holds(seeds_seed_path(d), seed): return "the seed is not the one expected" end
     if not seeds_holds(seeds_pin_path(d), pin): return "the seed's checksum is not the one expected" end
     if not seeds_holds(seeds_source_path(d), source): return "the compiler's source is not as it was" end
-    if seeds_names(seeds_join(d, "/tree/bootstrap/seed")).0 != 2: return "the seed's folder holds more than the seed and its checksum" end
-    let left = seeds_names(seeds_join(d, "/under"))
+    if seeds_names(concat(d, "/tree/bootstrap/seed")).0 != 2: return "the seed's folder holds more than the seed and its checksum" end
+    let left = seeds_names(concat(d, "/under"))
     if left.0 != 1: return "the seed maker left no folder when it was stopped" end
-    let wrong = seeds_left(d, seeds_join(seeds_join(d, "/under/"), left.1))
+    let wrong = seeds_left(d, concat(d, "/under/", left.1))
     if length(wrong) != 0: return wrong end
     if s.gone_how != 1 or s.gone_value != 9: return "the compiler the seed maker had started was not stopped with it" end
     return ""
@@ -491,9 +426,9 @@ end
 func seeds_reap(s, d):
     s.gone_how = 2
     s.gone_value = 0
-    let got = seeds_file(seeds_path(seeds_join(d, "/pid")))
+    let got = seeds_file(seeds_path(concat(d, "/pid")))
     if not got.0: return 0 end
-    let number = text_whole(got.1, 0, seeds_line_end((got.1, got.2), 0))
+    let number = text_string_whole(got.1, 0, length(got.1))
     if not number.0 or number.1 == 0: return 0 end
     let status = linux_buffer(8)
     let w = linux_syscall6(61, number.1, buffer_address(status), 0, 0, 0, 0)
@@ -522,8 +457,8 @@ func seeds_watch(s, d):
     -- reading only (16), opened (32), moved out (64) or in (128), made (256)
     -- or removed (512); the folder only if it is one and not a link.
     let mask = 2 + 8 + 16 + 32 + 64 + 128 + 256 + 512 + 16777216 + 33554432
-    let a = linux_syscall6(254, fd, buffer_address(seeds_path(seeds_join(d, "/tree/bootstrap/seed"))), mask, 0, 0, 0)
-    let b = linux_syscall6(254, fd, buffer_address(seeds_path(seeds_join(d, "/tree/stack"))), mask, 0, 0, 0)
+    let a = linux_syscall6(254, fd, buffer_address(seeds_path(concat(d, "/tree/bootstrap/seed"))), mask, 0, 0, 0)
+    let b = linux_syscall6(254, fd, buffer_address(seeds_path(concat(d, "/tree/stack"))), mask, 0, 0, 0)
     if linux_error(a) or linux_error(b): do seeds_lost(s, "Linux would not watch the checkout's folders") end
     return (fd, a, b)
 end
@@ -568,27 +503,22 @@ func seeds_record(s, d, w):
                 let size = linux_u32(events, at + 12)
                 if (mask & 16384) != 0: do seeds_lost(s, "the watch on the checkout's folders lost some of what was done") end
                 if (mask & 32768) == 0:
-                    do text_add(out, seeds_event_word(mask))
+                    let folder = " elsewhere"
                     if linux_u32(events, at) == w.1:
-                        do text_add(out, " bootstrap/seed")
+                        folder = " bootstrap/seed"
                     elif linux_u32(events, at) == w.2:
-                        do text_add(out, " stack")
-                    else:
-                        do text_add(out, " elsewhere")
+                        folder = " stack"
                     end
                     let name = text_string(events, at + 16, linux_nul_end(events, at + 16, at + 16 + size))
-                    if length(name) != 0:
-                        do text_add(out, "/")
-                        do text_add(out, name)
-                    end
-                    do text_add(out, "\n")
+                    if length(name) != 0: name = concat("/", name) end
+                    do extend(out, seeds_event_word(mask), folder, name, "\n")
                 end
                 at = at + 16 + size
             end
         end
     end
     do linux_close(w.0)
-    do seeds_put(s, seeds_path(seeds_join(d, "/events")), seeds_text(freeze(out)), 420)
+    do seeds_put(s, seeds_path(concat(d, "/events")), seeds_text(freeze(out)), 420)
     return 0
 end
 
@@ -597,13 +527,12 @@ end
 func seeds_lines(path, line):
     let got = seeds_file(path)
     if not got.0: return 0 - 1 end
-    let f = (got.1, got.2)
     let total = 0
     let at = 0
-    while at < f.1:
-        let stop = seeds_line_end(f, at)
-        if text_is(f.0, at, stop, line): total = total + 1 end
-        at = stop + 1
+    while at < length(got.1):
+        let row = text_piece(got.1, at, '\n')
+        if equal(row.0, line): total = total + 1 end
+        at = row.1
     end
     return total
 end
@@ -611,21 +540,17 @@ end
 -- The lines of d/events for what was done to one of the three files other
 -- than to read it (all but "opened" and "closed"), as one text.
 func seeds_written(d):
-    let got = seeds_file(seeds_path(seeds_join(d, "/events")))
-    let f = (got.1, got.2)
+    let events = seeds_file(seeds_path(concat(d, "/events"))).1
     let out = new_buffer()
     let at = 0
-    while at < f.1:
-        let stop = seeds_line_end(f, at)
-        let space = at
-        while space < stop and buffer_get(f.0, space) != 32: space = space + 1 end
-        let read = text_is(f.0, at, space, "opened") or text_is(f.0, at, space, "closed")
-        let named = text_is(f.0, space + 1, stop, "bootstrap/seed/gen1.seed") or text_is(f.0, space + 1, stop, "bootstrap/seed/gen1.seed.sha256") or text_is(f.0, space + 1, stop, "stack/native_compile_fragment.herb")
-        if named and not read:
-            do text_add(out, text_string(f.0, at, stop))
-            do text_add(out, "\n")
-        end
-        at = stop + 1
+    while at < length(events):
+        let row = text_piece(events, at, '\n')
+        let word = text_piece(row.0, 0, ' ').0
+        let read = equal(word, "opened") or equal(word, "closed")
+        let what = slice(row.0, length(word), length(row.0))
+        let named = equal(what, " bootstrap/seed/gen1.seed") or equal(what, " bootstrap/seed/gen1.seed.sha256") or equal(what, " stack/native_compile_fragment.herb")
+        if named and not read: do extend(out, row.0, "\n") end
+        at = row.1
     end
     return freeze(out)
 end
@@ -638,7 +563,7 @@ end
 -- file once at the start (step 1) and once at each check of them (steps 4
 -- and 6), so times is 2 for a seed that is current and 3 for a new one.
 func seeds_watched(d, times, writes):
-    let events = seeds_path(seeds_join(d, "/events"))
+    let events = seeds_path(concat(d, "/events"))
     if not equal(seeds_written(d), writes): return "what was written to the three files is not the seed and then its checksum each put in place by one rename, or nothing" end
     if seeds_lines(events, "opened bootstrap/seed/gen1.seed") != times: return "the seed maker did not read each of the three files once, and once more at each check" end
     if seeds_lines(events, "opened bootstrap/seed/gen1.seed.sha256") != times: return "the seed maker did not read each of the three files once, and once more at each check" end
@@ -658,14 +583,7 @@ func seeds_tell(path, text):
 end
 
 -- The line that maps the number id to itself, for a namespace's map.
-func seeds_map(id):
-    let b = new_buffer()
-    do text_add_whole(b, id)
-    do text_add(b, " ")
-    do text_add_whole(b, id)
-    do text_add(b, " 1\n")
-    return freeze(b)
-end
+func seeds_map(id): return concat(decimal(id), " ", decimal(id), " 1\n") end
 
 -- In a copy of this check made for it: new namespaces for users and for what
 -- is mounted, the user and group the same inside as out, nothing mounted
@@ -745,28 +663,23 @@ end
 -- mount covered (seeds_fence): "" when everything is as expected, or the
 -- first thing that is not. Beside the seed and its checksum the seed's folder
 -- must hold one more name, .reseed.new-NUMBER, the folder step 7 made for the
--- new pair, and that folder must hold stage_seed and stage_pin (a count of
--- 0 - 1 for one that must not be there) and nothing else. The rest is
--- seeds_judge's, with status 1, the words said_head, that folder's path and
--- said_tail, the three files holding seed, pin and source, and the seed
--- maker's own folder kept.
+-- new pair, and that folder must hold stage_seed and stage_pin (("", 0 - 1)
+-- for one that must not be there) and nothing else. The rest is seeds_judge's,
+-- with status 1, the words said_head, that folder's path and said_tail, the
+-- three files holding seed, pin and source, and the seed maker's own folder
+-- kept.
 func seeds_fenced(s, d, said_head, said_tail, stage_seed, stage_pin, seed, pin, source):
-    let home = seeds_join(d, "/tree/bootstrap/seed")
+    let home = concat(d, "/tree/bootstrap/seed")
     let other = seeds_names_but(home, "gen1.seed", "gen1.seed.sha256")
-    if other.0 != 1 or not seeds_begins(other.1, ".reseed.new-"): return "the folder for the new pair is not beside the seed" end
-    let stage = seeds_join(seeds_join(home, "/"), other.1)
+    if other.0 != 1 or not text_begins(other.1, ".reseed.new-"): return "the folder for the new pair is not beside the seed" end
+    let stage = concat(home, "/", other.1)
     if seeds_names(stage).0 != seeds_count_wanted(stage_seed, stage_pin): return "the folder for the new pair does not hold what it must" end
-    if not seeds_holds(seeds_path(seeds_join(stage, "/gen1.seed")), stage_seed): return "the folder for the new pair does not hold what it must" end
-    if not seeds_holds(seeds_path(seeds_join(stage, "/gen1.seed.sha256")), stage_pin): return "the folder for the new pair does not hold what it must" end
+    if not seeds_holds(seeds_path(concat(stage, "/gen1.seed")), stage_seed): return "the folder for the new pair does not hold what it must" end
+    if not seeds_holds(seeds_path(concat(stage, "/gen1.seed.sha256")), stage_pin): return "the folder for the new pair does not hold what it must" end
     s.beside = 1
-    let why = seeds_judge(s, d, 1, seeds_join(seeds_join(said_head, stage), said_tail), "", seed, pin, source, true, false)
+    let why = seeds_judge(s, d, 1, concat(said_head, stage, said_tail), "", seed, pin, source, true, false)
     s.beside = 0
     return why
-end
-
--- Whether the text t starts with the text w.
-func seeds_begins(t, w):
-    return length(t) >= length(w) and equal(slice(t, 0, length(w)), w)
 end
 
 -- Count one check and say so when it did not give its answer. planted is ""
@@ -778,28 +691,20 @@ func seeds_tally(s, name, why, planted):
         return 0
     end
     s.failed = s.failed + 1
-    let line = new_buffer()
-    do text_add(line, "FAIL ")
-    do text_add(line, name)
-    do text_add(line, ": ")
-    if length(planted) == 0:
-        do text_add(line, why)
-    elif length(why) == 0:
-        do text_add(line, "this failure was planted and the check did not catch it")
-    else:
-        do text_add(line, "this failure was planted and the check found something else: ")
-        do text_add(line, why)
+    if length(planted) != 0 and length(why) == 0:
+        why = "this failure was planted and the check did not catch it"
+    elif length(planted) != 0:
+        why = concat("this failure was planted and the check found something else: ", why)
     end
-    do text_add(line, "\n")
-    do flogger(freeze(line))
+    do flogger(concat("FAIL ", name, ": ", why, "\n"))
     return 0
 end
 
 -- The source that asks the stand-in for word.
-func seeds_ask(word): return seeds_text(seeds_join(seeds_join("-- stand-in ", word), "\n")) end
+func seeds_ask(word): return seeds_text(concat("-- stand-in ", word, "\n")) end
 
 -- The source that asks the stand-in to add its line to the file at path.
-func seeds_ask_edit(path): return seeds_text(seeds_join(seeds_join("-- stand-in edit ", path), "\n")) end
+func seeds_ask_edit(path): return seeds_text(concat("-- stand-in edit ", path, "\n")) end
 
 -- One check of a refusal: the three files given go into a new checkout, the
 -- seed maker is run, and it must end with status 1, say said and leave the
@@ -819,14 +724,14 @@ func seeds_ask_edit(path): return seeds_text(seeds_join(seeds_join("-- stand-in 
 --           is set aside for one that has the stand-in leave the file d/ran
 func seeds_refusal(s, name, seed, pin, source, twist, cases, last, said, kept, marked):
     let d = seeds_stage(s)
-    if marked: source = seeds_ask_edit(seeds_join(d, "/ran")) end
+    if marked: source = seeds_ask_edit(concat(d, "/ran")) end
     do seeds_tree(s, d, seed, pin, source)
     if twist == 1: do seeds_link(s, d, seeds_seed_path(d)) end
     if twist == 2: do seeds_link(s, d, seeds_pin_path(d)) end
     if twist == 3: do seeds_link(s, d, seeds_source_path(d)) end
-    if twist == 4: do seeds_link(s, d, seeds_path(seeds_join(d, "/tree/bootstrap/seed"))) end
-    if twist == 6: do seeds_link(s, d, seeds_path(seeds_join(d, "/tree/bootstrap"))) end
-    if twist == 7: do seeds_link(s, d, seeds_path(seeds_join(d, "/tree/stack"))) end
+    if twist == 4: do seeds_link(s, d, seeds_path(concat(d, "/tree/bootstrap/seed"))) end
+    if twist == 6: do seeds_link(s, d, seeds_path(concat(d, "/tree/bootstrap"))) end
+    if twist == 7: do seeds_link(s, d, seeds_path(concat(d, "/tree/stack"))) end
     let kind = 0
     if twist == 5 or twist == 8 or twist == 9: kind = 0 - 3 end
     if twist >= 10 and twist <= 12: kind = 0 - 1 end
@@ -838,9 +743,9 @@ func seeds_refusal(s, name, seed, pin, source, twist, cases, last, said, kept, m
         do linux_syscall6(87, buffer_address(target), 0, 0, 0, 0, 0)
         if kind == 0 - 3 and linux_error(linux_syscall6(133, buffer_address(target), 4516, 0, 0, 0, 0)): do seeds_lost(s, "the check's own folder cannot be written in") end
         if kind == 0 - 2 and linux_error(linux_syscall6(83, buffer_address(target), 448, 0, 0, 0, 0)): do seeds_lost(s, "the check's own folder cannot be written in") end
-        if twist == 5 or twist == 10 or twist == 13: seed = (new_buffer(), kind) end
-        if twist == 8 or twist == 11 or twist == 14: pin = (new_buffer(), kind) end
-        if twist == 9 or twist == 12 or twist == 15: source = (new_buffer(), kind) end
+        if twist == 5 or twist == 10 or twist == 13: seed = ("", kind) end
+        if twist == 8 or twist == 11 or twist == 14: pin = ("", kind) end
+        if twist == 9 or twist == 12 or twist == 15: source = ("", kind) end
     end
     let none = s.child.none
     if buffer_get(last, 0) != 0:
@@ -855,17 +760,17 @@ end
 -- What this check has the compiler at seed build from source by itself, in
 -- the new folder WORK/own: the program's bytes.
 func seeds_build(s, seed, source):
-    let own = seeds_join(s.work, "/own")
+    let own = concat(s.work, "/own")
     do seeds_folder(s, own)
-    do seeds_put(s, seeds_path(seeds_join(own, "/compiler")), seed, 448)
-    do seeds_put(s, seeds_path(seeds_join(own, "/source.herb")), source, 420)
+    do seeds_put(s, seeds_path(concat(own, "/compiler")), seed, 448)
+    do seeds_put(s, seeds_path(concat(own, "/source.herb")), source, 420)
     let compiler = seeds_path("./compiler")
     let argv = child_arguments(1)
     do child_argument(argv, 0, compiler)
     let ran = child_run(s.child, seeds_path(own), compiler, argv, seeds_path("source.herb"), seeds_path("compiler.stdout"), seeds_path("compiler.stderr"), 120)
-    let made = seeds_file(seeds_path(seeds_join(own, "/a.out")))
+    let made = seeds_file(seeds_path(concat(own, "/a.out")))
     if ran.0 != 0 or ran.1 != 0 or not made.0: do seeds_lost(s, "the real seed could not build the compiler's source with a line added") end
-    return (made.1, made.2)
+    return seeds_text(made.1)
 end
 
 -- A file of one case for the stand-in when it is the new compiler: the
@@ -875,13 +780,13 @@ end
 -- cases run, and what it builds must be the file "expected" in the checkout,
 -- which a copy of itself is. So the case passes and the checkout has changed.
 func seeds_asking_case(word, path):
-    return seeds_text(seeds_join(seeds_join(seeds_join(seeds_join("case the new compiler changes the checkout while the cases run\nsource until ----\n-- stand-in ", word), " "), path), "\n----\nbuilds expected\nend\ncases 1\n"))
+    return seeds_text(concat("case the new compiler changes the checkout while the cases run\nsource until ----\n-- stand-in ", word, " ", path, "\n----\nbuilds expected\nend\ncases 1\n"))
 end
 
 -- An argument that must be an absolute path.
 func seeds_argument(args, k):
     let a = linux_argument(args, k)
-    if length(a) == 0 or index(a, 0) != 47: do seeds_die("usage: seeds RESEED RUNNER STAND-IN ROOT UNDER (absolute paths)") end
+    if not text_begins(a, "/"): do seeds_die("usage: seeds RESEED RUNNER STAND-IN ROOT UNDER (absolute paths)") end
     return a
 end
 
@@ -906,23 +811,19 @@ func main():
     let stand_in = seeds_argument(args, 3)
     let root = seeds_argument(args, 4)
     let under = seeds_argument(args, 5)
-    let k = 0
-    while k < length(under):
-        if index(under, k) == 10: do seeds_die("the folder to work under has a line break in its name") end
-        k = k + 1
-    end
+    if text_count(under, '\n') != 0: do seeds_die("the folder to work under has a line break in its name") end
     -- Ten minutes for everything; Linux then stops this check, and with it
     -- every program it started.
     do linux_syscall6(37, 600, 0, 0, 0, 0, 0)
     let got = seeds_file(seeds_path(stand_in))
     if not got.0: do seeds_die("the stand-in compiler cannot be read") end
-    let stand = (got.1, got.2)
-    got = seeds_file(seeds_path(seeds_join(root, "/bootstrap/seed/gen1.seed")))
+    let stand = seeds_text(got.1)
+    got = seeds_file(seeds_path(concat(root, "/bootstrap/seed/gen1.seed")))
     if not got.0: do seeds_die("ROOT's seed cannot be read") end
-    let real = (got.1, got.2)
-    got = seeds_file(seeds_path(seeds_join(root, "/stack/native_compile_fragment.herb")))
+    let real = seeds_text(got.1)
+    got = seeds_file(seeds_path(concat(root, "/stack/native_compile_fragment.herb")))
     if not got.0: do seeds_die("ROOT's compiler source cannot be read") end
-    let real_source = (got.1, got.2)
+    let real_source = seeds_text(got.1)
     let own = folder_own(under, "herbert-seeds")
     if own.0 != 0: do seeds_die("the check's own folder cannot be made under the folder given") end
     let s = Seeds(child_new(), tool, runner, own.1, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -934,12 +835,12 @@ func main():
     -- what the compiler builds be the file "expected" in the checkout, which
     -- the stand-in grown by its line "settled" passes and the stand-in itself
     -- does not, since each writes a copy of itself.
-    let passing = seeds_path(seeds_join(s.work, "/passing.cases"))
+    let passing = seeds_path(concat(s.work, "/passing.cases"))
     do seeds_put(s, passing, seeds_text("case a sum\nsource until ----\nfunc main():\n    return 40 + 2\nend\n----\nstdout until ----\n42\n----\nend\ncase a call of nothing is refused\nsource until ----\nfunc main():\n    return nope()\nend\n----\nrefused until ----\nline 2: native-subset: unknown callee 'nope' (ERR 419)\n----\nend\ncases 2\n"), 420)
-    let failing = seeds_path(seeds_join(s.work, "/failing.cases"))
+    let failing = seeds_path(concat(s.work, "/failing.cases"))
     do seeds_put(s, failing, seeds_text("case a sum with the wrong answer\nsource until ----\nfunc main():\n    return 40 + 2\nend\n----\nstdout until ----\n43\n----\nend\ncases 1\n"), 420)
-    let missing = seeds_path(seeds_join(s.work, "/no-such.cases"))
-    let itself = seeds_path(seeds_join(s.work, "/itself.cases"))
+    let missing = seeds_path(concat(s.work, "/no-such.cases"))
+    let itself = seeds_path(concat(s.work, "/itself.cases"))
     do seeds_put(s, itself, seeds_text("case the compiler under check is the new one\nsource until ----\n-- any source: the stand-in copies itself\n----\nbuilds expected\nend\ncases 1\n"), 420)
 
     let pin = seeds_pin(stand, "gen1.seed")
@@ -969,8 +870,8 @@ func main():
     -- A current seed is not held to the cases: the one case given leaves the
     -- mark d/ran when any compiler is run on it, and must never be run.
     d = seeds_stage(s)
-    let marking = seeds_path(seeds_join(d, "/marking.cases"))
-    do seeds_put(s, marking, seeds_text(seeds_join(seeds_join("case a case that leaves a mark when it is run at all\nsource until ----\n-- stand-in edit ", seeds_join(d, "/ran")), "\n----\nstdout until ----\n42\n----\nend\ncases 1\n")), 420)
+    let marking = seeds_path(concat(d, "/marking.cases"))
+    do seeds_put(s, marking, seeds_text(concat("case a case that leaves a mark when it is run at all\nsource until ----\n-- stand-in edit ", d, "/ran\n----\nstdout until ----\n42\n----\nend\ncases 1\n")), 420)
     do seeds_tree(s, d, stand, pin, same)
     do seeds_run(s, d, marking, none, none, none)
     do seeds_tally(s, "a seed that is current is not held to the cases: a case that leaves a mark is never run", seeds_judge(s, d, 0, "", current, stand, pin, same, false, true), "")
@@ -982,17 +883,17 @@ func main():
     let zeros = seeds_text("0000000000000000000000000000000000000000000000000000000000000000  gen1.seed\n")
     let d_unrun = seeds_refusal(s, "a checksum that is another seed's", stand, zeros, same, 0, passing, none, no_match, false, true)
     let d_second = seeds_refusal(s, "a checksum file with a second line", stand, seeds_then(pin, "and a second line\n"), same, 0, passing, none, no_match, false, true)
-    do seeds_refusal(s, "a checksum file that ends without its newline", stand, (pin.0, 75), same, 0, passing, none, no_match, false, true)
+    do seeds_refusal(s, "a checksum file that ends without its newline", stand, seeds_text(slice(pin.0, 0, 75)), same, 0, passing, none, no_match, false, true)
     do seeds_refusal(s, "a checksum file that names another file", stand, seeds_pin(stand, "gen2.seed"), same, 0, passing, none, no_match, false, true)
     let script = seeds_text("#!/bin/sh\n: > ../../../ran\necho 0\n")
     do seeds_refusal(s, "a seed that is a script, under its right checksum", script, seeds_pin(script, "gen1.seed"), same, 0, passing, none, no_program, false, true)
-    let other = seeds_with_byte(stand, 18, 183)
+    let other = seeds_with_byte(stand, 18, "\xb7")
     do seeds_refusal(s, "a seed for another kind of processor, under its right checksum", other, seeds_pin(other, "gen1.seed"), same, 0, passing, none, no_program, false, true)
-    other = seeds_with_byte(stand, 19, 1)
+    other = seeds_with_byte(stand, 19, "\x01")
     do seeds_refusal(s, "a seed whose processor number is right in its low byte only, under its right checksum", other, seeds_pin(other, "gen1.seed"), same, 0, passing, none, no_program, false, true)
-    other = seeds_with_byte(stand, 4, 1)
+    other = seeds_with_byte(stand, 4, "\x01")
     do seeds_refusal(s, "a seed that is a 32-bit program, under its right checksum", other, seeds_pin(other, "gen1.seed"), same, 0, passing, none, no_program, false, true)
-    other = seeds_with_byte(stand, 5, 2)
+    other = seeds_with_byte(stand, 5, "\x02")
     do seeds_refusal(s, "a seed marked high byte first, under its right checksum", other, seeds_pin(other, "gen1.seed"), same, 0, passing, none, no_program, false, true)
     do seeds_refusal(s, "a seed that is a link", stand, pin, same, 1, passing, none, no_seed, false, true)
     do seeds_refusal(s, "a checksum that is a link", stand, pin, same, 2, passing, none, "reseed: the seed's checksum (bootstrap/seed/gen1.seed.sha256) is not a plain file that can be read; no compiler was run", false, true)
@@ -1048,7 +949,7 @@ func main():
     -- maker must write the new seed here, the stand-in grown by its line.
     d = seeds_stage(s)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     w = seeds_watch(s, d)
     do seeds_run(s, d, itself, none, none, none)
     do seeds_record(s, d, w)
@@ -1065,8 +966,8 @@ func main():
     else:
         d = seeds_stage(s)
         do seeds_tree(s, d, stand, pin, settle)
-        do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
-        let closed = seeds_path(seeds_join(d, "/tree/bootstrap/seed"))
+        do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
+        let closed = seeds_path(concat(d, "/tree/bootstrap/seed"))
         do linux_syscall6(90, buffer_address(closed), 320, 0, 0, 0, 0)
         do seeds_run(s, d, itself, none, none, none)
         do linux_syscall6(90, buffer_address(closed), 448, 0, 0, 0, 0)
@@ -1078,17 +979,17 @@ func main():
     let in_place = "reseed: the new seed could not be put in place; the seed and its checksum are as they were, and the new pair is in "
     let half = "reseed: the new seed is in place and its checksum is not: put "
     let half_tail = "/gen1.seed.sha256 in its place by hand, or put the old pair back (previous.seed and previous.sha256, below)"
-    let gone = (new_buffer(), 0 - 1)
+    let gone = ("", 0 - 1)
     d = seeds_stage(s)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     let refused = seeds_fence(s, d, seeds_seed_path(d), itself)
     let d_fenced = d
     if refused == 0:
         do seeds_tally(s, "a seed that cannot be put in place: the seed and its checksum stay as they were, and the new pair waits in its folder", seeds_fenced(s, d, in_place, "", grown, grown_pin, stand, pin, settle), "")
         d = seeds_stage(s)
         do seeds_tree(s, d, stand, pin, settle)
-        do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+        do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
         refused = seeds_fence(s, d, seeds_pin_path(d), itself)
     end
     if refused == 0:
@@ -1102,84 +1003,84 @@ func main():
     let once = "changed by the stand-in\n"
     let twice = "changed by the stand-in\nchanged by the stand-in\n"
     d = seeds_stage(s)
-    let edit = seeds_ask_edit(seeds_join(d, "/tree/bootstrap/seed/gen1.seed"))
+    let edit = seeds_ask_edit(concat(d, "/tree/bootstrap/seed/gen1.seed"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
     do seeds_tally(s, "the seed changed while the compilers ran", seeds_judge(s, d, 1, changed, "", seeds_then(stand, twice), pin, edit, true, false), "")
     d = seeds_stage(s)
-    edit = seeds_ask_edit(seeds_join(d, "/tree/bootstrap/seed/gen1.seed.sha256"))
+    edit = seeds_ask_edit(concat(d, "/tree/bootstrap/seed/gen1.seed.sha256"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
     do seeds_tally(s, "the seed's checksum changed while the compilers ran", seeds_judge(s, d, 1, changed, "", stand, seeds_then(pin, twice), edit, true, false), "")
     d = seeds_stage(s)
-    edit = seeds_ask_edit(seeds_join(d, "/tree/stack/native_compile_fragment.herb"))
+    edit = seeds_ask_edit(concat(d, "/tree/stack/native_compile_fragment.herb"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
     do seeds_tally(s, "the compiler's source changed while the compilers ran", seeds_judge(s, d, 1, changed, "", stand, pin, seeds_then(edit, twice), true, false), "")
 
     -- The same, the file's first byte changed and its size as it was.
     d = seeds_stage(s)
-    edit = seeds_text(seeds_join(seeds_join("-- stand-in flip ", seeds_join(d, "/tree/bootstrap/seed/gen1.seed")), "\n"))
+    edit = seeds_text(concat("-- stand-in flip ", d, "/tree/bootstrap/seed/gen1.seed\n"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
-    do seeds_tally(s, "the seed changed while the compilers ran, its size as it was", seeds_judge(s, d, 1, changed, "", seeds_with_byte(stand, 0, 88), pin, edit, true, false), "")
+    do seeds_tally(s, "the seed changed while the compilers ran, its size as it was", seeds_judge(s, d, 1, changed, "", seeds_with_byte(stand, 0, "X"), pin, edit, true, false), "")
     d = seeds_stage(s)
-    edit = seeds_text(seeds_join(seeds_join("-- stand-in flip ", seeds_join(d, "/tree/bootstrap/seed/gen1.seed.sha256")), "\n"))
+    edit = seeds_text(concat("-- stand-in flip ", d, "/tree/bootstrap/seed/gen1.seed.sha256\n"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
-    do seeds_tally(s, "the seed's checksum changed while the compilers ran, its size as it was", seeds_judge(s, d, 1, changed, "", stand, seeds_with_byte(pin, 0, 88), edit, true, false), "")
+    do seeds_tally(s, "the seed's checksum changed while the compilers ran, its size as it was", seeds_judge(s, d, 1, changed, "", stand, seeds_with_byte(pin, 0, "X"), edit, true, false), "")
     d = seeds_stage(s)
-    edit = seeds_text(seeds_join(seeds_join("-- stand-in flip ", seeds_join(d, "/tree/stack/native_compile_fragment.herb")), "\n"))
+    edit = seeds_text(concat("-- stand-in flip ", d, "/tree/stack/native_compile_fragment.herb\n"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
-    do seeds_tally(s, "the compiler's source changed while the compilers ran, its size as it was", seeds_judge(s, d, 1, changed, "", stand, pin, seeds_with_byte(edit, 0, 88), true, false), "")
+    do seeds_tally(s, "the compiler's source changed while the compilers ran, its size as it was", seeds_judge(s, d, 1, changed, "", stand, pin, seeds_with_byte(edit, 0, "X"), true, false), "")
 
     -- One of the three files changed while the cases ran: the new compiler
     -- is the stand-in, and the one case's source asks it to add its line.
     d = seeds_stage(s)
-    let editing = seeds_path(seeds_join(d, "/editing.cases"))
-    do seeds_put(s, editing, seeds_asking_case("edit", seeds_join(d, "/tree/bootstrap/seed/gen1.seed")), 420)
+    let editing = seeds_path(concat(d, "/editing.cases"))
+    do seeds_put(s, editing, seeds_asking_case("edit", concat(d, "/tree/bootstrap/seed/gen1.seed")), 420)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     do seeds_run(s, d, editing, none, none, none)
     do seeds_tally(s, "the seed changed while the cases ran", seeds_judge(s, d, 1, changed, "", seeds_then(stand, once), pin, settle, true, false), "")
     d = seeds_stage(s)
-    editing = seeds_path(seeds_join(d, "/editing.cases"))
-    do seeds_put(s, editing, seeds_asking_case("edit", seeds_join(d, "/tree/bootstrap/seed/gen1.seed.sha256")), 420)
+    editing = seeds_path(concat(d, "/editing.cases"))
+    do seeds_put(s, editing, seeds_asking_case("edit", concat(d, "/tree/bootstrap/seed/gen1.seed.sha256")), 420)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     do seeds_run(s, d, editing, none, none, none)
     do seeds_tally(s, "the seed's checksum changed while the cases ran", seeds_judge(s, d, 1, changed, "", stand, seeds_then(pin, once), settle, true, false), "")
     d = seeds_stage(s)
-    editing = seeds_path(seeds_join(d, "/editing.cases"))
-    do seeds_put(s, editing, seeds_asking_case("edit", seeds_join(d, "/tree/stack/native_compile_fragment.herb")), 420)
+    editing = seeds_path(concat(d, "/editing.cases"))
+    do seeds_put(s, editing, seeds_asking_case("edit", concat(d, "/tree/stack/native_compile_fragment.herb")), 420)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     do seeds_run(s, d, editing, none, none, none)
     do seeds_tally(s, "the compiler's source changed while the cases ran", seeds_judge(s, d, 1, changed, "", stand, pin, seeds_then(settle, once), true, false), "")
 
     -- The same, the file's first byte changed and its size as it was.
     d = seeds_stage(s)
-    editing = seeds_path(seeds_join(d, "/editing.cases"))
-    do seeds_put(s, editing, seeds_asking_case("flip", seeds_join(d, "/tree/bootstrap/seed/gen1.seed")), 420)
+    editing = seeds_path(concat(d, "/editing.cases"))
+    do seeds_put(s, editing, seeds_asking_case("flip", concat(d, "/tree/bootstrap/seed/gen1.seed")), 420)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     do seeds_run(s, d, editing, none, none, none)
-    do seeds_tally(s, "the seed changed while the cases ran, its size as it was", seeds_judge(s, d, 1, changed, "", seeds_with_byte(stand, 0, 88), pin, settle, true, false), "")
+    do seeds_tally(s, "the seed changed while the cases ran, its size as it was", seeds_judge(s, d, 1, changed, "", seeds_with_byte(stand, 0, "X"), pin, settle, true, false), "")
     d = seeds_stage(s)
-    editing = seeds_path(seeds_join(d, "/editing.cases"))
-    do seeds_put(s, editing, seeds_asking_case("flip", seeds_join(d, "/tree/bootstrap/seed/gen1.seed.sha256")), 420)
+    editing = seeds_path(concat(d, "/editing.cases"))
+    do seeds_put(s, editing, seeds_asking_case("flip", concat(d, "/tree/bootstrap/seed/gen1.seed.sha256")), 420)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     do seeds_run(s, d, editing, none, none, none)
-    do seeds_tally(s, "the seed's checksum changed while the cases ran, its size as it was", seeds_judge(s, d, 1, changed, "", stand, seeds_with_byte(pin, 0, 88), settle, true, false), "")
+    do seeds_tally(s, "the seed's checksum changed while the cases ran, its size as it was", seeds_judge(s, d, 1, changed, "", stand, seeds_with_byte(pin, 0, "X"), settle, true, false), "")
     d = seeds_stage(s)
-    editing = seeds_path(seeds_join(d, "/editing.cases"))
-    do seeds_put(s, editing, seeds_asking_case("flip", seeds_join(d, "/tree/stack/native_compile_fragment.herb")), 420)
+    editing = seeds_path(concat(d, "/editing.cases"))
+    do seeds_put(s, editing, seeds_asking_case("flip", concat(d, "/tree/stack/native_compile_fragment.herb")), 420)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     do seeds_run(s, d, editing, none, none, none)
-    do seeds_tally(s, "the compiler's source changed while the cases ran, its size as it was", seeds_judge(s, d, 1, changed, "", stand, pin, seeds_with_byte(settle, 0, 88), true, false), "")
+    do seeds_tally(s, "the compiler's source changed while the cases ran, its size as it was", seeds_judge(s, d, 1, changed, "", stand, pin, seeds_with_byte(settle, 0, "X"), true, false), "")
 
     -- The seed's folder made a link while the run was under way, the same
     -- files to be found through it: by the seed as it compiles (it compiles
@@ -1187,15 +1088,15 @@ func main():
     -- the new compiler as the cases run (without it, a new seed would be
     -- written through the link).
     d = seeds_stage(s)
-    edit = seeds_text(seeds_join(seeds_join("-- stand-in relink ", seeds_join(d, "/tree/bootstrap/seed")), "\n"))
+    edit = seeds_text(concat("-- stand-in relink ", d, "/tree/bootstrap/seed\n"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
     do seeds_tally(s, "the seed's folder made a link while the compilers ran", seeds_judge(s, d, 1, changed, "", stand, pin, edit, true, false), "")
     d = seeds_stage(s)
-    editing = seeds_path(seeds_join(d, "/editing.cases"))
-    do seeds_put(s, editing, seeds_asking_case("relink", seeds_join(d, "/tree/bootstrap/seed")), 420)
+    editing = seeds_path(concat(d, "/editing.cases"))
+    do seeds_put(s, editing, seeds_asking_case("relink", concat(d, "/tree/bootstrap/seed")), 420)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     do seeds_run(s, d, editing, none, none, none)
     do seeds_tally(s, "the seed's folder made a link while the cases ran", seeds_judge(s, d, 1, changed, "", stand, pin, settle, true, false), "")
 
@@ -1205,32 +1106,32 @@ func main():
     -- would be current), and the source while the cases ran too (without it
     -- a new seed would be written).
     d = seeds_stage(s)
-    edit = seeds_text(seeds_join(seeds_join("-- stand-in swap ", seeds_join(d, "/tree/bootstrap/seed/gen1.seed")), "\n"))
+    edit = seeds_text(concat("-- stand-in swap ", d, "/tree/bootstrap/seed/gen1.seed\n"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
     do seeds_tally(s, "the seed made a link while the compilers ran", seeds_judge(s, d, 1, changed, "", stand, pin, edit, true, false), "")
     d = seeds_stage(s)
-    edit = seeds_text(seeds_join(seeds_join("-- stand-in swap ", seeds_join(d, "/tree/bootstrap/seed/gen1.seed.sha256")), "\n"))
+    edit = seeds_text(concat("-- stand-in swap ", d, "/tree/bootstrap/seed/gen1.seed.sha256\n"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
     do seeds_tally(s, "the seed's checksum made a link while the compilers ran", seeds_judge(s, d, 1, changed, "", stand, pin, edit, true, false), "")
     d = seeds_stage(s)
-    edit = seeds_text(seeds_join(seeds_join("-- stand-in swap ", seeds_join(d, "/tree/stack/native_compile_fragment.herb")), "\n"))
+    edit = seeds_text(concat("-- stand-in swap ", d, "/tree/stack/native_compile_fragment.herb\n"))
     do seeds_tree(s, d, stand, pin, edit)
     do seeds_run(s, d, passing, none, none, none)
     do seeds_tally(s, "the compiler's source made a link while the compilers ran", seeds_judge(s, d, 1, changed, "", stand, pin, edit, true, false), "")
     d = seeds_stage(s)
-    editing = seeds_path(seeds_join(d, "/editing.cases"))
-    do seeds_put(s, editing, seeds_asking_case("swap", seeds_join(d, "/tree/stack/native_compile_fragment.herb")), 420)
+    editing = seeds_path(concat(d, "/editing.cases"))
+    do seeds_put(s, editing, seeds_asking_case("swap", concat(d, "/tree/stack/native_compile_fragment.herb")), 420)
     do seeds_tree(s, d, stand, pin, settle)
-    do seeds_put(s, seeds_path(seeds_join(d, "/tree/expected")), grown, 420)
+    do seeds_put(s, seeds_path(concat(d, "/tree/expected")), grown, 420)
     do seeds_run(s, d, editing, none, none, none)
     do seeds_tally(s, "the compiler's source made a link while the cases ran", seeds_judge(s, d, 1, changed, "", stand, pin, settle, true, false), "")
 
     -- Stopped from outside while the seed compiles: the stand-in, as the seed,
     -- writes its process number to d/pid and stops the seed maker with TERM.
     d = seeds_stage(s)
-    let stop = seeds_text(seeds_join(seeds_join("-- stand-in stop ", seeds_join(d, "/pid")), "\n"))
+    let stop = seeds_text(concat("-- stand-in stop ", d, "/pid\n"))
     do seeds_tree(s, d, stand, pin, stop)
     if linux_error(linux_syscall6(157, 36, 1, 0, 0, 0, 0)): do seeds_lost(s, "Linux would not make the check a subreaper") end
     do seeds_run(s, d, passing, none, none, none)
@@ -1249,7 +1150,7 @@ func main():
     do seeds_tree(s, d, real, real_pin, real_source)
     do seeds_run(s, d, passing, none, none, none)
     do seeds_tally(s, "the real seed is current for the compiler's real source", seeds_judge(s, d, 0, "", current, real, real_pin, real_source, false, false), "")
-    let moved = seeds_after("-- A line on top, which moves every line of the compiler down by one.\n", real_source)
+    let moved = seeds_text(concat("-- A line on top, which moves every line of the compiler down by one.\n", real_source.0))
     let next = seeds_build(s, real, moved)
     let next_pin = seeds_pin(next, "gen1.seed")
     d = seeds_stage(s)
@@ -1257,7 +1158,7 @@ func main():
     do seeds_run(s, d, passing, none, none, none)
     let why = seeds_judge(s, d, 0, "", written, next, next_pin, moved, false, false)
     if length(why) == 0 and seeds_holds(seeds_seed_path(d), real): why = "the new seed is the old seed: the line added changed nothing" end
-    if length(why) == 0 and not seeds_has_line(seeds_path(seeds_join(d, "/out")), text_string(next_pin.0, 0, 75)): why = "the seed maker did not print the new checksum" end
+    if length(why) == 0 and not seeds_has_line(seeds_path(concat(d, "/out")), slice(next_pin.0, 0, 75)): why = "the seed maker did not print the new checksum" end
     let stat = linux_buffer(144)
     if length(why) == 0 and (linux_error(linux_syscall6(4, buffer_address(seeds_seed_path(d)), buffer_address(stat), 0, 0, 0, 0)) or (linux_u32(stat, 24) & 4095) != 420): why = "the new seed's permissions are not 0644" end
     if length(why) == 0 and (linux_error(linux_syscall6(4, buffer_address(seeds_pin_path(d)), buffer_address(stat), 0, 0, 0, 0)) or (linux_u32(stat, 24) & 4095) != 420): why = "the new checksum's permissions are not 0644" end
@@ -1275,43 +1176,44 @@ func main():
     s.how = 2
     do seeds_tally(s, "planted: a seed maker that could not be started", seeds_judge(s, d_current, 0, "", current, stand, pin, same, false, false), "the seed maker could not be started")
     s.how = 0
-    let mark = seeds_ask_edit(seeds_join(d_unrun, "/ran"))
+    let mark = seeds_ask_edit(concat(d_unrun, "/ran"))
     do seeds_tally(s, "planted: no refusal where one is expected", seeds_judge(s, d_current, 0, no_match, current, stand, pin, same, false, false), "the seed maker's words on standard error are not the ones expected")
     do seeds_tally(s, "planted: a run that does not say what it did", seeds_judge(s, d_current, 0, "", written, stand, pin, same, false, false), "the seed maker did not say what it did")
     do seeds_tally(s, "planted: a refusal that ends with status 0", seeds_judge(s, d_unrun, 1, no_match, "", stand, zeros, mark, false, true), "the seed maker's exit status is wrong")
     do seeds_tally(s, "planted: a new seed where the old one is expected", seeds_judge(s, d_new, 0, "", written, real, next_pin, moved, false, false), "the seed is not the one expected")
+    do seeds_tally(s, "planted: a new seed whose last byte alone is not the one expected", seeds_judge(s, d_new, 0, "", written, seeds_with_byte(next, length(next.0) - 1, "X"), next_pin, moved, false, false), "the seed is not the one expected")
     do seeds_tally(s, "planted: a new checksum where the old one is expected", seeds_judge(s, d_new, 0, "", written, next, real_pin, moved, false, false), "the seed's checksum is not the one expected")
     do seeds_tally(s, "planted: a source that is not as it was", seeds_judge(s, d_new, 0, "", written, next, next_pin, real_source, false, false), "the compiler's source is not as it was")
     do seeds_tally(s, "planted: no folder left after a refusal", seeds_judge(s, d_new, 0, "", written, next, next_pin, moved, true, false), "the seed maker left no folder after its refusal")
-    do seeds_put(s, seeds_path(seeds_join(d_current, "/tree/bootstrap/seed/planted.left")), seeds_text(""), 420)
+    do seeds_put(s, seeds_path(concat(d_current, "/tree/bootstrap/seed/planted.left")), seeds_text(""), 420)
     do seeds_tally(s, "planted: something left beside the seed", seeds_judge(s, d_current, 0, "", current, stand, pin, same, false, false), "the seed's folder holds more than the seed and its checksum")
     s.value = 1
     do seeds_tally(s, "planted: a refusal where none is expected", seeds_judge(s, d_unrun, 1, "", "", stand, zeros, mark, false, true), "the seed maker's words on standard error are not the ones expected")
     do seeds_tally(s, "planted: a refusal in other words", seeds_judge(s, d_unrun, 1, changed, "", stand, zeros, mark, false, true), "the seed maker's words on standard error are not the ones expected")
-    let kept_err = seeds_path(seeds_join(d_kept, "/err"))
-    do seeds_put(s, kept_err, seeds_text(seeds_join(no_rebuild, "\n")), 420)
+    let kept_err = seeds_path(concat(d_kept, "/err"))
+    do seeds_put(s, kept_err, seeds_text(concat(no_rebuild, "\n")), 420)
     do seeds_tally(s, "planted: a refusal that does not say where its folder is", seeds_judge(s, d_kept, 1, no_rebuild, "", stand, pin, seeds_ask("drift"), true, false), "the seed maker did not say where it left its folder")
     do seeds_tally(s, "planted: a folder left behind and not spoken of", seeds_judge(s, d_kept, 1, no_rebuild, "", stand, pin, seeds_ask("drift"), false, false), "the seed maker left its folder behind")
-    let late_left = seeds_names(seeds_join(d_late, "/under"))
-    do seeds_put(s, seeds_path(seeds_join(seeds_join(seeds_join(d_late, "/under/"), late_left.1), "/previous.seed")), grown, 420)
+    let late_left = seeds_names(concat(d_late, "/under"))
+    do seeds_put(s, seeds_path(concat(d_late, "/under/", late_left.1, "/previous.seed")), grown, 420)
     do seeds_tally(s, "planted: a folder left without the seed as it was", seeds_judge(s, d_late, 1, late, "", stand, pin, seeds_ask("late"), true, false), "the folder left does not hold the seed and its checksum as they were")
-    let status_left = seeds_names(seeds_join(d_status, "/under"))
-    do seeds_put(s, seeds_path(seeds_join(seeds_join(seeds_join(d_status, "/under/"), status_left.1), "/previous.sha256")), grown_pin, 420)
+    let status_left = seeds_names(concat(d_status, "/under"))
+    do seeds_put(s, seeds_path(concat(d_status, "/under/", status_left.1, "/previous.sha256")), grown_pin, 420)
     do seeds_tally(s, "planted: a folder left without the checksum as it was", seeds_judge(s, d_status, 1, ends_badly, "", stand, pin, seeds_ask("status"), true, false), "the folder left does not hold the seed and its checksum as they were")
-    let second_err = seeds_file(seeds_path(seeds_join(d_second, "/err")))
-    do seeds_put(s, seeds_path(seeds_join(d_second, "/err")), seeds_then((second_err.1, second_err.2), "reseed: what the run left is in a folder that is not there\n"), 420)
-    do seeds_tally(s, "planted: a folder spoken of that was not left", seeds_judge(s, d_second, 1, no_match, "", stand, seeds_then(pin, "and a second line\n"), seeds_ask_edit(seeds_join(d_second, "/ran")), false, true), "the seed maker spoke of a folder it did not leave")
-    do seeds_put(s, seeds_path(seeds_join(d_unrun, "/ran")), seeds_text(""), 420)
+    let second_err = seeds_file(seeds_path(concat(d_second, "/err")))
+    do seeds_put(s, seeds_path(concat(d_second, "/err")), seeds_then(seeds_text(second_err.1), "reseed: what the run left is in a folder that is not there\n"), 420)
+    do seeds_tally(s, "planted: a folder spoken of that was not left", seeds_judge(s, d_second, 1, no_match, "", stand, seeds_then(pin, "and a second line\n"), seeds_ask_edit(concat(d_second, "/ran")), false, true), "the seed maker spoke of a folder it did not leave")
+    do seeds_put(s, seeds_path(concat(d_unrun, "/ran")), seeds_text(""), 420)
     do seeds_tally(s, "planted: a compiler that was run", seeds_judge(s, d_unrun, 1, no_match, "", stand, zeros, mark, false, true), "a compiler was run")
-    let noisy_left = seeds_names(seeds_join(d_noisy, "/under"))
-    do seeds_put(s, seeds_path(seeds_join(seeds_join(seeds_join(d_noisy, "/under/"), noisy_left.1), "/source.herb")), seeds_ask("same"), 420)
+    let noisy_left = seeds_names(concat(d_noisy, "/under"))
+    do seeds_put(s, seeds_path(concat(d_noisy, "/under/", noisy_left.1, "/source.herb")), seeds_ask("same"), 420)
     do seeds_tally(s, "planted: a folder left without the compiler's source as it was", seeds_judge(s, d_noisy, 1, "reseed: the seed compiling the compiler's source: the compiler complained; the seed is unchanged", "", stand, pin, seeds_ask("noisy"), true, false), "the folder left does not hold the compiler's source as it was")
-    do seeds_tally(s, "planted: a folder where the seed is expected", seeds_judge(s, d_seed_folder, 1, no_seed, "", stand, pin, seeds_ask_edit(seeds_join(d_seed_folder, "/ran")), false, true), "the seed is not the one expected")
-    do seeds_put(s, seeds_path(seeds_join(d_seed_folder, "/tree/bootstrap/seed/gen1.seed/planted.left")), seeds_text(""), 420)
-    do seeds_tally(s, "planted: a name in a folder that must hold nothing", seeds_judge(s, d_seed_folder, 1, no_seed, "", (new_buffer(), 0 - 2), pin, seeds_ask_edit(seeds_join(d_seed_folder, "/ran")), false, true), "the seed is not the one expected")
+    do seeds_tally(s, "planted: a folder where the seed is expected", seeds_judge(s, d_seed_folder, 1, no_seed, "", stand, pin, seeds_ask_edit(concat(d_seed_folder, "/ran")), false, true), "the seed is not the one expected")
+    do seeds_put(s, seeds_path(concat(d_seed_folder, "/tree/bootstrap/seed/gen1.seed/planted.left")), seeds_text(""), 420)
+    do seeds_tally(s, "planted: a name in a folder that must hold nothing", seeds_judge(s, d_seed_folder, 1, no_seed, "", ("", 0 - 2), pin, seeds_ask_edit(concat(d_seed_folder, "/ran")), false, true), "the seed is not the one expected")
     s.value = 0
-    do seeds_tally(s, "planted: a seed where none is expected", seeds_judge(s, d_current, 0, "", current, (new_buffer(), 0 - 1), pin, same, false, false), "the seed is not the one expected")
-    do seeds_tally(s, "planted: a seed where a pipe is expected", seeds_judge(s, d_current, 0, "", current, (new_buffer(), 0 - 3), pin, same, false, false), "the seed is not the one expected")
+    do seeds_tally(s, "planted: a seed where none is expected", seeds_judge(s, d_current, 0, "", current, ("", 0 - 1), pin, same, false, false), "the seed is not the one expected")
+    do seeds_tally(s, "planted: a seed where a pipe is expected", seeds_judge(s, d_current, 0, "", current, ("", 0 - 3), pin, same, false, false), "the seed is not the one expected")
 
     -- The run stopped from outside, judged again.
     s.how = 0
@@ -1321,19 +1223,19 @@ func main():
     do seeds_tally(s, "planted: a seed maker that ended by itself, with status 15, where it was stopped", seeds_stopped(s, d_stopped, stand, pin, stop), "the seed maker did not end by the signal that stopped it")
     s.how = stopped_how
     s.value = stopped_value
-    let stopped_err = seeds_path(seeds_join(d_stopped, "/err"))
+    let stopped_err = seeds_path(concat(d_stopped, "/err"))
     let stopped_said = seeds_file(stopped_err)
     do seeds_put(s, stopped_err, seeds_text("reseed: a word when it was stopped\n"), 420)
     do seeds_tally(s, "planted: a seed maker that said something when it was stopped", seeds_stopped(s, d_stopped, stand, pin, stop), "the seed maker said something when it was stopped")
-    do seeds_put(s, stopped_err, (stopped_said.1, stopped_said.2), 420)
+    do seeds_put(s, stopped_err, seeds_text(stopped_said.1), 420)
     do seeds_tally(s, "planted: a stopped run that left another seed", seeds_stopped(s, d_stopped, grown, pin, stop), "the seed is not the one expected")
-    let stopped_left = seeds_names(seeds_join(d_stopped, "/under"))
-    let stopped_folder = seeds_path(seeds_join(seeds_join(d_stopped, "/under/"), stopped_left.1))
-    let stopped_aside = seeds_path(seeds_join(d_stopped, "/left.aside"))
+    let stopped_left = seeds_names(concat(d_stopped, "/under"))
+    let stopped_folder = seeds_path(concat(d_stopped, "/under/", stopped_left.1))
+    let stopped_aside = seeds_path(concat(d_stopped, "/left.aside"))
     if linux_error(linux_syscall6(82, buffer_address(stopped_folder), buffer_address(stopped_aside), 0, 0, 0, 0)): do seeds_lost(s, "the check's own folder cannot be written in") end
     do seeds_tally(s, "planted: a stopped run that left no folder", seeds_stopped(s, d_stopped, stand, pin, stop), "the seed maker left no folder when it was stopped")
     if linux_error(linux_syscall6(82, buffer_address(stopped_aside), buffer_address(stopped_folder), 0, 0, 0, 0)): do seeds_lost(s, "the check's own folder cannot be written in") end
-    let stopped_pin = seeds_path(seeds_join(seeds_join(seeds_join(d_stopped, "/under/"), stopped_left.1), "/previous.sha256"))
+    let stopped_pin = seeds_path(concat(d_stopped, "/under/", stopped_left.1, "/previous.sha256"))
     do seeds_put(s, stopped_pin, grown_pin, 420)
     do seeds_tally(s, "planted: a stopped run whose folder lacks the checksum as it was", seeds_stopped(s, d_stopped, stand, pin, stop), "the folder left does not hold the seed and its checksum as they were")
     do seeds_put(s, stopped_pin, pin, 420)
@@ -1342,14 +1244,14 @@ func main():
     do seeds_tally(s, "planted: a seed maker ended by another signal than the one that stopped it", seeds_stopped(s, d_stopped, stand, pin, stop), "the seed maker did not end by the signal that stopped it")
     s.how = stopped_how
     s.value = stopped_value
-    let stopped_out = seeds_path(seeds_join(d_stopped, "/out"))
+    let stopped_out = seeds_path(concat(d_stopped, "/out"))
     let stopped_printed = seeds_file(stopped_out)
     do seeds_put(s, stopped_out, seeds_text("reseed: a word when it was stopped\n"), 420)
     do seeds_tally(s, "planted: a seed maker that printed something when it was stopped", seeds_stopped(s, d_stopped, stand, pin, stop), "the seed maker said something when it was stopped")
-    do seeds_put(s, stopped_out, (stopped_printed.1, stopped_printed.2), 420)
+    do seeds_put(s, stopped_out, seeds_text(stopped_printed.1), 420)
     do seeds_tally(s, "planted: a stopped run that left another checksum", seeds_stopped(s, d_stopped, stand, grown_pin, stop), "the seed's checksum is not the one expected")
     do seeds_tally(s, "planted: a stopped run that left another source", seeds_stopped(s, d_stopped, stand, pin, same), "the compiler's source is not as it was")
-    let stopped_beside = seeds_path(seeds_join(d_stopped, "/tree/bootstrap/seed/planted.left"))
+    let stopped_beside = seeds_path(concat(d_stopped, "/tree/bootstrap/seed/planted.left"))
     do seeds_put(s, stopped_beside, seeds_text(""), 420)
     do seeds_tally(s, "planted: a stopped run that left something beside the seed", seeds_stopped(s, d_stopped, stand, pin, stop), "the seed's folder holds more than the seed and its checksum")
     do linux_syscall6(87, buffer_address(stopped_beside), 0, 0, 0, 0, 0)
@@ -1362,9 +1264,9 @@ func main():
 
     -- The watched runs, judged again.
     let reads = "the seed maker did not read each of the three files once, and once more at each check"
-    let current_events = seeds_path(seeds_join(d_current, "/events"))
+    let current_events = seeds_path(concat(d_current, "/events"))
     let seen = seeds_file(current_events)
-    let seen_text = (seen.1, seen.2)
+    let seen_text = seeds_text(seen.1)
     do seeds_put(s, current_events, seeds_then(seen_text, "opened bootstrap/seed/gen1.seed\n"), 420)
     do seeds_tally(s, "planted: the seed read once more than the seed maker says", seeds_watched(d_current, 2, ""), reads)
     do seeds_put(s, current_events, seeds_then(seen_text, "opened bootstrap/seed/gen1.seed.sha256\n"), 420)
@@ -1376,11 +1278,11 @@ func main():
     do seeds_put(s, current_events, seeds_then(seen_text, "changed stack/native_compile_fragment.herb\n"), 420)
     do seeds_tally(s, "planted: a source written to where nothing may be", seeds_watched(d_current, 2, ""), "what was written to the three files is not the seed and then its checksum each put in place by one rename, or nothing")
     do seeds_put(s, current_events, seen_text, 420)
-    let written_events = seeds_path(seeds_join(d_written, "/events"))
+    let written_events = seeds_path(concat(d_written, "/events"))
     seen = seeds_file(written_events)
-    seen_text = (seen.1, seen.2)
+    seen_text = seeds_text(seen.1)
     let three = "opened bootstrap/seed/gen1.seed\nopened bootstrap/seed/gen1.seed.sha256\nopened stack/native_compile_fragment.herb\n"
-    do seeds_put(s, written_events, seeds_text(seeds_join(seeds_join(seeds_join(three, three), three), "moved-in bootstrap/seed/gen1.seed.sha256\nmoved-in bootstrap/seed/gen1.seed\n")), 420)
+    do seeds_put(s, written_events, seeds_text(concat(three, three, three, "moved-in bootstrap/seed/gen1.seed.sha256\nmoved-in bootstrap/seed/gen1.seed\n")), 420)
     do seeds_tally(s, "planted: the checksum put in place before the seed", seeds_watched(d_written, 3, renamed), "what was written to the three files is not the seed and then its checksum each put in place by one rename, or nothing")
     do seeds_put(s, written_events, seen_text, 420)
 
@@ -1388,20 +1290,20 @@ func main():
     if refused == 0:
         s.how = 0
         s.value = 1
-        let fenced_home = seeds_join(d_fenced, "/tree/bootstrap/seed")
-        let fenced_stage = seeds_join(seeds_join(fenced_home, "/"), seeds_names_but(fenced_home, "gen1.seed", "gen1.seed.sha256").1)
-        let fenced_aside = seeds_path(seeds_join(d_fenced, "/stage.aside"))
-        let fenced_other = seeds_path(seeds_join(fenced_home, "/planted.stage"))
+        let fenced_home = concat(d_fenced, "/tree/bootstrap/seed")
+        let fenced_stage = concat(fenced_home, "/", seeds_names_but(fenced_home, "gen1.seed", "gen1.seed.sha256").1)
+        let fenced_aside = seeds_path(concat(d_fenced, "/stage.aside"))
+        let fenced_other = seeds_path(concat(fenced_home, "/planted.stage"))
         if linux_error(linux_syscall6(82, buffer_address(seeds_path(fenced_stage)), buffer_address(fenced_aside), 0, 0, 0, 0)): do seeds_lost(s, "the check's own folder cannot be written in") end
         do seeds_tally(s, "planted: no folder for the new pair beside the seed", seeds_fenced(s, d_fenced, in_place, "", grown, grown_pin, stand, pin, settle), "the folder for the new pair is not beside the seed")
         if linux_error(linux_syscall6(82, buffer_address(fenced_aside), buffer_address(fenced_other), 0, 0, 0, 0)): do seeds_lost(s, "the check's own folder cannot be written in") end
         do seeds_tally(s, "planted: a folder for the new pair under another name", seeds_fenced(s, d_fenced, in_place, "", grown, grown_pin, stand, pin, settle), "the folder for the new pair is not beside the seed")
         if linux_error(linux_syscall6(82, buffer_address(fenced_other), buffer_address(seeds_path(fenced_stage)), 0, 0, 0, 0)): do seeds_lost(s, "the check's own folder cannot be written in") end
-        let fenced_second = seeds_join(fenced_home, "/.reseed.new-planted")
+        let fenced_second = concat(fenced_home, "/.reseed.new-planted")
         do seeds_folder(s, fenced_second)
         do seeds_tally(s, "planted: two folders for the new pair beside the seed", seeds_fenced(s, d_fenced, in_place, "", grown, grown_pin, stand, pin, settle), "the folder for the new pair is not beside the seed")
         do linux_syscall6(84, buffer_address(seeds_path(fenced_second)), 0, 0, 0, 0, 0)
-        let fenced_more = seeds_path(seeds_join(fenced_stage, "/planted.left"))
+        let fenced_more = seeds_path(concat(fenced_stage, "/planted.left"))
         do seeds_put(s, fenced_more, seeds_text(""), 420)
         do seeds_tally(s, "planted: something more in the new pair's folder", seeds_fenced(s, d_fenced, in_place, "", grown, grown_pin, stand, pin, settle), "the folder for the new pair does not hold what it must")
         do linux_syscall6(87, buffer_address(fenced_more), 0, 0, 0, 0, 0)
@@ -1409,25 +1311,14 @@ func main():
         do seeds_tally(s, "planted: the new pair's folder without the new checksum expected", seeds_fenced(s, d_fenced, in_place, "", grown, pin, stand, pin, settle), "the folder for the new pair does not hold what it must")
     end
 
-    let line = new_buffer()
-    do text_add_whole(line, s.passed + s.failed)
-    do text_add(line, " seed checks, ")
-    do text_add_whole(line, s.passed)
-    do text_add(line, " gave their answers")
-    if s.failed != 0:
-        do text_add(line, ", ")
-        do text_add_whole(line, s.failed)
-        do text_add(line, " did not")
-    end
-    do text_add(line, "\n")
-    do flogger(freeze(line))
+    let missed = ""
+    if s.failed != 0: missed = concat(", ", decimal(s.failed), " did not") end
+    do flogger(concat(decimal(s.passed + s.failed), " seed checks, ", decimal(s.passed), " gave their answers", missed, "\n"))
     if s.failed == 0:
         if folder_remove(own.3, seeds_path(own.2)) == 0: do process_exit(0) end
         do stderr_write("seed checks: every check passed, and the check's own folder could not be removed\n")
     end
-    do stderr_write("seed checks: what the run left is in ")
-    do stderr_write(s.work)
-    do stderr_write("\n")
+    do stderr_write(concat("seed checks: what the run left is in ", s.work, "\n"))
     do process_exit(1)
     return 0
 end

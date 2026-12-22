@@ -24,9 +24,9 @@ file's row starts at 941, `herbert: line 945` is your line 5 (945 - 941 + 1).
   letters or with a number, and a clock or a length written; a span of a buffer read for a byte, a field or a number
   with the 2^64 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
   from the heap, the writers nothing while the buffer has room, and what makes a new string (`text_string`,
-  `text_upper`, `text_clock`, `text_duration`) takes heap every call. Requires `linux.herb`. Used by the
-  rundown sheet, knock, Scope and Scope's helper, by the seed maker and the checks, and by `folder.herb`, `net.herb`
-  and `figures.herb`, which need it.
+  `text_upper`, `text_clock`, `text_duration`) takes heap every call. Requires `linux.herb`. Used by the rundown sheet, knock, Scope
+  and Scope's helper, by the seed maker, the allowlist scanner and the checks, and by `net.herb` and `figures.herb`,
+  which need it.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
   the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
   `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
@@ -36,7 +36,7 @@ file's row starts at 941, `herbert: line 945` is your line 5 (945 - 941 + 1).
   it made it in. `folder_remove` removes one name inside an open folder with everything under it and reaches nothing
   outside: it takes one name, never a path, works through the folders' own descriptors and never follows a link, so
   a link found on the way is removed as the link it is, and it does not enter a folder where something is mounted
-  (a disk, a share, or another folder shown there a second time). Requires `text.herb`. Used by the seed maker and
+  (a disk, a share, or another folder shown there a second time). Requires `linux.herb`. Used by the seed maker and
   the checks `checks/seeds.herb`, `checks/scans.herb` and `checks/cli.herb`.
 - `child.herb`: running another program to its end, [tabled below](#childherb): in a folder, with arguments, its
   input from a file, its output and error output to files or to this program's own, a time limit, no environment

@@ -1,7 +1,7 @@
 -- The stand-in compiler for the seed maker's checks (checks/seeds.herb): a
 -- small program that takes the compiler's place and can fail on purpose, so
 -- the checks can show the seed maker refusing each way a compiler can fail
--- it. Needs lib/linux.herb in front.
+-- it. Needs lib/linux.herb and lib/text.herb in front.
 --
 -- Like the compiler it takes no arguments, reads a source from standard
 -- input, writes a program to a.out in the folder it runs in, prints the
@@ -61,48 +61,17 @@
 --              seed maker stopped from outside while a compiler runs
 -- Any other source, a case's program among them, is taken as same.
 
--- Whether the count bytes of b end with s.
-func stand_in_ends(b, count, s):
-    if count < length(s): return false end
-    let i = 0
-    while i < length(s):
-        if buffer_get(b, count - length(s) + i) != index(s, i): return false end
-        i = i + 1
-    end
-    return true
-end
-
 -- Whether source starts with the stand-in's line for word: "-- stand-in ",
 -- the word, and then a space or the end of the line.
 func stand_in_asks(source, word):
-    let want = "-- stand-in "
-    let n = length(want) + length(word)
-    if length(source) <= n or not equal(slice(source, 0, length(want)), want): return false end
-    return equal(slice(source, length(want), n), word) and (index(source, n) == 32 or index(source, n) == 10)
-end
-
--- The rest of the source's first line from at: the name after the word.
-func stand_in_name(source, at):
-    let i = at
-    while i < length(source) and index(source, i) != 10:
-        i = i + 1
-    end
-    return slice(source, at, i)
-end
-
--- Write a.out, as the compiler does: the count bytes of own and then more.
-func stand_in_write(own, count, more):
-    let out = linux_buffer(count + length(more))
-    do buffer_copy(out, 0, own, 0, count)
-    do linux_text(out, count, more)
-    do fwriter(freeze(out))
-    return 0
+    let want = concat("-- stand-in ", word)
+    return text_begins(source, concat(want, " ")) or text_begins(source, concat(want, "\n"))
 end
 
 -- Add a line to the end of the file the source's first line names after
 -- "-- stand-in edit ".
 func stand_in_edit(source):
-    let path = linux_cstring(stand_in_name(source, 17))
+    let path = linux_cstring(text_piece(source, 17, '\n').0)
     let fd = linux_open(path, 525377, 420)
     if linux_error(fd): return 0 end
     let line = linux_cstring("changed by the stand-in\n")
@@ -114,7 +83,7 @@ end
 -- Write the byte X over the first byte of the file the source's first line
 -- names after "-- stand-in flip ". A second time changes nothing more.
 func stand_in_flip(source):
-    let path = linux_cstring(stand_in_name(source, 17))
+    let path = linux_cstring(text_piece(source, 17, '\n').0)
     let fd = linux_open(path, 524289, 0)
     if linux_error(fd): return 0 end
     do linux_write(fd, linux_cstring("X"), 0, 1)
@@ -126,11 +95,9 @@ end
 -- and put a link to it in its place. A second time nothing happens: the link
 -- cannot be moved onto the folder.
 func stand_in_relink(source):
-    let name = stand_in_name(source, 19)
+    let name = text_piece(source, 19, '\n').0
     let path = linux_cstring(name)
-    let moved = linux_buffer(length(name) + 7)
-    do linux_text(moved, 0, name)
-    do linux_text(moved, length(name), ".moved")
+    let moved = linux_cstring(concat(name, ".moved"))
     if linux_error(linux_syscall6(82, buffer_address(path), buffer_address(moved), 0, 0, 0, 0)): return 0 end
     do linux_syscall6(88, buffer_address(moved), buffer_address(path), 0, 0, 0, 0)
     return 0
@@ -141,37 +108,19 @@ end
 -- link to it in its place. A second time nothing happens: Linux is asked not
 -- to replace a file that is there, and the .moved one is.
 func stand_in_swap(source):
-    let path = new_buffer()
-    let i = 17
+    let name = text_piece(source, 17, '\n').0
     let last = 0
     let before = 0
-    while i < length(source) and index(source, i) != 10:
-        if index(source, i) == 47:
+    let i = 0
+    while i < length(name):
+        if index(name, i) == '/':
             before = last
-            last = i
+            last = i + 1
         end
-        do append(path, index(source, i))
         i = i + 1
     end
-    do append(path, 0)
-    let moved = new_buffer()
-    let k = 17
-    while k <= before:
-        do append(moved, index(source, k))
-        k = k + 1
-    end
-    k = last + 1
-    while k < i:
-        do append(moved, index(source, k))
-        k = k + 1
-    end
-    let tail = ".moved"
-    k = 0
-    while k < length(tail):
-        do append(moved, index(tail, k))
-        k = k + 1
-    end
-    do append(moved, 0)
+    let path = linux_cstring(name)
+    let moved = linux_cstring(concat(slice(name, 0, before), slice(name, last, length(name)), ".moved"))
     if linux_error(linux_syscall6(316, 0 - 100, buffer_address(path), 0 - 100, buffer_address(moved), 1, 0)): return 0 end
     do linux_syscall6(88, buffer_address(moved), buffer_address(path), 0, 0, 0, 0)
     return 0
@@ -181,13 +130,11 @@ end
 -- line names after "-- stand-in stop ", stop the program that started it
 -- with the signal TERM, and wait 30 seconds.
 func stand_in_stop(source):
-    let path = linux_cstring(stand_in_name(source, 17))
-    let digits = linux_buffer(24)
-    let n = linux_decimal(digits, 0, linux_syscall6(39, 0, 0, 0, 0, 0, 0))
-    do buffer_set(digits, n, 10)
+    let path = linux_cstring(text_piece(source, 17, '\n').0)
+    let line = concat(decimal(linux_syscall6(39, 0, 0, 0, 0, 0, 0)), "\n")
     let fd = linux_open(path, 524865, 420)
     if not linux_error(fd):
-        do linux_write(fd, digits, 0, n + 1)
+        do linux_write(fd, linux_cstring(line), 0, length(line))
         do linux_close(fd)
     end
     do linux_syscall6(62, linux_syscall6(110, 0, 0, 0, 0, 0, 0), 15, 0, 0, 0, 0)
@@ -197,12 +144,11 @@ func stand_in_stop(source):
     return 0
 end
 
--- Write the count bytes of own to the file "copy", which may be run, and
--- make a.out a link to it.
-func stand_in_link(own, count):
+-- Write own to the file "copy", which may be run, and make a.out a link to it.
+func stand_in_link(own):
     let fd = linux_open(linux_cstring("copy"), 524865, 493)
     if linux_error(fd): return 0 end
-    do linux_write(fd, own, 0, count)
+    do linux_write(fd, linux_cstring(own), 0, length(own))
     do linux_close(fd)
     do linux_syscall6(88, buffer_address(linux_cstring("copy")), buffer_address(linux_cstring("a.out")), 0, 0, 0, 0)
     return 0
@@ -223,33 +169,32 @@ func main():
     if self.0 != 0:
         do linux_die("stand-in compiler: cannot read its own program\n")
     end
-    let own = self.1
-    let count = self.2
+    let own = text_string(self.1, 0, self.2)
     let status = 0
-    let later = stand_in_ends(own, count, "later\n")
+    let later = text_ends(own, "later\n")
     if stand_in_asks(source, "nothing") or (later and stand_in_asks(source, "late-nothing")):
         do flogger("0\n")
         do process_exit(0)
     elif stand_in_asks(source, "text") or (later and stand_in_asks(source, "late-text")):
         do fwriter("#!/bin/sh\nexit 0\n")
     elif stand_in_asks(source, "drift"):
-        do stand_in_write(own, count, "+")
+        do fwriter(concat(own, "+"))
     elif stand_in_asks(source, "seesaw"):
-        if stand_in_ends(own, count, "seesaw-a\n"):
-            do stand_in_write(own, count - 9, "seesaw-b\n")
-        elif stand_in_ends(own, count, "seesaw-b\n"):
-            do stand_in_write(own, count - 9, "seesaw-a\n")
+        if text_ends(own, "seesaw-a\n"):
+            do fwriter(concat(slice(own, 0, length(own) - 9), "seesaw-b\n"))
+        elif text_ends(own, "seesaw-b\n"):
+            do fwriter(concat(slice(own, 0, length(own) - 9), "seesaw-a\n"))
         else:
-            do stand_in_write(own, count, "seesaw-a\n")
+            do fwriter(concat(own, "seesaw-a\n"))
         end
-    elif stand_in_asks(source, "settle") and not stand_in_ends(own, count, "settled\n"):
-        do stand_in_write(own, count, "settled\n")
+    elif stand_in_asks(source, "settle") and not text_ends(own, "settled\n"):
+        do fwriter(concat(own, "settled\n"))
     elif stand_in_late(source) and not later:
-        do stand_in_write(own, count, "later\n")
-    elif stand_in_asks(source, "heavy") and not stand_in_ends(own, count, "heavy\n"):
-        do stand_in_write(own, count, "heavy\n")
+        do fwriter(concat(own, "later\n"))
+    elif stand_in_asks(source, "heavy") and not text_ends(own, "heavy\n"):
+        do fwriter(concat(own, "heavy\n"))
     elif stand_in_asks(source, "link") or (later and stand_in_asks(source, "late-link")):
-        do stand_in_link(own, count)
+        do stand_in_link(own)
     else:
         if stand_in_asks(source, "stop"): do stand_in_stop(source) end
         if stand_in_asks(source, "edit"): do stand_in_edit(source) end
@@ -260,7 +205,7 @@ func main():
             let big = new_buffer()
             do buffer_fill(big, 209715200, 1)
         end
-        do stand_in_write(own, count, "")
+        do fwriter(own)
         if stand_in_asks(source, "status") or stand_in_asks(source, "late"): status = 7 end
         if stand_in_asks(source, "noisy") or stand_in_asks(source, "late-noisy"): do stderr_write("stand-in compiler: a line nobody asked for\n") end
     end
