@@ -28,8 +28,8 @@
 -- It was first written byte by byte, with the builtins Herbert had then (178
 -- code lines), as the baseline that the work on real text (cutting, joining
 -- and formatting it) shortens step by step, leaving the page the same, byte for
--- byte. slice cuts its fields out of the show without copying them, and concat,
--- extend and decimal write its lines.
+-- byte. lib/text.herb now reads its lines, fields and times and sets its
+-- columns; what is left here is what a rundown is.
 -- Build and run, from the checkout:
 --   make program SOURCE=examples/rundown_sheet.herb SUPPORT="linux text"
 --   ./build/program < show.txt
@@ -43,105 +43,23 @@ record Story:
     estimate: int
 end
 
--- The line of s from at: (stop, next). stop is where its text ends, before
--- the newline and a carriage return just before it; next is where the next
--- line starts. The last line may have no newline.
-func line_end(s, at):
-    let e = at
-    while e < length(s) and index(s, e) != '\n': e = e + 1 end
-    if e < length(s) and e > at and index(s, e - 1) == '\r': return (e - 1, e + 1) end
-    return (e, e + 1)
-end
-
--- Where the field of s from at ends: the next | before stop, or stop.
-func field_end(s, at, stop):
-    while at < stop and index(s, at) != '|': at = at + 1 end
-    return at
-end
-
--- How many | there are in s from at up to stop.
-func bars(s, at, stop):
-    let n = 0
-    while at < stop:
-        if index(s, at) == '|': n = n + 1 end
-        at = at + 1
-    end
-    return n
-end
-
--- A time in s from at up to stop, written :ss, m:ss or h:mm:ss: (ok, seconds,
--- parts). mm and ss are two digits under 60, m or h one digit or more, and
--- only :ss leaves out the number before its colon. A time of a day or more is
--- refused, which also keeps the sums below from wrapping. An empty span (at
--- at or past stop) is refused.
-func read_time(s, at, stop):
-    let lead = text_string_whole(s, at, stop)
-    let seconds = lead.1
-    let parts = 1
-    let i = lead.2
-    while i < stop:
-        if index(s, i) != ':' or seconds >= 86400: return (false, 0, 0) end
-        let two = text_string_whole(s, i + 1, stop)
-        if not two.0 or two.2 != i + 3 or two.1 >= 60: return (false, 0, 0) end
-        seconds = seconds * 60 + two.1
-        parts = parts + 1
-        i = i + 3
-    end
-    let ok = parts >= 2 and parts <= 3 and seconds < 86400 and (lead.0 or parts == 2)
-    return (ok, seconds, parts)
-end
-
--- Whether the byte b continues a UTF-8 letter (128 to 191) rather than
--- starting one.
-func continues(b): return b >= 128 and b < 192 end
-
--- s added to out, cut or padded with spaces to width letters, then a space. A
--- letter is one UTF-8 code point, a byte that starts it and the bytes that
--- continue it, so a cut never splits é. With capitals true, a to z and the
--- small letters à to þ (not ÷) are written as capitals. In UTF-8 those are
--- 195 then 160 to 190, and each capital is 195 then 32 less (é is 195 169, É
--- is 195 137), so a letter keeps its length.
-func add_cell(out, s, width, capitals):
-    let shown = 0
-    let i = 0
-    while i < length(s) and (shown < width or continues(index(s, i))):
-        let c = index(s, i)
-        if not continues(c): shown = shown + 1 end
-        let plain = c >= 'a' and c <= 'z'
-        let accented = i > 0 and index(s, i - 1) == 195 and c >= 160 and c <= 190 and c != 183
-        if capitals and (plain or accented): c = c - 32 end
-        do append(out, c)
-        i = i + 1
-    end
-    while shown <= width:
-        do append(out, ' ')
-        shown = shown + 1
-    end
-    return 0
-end
-
--- The time of day t seconds after a midnight, hh:mm:ss.
-func clock_text(t):
-    let d = t % 86400
-    return concat(decimal(d / 3600, 2), ":", decimal(d / 60 % 60, 2), ":", decimal(d % 60, 2))
-end
-
--- A length as m:ss, the minutes as many as there are (75:00).
-func length_text(seconds): return concat(decimal(seconds / 60), ":", decimal(seconds % 60, 2)) end
-
 -- Stops the program with status 1, saying on standard error what is wrong
 -- with line n of the show.
 func refuse(n, what): return linux_die(concat("rundown_sheet: line ", decimal(n), ": ", what, "\n")) end
 
+-- How the show stands against its plan.
+func verdict(total, planned):
+    if total > planned: return concat("OVER ", text_duration(total - planned)) end
+    if total < planned: return concat("UNDER ", text_duration(planned - total)) end
+    return "ON TIME"
+end
+
 func main():
-    let input = stdin_read()
-    if input.0 != 0: return linux_die("rundown_sheet: cannot read standard input\n") end
-    let s = input.1
-    let first = line_end(s, 0)
-    let bar = field_end(s, 0, first.0)
-    let start = read_time(s, 0, bar)
-    let planned = read_time(s, bar + 1, first.0)
-    if bar == first.0 or not start.0 or start.2 != 3 or not planned.0:
+    let s = linux_input(stdin_read(), "rundown_sheet: cannot read standard input\n")
+    let first = text_line(s, 0)
+    let start = text_time(text_nth(first.0, 0, '|'))
+    let planned = text_time(text_nth(first.0, 1, '|'))
+    if text_count(first.0, '|') != 1 or not start.0 or start.2 != 3 or start.1 >= 86400 or not planned.0 or planned.1 >= 86400:
         return refuse(1, "the first line must be start|planned, such as 18:00:00|28:30")
     end
     let stories = new_array(Story)
@@ -149,21 +67,16 @@ func main():
     let line = 1
     let at = first.1
     while at < length(s):
+        let row = text_line(s, at)
+        at = row.1
         line = line + 1
-        let bounds = line_end(s, at)
-        let stop = bounds.0
-        if stop > at:
-            if bars(s, at, stop) != 4: return refuse(line, "a story must be page|slug|format|talent|estimate") end
-            let f1 = field_end(s, at, stop)
-            let f2 = field_end(s, f1 + 1, stop)
-            let f3 = field_end(s, f2 + 1, stop)
-            let f4 = field_end(s, f3 + 1, stop)
-            let estimate = read_time(s, f4 + 1, stop)
-            if not estimate.0: return refuse(line, "an estimate must be :ss, m:ss or h:mm:ss, under a day") end
-            do add(stories, Story(slice(s, at, f1), slice(s, f1 + 1, f2), slice(s, f2 + 1, f3), slice(s, f3 + 1, f4), estimate.1))
+        if length(row.0) > 0:
+            if text_count(row.0, '|') != 4: return refuse(line, "a story must be page|slug|format|talent|estimate") end
+            let estimate = text_time(text_nth(row.0, 4, '|'))
+            if not estimate.0 or estimate.1 >= 86400: return refuse(line, "an estimate must be :ss, m:ss or h:mm:ss, under a day") end
+            do add(stories, Story(text_nth(row.0, 0, '|'), text_nth(row.0, 1, '|'), text_nth(row.0, 2, '|'), text_nth(row.0, 3, '|'), estimate.1))
             total = total + estimate.1
         end
-        at = bounds.1
     end
     -- The first back time is when the first story must start for the show to
     -- end planned after its start. A day is added before the total is taken
@@ -177,27 +90,17 @@ func main():
     let i = 0
     while i < count(stories):
         let story = get(stories, i)
-        do add_cell(out, story.page, 4, false)
-        do add_cell(out, story.slug, 16, true)
-        do add_cell(out, story.format, 7, false)
-        do add_cell(out, story.talent, 6, true)
-        let estimate = length_text(story.estimate)
-        if length(estimate) < 5: do extend(out, slice("     ", length(estimate), 5)) end
-        do extend(out, estimate, "  ", clock_text(front), "  ", clock_text(back), "\n")
+        -- Each cell is cut to its letters, then set in a column one wider.
+        do text_add_left(out, text_first(story.page, 4), 5)
+        do text_add_left(out, text_first(text_upper(story.slug), 16), 17)
+        do text_add_left(out, text_first(story.format, 7), 8)
+        do text_add_left(out, text_first(text_upper(story.talent), 6), 7)
+        do text_add_right(out, text_duration(story.estimate), 5)
+        do extend(out, "  ", text_clock(front % 86400), "  ", text_clock(back % 86400), "\n")
         front = front + story.estimate
         back = back + story.estimate
         i = i + 1
     end
-    do extend(out, "TOTAL ", length_text(total), "  PLANNED ", length_text(planned.1))
-    if total > planned.1:
-        do extend(out, "  OVER ", length_text(total - planned.1))
-    elif total < planned.1:
-        do extend(out, "  UNDER ", length_text(planned.1 - total))
-    else:
-        do extend(out, "  ON TIME")
-    end
-    do extend(out, "\n")
-    do flogger(freeze(out))
-    do process_exit(0)
-    return 0
+    do extend(out, "TOTAL ", text_duration(total), "  PLANNED ", text_duration(planned.1), "  ", verdict(total, planned.1), "\n")
+    return linux_done(freeze(out))
 end

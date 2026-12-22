@@ -35,9 +35,9 @@ the one byte can then not be set.
 
 - `checks/rebuild.cases`: the compiler compiles its own source and what it writes must be the committed seed, byte for
   byte, using at most 128 MiB.
-- `checks/first.cases`: thirty-five small programs covering the basics, each with the output it must print (three of
-  them the native-today examples in `examples/`, and twenty the rundown sheet, `examples/rundown_sheet.herb`: seven
-  shows it times and thirteen it must refuse).
+- `checks/first.cases`: thirty-nine small programs covering the basics, each with the output it must print (three of
+  them the native-today examples in `examples/`, and twenty-four the rundown sheet, `examples/rundown_sheet.herb`:
+  eight shows it times and sixteen it must refuse).
 - `checks/language.cases`: 1,077 cases of what the compiler accepts and refuses: a program with the output, error output
   and exit status it must give, or the exact words the compiler must refuse it in. 588 came from the Python checks'
   conformance corpus. The other 489 were written by hand from [the language guide](docs/LANGUAGE.md): 316 for what
@@ -225,7 +225,7 @@ that holds the first's program byte for byte; otherwise the case fails with `the
 programs`, or `the other compiler did not build it` and what it said on standard error. Then the first's program is
 put back (an empty folder the second left in its place removed) and run. A refused case is judged on the first
 compiler alone, and the second's marker, error output after a success and memory are not held. The runner's last line
-counts the programs compared and those that differed: with a copy of the seed as the second, 925 of the 1,486 cases,
+counts the programs compared and those that differed: with a copy of the seed as the second, 929 of the 1,490 cases,
 none differing, in about 73 seconds (2026-12-22). That line is the proof the comparison ran; a run given `SAME` that
 ends without it did not compare. Without `SAME` nothing changes. The runner is given a copy of the second compiler
 made executable, so the committed seed itself may be named. A second compiler that is not a plain file the runner may

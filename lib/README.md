@@ -24,9 +24,9 @@ file's row starts at 941, `herbert: line 945` is your line 5 (945 - 941 + 1).
   letters or with a number, and a clock or a length written; a span of a buffer read for a byte, a field or a number
   with the 2^64 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
   from the heap, the writers nothing while the buffer has room, and what makes a new string (`text_string`,
-  `text_upper`, `text_clock`, `text_duration`) takes heap every call. Requires `linux.herb`. Used by knock,
-  Scope and Scope's helper, by the seed maker and the checks, and by `folder.herb`, `net.herb` and `figures.herb`,
-  which need it.
+  `text_upper`, `text_clock`, `text_duration`) takes heap every call. Requires `linux.herb`. Used by the
+  rundown sheet, knock, Scope and Scope's helper, by the seed maker and the checks, and by `folder.herb`, `net.herb`
+  and `figures.herb`, which need it.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
   the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
   `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
