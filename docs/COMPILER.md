@@ -68,6 +68,12 @@ establish independent seed provenance. `make seeds` checks the seed maker itself
 ([VERIFYING.md](../VERIFYING.md)). The steps are set out at the top of
 `tools/reseed.herb`.
 
+## The order of functions
+
+A function called with different types is compiled once for each, so a program is a list of copies. They are numbered and
+emitted in call order (`nc_in_call_order`): `main`, then the copies `main` calls in the order the calls stand, then what
+those call. The order comes from the program alone, so a change to inference moves no byte of a program it types as before.
+
 ## Metadata stage contract
 
 `nc_analyze_program(pool, prog, sig)` consumes emitted bytecode and resolved type

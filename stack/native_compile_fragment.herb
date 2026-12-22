@@ -5321,6 +5321,93 @@ func nc_or_changed(a, b):
     return 0
 end
 
+-- The verified program with its instances numbered in call order: main, then
+-- what main calls in the order the calls stand, then what those call. The order
+-- inference happens to meet them in follows how it works, not the program; this
+-- one follows the program alone, so a change to inference moves no byte of a
+-- program it types as before. An instance nothing calls any more is left out.
+func nc_in_call_order(nodes, verified):
+    let sig = verified.1
+    let poly = verified.2
+    let place = new_array(int)
+    let last = new_array(int)
+    let i = 0
+    while i < count(poly.0):
+        do add(place, 0 - 1)
+        do add(last, 0 - 1)
+        i = i + 1
+    end
+    -- before: the call noted before this one in the same instance.
+    let before = new_array(int)
+    i = 0
+    while i < count(poly.1):
+        let who = get(poly.1, i).0
+        do add(before, get(last, who))
+        do set(last, who, i)
+        i = i + 1
+    end
+    let callee = new_array(int)
+    i = 0
+    while i < count(nodes):
+        do add(callee, 0 - 1)
+        i = i + 1
+    end
+    let order = new_array(int)
+    do add(order, 0)
+    do set(place, 0, 0)
+    let targets = new_array((int, int, int))
+    let k = 0
+    while k < count(order):
+        let from = count(nodes)
+        let past = 0
+        i = get(last, get(order, k))
+        while i != 0 - 1:
+            let call = get(poly.1, i)
+            do set(callee, call.1, call.2)
+            if call.1 < from:
+                from = call.1
+            end
+            if call.1 >= past:
+                past = call.1 + 1
+            end
+            i = get(before, i)
+        end
+        while from < past:
+            let to = get(callee, from)
+            if to != 0 - 1:
+                do set(callee, from, 0 - 1)
+                if get(place, to) == 0 - 1:
+                    do set(place, to, count(order))
+                    do add(order, to)
+                end
+                do add(targets, (k, from, get(place, to)))
+            end
+            from = from + 1
+        end
+        k = k + 1
+    end
+    let instances = new_array((int, array(int), int, int, int, int))
+    let params = new_array(array(int))
+    let returns = new_array(int)
+    k = 0
+    while k < count(order):
+        do add(instances, get(poly.0, get(order, k)))
+        do add(params, get(sig.0, get(order, k)))
+        do add(returns, get(sig.1, get(order, k)))
+        k = k + 1
+    end
+    let fields = new_array((int, int, int, int, int))
+    i = 0
+    while i < count(poly.3):
+        let f = get(poly.3, i)
+        if get(place, f.0) != 0 - 1:
+            do add(fields, (get(place, f.0), f.1, f.2, f.3, f.4))
+        end
+        i = i + 1
+    end
+    return (0, (params, returns), (instances, targets, poly.2, fields))
+end
+
 func nc_func_lookup_loop(func_kids, i, n, name, nodes):
     while i < n:
         let fn = get(nodes, get(func_kids, i))
@@ -7442,7 +7529,7 @@ func nc_verify_ast(nodes, prog_idx, pool):
     let first = nc_verify_inference(pool, nodes, prog_idx, nc_poly_seed_main(nodes, prog_idx))
     if first.0 == 0:
         do add(pool.1, (3, count(pool.2)))
-        return nc_erase_verified(pool, nodes, prog_idx, first)
+        return nc_erase_verified(pool, nodes, prog_idx, nc_in_call_order(nodes, first))
     end
     let phase = nc_infer_phase(pool)
     let original = get(pool.2, phase.1)
@@ -7451,7 +7538,7 @@ func nc_verify_ast(nodes, prog_idx, pool):
         let retry = nc_verify_inference(pool, nodes, prog_idx, nc_poly_seed_main(nodes, prog_idx))
         if retry.0 == 0:
             do add(pool.1, (3, count(pool.2)))
-            return nc_erase_verified(pool, nodes, prog_idx, retry)
+            return nc_erase_verified(pool, nodes, prog_idx, nc_in_call_order(nodes, retry))
         end
     end
     do add(pool.1, (3, count(pool.2)))
