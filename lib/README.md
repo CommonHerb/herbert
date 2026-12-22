@@ -325,7 +325,10 @@ ever.
 | `text_add(out, s)`, `text_add_span(out, b, from, count)`, `text_add_whole(out, n)` | 0; `s`, `count` bytes of `b`, or `n` in decimal added to the end of `out`; *allocates* as `out` grows |
 | `text_string(b, from, stop)` | the bytes from `from` to `stop` as a string; *allocates* |
 
-A line is built by passing each writer's result on, then printed without allocating:
+A line made of strings and whole numbers is shorter with the language's own `extend` and `concat`
+([the language guide](../docs/LANGUAGE.md), Text). These writers are for a buffer written at fixed offsets, for tenths,
+and for a padding width the program works out. A line is built by passing each writer's result on, then printed
+without allocating:
 
 ```herbert
 func main():

@@ -4,7 +4,7 @@
 -- through the block ("herbert: cannot write output (error N)"); every heap
 -- allocation reports a used-up heap through it; div/mod and the index, slice,
 -- get, append and buffer_* ops report their located faults through it (slice
--- through index's helper). Before K4 the
+-- through index's helper, shorten through get's). Before K4 the
 -- block was emitted only for a program with one of the located-fault ops
 -- (23/29/31/43/44/60/61/66/67), and any other program ended silently on a full
 -- heap or a failed write. nc_drive appends the fault rodata when this is 1.
@@ -633,6 +633,15 @@ func nc_group_single_len(op):
     end
     if op == 67:
         return 142
+    end
+    if op == 69:
+        return 203
+    end
+    if op == 70:
+        return 253
+    end
+    if op == 71:
+        return 27
     end
     -- Bitwise / shift (36-41). LOAD-BEARING for branch-displacement layout:
     -- pass 1 sizes every instruction here; a missing arm would give the new
@@ -2378,6 +2387,114 @@ func nc_emit_buffer_fill(buf, line, diag_append_off, instr_off, oom_off):
     return buf
 end
 
+-- Text made of pieces: concat (op 69) and extend (op 70). Each of the k pieces
+-- (1 to 64) is two words, pushed left to right, so piece 0 is deepest, at
+-- rsp + 16(k - 1): a string's address then its length, or a decimal's n then
+-- its width (0 for none), the second word on top. Bit i of the mask says that
+-- piece i is a decimal. Both ops walk the pieces twice with the two helpers
+-- below, r10 going from piece 0 down to rsp, so their length is the same for
+-- every k and mask. Scratch registers only (rax rcx rdx rsi rdi r8 r9 r10 r11);
+-- the direction flag is clear by the process ABI.
+--
+-- Pass 1, 81 bytes: r9 = the total length. A decimal's digits are counted by
+-- dividing by 10, and its width word becomes its field's width, the larger of
+-- the digits and the width, so that pass 2 reads either kind's length from the
+-- same word. Leaves the mask in r8.
+func nc_emit_pieces_measure(buf, k, mask):
+    -- r8 = mask; r11 = r8; r9 = 0; rcx = 10; r10 = piece 0.
+    do append_str(buf, "\x49\xb8")
+    buf = nc_append_le64(buf, mask)
+    do append_str(buf, "\x4d\x89\xc3\x45\x31\xc9\xb9\x0a\x00\x00\x00\x4c\x8d\x94\x24")
+    buf = nc_append_le32(buf, 16 * (k - 1))
+    -- each piece (offset 29): its bit falls out of r11; a string adds its length.
+    do append_str(buf, "\x49\xd1\xeb\x72\x05\x4d\x03\x0a\xeb\x21")
+    -- a decimal (offset 39): rsi = the digits of n, at least one.
+    do append_str(buf, "\x49\x8b\x42\x08\x31\xf6\x31\xd2\x48\xf7\xf1\x48\xff\xc6\x48\x85\xc0\x75\xf3")
+    -- the larger of the digits and the width, kept and added (offset 58).
+    do append_str(buf, "\x49\x3b\x32\x73\x03\x49\x8b\x32\x49\x89\x32\x49\x01\xf1")
+    -- the next piece, until the top one is done (offset 72, end 81).
+    do append_str(buf, "\x49\x83\xea\x10\x49\x39\xe2\x73\xcc")
+    return buf
+end
+
+-- Pass 2, 67 bytes: writes the pieces from rdi on, leaving rdi past the last.
+func nc_emit_pieces_write(buf, k):
+    do append_str(buf, "\x4c\x8d\x94\x24")
+    buf = nc_append_le32(buf, 16 * (k - 1))
+    -- each piece (offset 8): its bit, its length in rcx; a string is copied.
+    do append_str(buf, "\x49\xd1\xe8\x49\x8b\x0a\x72\x08\x49\x8b\x72\x08\xf3\xa4\xeb\x22")
+    -- a decimal (offset 24): the field filled with '0', then the digits of n
+    -- written backwards from its end.
+    do append_str(buf, "\xb0\x30\xf3\xaa\x49\x8b\x42\x08\x48\x89\xfe\xb9\x0a\x00\x00\x00")
+    do append_str(buf, "\x31\xd2\x48\xf7\xf1\x80\xc2\x30\x48\xff\xce\x88\x16\x48\x85\xc0\x75\xee")
+    -- the next piece, until the top one is done (offset 58, end 67).
+    do append_str(buf, "\x49\x83\xea\x10\x49\x39\xe2\x73\xc5")
+    return buf
+end
+
+-- concat: takes exactly the total from the bump heap (1 byte for an empty
+-- result, as freeze does), writes the pieces there and pushes the new string.
+-- 203 bytes (nc_group_single_len).
+func nc_emit_concat(buf, k, mask, oom_off):
+    buf = nc_emit_pieces_measure(buf, k, mask)
+    -- rdi = the total, or 1 (offset 81).
+    do append_str(buf, "\x4c\x89\xcf\x48\x85\xff\x75\x05\xbf\x01\x00\x00\x00")
+    buf = nc_emit_heap_alloc(buf, oom_off)
+    -- r11 and rdi = the new storage (offset 119).
+    do append_str(buf, "\x49\x89\xc3\x48\x89\xc7")
+    buf = nc_emit_pieces_write(buf, k)
+    -- drop the pieces; push the address, then the length (offset 192, end 203).
+    do append_str(buf, "\x48\x81\xc4")
+    buf = nc_append_le32(buf, 16 * k)
+    do append_str(buf, "\x41\x53\x41\x51")
+    return buf
+end
+
+-- extend: the buffer's header lies beneath the pieces, at rsp + 16k. When the
+-- new length passes the capacity, storage of max(2 * capacity, new length)
+-- bytes comes from the bump heap in one piece and the old bytes move over, as
+-- in buffer_fill; the header changes only after that. A string never shares a
+-- buffer's storage, so the pieces are still good to read. Pushes the new
+-- length. No carry check on the lengths: each is a string that is in memory, or
+-- at most 20. 253 bytes (nc_group_single_len).
+func nc_emit_extend(buf, k, mask, oom_off):
+    buf = nc_emit_pieces_measure(buf, k, mask)
+    do append_str(buf, "\x4c\x8b\x9c\x24")
+    buf = nc_append_le32(buf, 16 * k)
+    -- r11 = header; rdx = old length; r9 = new length; rcx = capacity; room
+    -- when capacity >= new length: jump to offset 167 (offset 89).
+    do append_str(buf, "\x49\x8b\x13\x49\x01\xd1\x49\x8b\x4b\x08\x4c\x39\xc9\x73\x3f")
+    -- grow: rdi = 2 * capacity, or the new length when the doubling wraps or
+    -- falls short of it (offset 104).
+    do append_str(buf, "\x48\xd1\xe1\x72\x05\x4c\x39\xc9\x73\x03\x4c\x89\xc9\x48\x89\xcf")
+    buf = nc_emit_heap_alloc(buf, oom_off)
+    -- rsi = old data; the header takes the new capacity and data; the old bytes
+    -- move, leaving rdi past them; jump to offset 174 (offset 145).
+    do append_str(buf, "\x49\x8b\x73\x10\x49\x89\x7b\x08\x49\x89\x43\x10")
+    do append_str(buf, "\x48\x89\xc7\x48\x89\xd1\xf3\xa4\xeb\x07")
+    -- room: rdi = data + old length (offset 167).
+    do append_str(buf, "\x49\x8b\x7b\x10\x48\x01\xd7")
+    -- the header takes the new length (offset 174).
+    do append_str(buf, "\x4d\x89\x0b")
+    buf = nc_emit_pieces_write(buf, k)
+    -- drop the pieces and the buffer; push the new length (offset 244, end 253).
+    do append_str(buf, "\x48\x81\xc4")
+    buf = nc_append_le32(buf, 16 * k + 8)
+    do append_str(buf, "\x41\x51")
+    return buf
+end
+
+-- shorten (op 71): pop rcx (n); pop r8 (header); r9 = length; n past it faults
+-- through get's located route (P in rcx, the count in r9; base instr_off + 23).
+-- Otherwise the length becomes n and the capacity stays; pushes n. 27 bytes.
+func nc_emit_shorten(buf, line, diag_get_off, instr_off):
+    do append_str(buf, "\x59\x41\x58\x4d\x8b\x08\x4c\x39\xc9\x76")
+    do append(buf, nc_fault_route_len())
+    buf = nc_emit_fault_route(buf, line, diag_get_off, instr_off + 23)
+    do append_str(buf, "\x49\x89\x08\x51")
+    return buf
+end
+
 func nc_emit_process_exit(buf):
     -- 10 bytes: pop rdi; mov eax,231; syscall; ud2. Linux exit_group
     -- supplies the low eight status bits to the parent. Never fall through
@@ -2873,6 +2990,12 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
             buf = nc_emit_buffer_copy(buf, get(fn.6, i), diag_base + nc_fault_diag_get_rel(), instr_off)
         elif op == 67:
             buf = nc_emit_buffer_fill(buf, get(fn.6, i), diag_base + nc_fault_diag_append_rel(), instr_off, oom_off)
+        elif op == 69:
+            buf = nc_emit_concat(buf, a, instr.2, oom_off)
+        elif op == 70:
+            buf = nc_emit_extend(buf, a, instr.2, oom_off)
+        elif op == 71:
+            buf = nc_emit_shorten(buf, get(fn.6, i), diag_base + nc_fault_diag_get_rel(), instr_off)
         end
         i = g.1
     end

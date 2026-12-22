@@ -1668,6 +1668,22 @@ func op_arr_set():
     return 68
 end
 
+-- Text made of pieces (69-71). concat(p1, ..., pk) makes a new string,
+-- extend(b, p1, ..., pk) adds the pieces to buffer b and gives its new length;
+-- both carry (k, mask), bit i of the mask set when piece i is a decimal(...).
+-- shorten(b, n) makes b's length n, with get's fault wording.
+func op_concat():
+    return 69
+end
+
+func op_extend():
+    return 70
+end
+
+func op_shorten():
+    return 71
+end
+
 func nc_is_hosted_memory_builtin(name):
     return equal(name, "linux_syscall6") or equal(name, "buffer_address") or equal(name, "buffer_get") or equal(name, "buffer_set") or equal(name, "buffer_length") or equal(name, "buffer_copy") or equal(name, "buffer_fill")
 end
@@ -1909,6 +1925,37 @@ func emit_exprs(kids, i, n, env, ir, strings, nodes, prog_idx, type_pool, caller
     return ir
 end
 
+-- decimal(n) and decimal(n, width) are syntax, not calls of their own: a piece
+-- is a number only when it is written so, directly inside concat or extend.
+func nc_is_decimal_piece(node):
+    return equal(node.0, "call") and equal(get(node.1, 0), "decimal")
+end
+
+-- Lowers the pieces from kids[i] on, left to right, each to two words: a string
+-- as it is (address, length), a decimal as n and its width (0 when it has
+-- none). Returns the mask, bit 0 for the first piece.
+func emit_text_pieces(kids, i, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let mask = 0
+    let bit = 1
+    while i < count(kids):
+        let piece = get(nodes, get(kids, i))
+        if nc_is_decimal_piece(piece):
+            ir = emit_expr(get(piece.2, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+            let width = 0
+            if count(piece.2) == 2:
+                width = parse_decimal(get(get(nodes, get(piece.2, 1)).1, 0))
+            end
+            ir = emit_instr_line(ir, op_push_int(), width, 0, piece.3)
+            mask = mask + bit
+        else:
+            ir = emit_expr(get(kids, i), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        end
+        bit = bit * 2
+        i = i + 1
+    end
+    return mask
+end
+
 func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let call_line = get(nodes, call_node_idx).3
     if equal(name, "new_array"):
@@ -1917,6 +1964,15 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
             return fault("bad new_array meta")
         end
         return emit_instr_meta(ir, op_new_array(), 0, 0, nc_type_intern_array(type_pool, nc_type_erase(type_pool, elem.1)), call_line)
+    end
+    if equal(name, "concat"):
+        let concat_mask = emit_text_pieces(kids, 0, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_concat(), count(kids), concat_mask, call_line)
+    end
+    if equal(name, "extend"):
+        ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        let extend_mask = emit_text_pieces(kids, 1, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_extend(), count(kids) - 1, extend_mask, call_line)
     end
     ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if equal(name, "linux_syscall6"):
@@ -1957,6 +2013,9 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
     end
     if equal(name, "slice"):
         return emit_instr_line(ir, op_slice(), 0, 0, call_line)
+    end
+    if equal(name, "shorten"):
+        return emit_instr_line(ir, op_shorten(), 0, 0, call_line)
     end
     if equal(name, "equal"):
         return emit_instr_line(ir, op_equal(), 0, 0, call_line)
@@ -3401,6 +3460,9 @@ func err_is_builtin_name(name):
     if equal(name, "length") or equal(name, "index") or equal(name, "slice"):
         return true
     end
+    if equal(name, "concat") or equal(name, "extend") or equal(name, "shorten") or equal(name, "decimal"):
+        return true
+    end
     if equal(name, "equal") or equal(name, "new_buffer") or equal(name, "freeze"):
         return true
     end
@@ -3451,6 +3513,9 @@ func err_value_builtin_arity(name):
     if equal(name, "slice"):
         return 3
     end
+    if equal(name, "shorten"):
+        return 2
+    end
     if equal(name, "equal"):
         return 2
     end
@@ -3467,6 +3532,19 @@ func err_value_builtin_arity(name):
         return 1
     end
     return 0
+end
+
+-- Whether a value builtin takes n arguments: concat 1 to 64 pieces, extend a
+-- buffer and 1 to 64 pieces, any other exactly its one count. (64 is the width
+-- of the piece mask.)
+func err_value_builtin_arity_ok(name, n):
+    if equal(name, "concat"):
+        return n >= 1 and n <= 64
+    end
+    if equal(name, "extend"):
+        return n >= 2 and n <= 65
+    end
+    return n == err_value_builtin_arity(name)
 end
 
 func err_void_builtin_arity(name):

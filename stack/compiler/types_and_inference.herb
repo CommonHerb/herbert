@@ -2269,7 +2269,51 @@ func nc_has_value_arity_guard(name):
     if equal(name, "index") or equal(name, "slice"):
         return true
     end
+    if equal(name, "concat") or equal(name, "extend") or equal(name, "shorten"):
+        return true
+    end
     return equal(name, "equal") or equal(name, "get")
+end
+
+func nc_decimal_misplaced(pool, line):
+    return nc_infer_fail(pool, 449, line, "decimal belongs directly inside concat or extend, its width written as a number from 1 to 20")
+end
+
+-- The pieces of concat and extend, from kids[i] on: each a string (438 for a
+-- buffer, 430 for anything else), or decimal(n) or decimal(n, width) written in
+-- place, n an int and width an int literal from 1 to 20 (449).
+func nc_infer_text_pieces(pool, nodes, prog_idx, kids, i, env, sig, fn_idx, funcs, n_params, line, changed):
+    while i < count(kids):
+        let piece = get(nodes, get(kids, i))
+        let r = (0, env, sig, 0)
+        if nc_is_decimal_piece(piece):
+            let args = piece.2
+            if count(args) != 1 and count(args) != 2:
+                return (nc_infer_fail(pool, 420, piece.3, "decimal"), env, sig, changed)
+            end
+            if count(args) == 2:
+                let wn = get(nodes, get(args, 1))
+                if not equal(wn.0, "int"):
+                    return (nc_decimal_misplaced(pool, piece.3), env, sig, changed)
+                end
+                let width = parse_decimal(get(wn.1, 0))
+                if width < 1 or width > 20:
+                    return (nc_decimal_misplaced(pool, piece.3), env, sig, changed)
+                end
+            end
+            r = nc_constrain_expr(pool, nodes, prog_idx, get(args, 0), env, nc_type_int(), sig, fn_idx, funcs, n_params)
+        else:
+            r = nc_constrain_string_value(pool, nodes, prog_idx, get(kids, i), env, sig, fn_idx, funcs, n_params, line)
+        end
+        changed = nc_or_changed(changed, r.3)
+        if r.0 != 0:
+            return (r.0, r.1, r.2, changed)
+        end
+        env = r.1
+        sig = r.2
+        i = i + 1
+    end
+    return (0, env, sig, changed)
 end
 
 -- All six hosted calls return int. Buffer calls constrain their first argument
@@ -2413,7 +2457,7 @@ func nc_infer_expr(pool, nodes, prog_idx, idx, env, sig, fn_idx, funcs, n_params
         let name = get(node.1, 0)
         -- Check count before indexing or inferring arguments. Extra arguments
         -- must not escape inference and reach lowering without call metadata.
-        if nc_has_value_arity_guard(name) and count(kids) != err_value_builtin_arity(name):
+        if nc_has_value_arity_guard(name) and not err_value_builtin_arity_ok(name, count(kids)):
             return (nc_infer_fail(pool, 420, node.3, name), 0, env, sig, 0)
         end
         if nc_is_hosted_memory_builtin(name):
@@ -2477,6 +2521,38 @@ func nc_infer_expr(pool, nodes, prog_idx, idx, env, sig, fn_idx, funcs, n_params
                 return (t.0, 0, t.1, t.2, nc_or_changed(nc_or_changed(s.3, f.3), t.3))
             end
             return (0, nc_type_string(), t.1, t.2, nc_or_changed(nc_or_changed(s.3, f.3), t.3))
+        end
+        if equal(name, "concat"):
+            let cp = nc_infer_text_pieces(pool, nodes, prog_idx, kids, 0, env, sig, fn_idx, funcs, n_params, node.3, 0)
+            if cp.0 != 0:
+                return (cp.0, 0, cp.1, cp.2, cp.3)
+            end
+            return (0, nc_type_string(), cp.1, cp.2, cp.3)
+        end
+        if equal(name, "extend"):
+            let eb = nc_constrain_buffer_value(pool, nodes, prog_idx, get(kids, 0), env, sig, fn_idx, funcs, n_params, node.3)
+            if eb.0 != 0:
+                return (eb.0, 0, eb.1, eb.2, eb.3)
+            end
+            let ep = nc_infer_text_pieces(pool, nodes, prog_idx, kids, 1, eb.1, eb.2, fn_idx, funcs, n_params, node.3, eb.3)
+            if ep.0 != 0:
+                return (ep.0, 0, ep.1, ep.2, ep.3)
+            end
+            return (0, nc_type_int(), ep.1, ep.2, ep.3)
+        end
+        if equal(name, "shorten"):
+            let sb = nc_constrain_buffer_value(pool, nodes, prog_idx, get(kids, 0), env, sig, fn_idx, funcs, n_params, node.3)
+            if sb.0 != 0:
+                return (sb.0, 0, sb.1, sb.2, sb.3)
+            end
+            let sn = nc_constrain_expr(pool, nodes, prog_idx, get(kids, 1), sb.1, nc_type_int(), sb.2, fn_idx, funcs, n_params)
+            if sn.0 != 0:
+                return (sn.0, 0, sn.1, sn.2, nc_or_changed(sb.3, sn.3))
+            end
+            return (0, nc_type_int(), sn.1, sn.2, nc_or_changed(sb.3, sn.3))
+        end
+        if equal(name, "decimal"):
+            return (nc_decimal_misplaced(pool, node.3), 0, env, sig, 0)
         end
         if equal(name, "new_buffer"):
             return (0, nc_type_buffer(), env, sig, 0)

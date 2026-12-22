@@ -67,6 +67,15 @@ func nc_opcode_name_for_diag(op):
     if op == 68:
         return "ARR_SET"
     end
+    if op == 69:
+        return "CONCAT"
+    end
+    if op == 70:
+        return "EXTEND"
+    end
+    if op == 71:
+        return "SHORTEN"
+    end
     if op == 1:
         return "PUSH_BOOL"
     end
@@ -344,6 +353,28 @@ func nc_meta_call_arg_words(pool, funcs, sig, callee_idx):
     return nc_meta_call_arg_words_loop(pool, sig, callee_idx, 0, fn.2, 0)
 end
 
+-- Pops the k pieces of a CONCAT or EXTEND, the last one first: two ints (n and
+-- its width) where the mask has the piece's bit, a string where it does not.
+func nc_meta_pop_text_pieces(pool, stack, k, mask, line):
+    while k != 0:
+        k = k - 1
+        let p = (0, stack, 0)
+        if ((mask >> k) & 1) == 1:
+            p = nc_meta_pop_expect(pool, stack, nc_type_int(), line)
+            if p.0 == 0:
+                p = nc_meta_pop_expect(pool, p.1, nc_type_int(), line)
+            end
+        else:
+            p = nc_meta_pop_expect(pool, stack, nc_type_string(), line)
+        end
+        if p.0 != 0:
+            return (p.0, p.1)
+        end
+        stack = p.1
+    end
+    return (0, stack)
+end
+
 func nc_meta_pop_hosted_memory(pool, stack, remaining, is_buffer, two_buffers, line):
     while remaining != 0:
         let want = nc_type_int()
@@ -606,7 +637,7 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
         elif na_type != 0:
             return MetaScan(nc_fail(439, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
         end
-        if (op >= 26 and op <= 32) or op == 67 or op == 68:
+        if (op >= 26 and op <= 32) or (op >= 67 and op <= 70):
             has_heap = 1
         end
         max_stack = nc_max_i(max_stack, nc_stack_word_depth(pool, stack))
@@ -830,6 +861,22 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
                 return MetaScan(cut_s.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(cut_s.1, nc_type_string())
+        elif op == 69 or op == 70:
+            -- CONCAT, EXTEND (k, mask): k pieces, for EXTEND above a buffer.
+            -- Pushes the new string, or the buffer's new length.
+            let pieces = nc_meta_pop_text_pieces(pool, stack, instr.1, instr.2, line)
+            if pieces.0 != 0:
+                return MetaScan(pieces.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+            end
+            if op == 69:
+                stack = nc_stack_push(pieces.1, nc_type_string())
+            else:
+                let into = nc_meta_pop_expect(pool, pieces.1, nc_type_buffer(), line)
+                if into.0 != 0:
+                    return MetaScan(nc_fail(437, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                end
+                stack = nc_stack_push(into.1, nc_type_int())
+            end
         elif op == 26:
             heap_entry = (4, 0, 0)
             stack = nc_stack_push(stack, nc_type_buffer())
@@ -1032,14 +1079,15 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
                 return MetaScan(sw.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(sw.1, nc_type_int())
-        elif (op >= 58 and op <= 62) or op == 66 or op == 67:
+        elif (op >= 58 and op <= 62) or op == 66 or op == 67 or op == 71:
             -- buffer_copy (66) pops dst, at, src, from, n: buffers at the first
             -- and third argument (remaining 1 and 3), ints elsewhere; pushes n.
             -- buffer_fill (67) pops b, n, v: a buffer first, ints after; pushes n.
+            -- shorten (71) pops b, n; pushes n.
             let arity = 1
             if op == 58:
                 arity = 7
-            elif op == 60:
+            elif op == 60 or op == 71:
                 arity = 2
             elif op == 61:
                 arity = 3

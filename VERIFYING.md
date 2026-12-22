@@ -38,10 +38,10 @@ the one byte can then not be set.
 - `checks/first.cases`: thirty-three small programs covering the basics, each with the output it must print (three of
   them the native-today examples in `examples/`, and eighteen the rundown sheet, `examples/rundown_sheet.herb`: seven
   shows it times and eleven it must refuse).
-- `checks/language.cases`: 972 cases of what the compiler accepts and refuses: a program with the output, error output
+- `checks/language.cases`: 1,077 cases of what the compiler accepts and refuses: a program with the output, error output
   and exit status it must give, or the exact words the compiler must refuse it in. 588 came from the Python checks'
-  conformance corpus. The other 384 were written by hand from [the language guide](docs/LANGUAGE.md): 316 for what
-  the Python and shell checks held and these did not, 36 for `slice` and 32 for `\x`:
+  conformance corpus. The other 489 were written by hand from [the language guide](docs/LANGUAGE.md): 316 for what
+  the Python and shell checks held and these did not, 36 for `slice`, 32 for `\x` and 105 for joining text:
   - **Memory, output and Linux** (78): the out-of-memory message where a fill's count wraps and where input is larger
     than the heap left (with input that still fits beside it), the heap that cannot be reserved under an
     address-space limit, a result that cannot be written (a full device, a closed output, and a reader gone with the
@@ -106,6 +106,18 @@ the one byte can then not be set.
     `:`, `@`, `G`, a backtick, `g`), a newline (at the literal's line) and the end of the source; in a char none, one,
     a newline (at the literal's line) and the end of the source. Both digits and then the end of the source is a string
     not closed (107) or a char not closed (109), `'\x414'` is a char not closed (109) and `\X` an unknown escape (104).
+  - **Joining text** (105): `concat`, `extend`, `shorten` and `decimal`. 52 run: one piece, 64 pieces, 64 numbers and
+    empty pieces; a result that takes exactly its length from the heap; numbers at 0, at each power of ten's edge, at
+    2^64 - 1, at ten times 2^32 and with widths to 20, in `concat` and in `extend`; a buffer that grows from 2, 4 and
+    8, past double, and from part full by its capacity and not its length, taking just that; a thousand rewrites
+    after `shorten` that take no heap; an alias; pieces worked out once, left to right, one of them adding to the
+    buffer itself; the values waiting beneath a call of 2 and of 64 pieces; texts of 21,003 and 42,007 bytes whole;
+    types settled only through a chain of calls; a tail call a million deep; a `concat` and an `extend` that need
+    2^32 bytes, past the heap; `shorten` past the length by a little, at `0 - 1` and at a number small only in its low
+    32 bits, and a read past a shortened length; the word `decimal` as text, as a local and inside longer names; and
+    the guide's Example 7. 53 are refused: a wrong count (420), `decimal` out of place or with a wrong width (449), a
+    wrong type (430), a buffer as a piece, the 64th included (438), something else given for the buffer (437), and a
+    function or a record with one of the names (429, 447), with the line named when a call is written over several.
 
   Several of these programs run themselves a second time, to give that run a closed input, a pipe or a limit. They
   need `/dev/full`, a pipe with a name made in the runner's folder, stop and continue signals and a hard stack limit
@@ -207,8 +219,8 @@ that holds the first's program byte for byte; otherwise the case fails with `the
 programs`, or `the other compiler did not build it` and what it said on standard error. Then the first's program is
 put back (an empty folder the second left in its place removed) and run. A refused case is judged on the first
 compiler alone, and the second's marker, error output after a success and memory are not held. The runner's last line
-counts the programs compared and those that differed: with a copy of the seed as the second, 819 of the 1,327 cases,
-none differing, in about 60 seconds (2026-11-25). That line is the proof the comparison ran; a run given `SAME` that
+counts the programs compared and those that differed: with a copy of the seed as the second, 871 of the 1,432 cases,
+none differing, in about 64 seconds (2026-12-21). That line is the proof the comparison ran; a run given `SAME` that
 ends without it did not compare. Without `SAME` nothing changes. The runner is given a copy of the second compiler
 made executable, so the committed seed itself may be named. A second compiler that is not a plain file the runner may
 run stops it before the first case, even a run whose every case is refused, and one Linux will not start stops it at
