@@ -125,7 +125,7 @@ say why.
   and decimal numbers, rendered without temporary per-frame strings.
 - `grid_map.herb`: bounded rectangular ASCII tile maps with enclosure, unique
   spawn and reachable collectible checks. Used by the maze.
-- `utf8.herb`: strict scalar decoding/encoding without allocation or normalization.
+- `utf8.herb`: strict scalar decoding/encoding without allocation or normalization. Used by Notes and election.
 - `unicode_tables.herb` and `unicode_grapheme.herb`: pinned Unicode 18 data and
   extended grapheme boundaries. Data provenance and regeneration are documented
   in [the Unicode guide](../docs/UNICODE.md).
@@ -660,10 +660,10 @@ and the reason. All allocate.
 | `files_read(path)` | all of the file as text, byte for byte; a link is followed. Any size up to 1,878,999,999 bytes that the heap still has room for twice; past that it stops and says so, or the program ends out of memory |
 | `files_lines(path)` | an array of its lines, without their newlines (or a carriage return just before one), and without the byte order mark, three bytes nobody sees, that a spreadsheet may put in front of the first |
 | `files_save(path, s)` | 0; the file is now `s`, whole or not at all: `s` goes into a new file in the same folder, onto the disk, and then takes the name in one step. What it keeps and where it stops is below |
-| `files_add_to(path, s)` | 0; `s` at the end of the file, which is made when it is not there. `s` brings its own `\n`. Programs that add with this go one after another. Stops at a link, a folder and a file this user may not write; a part that was written is taken out again, or the stop says that it is there, and a file it had to make stays, empty |
+| `files_add_to(path, s)` | 0; `s` at the end of the file, which is made when it is not there. `s` brings its own `\n`. Programs that add with this go one after another; where Linux gives no lock for that (some network disks), it stops and adds nothing. Stops at a link, a folder and a file this user may not write. When only a part of `s` fits, the stop says that a part is in the file: it stays there, since taking it out could take another program's text with it. A file it had to make stays too |
 | `files_there(path)` | true when a file or folder is there, false when nothing is; stops when Linux will not say |
 | `files_names(path)` | an array of the names in the folder, in no order: files, and folders and links too, which `files_read` or `files_save` may stop at. To work through files, take `files_under` |
-| `files_under(path)` | an array of `FilesFound` (`path`, `size` in bytes), one for each plain file in the folder and the folders inside it, in no order; links, and what goes away meanwhile, are left out. A folder it may not read stops it |
+| `files_under(path)` | an array of `FilesFound` (`path`, `size` in bytes), one for each plain file in the folder and the folders inside it, in no order; links, and what goes away or becomes a link meanwhile, are left out, and only `path` itself may lead through a link. A folder it may not read stops it, and so does one too deep: each folder on the way down stays open, and Linux as a rule lets a program have 1,024 files open. A path of more than 4,095 bytes is given too, but nothing here opens a file by it |
 | `files_checksum(path)` | the file's SHA-256 checksum, 64 hex digits; needs `sha256.herb`; read in steps, so a file of any size (about 15 MB a second) |
 
 **What a save keeps.** An old file's owner, group and permissions, those given to people by name (an ACL) too; a second
@@ -671,7 +671,15 @@ name (a hard link) keeps the old bytes. Not kept: other marks a program may have
 Because it is a new file that takes the old one's place, a save stops, where `files_add_to` would go on, in a folder
 this user may not write in and at a file that belongs to someone else or to a group this user is not in, for the new one
 could not be theirs. It stops too at a link, a folder, anything else that is not a plain file, and a file this user may
-not write. The old file then stays as it was, and nothing is left beside it; also not when the program is stopped half
+not write.
+
+The old file's owner, group and permissions are read once `s` is on the disk, and looked at again just before the new
+file takes the name. When another program has changed them between the two, or has taken the file away, or has made one
+where there was none when the save began, the save stops and leaves that as it is. After the last look there is still an
+instant, a few calls to Linux long, in which such a change is not seen and is lost. What another program writes into the
+old file during a save is lost in any case: the file is what the last save made it.
+
+After a stop the old file is as it was, and nothing is left beside it; also not when the program is stopped half
 way, by Ctrl-C or `kill -9`, but for the instant between the new file's getting a name and its taking the old one's
 place. On a disk that has no files without a name (some network and USB disks) a program stopped half way leaves
 `.herbert-save-NUMBERS.tmp`.
@@ -679,7 +687,8 @@ place. On a disk that has no files without a name (some network and USB disks) a
 `files_take(fd, name)` is `files_read` for a descriptor already open, `files_unmarked(s)` is `s` without a byte order
 mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, `files_refuse`, `files_fail`,
 `files_path`, `files_look`, `files_kind`, `files_size`, `files_open`, `files_await`, `files_target`, `files_no_signal`,
-`files_folder`, `files_put`, `files_permit`, `files_list`, `files_sort_out` and `files_digest` are its internal steps.
+`files_folder`, `files_put`, `files_meanwhile`, `files_self`, `files_people`, `files_rights`, `files_same`,
+`files_permit`, `files_list`, `files_walk` and `files_digest` are its internal steps.
 
 ### program.herb
 

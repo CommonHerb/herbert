@@ -38,6 +38,9 @@ precinct. Leave the votes empty until the precinct reports: it then counts as a 
 candidate with no votes in a precinct that is in gets a 0. Blank lines, rows with nothing but commas and empty columns
 after the fifth are skipped. With no file named, the results can be piped in: `./build/election < results.csv`.
 
+A precinct that lists no row at all for a candidate counts as nothing for them, and is in all the same, since write-ins
+are commonly listed that way. So a row left out by mistake is not noticed.
+
 Capitals and the number of blanks make no difference to a name: `DANA PRUITT` in one county is `Dana Pruitt` in the
 next, and the table shows the first way it was written. Any other difference makes two names of it (`D. Pruitt`, or an
 `É` against an `e`), so look down the table for a candidate who is there twice. Accented capitals past `Þ`, such as `Ř`,
@@ -54,7 +57,10 @@ election: line 12: Bell 015 has votes for others and none for José Okafor; writ
 
 So it is for a candidate counted twice in a precinct, for a precinct where some candidates have votes and another's
 field is still empty, for a name missing, for more than 99,999,999 votes in one precinct, for a file parted by
-semicolons, and for quote marks: a name with a comma in it cannot be read yet.
+semicolons, and for quote marks: a name with a comma in it cannot be read yet. And so it is for what nobody would see in
+the table: letters that are not in UTF-8 (a spreadsheet's plain `CSV` has them: save the file as `CSV UTF-8`), a control
+character, a tab among them, and the unseen mark that begins such a file when it stands further on, where two files were
+joined.
 
 ## How it is written
 

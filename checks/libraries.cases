@@ -14801,7 +14801,7 @@ func cut(named):
         -- Every write past the first three descriptors is interrupted (4), so the save goes on trying.
         let f = fault_new()
         do fault_fail_above(f, 1, 4, 0, 2)
-        if named: do fault_fail_equal(f, 2, 95, 1, 4784129) end
+        if named: do fault_fail_equal(f, 257, 95, 2, 4784129) end
         do fault_start(fault_ready(f))
         do files_save("files-cut/page", "new")
         do process_exit(0)
@@ -14866,7 +14866,7 @@ func try(number, error, adding, named):
     end
     let f = fault_new()
     if number == 1: do fault_fail_above(f, 1, error, 0, 2) else: do fault_fail(f, number, error) end
-    if named: do fault_fail_equal(f, 2, 95, 1, 4784129) end
+    if named: do fault_fail_equal(f, 257, 95, 2, 4784129) end
     do fault_start(fault_ready(f))
     if adding: do files_add_to("files-fault/log", "new") else: do files_save("files-fault/kept", "new") end
     do process_exit(0)
@@ -14881,8 +14881,8 @@ func main():
     let i = 0
     while i < 2:
         let named = i == 1
-        sum = sum + try(1, 28, false, named) + try(1, 0, false, named) + try(93, 1, false, named) + try(93, 5, false, named) + try(192, 5, false, named) + try(199, 1, false, named) + try(91, 30, false, named) + try(91, 0, false, named)
-        sum = sum + try(74, 5, false, named) + try(3, 122, false, named) + try(82, 13, false, named) + try(82, 99, false, named)
+        sum = sum + try(1, 28, false, named) + try(1, 0, false, named) + try(93, 1, false, named) + try(93, 5, false, named) + try(191, 5, false, named) + try(199, 1, false, named) + try(91, 30, false, named) + try(91, 0, false, named)
+        sum = sum + try(74, 5, false, named) + try(3, 122, false, named) + try(264, 13, false, named) + try(264, 99, false, named)
         i = i + 1
     end
     sum = sum + try(265, 5, false, false) + try(1, 28, true, false) + try(3, 5, true, false)
@@ -14890,7 +14890,9 @@ func main():
     -- On a disk without files that have no name, and on one without ACLs (95), a save is a save.
     do flogger(concat(decimal(try(265, 5, false, true)), " ", files_read("files-fault/kept"), "\n"))
     do files_save("files-fault/kept", "old")
-    do flogger(concat(decimal(try(192, 95, false, false)), " ", files_read("files-fault/kept"), "\n"))
+    do flogger(concat(decimal(try(191, 95, false, false)), " ", files_read("files-fault/kept"), "\n"))
+    do files_save("files-fault/kept", "old")
+    do flogger(concat(decimal(try(199, 95, false, false)), " ", files_read("files-fault/kept"), "\n"))
     do files_save("files-fault/kept", "old")
     -- Nor does it matter when there was no ACL to take off (61).
     do flogger(concat(decimal(try(199, 61, false, false)), " ", files_read("files-fault/kept"), "\n"))
@@ -14899,6 +14901,7 @@ end
 ----
 stdout until ----
 27 old lognew 2
+0 new
 0 new
 0 new
 0 new
@@ -14933,7 +14936,129 @@ a.out: cannot add to files-fault/log: the disk is full
 a.out: cannot add to files-fault/log: the disk gave an error; some or all of the text may be in it
 ----
 end
-case files: a file past the size allowed is an error and not the end by a signal: a save leaves the old file, an adding takes its own part out again
+case files: a save leaves alone a file that has come there, or gone, since it first looked, and one that may not be looked at again, on every kind of disk, and nothing is left beside it
+libs linux text files fault
+source until ----
+-- A save with the system call number failing with error: always, or when argument arg is value.
+func try(name, number, error, arg, value, named):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0:
+        let status = linux_buffer(8)
+        do linux_syscall6(61, 0 - 1, buffer_address(status), 0, 0, 0, 0)
+        return linux_u32(status, 0) >> 8
+    end
+    let f = fault_new()
+    if arg > 5: do fault_fail(f, number, error) else: do fault_fail_equal(f, number, error, arg, value) end
+    if named: do fault_fail_equal(f, 257, 95, 2, 4784129) end
+    do fault_start(fault_ready(f))
+    do files_save(concat("files-came/", name), "new")
+    do process_exit(0)
+    return 0
+end
+
+func main():
+    do linux_syscall6(83, buffer_address(linux_cstring("files-came")), 448, 0, 0, 0, 0)
+    do files_save("files-came/a", "another's")
+    let sum = 0
+    let i = 0
+    while i < 2:
+        -- 6 is the first look, lstat: with 2 it finds nothing there. 257 with 2752512 is how the later ones open the file.
+        sum = sum + try("a", 6, 2, 6, 0, i == 1) + try("a", 257, 2, 2, 2752512, i == 1) + try("a", 257, 5, 2, 2752512, i == 1) + try("b", 257, 5, 2, 2752512, i == 1)
+        i = i + 1
+    end
+    do flogger(concat(decimal(sum), " ", files_read("files-came/a"), " ", decimal(count(files_names("files-came"))), "\n"))
+    return linux_done("")
+end
+----
+stdout until ----
+8 another's 1
+----
+stderr until ----
+a.out: cannot save files-came/a: another program made it, took it away or changed its rights meanwhile, so it was left alone; save again
+a.out: cannot save files-came/a: another program made it, took it away or changed its rights meanwhile, so it was left alone; save again
+a.out: cannot save files-came/a: the disk gave an error
+a.out: cannot save files-came/b: the disk gave an error
+a.out: cannot save files-came/a: another program made it, took it away or changed its rights meanwhile, so it was left alone; save again
+a.out: cannot save files-came/a: another program made it, took it away or changed its rights meanwhile, so it was left alone; save again
+a.out: cannot save files-came/a: the disk gave an error
+a.out: cannot save files-came/b: the disk gave an error
+----
+end
+case files: two looks at a file's rights are the same when its bytes have changed or a save has put a new file in its place, and not when its permissions, its ACL or its kind have changed, or it is not there; one this user may not write is an error
+libs linux text files
+source until ----
+func at(s): return buffer_address(linux_cstring(s)) end
+
+func say(what, before, dir):
+    let now = files_rights(dir, linux_cstring("a"))
+    if files_same(before, now): do flogger(concat(what, ": the same\n")) else: do flogger(concat(what, ": not the same, ", decimal(0 - now.0), "\n")) end
+    return 0
+end
+
+func main():
+    do linux_syscall6(83, at("files-look"), 448, 0, 0, 0, 0)
+    do files_save("files-look/a", "old")
+    do linux_syscall6(90, at("files-look/a"), 384, 0, 0, 0, 0)
+    let dir = linux_open(linux_cstring("files-look"), 65536, 0)
+    let before = files_rights(dir, linux_cstring("a"))
+    do say("at once", before, dir)
+    do files_add_to("files-look/a", " and more")
+    do say("more in it", before, dir)
+    do files_save("files-look/a", "new")
+    do say("saved again", before, dir)
+    do linux_syscall6(90, at("files-look/a"), 416, 0, 0, 0, 0)
+    do say("for the group to read", before, dir)
+    do linux_syscall6(90, at("files-look/a"), 256, 0, 0, 0, 0)
+    do say("not to be written", before, dir)
+    -- An ACL that gives user 65534 nothing, so that the nine letters stay: 1 the owner, 2 a person, 4 the group, 16 the most, 32 the others.
+    do linux_syscall6(90, at("files-look/a"), 384, 0, 0, 0, 0)
+    do say("as it was", before, dir)
+    let acl = "\x02\0\0\0\x01\0\x06\0\xff\xff\xff\xff\x02\0\0\0\xfe\xff\0\0\x04\0\0\0\xff\xff\xff\xff\x10\0\0\0\xff\xff\xff\xff\x20\0\0\0\xff\xff\xff\xff"
+    do linux_syscall6(188, at("files-look/a"), at("system.posix_acl_access"), at(acl), length(acl), 0, 0)
+    do say("an ACL", before, dir)
+    do linux_syscall6(87, at("files-look/a"), 0, 0, 0, 0, 0)
+    do say("gone", before, dir)
+    do linux_syscall6(88, at("b"), at("files-look/a"), 0, 0, 0, 0)
+    do say("a link", before, dir)
+    return linux_done("")
+end
+----
+stdout until ----
+at once: the same
+more in it: the same
+saved again: the same
+for the group to read: not the same, 0
+not to be written: not the same, 13
+as it was: the same
+an ACL: not the same, 0
+gone: not the same, 0
+a link: not the same, 0
+----
+end
+case files: a path may be as long as Linux takes one, 4,095 bytes, to save, to add to and to read
+libs linux text files
+source until ----
+func main():
+    let folder = "files-long"
+    do linux_syscall6(83, buffer_address(linux_cstring(folder)), 448, 0, 0, 0, 0)
+    let i = 0
+    while i < 21:
+        if i < 20: folder = concat(folder, "/", text_repeat("d", 200)) else: folder = concat(folder, "/", text_repeat("d", 62)) end
+        do linux_syscall6(83, buffer_address(linux_cstring(folder)), 448, 0, 0, 0, 0)
+        i = i + 1
+    end
+    let path = concat(folder, "/a")
+    do files_save(path, "one")
+    do files_save(path, "two")
+    do files_add_to(path, " three")
+    do flogger(concat(decimal(length(path)), " ", files_read(path), " ", decimal(count(files_names(folder))), "\n"))
+    return linux_done("")
+end
+----
+stdout until ----
+4095 two three 1
+----
+end
+case files: a file past the size allowed is an error and not the end by a signal: a save leaves the old file, an adding leaves the part that fits and says so
 libs linux text files
 source until ----
 func try(adding):
@@ -14959,24 +15084,26 @@ func main():
     do linux_write_all(fd, linux_cstring(old), 0, 900)
     do linux_close(fd)
     let a = try(false)
-    let b = try(true)
     if equal(files_read("files-size/log"), old): do flogger("as it was\n") end
+    let b = try(true)
+    if equal(files_read("files-size/log"), concat(old, text_repeat("b", 100))): do flogger("and a part\n") end
     return (a >> 8, b >> 8, count(files_names("files-size")))
 end
 ----
 stdout until ----
 as it was
+and a part
 (1, 1, 1)
 ----
 stderr until ----
 a.out: cannot save files-size/log: it would be larger than is allowed here
-a.out: cannot add to files-size/log: it would be larger than is allowed here
+a.out: cannot add to files-size/log: it would be larger than is allowed here; a part of the text is in it
 ----
 end
-case files: an adding that has no room and cannot take its part out again, the disk not letting it, another's text come behind it or no lock to be had against that, says that the part is there, and does not when no part went in; one to a file it had to make leaves that file, empty
-libs linux text files fault
+case files: an adding that has no room for all of its text says that a part is in the file, and does not when no part went in
+libs linux text files
 source until ----
-func try(path, number, error, count):
+func try(path, count):
     if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0:
         let status = linux_buffer(8)
         do linux_syscall6(61, 0 - 1, buffer_address(status), 0, 0, 0, 0)
@@ -14987,9 +15114,6 @@ func try(path, number, error, count):
     do linux_put64(limit, 0, 1000)
     do linux_put64(limit, 8, 1000)
     do linux_syscall6(160, 1, buffer_address(limit), 0, 0, 0, 0)
-    let f = fault_new()
-    do fault_fail(f, number, error)
-    do fault_start(fault_ready(f))
     do files_add_to(path, text_repeat("b", count))
     do process_exit(0)
     return 0
@@ -14997,22 +15121,58 @@ end
 
 func main():
     do files_save("files-part-1", text_repeat("a", 900))
-    do files_save("files-part-2", text_repeat("a", 900))
-    do files_save("files-part-4", text_repeat("a", 1000))
-    do files_save("files-part-5", text_repeat("a", 900))
-    -- 77 is ftruncate; 8 is lseek, which says where the file ended; 73 is flock.
-    return (try("files-part-1", 77, 1, 200), try("files-part-2", 8, 29, 200), try("files-part-3", 999, 1, 1001), try("files-part-4", 77, 1, 200), try("files-part-5", 73, 37, 200))
+    do files_save("files-part-3", text_repeat("a", 1000))
+    return (try("files-part-1", 200), try("files-part-2", 1001), try("files-part-3", 200))
 end
 ----
 stdout until ----
-(1000, 1000, 0, 1000, 1000)
+(1000, 1000, 1000)
 ----
 stderr until ----
 a.out: cannot add to files-part-1: it would be larger than is allowed here; a part of the text is in it
 a.out: cannot add to files-part-2: it would be larger than is allowed here; a part of the text is in it
 a.out: cannot add to files-part-3: it would be larger than is allowed here
-a.out: cannot add to files-part-4: it would be larger than is allowed here
-a.out: cannot add to files-part-5: it would be larger than is allowed here; a part of the text is in it
+----
+end
+case files: an adding that Linux gives no lock for adds nothing and says why, and a file it had to make stays, empty; one whose wait for the lock is interrupted goes on waiting
+libs linux text files fault
+source until ----
+-- An adding in a new process, every lock (73, flock) it asks for giving error; stopped after 0.2 s when wait is true. How it ended, as Linux says it.
+func try(path, error, wait):
+    let child = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if child == 0:
+        let f = fault_new()
+        do fault_fail(f, 73, error)
+        do fault_start(fault_ready(f))
+        do files_add_to(path, "new")
+        do process_exit(0)
+    end
+    let nap = linux_buffer(16)
+    do linux_put64(nap, 8, 200000000)
+    if wait:
+        do linux_sleep(nap)
+        do linux_syscall6(62, child, 9, 0, 0, 0, 0)
+    end
+    let status = linux_buffer(8)
+    do linux_syscall6(61, child, buffer_address(status), 0, 0, 0, 0)
+    return linux_u32(status, 0)
+end
+
+func main():
+    do files_save("files-lock", "old")
+    let ends = (try("files-lock", 37, false), try("files-lock", 95, false), try("files-lock-new", 37, false), try("files-lock", 4, true))
+    do flogger(concat("[", files_read("files-lock"), "] [", files_read("files-lock-new"), "]\n"))
+    return ends
+end
+----
+stdout until ----
+[old] []
+(256, 256, 256, 9)
+----
+stderr until ----
+a.out: cannot add to files-lock: Linux gives no lock on it, and without one the texts of two programs could mix; nothing was added
+a.out: cannot add to files-lock: Linux gives no lock on it, and without one the texts of two programs could mix; nothing was added
+a.out: cannot add to files-lock-new: Linux gives no lock on it, and without one the texts of two programs could mix; nothing was added
 ----
 end
 case files: text is added at a file's end as it is, with no newline of its own, the file made when it is not there; two programs that add at once do not mix their texts
@@ -15204,15 +15364,19 @@ a.out: cannot list listed/in/shut: you are not allowed to
 a.out: cannot look at half/a: you are not allowed to
 ----
 end
-case files: a folder that goes away while files_under walks, or is a file or a link by then, is left out; one that Linux will not open for another reason stops it
+case files: a folder that goes away while files_under walks, before it is opened or before it is listed, or is a file or a link by then, is left out; one that Linux will not open or list for another reason stops it
 libs linux text files fault
 source until ----
--- files_under with every folder below the one asked for failing to open (2; 720896 is how it opens those) with error, or every name failing to be looked at (6).
+-- files_under with the system call number failing with error in the folders below the one asked for: when they are opened (257; 720896 is how), when they are listed (217, on a descriptor past the first folder's) or when what is in them is looked at (262).
 func try(number, error):
     let child = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
     if child == 0:
+        let first = linux_open(linux_cstring("/dev/null"), 0, 0)
+        do linux_close(first)
         let f = fault_new()
-        if number == 2: do fault_fail_equal(f, 2, error, 1, 720896) else: do fault_fail(f, 6, error) end
+        if number == 257: do fault_fail_equal(f, 257, error, 2, 720896) end
+        if number == 217: do fault_fail_above(f, 217, error, 0, first) end
+        if number == 262: do fault_fail(f, 262, error) end
         do fault_start(fault_ready(f))
         do process_exit(count(files_under("gone")))
     end
@@ -15229,14 +15393,50 @@ func main():
     do files_save("gone/in/c", "x")
     do files_save("gone/in/d", "x")
     do files_save("gone/in/e", "x")
-    return (count(files_under("gone")), try(2, 2), try(2, 20), try(2, 40), try(2, 24), try(6, 2), try(6, 20))
+    do flogger(concat(decimal(count(files_under("gone"))), "\n"))
+    return (try(257, 2), try(257, 20), try(257, 40), try(257, 24), try(217, 2), try(217, 5), try(262, 2))
 end
 ----
 stdout until ----
-(5, 2, 2, 2, 1, 0, 0)
+5
+(2, 2, 2, 1, 2, 1, 0)
 ----
 stderr until ----
 a.out: cannot list gone/in: too many files are open
+a.out: cannot list gone/in: the disk gave an error
+----
+end
+case files: files_under goes from folder to folder by the folders themselves and not by their paths, so one that is moved away with a link put in its place never leads it to what the link shows
+libs linux text files
+source until ----
+func at(s): return buffer_address(linux_cstring(s)) end
+
+func main():
+    do linux_syscall6(83, at("walk"), 448, 0, 0, 0, 0)
+    do linux_syscall6(83, at("walk/a"), 448, 0, 0, 0, 0)
+    do linux_syscall6(83, at("walk/a/b"), 448, 0, 0, 0, 0)
+    do linux_syscall6(83, at("walk-out"), 448, 0, 0, 0, 0)
+    do linux_syscall6(83, at("walk-out/b"), 448, 0, 0, 0, 0)
+    do files_save("walk/a/b/inside", "1")
+    do files_save("walk-out/b/secret", "22")
+    do files_save("walk-out/b/inside", "333")
+    -- The walk stands in walk/a when that becomes a link.
+    let fd = linux_open(linux_cstring("walk/a"), 65536, 0)
+    do linux_syscall6(82, at("walk/a"), at("walk-away"), 0, 0, 0, 0)
+    do linux_syscall6(88, at("../walk-out"), at("walk/a"), 0, 0, 0, 0)
+    let found = new_array(FilesFound)
+    do files_walk(fd, "walk/a", found, linux_buffer(32768))
+    let i = 0
+    while i < count(found):
+        do flogger(concat(get(found, i).path, " ", decimal(get(found, i).size), "\n"))
+        i = i + 1
+    end
+    return count(files_under("walk"))
+end
+----
+stdout until ----
+walk/a/b/inside 1
+0
 ----
 end
 case files: a file's checksum is the one sha256sum prints, for no bytes, 3, 55, 56, 63, 64, 119, and past one and two reads of 16 KiB, and through a pipe that gives it in odd pieces; it is read in steps, so its size takes no heap
@@ -15302,14 +15502,11 @@ end
 case files: every call closes the file or folder it opened, over 200 rounds of all of them
 libs linux text sha256 files program
 source until ----
-func next():
-    let fd = linux_open(linux_cstring("/dev/null"), 0, 0)
-    do linux_close(fd)
-    return fd
-end
+-- How many files this program has open, the folder that says so among them.
+func opened(): return count(files_names("/proc/self/fd")) end
 
 func main():
-    let before = next()
+    let before = opened()
     let i = 0
     while i < 200:
         do files_save("files-open", "x")
@@ -15323,7 +15520,7 @@ func main():
         do linux_program_name()
         i = i + 1
     end
-    return next() - before
+    return opened() - before
 end
 ----
 stdout until ----
@@ -15677,4 +15874,4 @@ a.out: not name: tickets: Ann 3
 ----
 status 1
 end
-cases 310
+cases 315

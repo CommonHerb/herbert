@@ -36,10 +36,10 @@ the one byte can then not be set.
 
 - `checks/rebuild.cases`: the compiler compiles its own source and what it writes must be the committed seed, byte for
   byte, using at most 128 MiB.
-- `checks/first.cases`: seventy small programs covering the basics, each with the output it must print (three of them
-  the native-today examples in `examples/`; twenty-four the rundown sheet, `examples/rundown_sheet.herb`: eight shows
-  it times and sixteen it must refuse; and thirty-one the election, `examples/election.herb`: eleven tables and
-  twenty files it must refuse, naming the line).
+- `checks/first.cases`: eighty-four small programs covering the basics, each with the output it must print (three of
+  them the native-today examples in `examples/`; twenty-four the rundown sheet, `examples/rundown_sheet.herb`: eight
+  shows it times and sixteen it must refuse; and forty-five the election, `examples/election.herb`: thirteen tables and
+  thirty-two files it must refuse, naming the line).
 - `checks/language.cases`: 1,078 cases of what the compiler accepts and refuses: a program with the output, error output
   and exit status it must give, or the exact words the compiler must refuse it in. 588 came from the Python checks'
   conformance corpus. The other 490 were written by hand from [the language guide](docs/LANGUAGE.md): 316 for what
@@ -150,7 +150,7 @@ the one byte can then not be set.
   a field, 451 and 452 also at the right line of a header or a statement written over several; one level too many
   (405), operators mixed (442), a second input operation or one in a helper (411, 404), a function whose only `return`
   is in a loop (406), and a record, of either kind, written inside a function (206, 211).
-- `checks/libraries.cases`: 310 cases for the support libraries, each written from the library's documented contract
+- `checks/libraries.cases`: 315 cases for the support libraries, each written from the library's documented contract
   before it was run:
   - the text buffer behind Notes (53: edits, the cursor, selection, undo and redo, find, word-wrap rows), saving,
     rescuing and recovering files (31), text and numbers (50), UTF-8, graphemes and what can be drawn (26), Scope's
@@ -160,27 +160,30 @@ the one byte can then not be set.
     guide's Example 8; of the 29, fourteen hold `linux_print`, `linux_write_all`, `linux_input`, `linux_done` and the
     buffer `linux_read_file` gives: a write of three million bytes, one taken in parts, interrupted, refused or taking
     nothing, and an output that is closed or takes no more;
-  - the everyday library (57): every function a program calls, at its edges and at its stop, in the words it stops with.
+  - the everyday library (62): every function a program calls, at its edges and at its stop, in the words it stops with.
     Text (14): a mark of any length looked for, and a text split at it, into lines and words, before and after a mark,
     small letters, whole numbers and commas, columns; the pieces are cuts and take no heap for their letters. What a
     program is given (7): arguments past 200,000 bytes, an empty one kept; lines through a slow pipe and through one set
     not to wait, asked for one at a time, a byte order mark in front of them, and input that cannot be read; asking
-    whether there is a terminal leaves its settings alone. Files (24): bytes back as they went, a pipe and a `/proc`
+    whether there is a terminal leaves its settings alone. Files (29): bytes back as they went, a pipe and a `/proc`
     file read whole, a byte order mark, nine reasons a file cannot be read, a disk that gives an error half way and a
     read that signals interrupt, and the words for every reason; nothing written through a link, into a pipe or a
     device, over a file its user may not write or where the folder will not have it; a save that keeps the rights given
     to people by name (an ACL) and gives nobody any; one that fails at its write, owner, permissions, sync, naming,
     closing or rename (`lib/fault.herb`), on a disk that has files without a name and on one that has not, or at a
     file-size limit, or is killed half way, leaves the old file and nothing beside it; a large one takes 1 MiB of heap;
-    two programs adding to one file, one waiting for the other, and a part that cannot be taken out again, or not
-    safely; names over several answers from Linux; a tree with links, a pipe, a folder that may not be read and one that
-    goes away meanwhile; checksums as `sha256sum` gives them; and no call that leaves a file open. Chance (6):
-    SplitMix64's published numbers, the numbers thrown away so that none is favoured, a shuffle's order and the count of
-    each order from a fixed seed, worked out by a separate model. The stop itself (2): the name in front, and one line
-    whatever is in it. And what `lib/README.md` and the guide's Example 9 show (4). Not held: a disk that is really
-    full, a file that belongs to somebody else (its refusal is made with `lib/fault.herb`), another program's text
-    coming in behind a part that did not fit, that a waiting for input ends as soon as some has come, a file that goes
-    away while a tree is walked, and how large a file fits (one byte too many is refused by the size alone);
+    one that finds a file come there, or gone, since it first looked leaves it alone, and what makes two looks at a
+    file's rights differ; a path of 4,095 bytes; two programs adding to one file, one waiting for the other, a part that
+    is in the file said to be there, no lock to be had, and a wait for one that signals interrupt; names over several
+    answers from Linux; a tree with links, a pipe, a folder that may not be read, one that goes away meanwhile, before
+    it is opened or before it is listed, and one that is moved away with a link put in its place; checksums as
+    `sha256sum` gives them; and no call that leaves a file open. Chance (6): SplitMix64's published numbers, the numbers
+    thrown away so that none is favoured, a shuffle's order and the count of each order from a fixed seed, worked out by
+    a separate model. The stop itself (2): the name in front, and one line whatever is in it. And what `lib/README.md`
+    and the guide's Example 9 show (4). Not held: a disk that is really full, a file that belongs to somebody else (its
+    refusal is made with `lib/fault.herb`), another program that changes a file's rights in the middle of a save, that a
+    waiting for input ends as soon as some has come, a file that goes away while a tree is walked, and how large a file
+    fits (one byte too many is refused by the size alone);
   - what the seed maker stands on (10): SHA-256 checksums against the standard's own examples and against `sha256sum`
     at each side of a block's edge; a folder of the program's own, also under a folder reached through a link, and
     removing a folder with everything under it while what its links point at stays; and running another program to
@@ -275,7 +278,7 @@ that holds the first's program byte for byte; otherwise the case fails with `the
 programs`, or `the other compiler did not build it` and what it said on standard error. Then the first's program is
 put back (an empty folder the second left in its place removed) and run. A refused case is judged on the first
 compiler alone, and the second's marker, error output after a success and memory are not held. The runner's last line
-counts the programs compared and those that differed: with a copy of the seed as the second, 1,018 of the 1,579 cases,
+counts the programs compared and those that differed: with a copy of the seed as the second, 1,037 of the 1,598 cases,
 none differing, in about 80 seconds (2026-12-22). That line is the proof the comparison ran; a run given `SAME` that
 ends without it did not compare. Without `SAME` nothing changes. The runner is given a copy of the second compiler
 made executable, so the committed seed itself may be named. A second compiler that is not a plain file the runner may
@@ -651,7 +654,7 @@ takes the same branch as the two failures it makes; and the command lines it ref
 
 `checks/player.herb` asks Linux for a terminal of its own (`/dev/ptmx`), starts `build/election` and `build/snake` on
 it (built by the committed seed), reads what they write and presses keys. It writes nothing on the disk: a results
-file it makes itself lies in memory. 27 checks:
+file it makes itself lies in memory. 35 checks:
 
 - **Election's command line** (10): the table of one county of `examples/election.csv`, its name in small letters, the
   county in each heading; a county with no results, one with an empty name, a file that is not there, a line that cannot
@@ -662,17 +665,20 @@ file it makes itself lies in memory. 27 checks:
   its arrow keys, plays again after a crash, and goes on until the score is 3; then on into the wall. The snake must
   have moved a cell at a time and be as long as its score says, the best score must be called one, Enter must bring a
   new game at 0, and Q leave with the best score and the number of the game it was made in, in its last line.
-- **Snake left** (5): before its first step with Q, with Ctrl-C and with Q when whoever started it ignores its
-  children's ends (all status 0), its own process killed, and the one that waits for it asked to stop (both status 1, in
-  words). After each of these, and after every other game here, the terminal's settings must be what they were, byte for
-  byte, and the screen, the cursor and the wrapping of lines put back.
+- **Snake left** (9): before its first step with Q, with Ctrl-C and with Q when whoever started it ignores its
+  children's ends (all status 0); the one that waits for it asked to stop; and its own process killed, and asked to stop
+  by each of HUP, INT, QUIT and TERM (all status 1, in words). After each of these, and after every other game here, the
+  terminal's settings must be what they were, byte for byte, and the screen, the cursor, the wrapping of lines and the
+  colours put back, each held for itself, and the colours in the leaving, whatever the last drawing did, since a game
+  killed half way through one has a colour on.
 - **Snake held** (3): Q while it moves pauses, the snake lies still, and a second Q leaves; Space pauses and goes on,
   also with a snake started to the left, which turns round where it lies, and Ctrl-C leaves while it moves; a window
   made too low for the board says so on the lines there are, and is paused when it is as large as before.
 - **The rest** (4): a game's number played twice has its first food in the same place; a terminal too small and a game
   that is no number are refused in words, the terminal as it was; and `-h`.
-- **Four planted failures**: a program that leaves the settings changed, one that leaves the cursor hidden, a table with
-  one figure other than expected, another exit status.
+- **Eight planted failures**: a program that leaves the settings changed, four that leave one thing each (the screen
+  beside, the cursor hidden, lines not wrapped, a colour), three of them putting another back twice, one that does not
+  put the colours back as it leaves, a table with one figure other than expected, another exit status.
 
 It needs no quick machine: nothing is timed but by 20 seconds for each thing waited for, and two minutes for the
 score; keys that must be there before the snake's next step are written together with the one that starts it. A program
@@ -680,8 +686,8 @@ that fails its check is stopped with all it started. It prints one `FAIL` line f
 answer, then the count; status 0, 1, or 2 when it could not do its own work. `make verify-local` and CI run it.
 
 What it does not check: colours, how the board is laid out, how the game feels, its speeds, WASD, the signals HUP, INT
-and QUIT from outside, a window made narrower, a board filled to the end, and a terminal that goes away. Each was tried
-from scratch when the game was written or mended.
+and QUIT sent to the one that waits, that a TSTP does not halt the game, a window made narrower, a board filled to the
+end, and a terminal that goes away. Each was tried from scratch when the game was written or mended.
 
 ## make verify-local
 
@@ -695,7 +701,7 @@ of its own.
 A check that cannot fail proves nothing, so each check carries failures planted on purpose, and each planted failure
 passes only on exactly the finding it plants: the runner's seventeen (`checks/planted.cases`) and twenty-seven more that
 `make cli` plants with a stand-in compiler, beside its nine for its own judge; the scanner's ten; the seed maker's
-forty-eight; the window check's eight; the player's four. Every case and check written to replace the Python and shell
+forty-eight; the window check's eight; the player's eight. Every case and check written to replace the Python and shell
 checks was also shown to fail on a one-line fault planted in the code it holds, and the faults the old checks refused
 were tried on it. `make answers COMPILER=/absolute/path` and `make cli COMPILER=/absolute/path` hold another compiler,
 such as an old seed or a mutant, to the same cases, and `make answers SAME=/absolute/path` holds two compilers to the
