@@ -90,7 +90,7 @@ rate. The displayed step counter wraps after 999999.
 Concatenate `lib/linux.herb` and `lib/grid_map.herb` before a consumer. Call
 `grid_map_parse(bytes, count, max_width, max_height)` once during loading;
 `count` is the actual input byte count, and each dimension limit must be 3..255.
-It returns a `GridMap` value record, declared in `lib/grid_map.herb`:
+It returns a `GridMap` record, declared in `lib/grid_map.herb`:
 
 ```text
 GridMap(status, width, height, spawn, dots, cells, error_row, error_column)

@@ -109,7 +109,7 @@ chance, in calls that stop by themselves and say why.
   keyboard mapping and key/focus/close events, rectangle/ellipse requests and
   presentation. X11 itself remains an external desktop service. Its supported
   profile and limitations are documented in the first-steps guide. A connection
-  is an `X11` record: `c.state` is a reference record (descriptor, server ids,
+  is an `X11` record: `c.state` is a record in it (descriptor, server ids,
   flags), and `c.poll` and `c.clock` are the scratch buffers callers pass to
   `linux_poll` and `linux_clock_ms`.
   `x11_enable_pointer` (opt-in, after `x11_enable_text`) adds left-button presses,
@@ -162,7 +162,7 @@ chance, in calls that stop by themselves and say why.
   and go, and an edit keeps those before it. They reach the end of a line the size of the capacity when `every` times
   (width + 1) / 4, rounded up, is 576 or more (Notes: 32 × 18); past the last one remembered, lookups walk on from it
   each time. The
-  state is the reference record `TextState` inside the value
+  state is the record `TextState` inside the
   record `Text`, which names its buffers (`t.bytes` is the logical text). Uniform LF/CRLF loads retain
   their style; internal logical bytes use LF. Save with `text_file_bytes(t)` and
   `text_file_length(t)` to preserve exact encoding and the on-disk capacity bound.
@@ -195,7 +195,7 @@ chance, in calls that stop by themselves and say why.
   Post-publication sync or verification failure is reported distinctly.
   An exclusive sibling rescue copy can preserve edits without replacing the original.
   The [Notes guide](../examples/notes.md) gives file and metadata limitations.
-  A handle is a `File` record: `f.state` is a reference record (directory
+  A handle is a `File` record: `f.state` is a record in it (directory
   descriptor, last status, counts, mode), `f.bytes` holds the loaded bytes and
   `f.path` the NUL-terminated path; the stat buffers keep the kernel's layout.
   `file_new(capacity)` allocates a handle's storage once and `file_load(f, path,
@@ -398,11 +398,11 @@ window).
 
 ## Function tables
 
-Results in parentheses are tuples, read with `.0`, `.1`, .... "-errno" is Linux's raw error, which `linux_error`
-tells from a result. A *span* is the buffer `b` from `at` up
-to `stop`, `stop` not included. A *path* is a NUL-terminated buffer (`linux_cstring(s)` makes one). Functions marked
-*allocates* make new storage each call: call them at startup or in output made once, never in a loop that runs for
-ever.
+Results in parentheses are tuples, read with `.0`, `.1`, ... or given names, `let ok, value = text_number(s)`; a function
+that gives *nothing* is called with `do`. "-errno" is Linux's raw error, which `linux_error` tells from a result. A
+*span* is the buffer `b` from `at` up to `stop`, `stop` not included. A *path* is a NUL-terminated buffer
+(`linux_cstring(s)` makes one). Functions marked *allocates* make new storage each call: call them at startup or in
+output made once, never in a loop that runs for ever.
 
 **Below zero, in every unit:** a count or a width counts as 0, so `text_first(s, -1)` and `text_repeat(s, -1)` are
 empty, and in a column of width -1 a text stands as it is. A place or a piece is one that is not there, as one past the
@@ -429,11 +429,11 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_die(message)` | never comes back: writes `message` (a string; include the newline) to stderr and exits 1. So `do linux_die(m)` may end a function or an arm that gives anything |
 | `linux_buffer(size)` | a buffer of `size` zero bytes; *allocates* |
 | `linux_range(b, offset, size)` | true when `size` bytes from `offset` lie inside `b` |
-| `linux_require_range(b, offset, size)` | 0, or stops the program with `linux: byte-buffer range is outside its allocation` |
+| `linux_require_range(b, offset, size)` | nothing, or stops the program with `linux: byte-buffer range is outside its allocation` |
 | `linux_u16(b, o)`, `linux_u32(b, o)`, `linux_u64(b, o)` | the little-endian field at `o` |
-| `linux_put16(b, o, v)`, `linux_put32(b, o, v)`, `linux_put64(b, o, v)` | 0; stores the low bits of `v` at `o`, little-endian |
-| `linux_copy(dst, offset, src, from, n)` | 0; moves `n` bytes, overlap-safe |
-| `linux_text(dst, offset, s)` | 0; the bytes of string `s` into `dst` at `offset` (`text_put` also gives the offset after) |
+| `linux_put16(b, o, v)`, `linux_put32(b, o, v)`, `linux_put64(b, o, v)` | nothing: stores the low bits of `v` at `o`, little-endian |
+| `linux_copy(dst, offset, src, from, n)` | nothing: moves `n` bytes, overlap-safe |
+| `linux_text(dst, offset, s)` | nothing: the bytes of string `s` into `dst` at `offset` (`text_put` also gives the offset after) |
 | `linux_cstring(s)` | a path: `s` and a NUL; *allocates* |
 | `linux_decimal(b, offset, n)` | the offset after `n` written in decimal, a minus sign first when it is below zero (the same as `text_put_whole`) |
 | `linux_nul_end(b, from, limit)` | the first NUL at or after `from`, or `limit` |
@@ -457,7 +457,7 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_read(fd, b, at, count)` | read(2) into `b` at `at`: the count read, 0 at the end, or -errno |
 | `linux_write(fd, b, at, count)` | write(2) from `b` at `at`: the count written, or -errno (`linux_write(1, b, 0, n)` prints `n` bytes) |
 | `linux_write_all(fd, b, at, count)` | 0 once all `count` bytes are written, going on after a part or an interruption, or -errno, when some may have been; a `count` of 0 is 0 and `at` is not looked at |
-| `linux_print(b)` | 0; all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message, as `flogger`'s does |
+| `linux_print(b)` | nothing: all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message, as `flogger`'s does |
 | `linux_input(read, message)` | the text that was read: `linux_input(stdin_read(), message)` in `main`; a failed read ends the program as `linux_die(message)` does |
 | `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0, from any function; like `linux_die` it never comes back. A write that fails ends it with status 1 and no message, as `flogger`'s does |
 | `linux_fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. Like `linux_die` it never comes back |
@@ -541,7 +541,7 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_add_left(b, s, width)` | the new length of buffer `b`; the string `s` added at the left of a column of `width` letters, the spaces after it; a longer `s` is whole |
 | `text_add_right(b, s, width)` | the same with `s` at the column's right, the spaces before it |
 | `text_add_number(b, n, width)` | the same with the number `n` in decimal at the column's right, as figures stand |
-| `text_add(out, s)`, `text_add_span(out, b, from, count)`, `text_add_whole(out, n)` | 0; `s`, `count` bytes of buffer `b`, or `n` in decimal added to the end of `out` |
+| `text_add(out, s)`, `text_add_span(out, b, from, count)`, `text_add_whole(out, n)` | nothing: `s`, `count` bytes of buffer `b`, or `n` in decimal added to the end of `out` |
 
 **Reading a span of a buffer**
 
@@ -700,8 +700,8 @@ the name of a new file.
 | --- | --- |
 | `files_read(path)` | all of the file as text, byte for byte; a link is followed. Any size up to 1,878,999,999 bytes that the heap still has room for twice; past that it stops and says so, or the program ends out of memory |
 | `files_lines(path)` | an array of its lines, without their newlines (or a carriage return just before one), and without the byte order mark, three bytes nobody sees, that a spreadsheet may put in front of the first |
-| `files_save(path, s)` | 0; the file is now `s`, whole or not at all: `s` goes into a new file in the same folder, onto the disk, and then takes the name in one step. What it keeps and where it stops is below |
-| `files_add_to(path, s)` | 0; `s` at the end of the file, which is made when it is not there. `s` brings its own `\n`. Programs that add with this go one after another; where Linux gives no lock for that (some network disks), it stops and adds nothing. Stops at a link, a folder and a file this user may not write. When only a part of `s` fits, the stop says that a part is in the file: it stays there, since taking it out could take another program's text with it. A file it had to make stays too |
+| `files_save(path, s)` | nothing: the file is now `s`, whole or not at all: `s` goes into a new file in the same folder, onto the disk, and then takes the name in one step. What it keeps and where it stops is below |
+| `files_add_to(path, s)` | nothing: `s` at the end of the file, which is made when it is not there. `s` brings its own `\n`. Programs that add with this go one after another; where Linux gives no lock for that (some network disks), it stops and adds nothing. Stops at a link, a folder and a file this user may not write. When only a part of `s` fits, the stop says that a part is in the file: it stays there, since taking it out could take another program's text with it. A file it had to make stays too |
 | `files_there(path)` | true when a file or folder is there, false when nothing is; stops when Linux will not say |
 | `files_names(path)` | an array of the names in the folder, in no order: files, and folders and links too, which `files_read` or `files_save` may stop at. To work through files, take `files_under` |
 | `files_under(path)` | an array of `FilesFound` (`path`, `size` in bytes), one for each plain file in the folder and the folders inside it, in no order; links, and what goes away or becomes a link meanwhile, are left out, and only `path` itself may lead through a link. A folder it may not read stops it, and so does one too deep: each folder on the way down stays open, and Linux as a rule lets a program have 1,024 files open. A path of more than 4,095 bytes is given too, but nothing here opens a file by it |
@@ -754,7 +754,7 @@ their internal step.
 | `random_seeded(seed)` | a `Random` whose every number the seed settles: the same seed, the same run; *allocates* |
 | `random_below(r, n)` | a number from 0 up to `n`, `n` left out, each as likely as any other; stops when `n` is below 1 or past 2^62 |
 | `random_pick(r, a)` | one of the things in the array `a`; stops when it is empty |
-| `random_shuffle(r, a)` | 0; `a` itself put in another order, each as likely as any other |
+| `random_shuffle(r, a)` | nothing: `a` itself put in another order, each as likely as any other |
 
 For games, samples and draws, never for a password: whoever knows the seed knows the run. `random_bits` is its
 internal step.
@@ -797,7 +797,7 @@ With `1.204` for a county's votes it prints the rows before that one and stops: 
 | `csv_whole(t, i, place)` | the whole number in row `i` of `t.rows`, as [`text_to_whole`](#textherb) reads it, blanks round it aside; its stop names the file, the row and the column, and it stops for a row or a column that is not there |
 | `csv_rounded(t, i, place, places)` | any number there, as `text_rounded` reads it: `csv_rounded(t, i, paid, 2)` is an amount in cents |
 | `csv_where(t, i)` | where row `i` of `t.rows` was read, for a stop of your own: `results.csv, row 7`, the number a spreadsheet shows beside it, and `results.csv, new row 1` for one added since. It goes by the place, so ask before rows are taken out or put in another order; *allocates* |
-| `csv_save(path, t)` | 0; the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops, and leaves the old file as it is, at a row with more cells than there are names, at a name or a row that is not in UTF-8, at two columns of one name, when no column has a name, and at a `t.mark` that is none of the three; *allocates* |
+| `csv_save(path, t)` | nothing: the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops, and leaves the old file as it is, at a row with more cells than there are names, at a name or a row that is not in UTF-8, at two columns of one name, when no column has a name, and at a `t.mark` that is none of the three; *allocates* |
 | `csv_written(t)` | the same as a text, to print or to send on; *allocates* |
 
 Names and rows are arrays like any others, so a column is added by a name and a cell for every row, and a row by its
@@ -907,8 +907,8 @@ All three are whole numbers, so `+`, `-` and `<` do the work:
 | `clock_moment(s)` | the moment that feeds and web services write as `2026-12-23T23:30:00Z` or `2026-12-23T18:30:00-05:00`, in seconds since 1970; the difference of two is how long lies between. Stops when `s` is not one, and when it does not say its zone |
 | `clock_moment_now()` | the moment it is now, in the same count: `clock_moment_now() - clock_moment(s)` is how many seconds ago a story went up, and `clock_moment(s) > clock_moment_now()` whether an embargo still holds |
 | `clock_at(moment)` | (date, time of day) here at that moment: the story of `23:30:00Z` went up at 6:30 PM in New York |
-| `clock_wait(seconds)` | 0, after that many seconds; at once for 0 and below |
-| `clock_wait_until(time)` | 0, when the clock here next shows `time`, as an alarm clock does: at once if it shows it now, tomorrow if it has just been. In a loop it wants a second's wait behind the work: *Every day at six*, below |
+| `clock_wait(seconds)` | nothing, after that many seconds; at once for 0 and below |
+| `clock_wait_until(time)` | nothing, when the clock here next shows `time`, as an alarm clock does: at once if it shows it now, tomorrow if it has just been. In a loop it wants a second's wait behind the work: *Every day at six*, below |
 | `clock_milliseconds()` | a count of thousandths of a second: how long a thing took is one taken after it less one taken before. By itself it means nothing |
 
 A spreadsheet in the United States writes a date as `12/18/2026`. `clock_date` refuses it, since elsewhere the day comes
@@ -1007,12 +1007,12 @@ end
 | Function | Gives |
 | --- | --- |
 | `terminal_open()` | takes the window over and gives a `Terminal`, whose fields `wide` and `high` say how many letters and lines it has now. Stops when there is no terminal, and when it is taken over already; *allocates* |
-| `terminal_draw(screen, page)` | 0; `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit, but for letters that take two columns. Drawn over the old page in one piece, so nothing flickers |
+| `terminal_draw(screen, page)` | nothing: `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit, but for letters that take two columns. Drawn over the old page in one piece, so nothing flickers |
 | `terminal_key(screen)` | the next key, as text, however long it takes: the letter itself (`"a"`, `"é"`, `" "`), or its name: `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"home"`, `"end"`, `"page up"`, `"page down"`. Also `"resize"` when the window has another size, or the program was halted and goes on |
 | `terminal_key_until(screen, moment)` | the same, but `""` once it is that moment, as [`clock_milliseconds()`](#clockherb) counts: 1000 of them are a second |
 | `terminal_ask(screen, prompt)` | (more, line), as `program_ask` gives it: the line typed at the bottom of the window, up to Enter, which may be empty; (false, "") when Escape is pressed. Backspace takes back a letter. A long text that is pasted shows when all of it has come |
 | `terminal_menu(screen, title, choices)` | the place in the array `choices`, from 0, of the one taken with the arrows and Enter; -1 when Escape is pressed. It starts at the first one, every time it is called, so it is for taking one thing and not for marking many. Longer than the window, it moves along. Stops when there is nothing to choose from |
-| `terminal_close(screen)` | 0; the window as it was, and then what the program printed meanwhile. For a program that goes on after it: one that only ends need not call it |
+| `terminal_close(screen)` | nothing: the window as it was, and then what the program printed meanwhile. For a program that goes on after it: one that only ends need not call it |
 | `terminal_paint(s, style)` | `s` in a style of plain words: `"red"`, `"bold green"`, `"white on red"`. The colours are black, red, green, yellow, blue, purple, cyan, white and grey. Any other style stops the program: `""`, `"red on"`, two colours for one thing. It needs no `terminal_open`, and then gives plain `s` when standard output is no terminal; *allocates* |
 
 A list to pick from, `ls | pick`, which prints the name taken and so works as `rm "$(ls | pick)"`:
@@ -1111,10 +1111,10 @@ stops: `headlines: feed.json: there is no "titel" in items.0, which is an object
 | `json_there(v, path)` | whether there is a value at `path`; `null`, JSON's word for no value, is none. Ask it first where one may be missing. A name asked of a list with something in it (`authors.name`) stops the program all the same: that is a slip in the path |
 | `json_kind(v, path)` | `"text"`, `"number"`, `"list"`, `"object"`, `"bool"` or `"null"` |
 | `json_at(v, path)` | the value there, to ask further: `let now = json_at(all, "properties.periods.0")` |
-| `json_put_text(v, name, s)` | 0; the text `s` goes in at the end of `v`, its quotes and line ends written as JSON has them |
-| `json_put_whole(v, name, n)` | 0; the whole number `n` |
-| `json_put(v, name, value)` | 0; any other value: one made here, one from a file that was read, or one written out, `json_of("12.99")`, `json_of("true")`, `json_of("null")`. Not a bare `40` or `"Ann"`: those go in with `json_put_whole` and `json_put_text` |
-| `json_save(path, v)` | 0; `v` as the whole of the file, on one line, [as `files_save` does it](#filesherb) |
+| `json_put_text(v, name, s)` | nothing: the text `s` goes in at the end of `v`, its quotes and line ends written as JSON has them |
+| `json_put_whole(v, name, n)` | nothing: the same with the whole number `n` |
+| `json_put(v, name, value)` | nothing: the same with any other value: one made here, one from a file that was read, or one written out, `json_of("12.99")`, `json_of("true")`, `json_of("null")`. Not a bare `40` or `"Ann"`: those go in with `json_put_whole` and `json_put_text` |
+| `json_save(path, v)` | nothing: `v` as the whole of the file, on one line, [as `files_save` does it](#filesherb) |
 | `json_written(v)` | the same as a text, to print or to send on; of what was read, the numbers and texts are as they stood in the file |
 
 **Making.** Start with an empty object or list, or with one that was read, and put things in at its end; a list's things
@@ -1152,10 +1152,11 @@ have no name, so theirs is `""`. This keeps every score of a game, and begins th
 - **Text** comes out as UTF-8, whatever escapes it was written with. A byte order mark in front of a file is passed over.
   Half of a `\u` pair, which a feed that cuts an emoji in two leaves behind, comes out as � (U+FFFD). A file that is not
   UTF-8 stops the program at the byte.
-- **Size.** 50 MB of stories take some 150 MB of the 3.5 GiB and half a second, a list of 25 million bare numbers 1 GB.
-  It may be nested as deep as it likes. Looking a name up, or putting one in, goes through the names of its object: to
-  visit all of a large object use `json_names` and `json_items`. When more has been put into a document, the next question
-  reads all of it again: ask first and put afterwards, not in turns by the thousand.
+- **Size.** 50 MB of stories take some 150 MB of the 3.5 GiB and half a second, a list of 25 million bare numbers 1 GB,
+  and `json_items` 40 bytes more for each value it gives. A document may be nested as deep as it likes. Looking a name up,
+  or putting one in, goes through the names of its object: to visit all of a large object use `json_names` and
+  `json_items`. When more has been put into a document, the next question reads all of it again: ask first and put
+  afterwards, not in turns by the thousand.
 
 Its internal steps are the names not in the table.
 
@@ -1164,7 +1165,7 @@ Its internal steps are the names not in the table.
 | Function | Gives |
 | --- | --- |
 | `sha256_new()` | a `Sha256`: the standard's tables and the room one checksum needs; *allocates* |
-| `sha256_of(s, data, from, count)` | 0; works out the checksum of the `count` bytes of `data` from `from` (which must lie inside `data`) and keeps it in `s` |
+| `sha256_of(s, data, from, count)` | nothing: works out the checksum of the `count` bytes of `data` from `from` (which must lie inside `data`) and keeps it in `s` |
 | `sha256_hex(s)` | the checksum last worked out, as a string of 64 hex digits (`0`-`9`, `a`-`f`); *allocates* |
 | `sha256_put_hex(s, out, at)` | the offset after those 64 digits, written into `out` at `at` |
 | `sha256_byte(s, i)` | byte `i`, 0 to 31, of the checksum last worked out |
@@ -1201,7 +1202,7 @@ end
 | --- | --- |
 | `child_new()` | a `Child`: the room Linux answers in. `c.none` is the empty path, for a folder or a file not given; `c.peak` is the last program's peak memory in KiB as Linux reports it, which is for holding a program to a ceiling of tens of MiB or more: it is often 0 for a very small program; *allocates* |
 | `child_arguments(count)` | room for `count` arguments, the program's own name the first; *allocates* |
-| `child_argument(argv, i, value)` | 0; makes the path `value` argument `i` of `argv` (`value` must not be appended to afterwards); an `i` that `argv` has no room for stops the program |
+| `child_argument(argv, i, value)` | nothing: makes the path `value` argument `i` of `argv` (`value` must not be appended to afterwards); an `i` that `argv` has no room for stops the program |
 | `child_run(c, folder, path, argv, input, output, errors, seconds)` | (how, value) once the program at `path` has ended: (0, its exit status), (1, the signal that ended it; 14 is the time limit of `seconds`, 0 or below for none), (2, 0) when it could not be started, (3, 0) when its folder could not be entered or a file opened, (4, 0) when Linux made no new process. `folder`, `input`, `output` and `errors` are paths or `c.none`; `folder` is entered first, so the others are looked up from there. The caller's own standard input, output and error may be closed |
 
 `child_point` and `child_high` are its internal steps.
@@ -1236,10 +1237,10 @@ an accent typed on its own with its letter. Requires `linux.herb` and `text.herb
 | Function | Gives |
 | --- | --- |
 | `stage_new(wide, high)` | a `Stage`, twice: `s.on` is true in the program, which now has a terminal of its own, and false in the check; *allocates*, and so does all of this |
-| `stage_wait(s, words)` | 0 once `words` stand on a line of a finished page; after 20 seconds the check ends and shows the page |
+| `stage_wait(s, words)` | nothing, once `words` stand on a line of a finished page; after 20 seconds the check ends and shows the page |
 | `stage_press(s, keys)`, `stage_signal(s, signal)`, `stage_size(s, wide, high)` | keys typed, a signal to the program, another size of the window |
-| `stage_look(s)`, `stage_line(s, row)` | 0, the page printed, each line between two bars; one line of it as text |
-| `stage_finish(s)` | 0; waits for the program's end and prints how it ended, whatever it did not put back, and the page |
+| `stage_look(s)`, `stage_line(s, row)` | nothing, the page printed, each line between two bars; one line of it as text |
+| `stage_finish(s)` | nothing: waits for the program's end and prints how it ended, whatever it did not put back, and the page |
 
 `stage_lost`, `stage_control`, `stage_least`, `stage_blank`, `stage_read`, `stage_see` and `stage_obey` are its internal
 steps.
@@ -1258,8 +1259,8 @@ at startup. Temperatures are in millidegrees Celsius, as Linux gives them.
 | `figures_percent(part, whole)` | `part / whole` as a whole percent, a half rounding up, exact however large they are (`whole` above 0, `part` from 0 to `whole`) |
 | `figures_disk_new(path)` | a `FiguresDisk` for the disk holding `path` (`""` for none: statfs refuses it); *allocates* |
 | `figures_statfs(disk)` | (asked, blocks, bfree, bavail, frsize) from statfs, f_bsize for an f_frsize of 0 |
-| `figures_disk_figures(disk, ok, blocks, bfree, bavail, frsize)` | 0; sets `disk.state` (1 shown, 2 not), `used` and `avail` (blocks), `percent`, `size` and `free` (KiB), as `df` works them out |
-| `figures_disk_read(disk)` | 0; the two above, again |
+| `figures_disk_figures(disk, ok, blocks, bfree, bavail, frsize)` | nothing: sets `disk.state` (1 shown, 2 not), `used` and `avail` (blocks), `percent`, `size` and `free` (KiB), as `df` works them out |
+| `figures_disk_read(disk)` | nothing: the two above, again |
 | `figures_disk_percent(used, avail)` | in use over in use and free (their sum below 2^63), 100 with neither |
 | `figures_kib(n, f)` | (fits, KiB): `n` blocks of `f` bytes, rounded down, without forming `n * f` |
 | `figures_read_small(path, b)` | (readable, count): the start of a file into `b`, opened without blocking |
@@ -1267,9 +1268,9 @@ at startup. Temperatures are in millidegrees Celsius, as Linux gives them.
 | `figures_hwmon_path(b, root, which, file)` | the offset of the NUL after `root/hwmonN/file`, written into `b` |
 | `figures_hwmon_name(path, b)` | the length of a hwmon name file, less one newline; 0 when unreadable |
 | `figures_heat_new()`, `figures_sensor_new()` | a `FiguresHeat` (drive, processor, a 32-byte line) with nothing found, and one `FiguresSensor`; *allocate* |
-| `figures_heat_find(heat, root)` | 0; finds the first `nvme` and the first `k10temp` (else `coretemp`) in `root/hwmon0` to `hwmon63`, and the drive's `temp1_max` and `temp1_crit` (0 for none: missing, not plain, 0 or above 200000); *allocates* |
+| `figures_heat_find(heat, root)` | nothing: finds the first `nvme` and the first `k10temp` (else `coretemp`) in `root/hwmon0` to `hwmon63`, and the drive's `temp1_max` and `temp1_crit` (0 for none: missing, not plain, 0 or above 200000); *allocates* |
 | `figures_sensor_found(sensor, root, which, kind)`, `figures_limit(path, b)` | its steps: a sensor found at `hwmonN` (kind 1 nvme, 2 k10temp, 3 coretemp); a limit read |
-| `figures_sensor_read(sensor, b)`, `figures_heat_read(heat)` | 0; a sensor's `temp1_input` again (state 1 and `reading`, or 2 for n/a); both of them |
+| `figures_sensor_read(sensor, b)`, `figures_heat_read(heat)` | nothing: a sensor's `temp1_input` again (state 1 and `reading`, or 2 for n/a); both of them |
 | `figures_degrees(milli)` | whole degrees, a half rounding up |
 | `figures_shade(state, reading, warning)` | a drive's colour: 0 green, 1 amber within 10 °C under `warning`, 2 red at or above it, 3 grey when `state` is not 1; `warning` 0 is none (green) |
 | `figures_reply_longest()` | 150: the longest version-2 line, its newline included |

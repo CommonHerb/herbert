@@ -461,7 +461,6 @@ func parse_bitwise_loop(tokens, pos, pool, lidx, cls):
         lidx = make_binop(pool, bit_tag(op_tok.1), lidx, r.0, op_tok.2)
         pos = r.1
     end
-    return (lidx, pos)
 end
 
 func parse_or_loop(tokens, pos, pool, lidx):
@@ -791,7 +790,6 @@ func parse_args_loop(tokens, pos, pool, kids):
         end
         pos = r.1 + 1
     end
-    return pos
 end
 
 func parse_group_or_tuple(tokens, pos, pool, line):
@@ -818,7 +816,6 @@ func parse_tuple_tail(tokens, pos, pool, kids):
         end
         pos = r.1 + 1
     end
-    return pos
 end
 
 -- ====================================================================
@@ -1047,12 +1044,8 @@ end
 
 func parse_funcs(tokens, pos, pool, kids, recs):
     while pos < count(tokens):
-        if err_is_ref_record_head(tokens, pos):
-            let rf = parse_recorddef(tokens, pos + 1, pool, "ref-record")
-            do add(recs, int_to_str(rf.0))
-            pos = rf.1
-        elif err_is_record_head(tokens, pos):
-            let rr = parse_recorddef(tokens, pos, pool, "record")
+        if err_is_record_head(tokens, pos):
+            let rr = parse_recorddef(tokens, pos, pool)
             do add(recs, int_to_str(rr.0))
             pos = rr.1
         else:
@@ -1064,8 +1057,7 @@ func parse_funcs(tokens, pos, pool, kids, recs):
     return pos
 end
 
--- record NAME: FIELD: TYPE ... end -> ("record", [NAME, FIELD...], [type...]);
--- ref record NAME: ... end is the same node tagged "ref-record".
+-- record NAME: FIELD: TYPE ... end -> ("record", [NAME, FIELD...], [type...]).
 func parse_record_fields(tokens, pos, pool, atoms, kids):
     while not (tok_is_ident_text(tokens, pos, "end")):
         do add(atoms, get(tokens, pos).1)
@@ -1076,17 +1068,13 @@ func parse_record_fields(tokens, pos, pool, atoms, kids):
     return pos + 1
 end
 
-func parse_recorddef(tokens, pos, pool, tag):
+func parse_recorddef(tokens, pos, pool):
     let line = get(tokens, pos).2
     let atoms = new_array(string)
     do add(atoms, get(tokens, pos + 1).1)
     let kids = new_array(int)
     pos = parse_record_fields(tokens, pos + 3, pool, atoms, kids)
-    return (add_node(pool, tag, atoms, kids, line), pos)
-end
-
-func is_record_decl_tag(tag):
-    return equal(tag, "record") or equal(tag, "ref-record")
+    return (add_node(pool, "record", atoms, kids, line), pos)
 end
 
 -- Constructors parse as calls. In a program that declares records, every call
@@ -1199,7 +1187,6 @@ func parse_param_loop(tokens, pos, atoms):
         end
         pos = pos + 2
     end
-    return pos
 end
 
 -- ====================================================================
@@ -1324,7 +1311,6 @@ func nc_emit_ast_dump_program(source):
     buf = ser_dump(buf, nodes, parsed.0)
     do flogger(freeze(buf))
     do flogger("\n")
-    return 0
 end
 
 -- ====================================================================
@@ -1470,7 +1456,7 @@ func op_new_array():
     return 28
 end
 
--- Ref records: add leaving the array on the stack, and a field store.
+-- Records: add leaving the array on the stack, and a field store.
 func op_arr_add_keep():
     return 63
 end
@@ -2166,27 +2152,18 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         return emit_instr_line(ir, op_make_tuple(), count(kids), 0, line)
     end
     if equal(tag, "record-new"):
-        let decl_idx = nc_record_decl_find(nodes, prog_idx, get(atoms, 0))
-        if equal(get(nodes, decl_idx).0, "ref-record"):
-            -- A ref record is a one-element array of the tuple of its fields.
-            let rt = nc_record_type(type_pool, nodes, decl_idx, new_array(int))
-            ir = emit_instr_meta(ir, op_new_array(), 0, 0, nc_type_erase(type_pool, rt.1), line)
-            ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-            ir = emit_instr_line(ir, op_make_tuple(), count(kids), 0, line)
-            return emit_instr_line(ir, op_arr_add_keep(), 0, 0, line)
-        end
+        -- A record is an array with room for one item, the tuple of its fields.
+        let made = nc_record_type(type_pool, nodes, nc_record_decl_find(nodes, prog_idx, get(atoms, 0)), new_array(int)).1
+        ir = emit_instr_meta(ir, op_new_array(), 1, 0, nc_type_erase(type_pool, made), line)
         ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_make_tuple(), count(kids), 0, line)
+        ir = emit_instr_line(ir, op_make_tuple(), count(kids), 0, line)
+        return emit_instr_line(ir, op_arr_add_keep(), 0, 0, line)
     end
     if equal(tag, "dot"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         if not is_digit(index(get(atoms, 0), 0)):
-            let shape = lowered_note(poly, caller_inst_idx, node_idx)
-            if equal(get(nodes, shape.3).0, "ref-record"):
-                -- In place: the field's words straight from the record's element.
-                return emit_instr_line(ir, op_get_field(), shape.1, 0, line)
-            end
-            return emit_instr_line(ir, op_tuple_get(), shape.1, 0, line)
+            -- In place: the field's words straight from the record's one item.
+            return emit_instr_line(ir, op_get_field(), lowered_note(poly, caller_inst_idx, node_idx).1, 0, line)
         end
         return emit_instr_line(ir, op_tuple_get(), parse_decimal(get(atoms, 0)), 0, line)
     end
@@ -2502,41 +2479,22 @@ func lowered_note(poly, caller_inst_idx, node_idx):
     let notes = get(poly, caller_inst_idx).notes
     let i = nc_note_find(notes, node_idx)
     if i == 0 - 1:
-        return (node_idx, 0, 0, 0)
+        return (node_idx, 0, 0)
     end
     return get(notes, i)
 end
 
-func emit_field_update(k, n, i, slot, value_idx, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
-    while i < n:
-        if i == k:
-            ir = emit_expr(value_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        else:
-            ir = emit_instr_line(ir, op_load_local(), slot, 0, line)
-            ir = emit_instr_line(ir, op_tuple_get(), i, 0, line)
-        end
-        i = i + 1
-    end
-    return ir
-end
-
 -- The record, then the value, as they are written; and the field's words go into the
--- record's one element, in place. A record that is copied is made again whole, by the
--- same code as x = (x.0, ..., e, ..., x.n-1) for a tuple.
+-- record's one item, in place.
 func emit_field_assign(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
-    let shape = lowered_note(poly, caller_inst_idx, stmt_idx)
-    let value = get(stmt.2, 0)
-    let line = stmt.3
-    if equal(get(nodes, shape.3).0, "ref-record"):
-        let fields = nc_type_children(type_pool, nc_record_type(type_pool, nodes, shape.3, new_array(int)).1)
-        ir = emit_expr(get(stmt.2, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        ir = emit_expr(value, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_set_field(), nc_type_width_tuple(type_pool, fields, 0, shape.1, 0), nc_type_width(type_pool, get(fields, shape.1)), line)
+    let note = lowered_note(poly, caller_inst_idx, stmt_idx)
+    ir = emit_expr(get(stmt.2, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    ir = emit_expr(get(stmt.2, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    if note.2 == nc_type_unknown():
+        return ir
     end
-    let slot = env_lookup(env, get(stmt.1, 0))
-    ir = emit_field_update(shape.1, shape.2, 0, slot, value, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-    ir = emit_instr_line(ir, op_make_tuple(), shape.2, 0, line)
-    return emit_store(ir, slot, line)
+    let fields = nc_type_children(type_pool, note.2)
+    return emit_instr_line(ir, op_set_field(), nc_type_width_tuple(type_pool, fields, 0, note.1, 0), nc_type_width(type_pool, get(fields, note.1)), stmt.3)
 end
 
 -- let NAME, NAME = e: the tuple goes into a slot no name stands for, then its parts
@@ -2657,7 +2615,7 @@ end
 -- What the checked parser is given: the tokens, and the source for a refusal.
 -- Every routine takes the place it starts at and gives back the place after what
 -- it read; the first thing that is wrong ends the compiler there (err_refuse).
-ref record Check:
+record Check:
     source: string
     tokens: array((int, string, int))
     records: array(string)               -- the records' names
@@ -3251,10 +3209,10 @@ end
 func err_for_counts_down(cx, start, at, stop_end):
     let a = err_plain_number(cx.tokens, start, at)
     let b = err_plain_number(cx.tokens, at + 1, stop_end)
-    if not (a.0 and b.0 and a.1 > b.1): return 0 end
+    if not (a.0 and b.0 and a.1 > b.1): return end
     let passes = ""
     if a.1 - b.1 > 0: passes = concat(decimal(a.1 - b.1)) end
-    return refuse(cx.source, 219, get(cx.tokens, at).2, say_three(get(cx.tokens, start - 2).1, passes, concat(decimal(a.1))))
+    do refuse(cx.source, 219, get(cx.tokens, at).2, say_three(get(cx.tokens, start - 2).1, passes, concat(decimal(a.1))))
 end
 
 -- for NAME in ITEMS ':', for PLACE, NAME in ITEMS ':' or for NAME in START
@@ -3308,7 +3266,6 @@ func err_parse_params(cx, pos):
         end
         pos = pos + 2
     end
-    return pos
 end
 
 func err_parse_func(cx, at):
@@ -3333,6 +3290,7 @@ func err_is_record_head(tokens, pos):
     return tok_is_punct_text(tokens, pos + 2, ":")
 end
 
+-- The older way to write a shared record, before all of them were (ERR 213).
 func err_is_ref_record_head(tokens, pos):
     return tok_is_ident_text(tokens, pos, "ref") and err_is_record_head(tokens, pos + 1)
 end
@@ -3360,7 +3318,7 @@ end
 -- record NAME: FIELD: TYPE ... end, with at least two fields (ERR 213).
 func err_parse_record(cx, at):
     let name = get(cx.tokens, at + 1).1
-    if equal(name, "record") or equal(name, "ref"):
+    if equal(name, "record"):
         return err_refuse(cx, 213, at)
     end
     let pos = at + 3
@@ -3375,6 +3333,10 @@ func err_parse_record(cx, at):
         pos = err_parse_type(cx, err_want(cx, 2213, pos + 1, ":"))
         n_fields = n_fields + 1
     end
+    -- A ':' behind the end, on its line, makes it a field's name.
+    if tok_is_punct_text(cx.tokens, pos + 1, ":") and say_goes_on(cx.tokens, pos + 1):
+        return err_refuse(cx, 213, pos)
+    end
     if n_fields < 2:
         return err_refuse(cx, 213, at)
     end
@@ -3387,7 +3349,7 @@ func err_parse_program(source, tokens):
     let pos = 0
     while pos < count(tokens):
         if err_is_ref_record_head(tokens, pos):
-            pos = err_parse_record(cx, pos + 1)
+            do err_refuse(cx, 213, pos)
         elif err_is_record_head(tokens, pos):
             pos = err_parse_record(cx, pos)
         elif tok_is_ident_text(tokens, pos, "func"):
@@ -3396,7 +3358,6 @@ func err_parse_program(source, tokens):
             do err_refuse(cx, 201, pos)
         end
     end
-    return 0
 end
 
 func err_is_builtin_name(name):

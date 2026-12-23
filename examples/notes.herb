@@ -1,7 +1,7 @@
 -- A bounded plain-text editor, compiled and supported entirely in Herbert.
 -- Libraries: linux, x11_clipboard, utf8, unicode_grapheme, file_io, text_buffer,
 -- session_recovery, x11, pixel_text, unicode_display. UTF-8 + LF/CRLF + TAB.
--- App state is one reference record, built once in main and updated in place.
+-- App state is one record, built once in main and updated in place.
 -- It holds the open document's File and a spare one: Ctrl+O loads the spare and
 -- the two swap, so opening a file allocates nothing either. The selection runs
 -- from anchor (-1 when there is none) to the cursor. Copied text lives in the
@@ -22,7 +22,7 @@
 -- one's copy differs from the file (notes_recovery_scan).
 -- No per-event/frame/save string or tuple creation.
 
-ref record NotesState:
+record NotesState:
     doc: File
     spare: File
     top: int
@@ -68,28 +68,27 @@ func notes_capacity(): return 4194304 end
 
 func notes_redraw(s):
     s.needs_draw = true
-    return 0
 end
 
 func notes_message(s, message):
     s.message_id = message
-    return notes_redraw(s)
+    do notes_redraw(s)
 end
 
 func notes_changed(s):
     s.anchor = 0 - 1
     s.dirty = true
     s.checkpoint_pending = true
-    return notes_message(s, 1)
+    do notes_message(s, 1)
 end
 
 func notes_checkpoint(recovery, f, t, s):
-    if not s.checkpoint_pending: return 0 end
+    if not s.checkpoint_pending: return end
     let checkpoint = recovery_save(recovery, f, text_file_bytes(t), text_file_length(t))
     s.recovery_result = checkpoint
     s.recovery_attempted = true
     s.checkpoint_pending = false
-    return notes_redraw(s)
+    do notes_redraw(s)
 end
 
 func notes_recovery_current(s):
@@ -112,9 +111,9 @@ func notes_request_close(c, f, t, s, recovery):
     s.dragging = false
     do notes_checkpoint(recovery, f, t, s)
     do x11_ack_close(c)
-    if not s.dirty: return notes_quit(c, f, t, s, recovery) end
+    if not s.dirty: do notes_quit(c, f, t, s, recovery) end
     s.confirming = true
-    return notes_message(s, 5)
+    do notes_message(s, 5)
 end
 
 -- An existing document whose owner write bit is off: as the file was when it
@@ -162,22 +161,25 @@ func notes_save(f, t, s):
     let current = file_recheck(f)
     if current != 0 and current != 0 - 116:
         s.save_result = current
-        return notes_message(s, notes_save_error(f, current))
+        do notes_message(s, notes_save_error(f, current))
+        return
     end
-    if notes_read_only(f): return notes_message(s, 45) end
+    if notes_read_only(f): do notes_message(s, 45) return end
     let result = file_save(f, text_file_bytes(t), text_file_length(t))
     s.save_result = result
     if result == 0:
         s.dirty = false
         s.confirming = false
-        return notes_message(s, 2)
+        do notes_message(s, 2)
+        return
     elif result == 1:
         -- Publication happened; retain dirty/confirmation so the warning is
         -- visible. A successful retry can establish durability and clear it.
         s.dirty = true
-        return notes_message(s, 6)
+        do notes_message(s, 6)
+        return
     end
-    return notes_message(s, notes_save_error(f, result))
+    do notes_message(s, notes_save_error(f, result))
 end
 
 func notes_save_copy(f, t, s):
@@ -192,16 +194,17 @@ func notes_save_copy(f, t, s):
         s.opening = false
         s.going = false
     end
-    if result == 0: return notes_message(s, 7) end
-    if result == 1: return notes_message(s, 8) end
-    if result == 0 - 13: return notes_message(s, 49) end
-    return notes_message(s, 9)
+    if result == 0: do notes_message(s, 7) return end
+    if result == 1: do notes_message(s, 8) return end
+    if result == 0 - 13: do notes_message(s, 49) return end
+    do notes_message(s, 9)
 end
 
 func notes_find(t, s, query, backward, advance):
     if s.query_count == 0:
         s.finding = true
-        return notes_message(s, 15)
+        do notes_message(s, 15)
+        return
     end
     let start = text_cursor(t)
     if advance:
@@ -216,39 +219,43 @@ func notes_find(t, s, query, backward, advance):
     if found != 0 - 1:
         do text_seek(t, found)
         s.query_matched = true
-        return notes_message(s, 12)
+        do notes_message(s, 12)
+        return
     end
-    return notes_message(s, 13)
+    do notes_message(s, 13)
 end
 
 -- Text arrives as Unicode scalar values. Encode an entire scalar or reject it;
 -- query input and document input never expose a partial UTF-8 sequence.
 func notes_insert_scalar(t, s, query, ch):
-    if not utf8_text_allowed(ch): return notes_message(s, 18) end
+    if not utf8_text_allowed(ch): do notes_message(s, 18) return end
     if s.opening:
-        if ch == 9 or ch == 10: return notes_message(s, 18) end
+        if ch == 9 or ch == 10: do notes_message(s, 18) return end
         let count = s.path_count
-        if utf8_width(ch) > 4095 - count: return notes_message(s, 29) end
+        if utf8_width(ch) > 4095 - count: do notes_message(s, 29) return end
         let next = utf8_store(s.path, count, ch)
         s.path_count = next
-        return notes_message(s, 19)
+        do notes_message(s, 19)
+        return
     end
     if s.finding:
-        if ch == 9 or ch == 10: return notes_message(s, 18) end
+        if ch == 9 or ch == 10: do notes_message(s, 18) return end
         let count = s.query_count
         let width = utf8_width(ch)
-        if width > 64 - count: return notes_message(s, 14) end
+        if width > 64 - count: do notes_message(s, 14) return end
         let next = utf8_store(query, count, ch)
         s.query_count = next
-        return notes_find(t, s, query, false, false)
+        do notes_find(t, s, query, false, false)
+        return
     end
     if notes_selected(t, s):
         let replaced = text_replace_scalar(t, notes_from(t, s), notes_to(t, s), ch)
-        return notes_edited(s, replaced)
+        do notes_edited(s, replaced)
+        return
     end
     let changed = text_insert(t, ch)
-    if changed == 0: return notes_message(s, 3) end
-    return notes_changed(s)
+    if changed == 0: do notes_message(s, 3) return end
+    do notes_changed(s)
 end
 
 func notes_selected(t, s): return s.anchor != 0 - 1 and s.anchor != text_cursor(t) end
@@ -265,27 +272,27 @@ end
 
 -- A text_replace result: 1 changed, 0 no room (notes_capacity), 2 too large to undo.
 func notes_edited(s, result):
-    if result == 1: return notes_changed(s) end
-    if result == 2: return notes_message(s, 35) end
-    return notes_message(s, 3)
+    if result == 1: do notes_changed(s) return end
+    if result == 2: do notes_message(s, 35) return end
+    do notes_message(s, 3)
 end
 
 -- Copied text is offered whole from the clipboard's own buffer.
 func notes_fits_clipboard(c, t, s): return notes_to(t, s) - notes_from(t, s) <= buffer_length(x11_clip_data(c)) end
 
 func notes_copy(c, t, s):
-    if not notes_selected(t, s): return notes_message(s, 32) end
-    if not notes_fits_clipboard(c, t, s): return notes_message(s, 41) end
+    if not notes_selected(t, s): do notes_message(s, 32) return end
+    if not notes_fits_clipboard(c, t, s): do notes_message(s, 41) return end
     let start = notes_from(t, s)
     do x11_clip_own(c, t.bytes, start, notes_to(t, s) - start, s.time)
-    return notes_message(s, 31)
+    do notes_message(s, 31)
 end
 
 func notes_cut(c, t, s):
-    if not notes_selected(t, s): return notes_message(s, 32) end
-    if not notes_fits_clipboard(c, t, s): return notes_message(s, 41) end
+    if not notes_selected(t, s): do notes_message(s, 32) return end
+    if not notes_fits_clipboard(c, t, s): do notes_message(s, 41) return end
     do notes_copy(c, t, s)
-    return notes_edited(s, text_replace(t, notes_from(t, s), notes_to(t, s), s.clip, 0, 0))
+    do notes_edited(s, text_replace(t, notes_from(t, s), notes_to(t, s), s.clip, 0, 0))
 end
 
 -- Pasted text follows the file rules: valid UTF-8, TAB and LF or CRLF (in any
@@ -320,30 +327,31 @@ end
 -- multi-line, a TAB or a disallowed character refuses the whole paste.
 func notes_paste_field(t, s, query, bytes, count):
     if count > 0 and buffer_get(bytes, count - 1) == 10: count = count - 1 end
-    if not notes_line_valid(bytes, 0, count): return notes_message(s, 34) end
+    if not notes_line_valid(bytes, 0, count): do notes_message(s, 34) return end
     if s.opening:
-        if count > 4095 - s.path_count: return notes_message(s, 29) end
+        if count > 4095 - s.path_count: do notes_message(s, 29) return end
         do linux_copy(s.path, s.path_count, bytes, 0, count)
         s.path_count = s.path_count + count
-        return notes_message(s, 19)
+        do notes_message(s, 19)
+        return
     end
-    if count > 64 - s.query_count: return notes_message(s, 14) end
+    if count > 64 - s.query_count: do notes_message(s, 14) return end
     do linux_copy(query, s.query_count, bytes, 0, count)
     s.query_count = s.query_count + count
-    return notes_find(t, s, query, false, false)
+    do notes_find(t, s, query, false, false)
 end
 
 -- Pasted text replaces the selection, or goes in at the cursor, as one undo step.
 func notes_paste_text(t, s, query, bytes, count):
-    if count == 0: return notes_message(s, 33) end
-    if s.opening or s.finding: return notes_paste_field(t, s, query, bytes, count) end
+    if count == 0: do notes_message(s, 33) return end
+    if s.opening or s.finding: do notes_paste_field(t, s, query, bytes, count) return end
     let start = text_cursor(t)
     let stop = start
     if notes_selected(t, s):
         start = notes_from(t, s)
         stop = notes_to(t, s)
     end
-    return notes_edited(s, text_replace(t, start, stop, bytes, 0, count))
+    do notes_edited(s, text_replace(t, start, stop, bytes, 0, count))
 end
 
 -- Text this window copied is pasted directly once the X server confirms the copy
@@ -352,15 +360,15 @@ end
 -- seconds), the owner is asked too, and when that owner is Notes itself it answers
 -- only after this paste has stopped waiting, so the paste reports message 37.
 func notes_paste(c, t, s, query):
-    if x11_clip_owned(c): return notes_paste_text(t, s, query, x11_clip_data(c), x11_clip_count(c)) end
+    if x11_clip_owned(c): do notes_paste_text(t, s, query, x11_clip_data(c), x11_clip_count(c)) return end
     let got = x11_clip_request(c, s.time, 2000)
-    if got == 0 - 1: return notes_message(s, 36) end
-    if got == 0 - 2: return notes_message(s, 37) end
-    if got == 0 - 3: return notes_message(s, 39) end
-    if got == 0 - 4: return notes_message(s, 38) end
+    if got == 0 - 1: do notes_message(s, 36) return end
+    if got == 0 - 2: do notes_message(s, 37) return end
+    if got == 0 - 3: do notes_message(s, 39) return end
+    if got == 0 - 4: do notes_message(s, 38) return end
     let count = notes_normalize(c.replies, 32, 32 + got, s.clip, 0)
-    if count == 0 - 1: return notes_message(s, 40) end
-    return notes_paste_text(t, s, query, s.clip, count)
+    if count == 0 - 1: do notes_message(s, 40) return end
+    do notes_paste_text(t, s, query, s.clip, count)
 end
 
 func notes_hex_digit(key):
@@ -375,30 +383,33 @@ end
 func notes_unicode_key(t, s, query, key, mods):
     if key == 65307:
         s.unicode_input = false
-        return notes_message(s, 1)
+        do notes_message(s, 1)
+        return
     end
-    if (mods & 12) != 0: return 0 end
+    if (mods & 12) != 0: return end
     let digits = s.unicode_digits
     if key == 65288:
         if digits > 0:
             s.unicode_value = s.unicode_value / 16
             s.unicode_digits = digits - 1
         end
-        return notes_message(s, 16)
+        do notes_message(s, 16)
+        return
     end
     if key == 65293 or key == 32:
         let value = s.unicode_value
-        if digits == 0 or not utf8_text_allowed(value): return notes_message(s, 18) end
-        if (s.finding or s.opening) and (value == 9 or value == 10): return notes_message(s, 18) end
+        if digits == 0 or not utf8_text_allowed(value): do notes_message(s, 18) return end
+        if (s.finding or s.opening) and (value == 9 or value == 10): do notes_message(s, 18) return end
         s.unicode_input = false
-        return notes_insert_scalar(t, s, query, value)
+        do notes_insert_scalar(t, s, query, value)
+        return
     end
     let digit = notes_hex_digit(key)
-    if digit == 0 - 1: return 0 end
-    if digits == 6: return notes_message(s, 17) end
+    if digit == 0 - 1: return end
+    if digits == 6: do notes_message(s, 17) return end
     s.unicode_value = s.unicode_value * 16 + digit
     s.unicode_digits = digits + 1
-    return notes_message(s, 16)
+    do notes_message(s, 16)
 end
 
 -- Ctrl+G, decimal digits, Enter goes to that line (0 means the first; past the
@@ -407,57 +418,63 @@ func notes_line_start(s):
     s.going = true
     s.line_value = 0
     s.line_digits = 0
-    return notes_message(s, 42)
+    do notes_message(s, 42)
 end
 
 func notes_line_key(t, s, key, mods):
     if key == 65307:
         s.going = false
-        return notes_message(s, 1)
+        do notes_message(s, 1)
+        return
     end
-    if (mods & 12) != 0: return 0 end
+    if (mods & 12) != 0: return end
     let digits = s.line_digits
     if key == 65288:
         if digits > 0:
             s.line_value = s.line_value / 10
             s.line_digits = digits - 1
         end
-        return notes_message(s, 42)
+        do notes_message(s, 42)
+        return
     end
     if key == 65293:
-        if digits == 0: return notes_message(s, 44) end
+        if digits == 0: do notes_message(s, 44) return end
         let line = s.line_value
         if line > 0: line = line - 1 end
         s.going = false
         s.anchor = 0 - 1
         do text_seek(t, text_row_offset(t, line))
-        return notes_message(s, 1)
+        do notes_message(s, 1)
+        return
     end
-    if key < 48 or key > 57: return 0 end
-    if digits == 7: return notes_message(s, 43) end
+    if key < 48 or key > 57: return end
+    if digits == 7: do notes_message(s, 43) return end
     s.line_value = s.line_value * 10 + (key - 48)
     s.line_digits = digits + 1
-    return notes_message(s, 42)
+    do notes_message(s, 42)
 end
 
 func notes_search_key(t, s, query, key, mods):
     if key == 65307:
         s.finding = false
-        return notes_message(s, 1)
+        do notes_message(s, 1)
+        return
     end
     if key == 65293 or key == 65472:
-        return notes_find(t, s, query, (mods & 1) != 0, s.query_matched)
+        do notes_find(t, s, query, (mods & 1) != 0, s.query_matched)
+        return
     end
-    if (mods & 12) != 0: return 0 end
+    if (mods & 12) != 0: return end
     if key == 65288:
         let count = s.query_count
         let previous = unicode_grapheme_previous(query, count, count)
         s.query_count = previous
-        return notes_find(t, s, query, false, false)
+        do notes_find(t, s, query, false, false)
+        return
     end
     let ch = x11_text_scalar(key)
-    if ch == 0 - 1: return 0 end
-    return notes_insert_scalar(t, s, query, ch)
+    if ch == 0 - 1: return end
+    do notes_insert_scalar(t, s, query, ch)
 end
 
 -- Paths are bytes; offer only a prefix the Open field can show and edit.
@@ -495,12 +512,12 @@ func notes_open_prefix(s):
 end
 
 func notes_open_start(s):
-    if s.dirty: return notes_message(s, 22) end
+    if s.dirty: do notes_message(s, 22) return end
     s.anchor = 0 - 1
     s.finding = false
     s.opening = true
     s.path_count = notes_open_prefix(s)
-    return notes_message(s, 19)
+    do notes_message(s, 19)
 end
 
 func notes_open_error(status):
@@ -526,34 +543,35 @@ func notes_recovery_scan(s):
     s.found = 0
     s.found_differs = false
     let found = file_scan(f, s.scan, ".herbert-notes-")
-    if linux_error(found) or found == 0: return 0 end
+    if linux_error(found) or found == 0: return end
     s.found = found
     let loaded = file_load_inside(g, f, file_scan_name(s.scan), "recovery.txt")
     if loaded == 0 and g.state.exists:
         s.found_differs = file_count(g) != file_count(f) or not file_bytes_same(g.bytes, f.bytes, file_count(f), 0)
     end
     do file_close(g)
-    return 0
 end
 
 -- Load the typed path into the spare File, then its text, and swap. A refusal
 -- leaves the open document, its text, history and recovery session as they were.
 func notes_open(t, s, recovery):
-    if s.dirty: return notes_message(s, 22) end
+    if s.dirty: do notes_message(s, 22) return end
     do notes_checkpoint(recovery, s.doc, t, s)
     let g = s.spare
     let loaded = file_load(g, s.path, s.path_count)
     if loaded != 0:
         do file_close(g)
         s.open_result = loaded
-        return notes_message(s, notes_open_error(loaded))
+        do notes_message(s, notes_open_error(loaded))
+        return
     end
     let text = text_load(t, g.bytes, file_count(g))
     if text != 0:
         do file_close(g)
         s.open_result = text
-        if text == 0 - 27: return notes_message(s, 23) end
-        return notes_message(s, 27)
+        if text == 0 - 27: do notes_message(s, 23) return end
+        do notes_message(s, 27)
+        return
     end
     let old = s.doc
     s.doc = g
@@ -570,85 +588,94 @@ func notes_open(t, s, recovery):
     s.opening = false
     s.query_matched = false
     do notes_recovery_scan(s)
-    if g.state.exists: return notes_message(s, 20) end
-    return notes_message(s, 21)
+    if g.state.exists: do notes_message(s, 20) return end
+    do notes_message(s, 21)
 end
 
 func notes_open_key(t, s, recovery, query, key, mods):
     if key == 65307:
         s.opening = false
-        return notes_message(s, 1)
+        do notes_message(s, 1)
+        return
     end
-    if key == 65293: return notes_open(t, s, recovery) end
-    if (mods & 12) != 0: return 0 end
+    if key == 65293: do notes_open(t, s, recovery) return end
+    if (mods & 12) != 0: return end
     if key == 65288:
         let previous = unicode_grapheme_previous(s.path, s.path_count, s.path_count)
         s.path_count = previous
-        return notes_message(s, 19)
+        do notes_message(s, 19)
+        return
     end
     let ch = x11_text_scalar(key)
-    if ch == 0 - 1: return 0 end
-    return notes_insert_scalar(t, s, query, ch)
+    if ch == 0 - 1: return end
+    do notes_insert_scalar(t, s, query, ch)
 end
 
 func notes_key(c, t, s, recovery, query, key, mods):
     let f = s.doc
     let control = (mods & 4) != 0
-    if control and (mods & 1) != 0 and (key == 115 or key == 83): return notes_save_copy(f, t, s) end
-    if control and (key == 115 or key == 83): return notes_save(f, t, s) end
+    if control and (mods & 1) != 0 and (key == 115 or key == 83): do notes_save_copy(f, t, s) return end
+    if control and (key == 115 or key == 83): do notes_save(f, t, s) return end
     if s.confirming:
         if key == 65307:
             s.confirming = false
-            return notes_message(s, 1)
+            do notes_message(s, 1)
+            return
         elif (key == 121 or key == 89) and (mods & 204) == 0:
-            return notes_quit(c, f, t, s, recovery)
+            do notes_quit(c, f, t, s, recovery)
         end
-        return 0
+        return
     end
-    if s.unicode_input: return notes_unicode_key(t, s, query, key, mods) end
-    if s.going: return notes_line_key(t, s, key, mods) end
+    if s.unicode_input: do notes_unicode_key(t, s, query, key, mods) return end
+    if s.going: do notes_line_key(t, s, key, mods) return end
     if control and (mods & 1) != 0 and (key == 117 or key == 85):
         s.unicode_input = true
         s.unicode_value = 0
         s.unicode_digits = 0
-        return notes_message(s, 16)
+        do notes_message(s, 16)
+        return
     end
-    if control and (key == 113 or key == 81): return notes_request_close(c, f, t, s, recovery) end
-    if control and (key == 111 or key == 79): return notes_open_start(s) end
-    if control and (key == 118 or key == 86): return notes_paste(c, t, s, query) end
-    if s.opening: return notes_open_key(t, s, recovery, query, key, mods) end
+    if control and (key == 113 or key == 81): do notes_request_close(c, f, t, s, recovery) return end
+    if control and (key == 111 or key == 79): do notes_open_start(s) return end
+    if control and (key == 118 or key == 86): do notes_paste(c, t, s, query) return end
+    if s.opening: do notes_open_key(t, s, recovery, query, key, mods) return end
     if control and (key == 102 or key == 70):
         s.anchor = 0 - 1
         s.finding = true
         s.query_count = 0
         s.query_matched = false
-        return notes_message(s, 15)
+        do notes_message(s, 15)
+        return
     end
-    if s.finding: return notes_search_key(t, s, query, key, mods) end
-    if control and (key == 103 or key == 71): return notes_line_start(s) end
+    if s.finding: do notes_search_key(t, s, query, key, mods) return end
+    if control and (key == 103 or key == 71): do notes_line_start(s) return end
     if key == 65472:
         -- F3 and Shift+F3 move to a match; like Ctrl+F they never select.
         s.anchor = 0 - 1
-        return notes_find(t, s, query, (mods & 1) != 0, true)
+        do notes_find(t, s, query, (mods & 1) != 0, true)
+        return
     end
     if key == 65307:
         -- The first Escape drops a selection; the next one closes.
         if notes_selected(t, s):
             s.anchor = 0 - 1
-            return notes_redraw(s)
+            do notes_redraw(s)
+            return
         end
-        return notes_request_close(c, f, t, s, recovery)
+        do notes_request_close(c, f, t, s, recovery)
+        return
     end
-    if (mods & 8) != 0: return 0 end
+    if (mods & 8) != 0: return end
     let cursor = text_cursor(t)
     let changed = 0
     if control and (key == 97 or key == 65):
         s.anchor = 0
         do text_seek(t, text_length(t))
-        return notes_redraw(s)
+        do notes_redraw(s)
+        return
     end
-    if control and (key == 99 or key == 67): return notes_copy(c, t, s) end
-    if control and (key == 120 or key == 88): return notes_cut(c, t, s) end
+    if control and (key == 99 or key == 67): do notes_copy(c, t, s) return end
+    if control and (key == 120 or key == 88): do notes_cut(c, t, s) return end
     -- Shift extends a selection from where it started. Without Shift a movement
     -- key drops it; Left and Right first go to its start or end.
     let selected = notes_selected(t, s)
@@ -660,24 +687,27 @@ func notes_key(c, t, s, recovery, query, key, mods):
             if key == 65363: edge = notes_to(t, s) end
             s.anchor = 0 - 1
             do text_seek(t, edge)
-            return notes_redraw(s)
+            do notes_redraw(s)
+            return
         else:
-            if selected: let dropped = notes_redraw(s) end
+            if selected: do notes_redraw(s) end
             s.anchor = 0 - 1
         end
     end
     if selected and (key == 65288 or key == 65535):
-        return notes_edited(s, text_replace(t, notes_from(t, s), notes_to(t, s), s.clip, 0, 0))
+        do notes_edited(s, text_replace(t, notes_from(t, s), notes_to(t, s), s.clip, 0, 0))
+        return
     end
     if control and (key == 122 or key == 90):
         if (mods & 1) != 0: changed = text_redo(t) else: changed = text_undo(t) end
         if changed == 0:
-            if (mods & 1) != 0: return notes_message(s, 11) end
-            return notes_message(s, 10)
+            if (mods & 1) != 0: do notes_message(s, 11) return end
+            do notes_message(s, 10)
+            return
         end
     elif control and (key == 121 or key == 89):
         changed = text_redo(t)
-        if changed == 0: return notes_message(s, 11) end
+        if changed == 0: do notes_message(s, 11) return end
     elif key == 65361:
         do text_seek(t, text_previous(t, cursor))
     elif key == 65363:
@@ -701,7 +731,7 @@ func notes_key(c, t, s, recovery, query, key, mods):
     elif key == 65366:
         do text_wrap_vertical(t, true, 20)
     elif control:
-        return 0
+        return
     elif key == 65288:
         changed = text_backspace(t)
     elif key == 65535:
@@ -710,11 +740,10 @@ func notes_key(c, t, s, recovery, query, key, mods):
         let ch = x11_text_scalar(key)
         if key == 65293: ch = 10 end
         if key == 65289: ch = 9 end
-        if ch != 0 - 1: return notes_insert_scalar(t, s, query, ch) end
+        if ch != 0 - 1: do notes_insert_scalar(t, s, query, ch) return end
     end
-    if changed != 0: return notes_changed(s) end
-    if cursor != text_cursor(t): return notes_redraw(s) end
-    return 0
+    if changed != 0: do notes_changed(s) return end
+    if cursor != text_cursor(t): do notes_redraw(s) end
 end
 
 func notes_in_text(x, y): return x >= 26 and x < 874 and y >= 98 and y < 522 end
@@ -753,17 +782,18 @@ func notes_pointer(t, s, symbol, state, code):
         -- anchor behind; a drag or Shift+click that covered text keeps its selection.
         if s.anchor == text_cursor(t): s.anchor = 0 - 1 end
         s.dragging = false
-        return 0
+        return
     end
-    if s.confirming or s.unicode_input or s.opening or s.finding or s.going: return 0 end
+    if s.confirming or s.unicode_input or s.opening or s.finding or s.going: return end
     if symbol == 4294967044 or symbol == 4294967045:
-        if s.dragging: return 0 end
-        return notes_wheel(t, s, symbol == 4294967044, code)
+        if s.dragging: return end
+        do notes_wheel(t, s, symbol == 4294967044, code)
+        return
     end
     let x = code % 65536
     let y = code / 65536
     if symbol == 4294967041:
-        if not notes_in_text(x, y): return 0 end
+        if not notes_in_text(x, y): return end
         do notes_attach(s)
         let target = notes_point(t, s, x, y)
         if (state & 1) != 0:
@@ -773,11 +803,11 @@ func notes_pointer(t, s, symbol, state, code):
         end
         s.dragging = true
     end
-    if not s.dragging: return 0 end
+    if not s.dragging: return end
     s.drag_x = x
     s.drag_y = y
     do text_seek(t, notes_point(t, s, x, y))
-    return notes_redraw(s)
+    do notes_redraw(s)
 end
 
 -- A wheel tick moves the view three screen rows and leaves the cursor and
@@ -797,10 +827,10 @@ func notes_wheel(t, s, upward, ticks):
         let ahead = text_wrap_ahead(t, top, rows)
         top = notes_bottom(t, ahead.0)
     end
-    if top == s.top: return 0 end
+    if top == s.top: return end
     s.top = top
     s.detached = true
-    return notes_redraw(s)
+    do notes_redraw(s)
 end
 
 -- A top never past where Ctrl+End stops, the last row at the bottom: a
@@ -817,9 +847,9 @@ end
 -- is handled: whatever it does to the cursor, the next frame follows the
 -- cursor again. A press lands on the row it was seen on, the view as drawn.
 func notes_attach(s):
-    if not s.detached: return 0 end
+    if not s.detached: return end
     s.detached = false
-    return notes_redraw(s)
+    do notes_redraw(s)
 end
 
 func notes_modifier(key): return (key >= 65505 and key <= 65518) or key == 65027 end
@@ -841,7 +871,6 @@ func notes_keys(c, t, s, recovery, query, event):
             if notes_prompted(s): s.dragging = false end
         end
     end
-    return 0
 end
 
 -- The view follows the cursor every frame, except while the wheel has moved it
@@ -855,7 +884,7 @@ end
 func notes_view(t, s):
     if s.detached:
         s.top = notes_bottom(t, text_wrap_start(t, s.top))
-        return 0
+        return
     end
     let cursor = text_wrap_start(t, text_cursor(t))
     let top = cursor
@@ -865,7 +894,6 @@ func notes_view(t, s):
         if reach.0 < cursor: top = text_wrap_back(t, cursor, 20) end
     end
     s.top = notes_bottom(t, top)
-    return 0
 end
 
 -- One screen row, p to stop. Only a blank can lie past column 70 (hanging past
@@ -884,7 +912,6 @@ func notes_draw_line(c, t, s, p, stop, y):
         col = text_next_column(col, ch)
         p = next
     end
-    return 0
 end
 
 -- The start of the screen row after the one text_wrap_end gave bound for, or
@@ -902,23 +929,22 @@ func notes_draw_rows(c, t, s, p, row):
         p = notes_row_after(t, bound)
         row = row + 1
     end
-    return 0
 end
 
 -- The caret, when the cursor is on one of the 21 rows from p (the wheel can
 -- scroll it out of view).
 func notes_caret(c, t, p, cursor, row):
-    if cursor < p: return 0 end
+    if cursor < p: return end
     while row != 21 and p <= text_length(t):
         let bound = text_wrap_end(t, p, 0)
         if cursor < bound.0 or (bound.1 and cursor == bound.0):
             do x11_color(c, 16173151)
-            return x11_rect(c, 28 + text_column_loop(t, p, cursor, 0) * 12, 100 + row * 20, 2, 18)
+            do x11_rect(c, 28 + text_column_loop(t, p, cursor, 0) * 12, 100 + row * 20, 2, 18)
+            return
         end
         p = notes_row_after(t, bound)
         row = row + 1
     end
-    return 0
 end
 
 func notes_draw_query(c, query, count, p, x):
@@ -928,7 +954,6 @@ func notes_draw_query(c, query, count, p, x):
         p = next
         x = x + 6
     end
-    return 0
 end
 
 -- Inspect the query before drawing the status line so its fallback label is
@@ -974,7 +999,6 @@ func notes_draw_hex(c, value, digits, x):
         value = value / 16
         digits = digits - 1
     end
-    return 0
 end
 
 func notes_warning(message):
@@ -1006,12 +1030,11 @@ func notes_draw_marks(c, t, p, row, a, b):
             let width = 0
             if c1 > c0: width = (c1 - c0) * 12 end
             if bound.1 and b > e and e < text_length(t): width = width + 6 end
-            if width > 0: let mark = x11_rect(c, 28 + c0 * 12, 100 + row * 20, width, 20) end
+            if width > 0: do x11_rect(c, 28 + c0 * 12, 100 + row * 20, width, 20) end
         end
         p = notes_row_after(t, bound)
         row = row + 1
     end
-    return 0
 end
 
 func notes_status(c, f, t, s, query):
@@ -1125,7 +1148,7 @@ func notes_status(c, f, t, s, query):
         if message == 48: status = "Not saved: the file was deleted or moved. Ctrl+Shift+S saves a copy." end
         if message == 49: status = "Rescue failed: no permission to write in this folder." end
     end
-    if notes_warning(message): let warning = x11_color(c, 16173151) end
+    if notes_warning(message): do x11_color(c, 16173151) end
     do pixel_text(c, status, 28, 560, 1)
     if pending:
         -- The instruction of the close prompt that is up (message 5), in its own words.
@@ -1182,7 +1205,6 @@ func notes_status(c, f, t, s, query):
     else:
         do pixel_text(c, "Ctrl+S save | Ctrl+O open | Ctrl+G line | Ctrl+X/C/V cut, copy, paste | Ctrl+Z/Y undo, redo | Ctrl+F find | Ctrl+Shift+U Unicode | Ctrl+Q close", 28, 580, 1)
     end
-    return 0
 end
 
 -- At most cells characters of text, from x.
@@ -1192,7 +1214,6 @@ func notes_text_cut(c, text, x, y, cells):
         do pixel_letter(c, pixel_glyph(index(text, i)), x + i * 6, y, 1, 0)
         i = i + 1
     end
-    return 0
 end
 
 -- Line y=85 from the open of a document beside session folders until its first
@@ -1218,7 +1239,7 @@ func notes_draw_found(c, s):
     if count > (808 - x) / 6: count = (808 - x) / 6 end
     do pixel_text_buffer(c, name, 0, count, x, 85, 1)
     x = x + 6 * count
-    return notes_text_cut(c, "/recovery.txt", x, 85, (808 - x) / 6)
+    do notes_text_cut(c, "/recovery.txt", x, 85, (808 - x) / 6)
 end
 
 func notes_draw(c, f, t, s, recovery, query, blink):
@@ -1276,7 +1297,7 @@ func notes_draw(c, f, t, s, recovery, query, blink):
     if blink: do notes_caret(c, t, first, text_cursor(t), 0) end
     do notes_status(c, f, t, s, query)
     s.needs_draw = false
-    return x11_present(c)
+    do x11_present(c)
 end
 
 func notes_loop(c, t, s, recovery, query, event, lastblink):
@@ -1287,7 +1308,7 @@ func notes_loop(c, t, s, recovery, query, event, lastblink):
         -- considered. In particular, a queued ordinary Y must not confirm discard.
         do notes_keys(c, t, s, recovery, query, event)
         do notes_checkpoint(recovery, s.doc, t, s)
-        if x11_closed(c): let requested = notes_request_close(c, s.doc, t, s, recovery) end
+        if x11_closed(c): do notes_request_close(c, s.doc, t, s, recovery) end
         let now = linux_clock_ms(c.clock)
         do x11_need(not linux_error(now), "notes: monotonic clock failed\n")
         -- A drag held above or below the text scrolls one screen row per 50 ms;
@@ -1319,16 +1340,16 @@ func main():
     let args = linux_arguments()
     let path = linux_argument(args, 1)
     if equal(path, ""): path = "notes.txt" end
-    if not equal(linux_argument(args, 2), ""): return linux_die("usage: notes [plain-text-file]\n") end
+    if not equal(linux_argument(args, 2), ""): do linux_die("usage: notes [plain-text-file]\n") end
     let opened = file_open(path, notes_capacity())
     if file_status(opened) != 0:
         let status = file_status(opened)
         do file_close(opened)
-        if status == 0 - 27: return linux_die(concat("notes: file exceeds the ", decimal(notes_capacity()), "-byte limit. No file changed.\n")) end
-        if status == 0 - 40: return linux_die("notes: symbolic-link documents are refused. Open the intended regular file directly.\n") end
-        if status == 0 - 31: return linux_die("notes: multiply hardlinked documents are refused to preserve their link structure.\n") end
-        if status == 0 - 116: return linux_die("notes: file changed while opening. Try again after the other writer finishes.\n") end
-        return linux_die("notes: cannot open a regular, singly linked file owned by you (or its parent). No file changed.\n")
+        if status == 0 - 27: do linux_die(concat("notes: file exceeds the ", decimal(notes_capacity()), "-byte limit. No file changed.\n")) end
+        if status == 0 - 40: do linux_die("notes: symbolic-link documents are refused. Open the intended regular file directly.\n") end
+        if status == 0 - 31: do linux_die("notes: multiply hardlinked documents are refused to preserve their link structure.\n") end
+        if status == 0 - 116: do linux_die("notes: file changed while opening. Try again after the other writer finishes.\n") end
+        do linux_die("notes: cannot open a regular, singly linked file owned by you (or its parent). No file changed.\n")
     end
     let t = text_buffer_history(notes_capacity(), 2 * notes_capacity())
     -- Screen rows of the window's 70 columns, every 32nd remembered.
@@ -1336,7 +1357,7 @@ func main():
     let loaded = text_load(t, opened.bytes, file_count(opened))
     if loaded != 0:
         do file_close(opened)
-        return linux_die("notes: expected valid UTF-8 text, TAB and uniform LF or CRLF. Invalid encoding, controls and mixed endings are refused unchanged.\n")
+        do linux_die("notes: expected valid UTF-8 text, TAB and uniform LF or CRLF. Invalid encoding, controls and mixed endings are refused unchanged.\n")
     end
     let f = opened
     let s = NotesState(f, file_new(notes_capacity()), 0, false, false, 0, 0, false, false, 0, false, false, 0, false, false, false, 0, 0, false, linux_buffer(4096), 0, 0, 0 - 1, linux_buffer(65536), 0, false, 0, 0, 0, false, false, 0, 0, file_scan_new(), 0, false)

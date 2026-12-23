@@ -19,6 +19,6 @@ The length is minutes and seconds, hours too (`1:00:00`), or seconds alone (`90`
 A larger window or a smaller font makes the figures larger at once. Where the window has no room for figures the time
 stands there as text.
 
-`countdown.herb` is 86 lines of code on [the everyday library](../lib/README.md#the-everyday-library); the shapes of the
+`countdown.herb` is 85 lines of code on [the everyday library](../lib/README.md#the-everyday-library); the shapes of the
 figures are in its `digits`. `make player` holds it to its keys and to the terminal it leaves, but how it looks nobody has
 checked.

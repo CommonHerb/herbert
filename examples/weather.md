@@ -19,5 +19,5 @@ in this folder are made up in that form, and no file of the service itself has b
 measure is `null` there and is left out of the sentence, and so is an empty word for the sky. The observation is in
 Celsius, 8.9 here, and is turned into whole degrees Fahrenheit without rounding twice.
 
-`weather.herb` is 23 lines of code on [the everyday library](../lib/README.md#the-everyday-library). `make player` holds it
+`weather.herb` is 22 lines of code on [the everyday library](../lib/README.md#the-everyday-library). `make player` holds it
 to the page above, and to one without a word for the sky.

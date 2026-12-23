@@ -19,7 +19,8 @@
 --
 -- For programs that run once. A file takes twice its size from the heap, and
 -- each value and each name in it 8 bytes, or up to 48 with what growing arrays
--- leave behind. A text without a backslash in it is a cut of the file.
+-- leave behind; a Json takes 40, and json_items makes one for each value it gives.
+-- A text without a backslash in it is a cut of the file.
 
 -- One document: hidden behind Json, and free to change. name is what a stop
 -- calls it, text what was read. A mark is one value: the place of its first byte
@@ -32,7 +33,7 @@
 -- until it is asked again. What was there stays where it was, so the marks of its
 -- parts stay good. even says that made has no blanks but those json_written
 -- puts, taken that the document has gone into another. room is for one name.
-ref record JsonDocument:
+record JsonDocument:
     name: string
     text: string
     marks: array(int)
@@ -114,7 +115,7 @@ func json_parse(doc):
         if open == 0:
             if at < length(s): do json_refuse(doc, at, concat("the JSON has ended, and more follows: ", json_rest(s, at))) end
             doc.whole = get(stack, 0)
-            return 0
+            return
         end
         if json_byte(s, at) != ',': do json_wanted(doc, at, concat("a comma or ", json_closing(open))) end
         let comma = at
@@ -156,7 +157,7 @@ func json_plain_end(doc, at):
     let rest = slice(doc.text, at, length(doc.text))
     if text_begins(rest, "true") or text_begins(rest, "null"): return at + 4 end
     if text_begins(rest, "false"): return at + 5 end
-    return json_wanted(doc, at, "a value (a text in double quotes, a number, true, false, null, [ or {)")
+    do json_wanted(doc, at, "a value (a text in double quotes, a number, true, false, null, [ or {)")
 end
 
 func json_number_end(doc, at):
@@ -206,7 +207,7 @@ func json_text_end(doc, at):
             do json_refuse(doc, at, concat("the byte ", json_hex(c), " may not stand in a text as it is; JSON writes ", json_escape(c)))
         end
     end
-    return json_refuse(doc, start, "this text has no closing double quote")
+    do json_refuse(doc, start, "this text has no closing double quote")
 end
 
 func json_escape_end(doc, at):
@@ -259,14 +260,14 @@ func json_refuse(doc, at, what):
     let line = concat(", line ", decimal(text_count(slice(doc.text, 0, start), '\n') + 1))
     -- A text of one line may itself be a line of something else.
     if text_count(doc.text, '\n') == 0: line = "" end
-    return linux_fail(concat(doc.name, line, ", column ", decimal(text_letters(slice(doc.text, start, at)) + 1), ": ", what))
+    do linux_fail(concat(doc.name, line, ", column ", decimal(text_letters(slice(doc.text, start, at)) + 1), ": ", what))
 end
 
 func json_wanted(doc, at, what):
     let rest = json_rest(doc.text, at)
-    if at == length(doc.text): return json_refuse(doc, at, concat(what, " is wanted, and the text ends here")) end
-    if rest == "": return json_refuse(doc, at, concat(what, " is wanted, and the line ends here")) end
-    return json_refuse(doc, at, concat(what, " is wanted here, not ", rest))
+    if at == length(doc.text): do json_refuse(doc, at, concat(what, " is wanted, and the text ends here")) end
+    if rest == "": do json_refuse(doc, at, concat(what, " is wanted, and the line ends here")) end
+    do json_refuse(doc, at, concat(what, " is wanted here, not ", rest))
 end
 
 -- What stands at at, for a stop to show: up to 20 letters of its line.
@@ -282,10 +283,10 @@ func json_at(v, path): return Json(v.doc, json_found(v, path)) end
 -- something in it, "1,000" too, is a slip in the path and no missing value, so it
 -- stops.
 func json_there(v, path):
-    let found = json_reach(v.doc, json_mark(v), path)
-    if found.1 > length(path): return json_first(v.doc, found.0) != 'n' end
-    let name = text_piece(path, found.1, '.').0
-    if json_first(v.doc, found.0) == '[' and json_size(v.doc, found.0) > 0 and (not text_grouped(name) or text_count(name, ',') > 0): do json_missing(v.doc, found.0, name) end
+    let mark, at = json_reach(v.doc, json_mark(v), path)
+    if at > length(path): return json_first(v.doc, mark) != 'n' end
+    let name = text_piece(path, at, '.').0
+    if json_first(v.doc, mark) == '[' and json_size(v.doc, mark) > 0 and (not text_grouped(name) or text_count(name, ',') > 0): do json_missing(v.doc, mark, name) end
     return false
 end
 
@@ -308,16 +309,16 @@ func json_as_text(v, path):
     let mark = json_found(v, path)
     if json_first(v.doc, mark) == '"': return json_plain(v.doc.text, json_place(mark)) end
     if json_first(v.doc, mark) == '0': return json_source(v.doc, mark) end
-    return json_unfit(v.doc, mark, "a text or a number")
+    do json_unfit(v.doc, mark, "a text or a number")
 end
 
 -- The whole number at path. 5.0 and 1e3 are whole numbers; 72.4 is not one and
 -- stops the program.
 func json_whole(v, path):
     let mark = json_found(v, path)
-    let n = json_scaled(v.doc, mark, 0)
-    if not n.1: return json_unfit(v.doc, mark, "a whole number") end
-    return n.0
+    let n, exact = json_scaled(v.doc, mark, 0)
+    if not exact: do json_unfit(v.doc, mark, "a whole number") end
+    return n
 end
 
 -- The number at path to the nearest one with places digits after its point, a
@@ -331,7 +332,7 @@ end
 -- Whether what is at path is true, and not false.
 func json_is_true(v, path):
     let mark = json_found(v, path)
-    if json_first(v.doc, mark) != 't': return json_unfit(v.doc, mark, "true or false") end
+    if json_first(v.doc, mark) != 't': do json_unfit(v.doc, mark, "true or false") end
     return index(v.doc.text, json_place(mark)) == 't'
 end
 
@@ -339,7 +340,7 @@ end
 func json_items(v, path):
     let mark = json_found(v, path)
     let first = json_first(v.doc, mark)
-    if first != '[' and first != '{': return json_unfit(v.doc, mark, "a list or an object") end
+    if first != '[' and first != '{': do json_unfit(v.doc, mark, "a list or an object") end
     let items = new_array(Json)
     for i in 0 until json_size(v.doc, mark):
         if first == '[' or i % 2 == 1: do add(items, Json(v.doc, json_inside(v.doc, mark, i))) end
@@ -350,7 +351,7 @@ end
 -- The names in the object at path: an array, in the order of its json_items.
 func json_names(v, path):
     let mark = json_found(v, path)
-    if json_first(v.doc, mark) != '{': return json_unfit(v.doc, mark, "an object") end
+    if json_first(v.doc, mark) != '{': do json_unfit(v.doc, mark, "an object") end
     let names = new_array(string)
     for i in 0 until json_size(v.doc, mark):
         if i % 2 == 0: do add(names, json_plain(v.doc.text, json_place(json_inside(v.doc, mark, i)))) end
@@ -391,9 +392,9 @@ end
 
 -- The mark at path from v, or the stop that says where the way there ends.
 func json_found(v, path):
-    let found = json_reach(v.doc, json_mark(v), path)
-    if found.1 > length(path): return found.0 end
-    return json_missing(v.doc, found.0, text_piece(path, found.1, '.').0)
+    let mark, at = json_reach(v.doc, json_mark(v), path)
+    if at > length(path): return mark end
+    do json_missing(v.doc, mark, text_piece(path, at, '.').0)
 end
 
 -- The way along path from mark: (the mark reached, the place in path of what is
@@ -402,10 +403,10 @@ func json_reach(doc, mark, path):
     let from = 0
     if path == "": from = 1 end
     while from <= length(path):
-        let step = json_step(doc, mark, path, from)
-        if step.1 < 0: return (mark, from) end
-        mark = step.0
-        from = step.1 + 1
+        let next, stop = json_step(doc, mark, path, from)
+        if stop < 0: return (mark, from) end
+        mark = next
+        from = stop + 1
     end
     return (mark, from)
 end
@@ -415,8 +416,8 @@ end
 func json_step(doc, mark, path, from):
     let best = (0, -1)
     if json_first(doc, mark) == '[':
-        let n = text_string_whole(path, from, length(path))
-        if n.0 and n.1 < json_size(doc, mark) and json_name_ends(path, n.2): best = (json_inside(doc, mark, n.1), n.2) end
+        let ok, place, stop = text_string_whole(path, from, length(path))
+        if ok and place < json_size(doc, mark) and json_name_ends(path, stop): best = (json_inside(doc, mark, place), stop) end
     elif json_first(doc, mark) == '{':
         let i = 0
         while i < json_size(doc, mark):
@@ -501,14 +502,14 @@ func json_add_plain(b, s, at):
         end
         from = at
     end
-    return extend(b, slice(s, from, at))
+    do extend(b, slice(s, from, at))
 end
 
 -- The letter numbered n onto b's end in UTF-8.
 func json_add_letter(b, n):
     if n < 128:
         do append(b, n)
-        return 0
+        return
     end
     if n < 2048:
         do append(b, 192 + (n >> 6))
@@ -522,14 +523,13 @@ func json_add_letter(b, n):
         do append(b, 128 + ((n >> 6) & 63))
     end
     do append(b, 128 + (n & 63))
-    return 0
 end
 
 -- The number at mark to the nearest with places digits behind its point, and
 -- without the point: (that, whether nothing was rounded off). It is worked out
 -- from the digits as they are written.
 func json_scaled(doc, mark, places):
-    if json_first(doc, mark) != '0': return json_unfit(doc, mark, "a number") end
+    if json_first(doc, mark) != '0': do json_unfit(doc, mark, "a number") end
     let s = json_source(doc, mark)
     let e = 0
     while e < length(s) and index(s, e) != 'e' and index(s, e) != 'E': e = e + 1 end
@@ -538,9 +538,9 @@ func json_scaled(doc, mark, places):
     let keep = length(text_piece(slice(s, 0, e), 0, '.').0) + places
     if index(s, 0) == '-': keep = keep - 1 end
     if e < length(s): keep = keep + json_exponent(slice(s, e + 1, length(s))) end
-    let n = text_kept(slice(s, 0, e), keep)
-    if not n.0: return json_large(doc, mark, places) end
-    return (n.1, n.2)
+    let fits, n, exact = text_kept(slice(s, 0, e), keep)
+    if not fits: do json_large(doc, mark, places) end
+    return (n, exact)
 end
 
 -- An exponent, "-3" or "+08"; one past any that matters is 4000000000.
@@ -559,13 +559,13 @@ end
 func json_large(doc, mark, places):
     let size = "to give"
     if places > 0: size = concat("to give with ", decimal(places), " places after its point") end
-    return linux_fail(concat(doc.name, ": ", json_called(doc, mark), " is ", json_shown(doc, mark), ", too large ", size))
+    do linux_fail(concat(doc.name, ": ", json_called(doc, mark), " is ", json_shown(doc, mark), ", too large ", size))
 end
 
-func json_unfit(doc, mark, wanted): return linux_fail(concat(doc.name, ": ", json_called(doc, mark), " is ", json_shown(doc, mark), ", and ", wanted, " is wanted")) end
+func json_unfit(doc, mark, wanted): do linux_fail(concat(doc.name, ": ", json_called(doc, mark), " is ", json_shown(doc, mark), ", and ", wanted, " is wanted")) end
 
 func json_missing(doc, mark, name):
-    return linux_fail(concat(doc.name, ": there is no ", text_shown(name), " in ", json_called(doc, mark), ", which is ", json_shown(doc, mark)))
+    do linux_fail(concat(doc.name, ": there is no ", text_shown(name), " in ", json_called(doc, mark), ", which is ", json_shown(doc, mark)))
 end
 
 -- What stands at mark, for a stop: a text, a number or a word as it is, a list
@@ -613,13 +613,11 @@ end
 -- json_of("{}") are new ones, and one that was read will do too. It is a text, a
 -- whole number, or any other Json, which is copied as it is then. In an object it
 -- goes under name, which must be new there; in a list there are no names, and
--- name is "". Only a whole document can be put into, not a part of one. They
--- return 0.
-func json_put_text(v, name, s): return json_quote(json_open(v, name), s) end
+-- name is "". Only a whole document can be put into, not a part of one.
+func json_put_text(v, name, s): do json_quote(json_open(v, name), s) end
 
 func json_put_whole(v, name, n):
     do extend(json_open(v, name), decimal(n))
-    return 0
 end
 
 func json_put(v, name, value):
@@ -627,7 +625,6 @@ func json_put(v, name, value):
     let doc = value.doc
     if json_all(value): doc.taken = true end
     do extend(json_open(v, name), s)
-    return 0
 end
 
 -- v as JSON on one line, to print or to send on. What was read keeps its numbers
@@ -640,7 +637,7 @@ func json_written(v):
 end
 
 -- The same as the whole of the file at path, and a newline, as files_save does it.
-func json_save(path, v): return files_save(path, concat(json_written(v), "\n")) end
+func json_save(path, v): do files_save(path, concat(json_written(v), "\n")) end
 
 -- All of a document as text, what was put into it last too.
 func json_so_far(doc):
@@ -713,7 +710,7 @@ func json_open(v, name):
     return made
 end
 
--- s onto b's end as JSON writes a text. 0.
+-- s onto b's end as JSON writes a text.
 func json_quote(b, s):
     let from = 0
     let at = 0
@@ -733,7 +730,6 @@ func json_quote(b, s):
         end
     end
     do extend(b, slice(s, from, at), "\"")
-    return 0
 end
 
 -- The byte c as JSON must write it in a text.

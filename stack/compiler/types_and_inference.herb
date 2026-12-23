@@ -36,7 +36,7 @@ end
 
 -- The source is here for the refusals: every stage that types or checks has the
 -- pool.
-ref record Pool:
+record Pool:
     parts: array((int, array(int)))  -- each type's kind and what it is made of
     erased: array((int, int))        -- erased record types by record type (nc_type_erase)
     widths: array(int)               -- by entry (nc_type_width)
@@ -82,45 +82,25 @@ func nc_type_tuple_children(pool, t):
 end
 
 -- A record's type is a pool entry whose kind is 1000 plus its declaration's
--- node index and whose children are its field types: nominal to inference,
--- laid out as the tuple of its fields everywhere else (see nc_type_erase).
+-- node index and whose children are its field types: nominal to inference, one
+-- word wherever it goes, and an array of the tuple of its fields to the later
+-- stages (see nc_type_erase).
 func nc_record_kind_base():
     return 1000
 end
 
--- Value records are kind 1000 plus the declaration's node index, as in R1;
--- ref records (one heap word, fields updated in place) are 2^32 + 1000 plus
--- it, far above any node index, so the two ranges never meet however large
--- the program (a boundary at 2000 misread a record declared after node 1000).
-func nc_ref_record_kind_base():
-    return 4294968296
-end
-
 -- A copy of a function is found as a type is (nc_infer_copy_of): its parameters'
--- types are entered under this plus the function's place, far above the others.
+-- types are entered under this plus the function's place, far above any node index.
 func nc_copy_kind_base():
     return 8589934592
 end
 
 func nc_type_is_record(pool, t):
     let k = nc_type_kind(pool, t)
-    return k >= nc_record_kind_base() and k < nc_ref_record_kind_base()
-end
-
-func nc_type_is_ref_record(pool, t):
-    let k = nc_type_kind(pool, t)
-    return k >= nc_ref_record_kind_base() and k < nc_copy_kind_base()
-end
-
-func nc_type_any_record(pool, t):
-    let k = nc_type_kind(pool, t)
     return k >= nc_record_kind_base() and k < nc_copy_kind_base()
 end
 
 func nc_type_record_decl(pool, t):
-    if nc_type_is_ref_record(pool, t):
-        return nc_type_kind(pool, t) - nc_ref_record_kind_base()
-    end
     return nc_type_kind(pool, t) - nc_record_kind_base()
 end
 
@@ -149,7 +129,7 @@ func nc_type_renderable_rec(pool, t):
     if t == nc_type_int() or t == nc_type_bool() or t == nc_type_string():
         return true
     end
-    if nc_type_is_tuple(pool, t) or nc_type_is_record(pool, t):
+    if nc_type_is_tuple(pool, t):
         let kids = nc_type_tuple_children(pool, t)
         let n = count(kids)
         if n < 2:
@@ -320,7 +300,7 @@ func nc_type_width(pool, t):
     if t == nc_type_buffer():
         return 1
     end
-    if nc_type_is_array(pool, t) or nc_type_is_ref_record(pool, t):
+    if nc_type_is_array(pool, t) or nc_type_is_record(pool, t):
         return 1
     end
     let i = t - nc_type_struct_base()
@@ -332,28 +312,18 @@ end
 
 -- Widths by pool entry, filled in pool order up to and including entry upto.
 -- A struct's children are interned before it, so each entry's width needs only
--- entries already filled. A tuple or value record shared by many paths (a
--- diamond of records, erased or not) is otherwise walked once per path, which
--- is exponential in its depth.
+-- entries already filled. A tuple shared by many paths is otherwise walked once
+-- per path, which is exponential in its depth.
 func nc_type_width_fill(pool, upto):
     while count(pool.widths) <= upto:
         let t = count(pool.widths) + nc_type_struct_base()
         let w = 1
-        if nc_type_is_tuple(pool, t) or nc_type_is_record(pool, t):
+        if nc_type_is_tuple(pool, t):
             let kids = nc_type_tuple_children(pool, t)
             w = nc_type_width_tuple(pool, kids, 0, count(kids), 0)
         end
         do add(pool.widths, w)
     end
-    return 0
-end
-
--- A value record is laid out as the tuple of its fields, so a record type
--- shared by two fields doubles the width per level. A value record wider than
--- this many words is refused at its declaration (ERR 657), before any use of
--- it is erased or laid out. The words of 657 say the number too.
-func nc_record_width_limit():
-    return 1048576
 end
 
 -- How deep type t is nested: 1 for a plain type and for any record, and one more
@@ -432,7 +402,7 @@ func nc_type_name_on(out, pool, nodes, t):
         name = "string"
     elif t == nc_type_buffer():
         name = "buffer"
-    elif nc_type_any_record(pool, t):
+    elif nc_type_is_record(pool, t):
         name = get(get(nodes, nc_type_record_decl(pool, t)).1, 0)
     end
     if length(name) > 0:
@@ -479,7 +449,7 @@ end
 func nc_record_decl_scan(nodes, name, i):
     while i < count(nodes):
         let node = get(nodes, i)
-        if is_record_decl_tag(node.0) and equal(get(node.1, 0), name):
+        if equal(node.0, "record") and equal(get(node.1, 0), name):
             return i
         end
         i = i + 1
@@ -558,18 +528,43 @@ func nc_type_find_kind(pool, kind, i, n):
     return 0 - 1
 end
 
--- visiting holds the records being built on this path; meeting one again
--- means a record contains itself, which would make it infinitely wide.
+-- visiting holds the records being built on this path, and -1 for each array
+-- between them. One that the field's type at node idx names again holds one of its own
+-- kind, so that none could ever be made; behind an array one could, but its type cannot
+-- be built yet. When that field is another record's, both are named and shown.
+func nc_record_again(pool, nodes, idx, decl_idx, visiting):
+    let code = 0
+    let inner = 0
+    for seen in visiting:
+        if seen == decl_idx:
+            code = 447
+        elif seen == 0 - 1 and code != 0:
+            code = 5447
+        end
+        if seen != 0 - 1:
+            inner = seen
+        end
+    end
+    if code == 0:
+        return
+    end
+    let made = get(nodes, decl_idx)
+    let texts = atoms1(get(made.1, 0))
+    if inner != decl_idx:
+        do say_add(texts, get(get(nodes, inner).1, 0))
+    end
+    let out = new_buffer()
+    do say(out, pool.source, code, get(nodes, idx).3, texts)
+    if inner != decl_idx:
+        do say(out, pool.source, 3, made.3, texts)
+    end
+    do say_end(out)
+end
+
 func nc_record_type(pool, nodes, decl_idx, visiting):
     let decl = get(nodes, decl_idx)
-    if nc_int_array_has(visiting, 0, count(visiting), decl_idx):
-        return refuse_word(pool, 447, decl.3, get(decl.1, 0))
-    end
-    let base = nc_record_kind_base()
-    if equal(decl.0, "ref-record"):
-        base = nc_ref_record_kind_base()
-    end
-    let known = nc_type_find_kind(pool, base + decl_idx, 0, count(pool.parts))
+    let kind = nc_record_kind_base() + decl_idx
+    let known = nc_type_find_kind(pool, kind, 0, count(pool.parts))
     if known != 0 - 1:
         return (0, known)
     end
@@ -577,16 +572,7 @@ func nc_record_type(pool, nodes, decl_idx, visiting):
     if fields.0 != 0:
         return (fields.0, 0)
     end
-    let built = nc_type_intern(pool, base + decl_idx, fields.1, 0, count(fields.1))
-    -- The fields' records are built and checked first, so each field is at most
-    -- the limit wide and the sum cannot wrap; the innermost record past the
-    -- limit is the one named. A ref record is one word wherever it goes.
-    if base == nc_record_kind_base():
-        if nc_type_width(pool, built) > nc_record_width_limit():
-            return refuse_word(pool, 657, decl.3, get(decl.1, 0))
-        end
-    end
-    return (0, built)
+    return (0, nc_type_intern(pool, kind, fields.1, 0, count(fields.1)))
 end
 
 func nc_type_from_type_expr(pool, nodes, type_idx):
@@ -611,6 +597,7 @@ func nc_type_from_type_expr_v(pool, nodes, type_idx, visiting):
         end
         let decl = nc_record_decl_scan(nodes, name, 0)
         if decl != 0 - 1:
+            do nc_record_again(pool, nodes, type_idx, decl, visiting)
             return nc_record_type(pool, nodes, decl, visiting)
         end
         return nc_fail(434, place_line(node.3), "")
@@ -619,7 +606,7 @@ func nc_type_from_type_expr_v(pool, nodes, type_idx, visiting):
         if count(node.2) != 1:
             return nc_fail(434, place_line(node.3), "")
         end
-        let elem = nc_type_from_type_expr_v(pool, nodes, get(node.2, 0), visiting)
+        let elem = nc_type_from_type_expr_v(pool, nodes, get(node.2, 0), nc_ints_with(visiting, 0 - 1))
         if elem.0 != 0:
             return elem
         end
@@ -698,14 +685,13 @@ func nc_check_input_scope(pool, nodes, fn_node):
     let checked = nc_count_input_body(nodes, body.2, 0, count(body.2), "stdin_read")
     if equal(get(fn_node.1, 0), "main"):
         if legacy + checked > 1:
-            return refuse_word(pool, 411, fn_node.3, "")
+            do refuse_word(pool, 411, fn_node.3, "")
         end
     elif checked > 0:
-        return refuse_word(pool, 1404, fn_node.3, "stdin_read")
+        do refuse_word(pool, 1404, fn_node.3, "stdin_read")
     elif legacy > 0:
-        return refuse_word(pool, 1404, fn_node.3, "clogger")
+        do refuse_word(pool, 1404, fn_node.3, "clogger")
     end
-    return 0
 end
 
 -- A local environment is (count, names, classes). Names and classes are
@@ -885,10 +871,10 @@ func nc_table_check_loop(pool, func_kids, i, n, seen, nodes, main_count, main_pa
         let fn = get(nodes, get(func_kids, i))
         let name = get(fn.1, 0)
         if err_is_builtin_name(name):
-            return refuse_word(pool, 429, fn.3, name)
+            do refuse_word(pool, 429, fn.3, name)
         end
         if err_name_seen(seen, name):
-            return refuse_word(pool, 1429, fn.3, name)
+            do refuse_word(pool, 1429, fn.3, name)
         end
         do add(seen, name)
         let pn = get(nodes, get(fn.2, 0))
@@ -900,17 +886,16 @@ func nc_table_check_loop(pool, func_kids, i, n, seen, nodes, main_count, main_pa
         i = i + 1
     end
     if main_count != 1:
-        return refuse_word(pool, 3429, 0, "")
+        do refuse_word(pool, 3429, 0, "")
     end
     if main_params != 0:
-        return refuse_word(pool, 2429, main_line, "")
+        do refuse_word(pool, 2429, main_line, "")
     end
-    return 0
 end
 
 func nc_table_check(pool, nodes, prog_idx):
     let prog = get(nodes, prog_idx)
-    return nc_table_check_loop(pool, prog.2, 0, count(prog.2), new_array(string), nodes, 0, 0, 0)
+    do nc_table_check_loop(pool, prog.2, 0, count(prog.2), new_array(string), nodes, 0, 0, 0)
 end
 
 -- zelph: never-returning-function (type-bottom) recognition.
@@ -1177,7 +1162,7 @@ end
 --     is a result like any other (nc_type_nothing), which no value may be.
 
 -- One copy of a function: the function for one list of parameter types.
-ref record Copy:
+record Copy:
     fn: int                              -- the function, by its place in the program
     params: array(int)                   -- its parameters' types, all known
     parent: int                          -- the copy whose call it was made for, -1 for main
@@ -1189,14 +1174,14 @@ ref record Copy:
     due: bool                            -- whether this one is to be visited (again)
     typed: bool                          -- whether a visit of it has come to its end
     calls: array((int, int))             -- each call in it, as they stand: (node, copy)
-    notes: array((int, int, int, int))   -- what lowering asks about a node (nc_note)
+    notes: array((int, int, int))        -- what lowering asks about a node (nc_note)
     traps: bool                          -- every return of it is a trap (nc_func_traps)
     stops: bool                          -- it may end the program, or go on for ever (nc_infer_stops)
     cut: bool                            -- a path in it ends at a call: code to drop (drop_dead_code)
     number: int                          -- its place in call order, -1 before it has one
 end
 
-ref record Infer:
+record Infer:
     pool: Pool
     nodes: array((string, array(string), array(int), int))
     prog: int                            -- the program's node
@@ -1216,9 +1201,9 @@ end
 -- The value that is kid k of node up must be of type want, or unknown.
 func nc_infer_fit(cx, up, k, got, want):
     if got == want or got == nc_type_unknown():
-        return 0
+        return
     end
-    return nc_misfit(cx, 430, up, k, got, want)
+    do nc_misfit(cx, 430, up, k, got, want)
 end
 
 func nc_infer_place(cx, idx):
@@ -1230,7 +1215,7 @@ func nc_infer_kid(cx, idx, k):
 end
 
 func nc_infer_want(cx, env, up, k, want):
-    return nc_infer_fit(cx, up, k, nc_infer_expr(cx, env, nc_infer_kid(cx, up, k)), want)
+    do nc_infer_fit(cx, up, k, nc_infer_expr(cx, env, nc_infer_kid(cx, up, k)), want)
 end
 
 -- Types kids in order, and gives back whether every type is known. They are left in
@@ -1276,7 +1261,7 @@ func nc_infer_dot(cx, env, idx):
         let place = nc_infer_field(cx, idx, field, t)
         return get(nc_type_children(cx.pool, t), place)
     end
-    if nc_type_any_record(cx.pool, t):
+    if nc_type_is_record(cx.pool, t):
         do refuse_word(cx.pool, 445, node.3, "")
     end
     if get(cx.nodes, get(node.2, 0)).0 == "int":
@@ -1295,7 +1280,7 @@ end
 
 -- The place of FIELD in the record type t, noted for the lowering of node idx.
 func nc_infer_field(cx, idx, field, t):
-    if not nc_type_any_record(cx.pool, t):
+    if not nc_type_is_record(cx.pool, t):
         do nc_no_part(cx, 446, idx, field, t)
     end
     let decl = nc_type_record_decl(cx.pool, t)
@@ -1303,7 +1288,7 @@ func nc_infer_field(cx, idx, field, t):
     if at == 0 - 1:
         do nc_no_field(cx, idx, field, decl)
     end
-    do nc_note(cx, idx, at, count(nc_type_children(cx.pool, t)), decl)
+    do nc_note(cx, idx, at, t)
     return at
 end
 
@@ -1495,7 +1480,6 @@ func nc_infer_args(cx, env, idx, letters):
         end
         i = i + 1
     end
-    return 0
 end
 
 -- What the call idx gives: nothing when it has no value, and unknown, which ends the
@@ -1604,7 +1588,6 @@ func nc_infer_text_pieces(cx, env, idx, i):
         end
         i = i + 1
     end
-    return 0
 end
 
 -- Which function a call names: looked up and checked when the call is first met.
@@ -1673,7 +1656,6 @@ func nc_infer_cut(cx):
     let copy = get(cx.copies, cx.at)
     copy.cut = copy.cut or nc_infer_reached(cx)
     cx.ended = true
-    return 0
 end
 
 -- The copy of function fn for the n types in cx.parts, made for this call if there
@@ -1706,7 +1688,7 @@ func nc_infer_add_copy(cx, fn, params, call):
     do nc_check_input_scope(cx.pool, cx.nodes, node)
     let traps = nc_func_traps(cx.nodes, node)
     let at = count(cx.copies)
-    do add(cx.copies, Copy(fn, params, cx.at, call, nc_type_unknown(), 0, new_array(int), true, true, false, new_array((int, int)), new_array((int, int, int, int)), traps, false, false, 0 - 1))
+    do add(cx.copies, Copy(fn, params, cx.at, call, nc_type_unknown(), 0, new_array(int), true, true, false, new_array((int, int)), new_array((int, int, int)), traps, false, false, 0 - 1))
     return at
 end
 
@@ -1735,8 +1717,7 @@ end
 func nc_infer_field_assign(cx, env, idx):
     let node = get(cx.nodes, idx)
     let name = get(node.1, 0)
-    let li = nc_class_env_lookup_info(env, name)
-    if li.0 == 0:
+    if nc_class_env_lookup_info(env, name).0 == 0:
         do nc_unbound(cx, idx, name)
     end
     let whose = nc_infer_expr(cx, env, get(node.2, 1))
@@ -1745,16 +1726,6 @@ func nc_infer_field_assign(cx, env, idx):
         return env
     end
     let at = nc_infer_field(cx, idx, get(node.1, 1), whose)
-    if nc_type_is_record(cx.pool, whose):
-        -- One that is copied: a loop's name and a part hold a copy of their own.
-        let texts = say_three(name, get(get(cx.nodes, nc_type_record_decl(cx.pool, whose)).1, 0), "")
-        if equal(get(cx.nodes, get(node.2, 1)).0, "dot"):
-            do refuse(cx.pool.source, 2450, node.3, texts)
-        end
-        if nc_class_env_is_loop_name(env, li.1):
-            do refuse(cx.pool.source, 1450, node.3, texts)
-        end
-    end
     do nc_infer_fit(cx, idx, 0, t, get(nc_type_children(cx.pool, whose), at))
     return env
 end
@@ -1773,19 +1744,19 @@ end
 func nc_infer_gives(cx, idx, t):
     let copy = get(cx.copies, cx.at)
     if not nc_infer_reached(cx):
-        return 0
+        return
     end
     let known = copy.returns != nc_type_unknown()
     if copy.traps and t != nc_type_nothing() and not known:
         copy.stops = true
         copy.gives = idx
-        return 0
+        return
     end
     if known or (copy.traps and copy.gives != 0):
         if t != copy.returns:
             do nc_two_results(cx, idx, t)
         end
-        return 0
+        return
     end
     copy.returns = t
     copy.gives = idx
@@ -1793,7 +1764,6 @@ func nc_infer_gives(cx, idx, t):
         let caller = get(cx.copies, i)
         caller.due = true
     end
-    return 0
 end
 
 -- do CALL(...) of a void builtin: every other do is a let (retag_do_calls).
@@ -1833,7 +1803,7 @@ func nc_infer_store(cx, env, idx):
     end
     let v = nc_infer_expr(cx, env, get(kids, count(kids) - 1))
     if a == nc_type_unknown():
-        return 0
+        return
     end
     if not nc_type_is_array(cx.pool, a):
         do nc_misfit(cx, 435, idx, 0, a, nc_type_intern_array(cx.pool, nc_type_unknown()))
@@ -1842,7 +1812,6 @@ func nc_infer_store(cx, env, idx):
     if v != item and v != nc_type_unknown():
         do nc_misfit(cx, 436, idx, count(kids) - 1, v, item)
     end
-    return 0
 end
 
 func nc_exits_new():
@@ -1976,7 +1945,7 @@ func nc_infer_for_header(cx, env, idx):
     if t == nc_type_unknown():
         return t
     end
-    do nc_note(cx, idx, t, 0, 0)
+    do nc_note(cx, idx, t, 0)
     if nc_type_is_array(cx.pool, t):
         return nc_type_array_elem(cx.pool, t)
     end
@@ -2009,7 +1978,6 @@ func nc_infer_new_name(cx, env, idx, name):
     if old.0 != 0:
         do nc_name_taken(cx, idx, name, old.2)
     end
-    return 0
 end
 
 -- let NAME = e. do CALL(...) is one too, of a name with a blank in front that nothing
@@ -2163,7 +2131,7 @@ func nc_infer_visit(cx, at):
     copy.due = false
     copy.cut = false
     copy.calls = new_array((int, int))
-    copy.notes = new_array((int, int, int, int))
+    copy.notes = new_array((int, int, int))
     let names = get(cx.nodes, get(fn.2, 0)).1
     let env = nc_class_env_new()
     let i = 0
@@ -2174,7 +2142,6 @@ func nc_infer_visit(cx, at):
     do nc_infer_body(cx, env, get(fn.2, 1), 0)
     do nc_infer_gives(cx, get(fn.2, 1), nc_type_nothing())
     copy.typed = true
-    return 0
 end
 
 func nc_infer_new(pool, nodes, prog_idx):
@@ -2227,9 +2194,12 @@ func nc_infer_finish(cx):
         main.returns = nc_type_int()
     end
     if main.returns != nc_type_nothing() and not nc_type_is_int_bool(main.returns) and not nc_type_is_renderable_aggregate(cx.pool, main.returns):
-        do refuse_word(cx.pool, 432, nc_infer_fn_node(cx, main.fn).3, say_a(cx, main.returns))
+        let code = 432
+        if nc_type_is_record(cx.pool, main.returns):
+            code = 1432
+        end
+        do refuse_word(cx.pool, code, nc_infer_fn_node(cx, main.fn).3, say_a(cx, main.returns))
     end
-    return 0
 end
 
 -- A copy may end the program, or go on for ever, when a path in it comes to a
@@ -2253,15 +2223,12 @@ func nc_infer_stops(cx):
             end
         end
     end
-    return 0
 end
 
--- What lowering asks about a node, three ints: for a record's field, its place,
--- the number of fields and the declaration's node (whose tag says value or ref);
--- for a for loop, the type of its items, 0 and 0. See lowered_note.
-func nc_note(cx, node, a, b, c):
-    do add(get(cx.copies, cx.at).notes, (node, a, b, c))
-    return 0
+-- What lowering asks about a node, two ints: for a record's field, its place and the
+-- record's type; for a for loop, the type of its items and 0. See lowered_note.
+func nc_note(cx, node, a, b):
+    do add(get(cx.copies, cx.at).notes, (node, a, b))
 end
 
 -- Where the note about a node is in a copy's calls or notes, or -1. A node has
@@ -2327,8 +2294,9 @@ func nc_class_mix_place(nodes):
     return nc_class_mix_scan_loop(nodes, 0, count(nodes))
 end
 
--- Downstream of inference a record is the tuple of its fields, so lowering,
--- metadata and the emitter see exactly the program written with tuples.
+-- Downstream of inference a record is an array of one item, the tuple of its fields. What
+-- lowering, metadata and the emitter know besides is how one is made (op_new_array with room
+-- for one, op_arr_add_keep) and two operations for a field, op_get_field and op_set_field.
 func nc_type_erase_list(pool, kids, i, out):
     while i < count(kids):
         do add(out, nc_type_erase(pool, get(kids, i)))
@@ -2357,19 +2325,16 @@ func nc_type_erase(pool, t):
     if nc_type_is_array(pool, t):
         return nc_type_intern_array(pool, nc_type_erase(pool, nc_type_array_elem(pool, t)))
     end
-    let is_rec = nc_type_any_record(pool, t)
-    if is_rec:
+    let is_record = nc_type_is_record(pool, t)
+    if is_record:
         let known = nc_type_erase_memo_find(pool.erased, t, 0)
         if known != 0 - 1:
             return known
         end
     end
-    let fields = nc_type_intern_tuple(pool, nc_type_erase_list(pool, nc_type_children(pool, t), 0, new_array(int)))
-    let out = fields
-    if nc_type_is_ref_record(pool, t):
-        out = nc_type_intern_array(pool, fields)
-    end
-    if is_rec:
+    let out = nc_type_intern_tuple(pool, nc_type_erase_list(pool, nc_type_children(pool, t), 0, new_array(int)))
+    if is_record:
+        out = nc_type_intern_array(pool, out)
         do add(pool.erased, (t, out))
     end
     return out
@@ -2511,16 +2476,15 @@ func nc_depth_check_loop(pool, nodes, i, n, depth, limit):
         let node = get(nodes, i)
         let d = nc_node_depth_kids(depth, node.2, 0, count(node.2), 0) + nc_depth_node_cost(node.0)
         if d > limit:
-            return refuse_word(pool, 405, node.3, int_to_str(limit))
+            do refuse_word(pool, 405, node.3, int_to_str(limit))
         end
         do add(depth, d)
         i = i + 1
     end
-    return 0
 end
 
 func nc_depth_check(pool, nodes):
-    return nc_depth_check_loop(pool, nodes, 0, count(nodes), new_array(int), nc_depth_limit())
+    do nc_depth_check_loop(pool, nodes, 0, count(nodes), new_array(int), nc_depth_limit())
 end
 
 -- Checks the whole program and types it. Gives back its copies in call order, for

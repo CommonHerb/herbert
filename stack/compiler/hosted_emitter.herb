@@ -700,7 +700,7 @@ end
 
 -- SET_FIELD (op 64): [array, w value words] -> stores the words into the
 -- array's element at word offset off, then drops the array. Emitted only for a
--- ref record, whose one element exists by construction, so there is no check.
+-- record, whose one element exists by construction, so there is no check.
 --   mov rax, [rsp + 8w]; mov rax, [rax + 16]; (pop rcx; mov [rax + 8(off + j)], rcx) for j = w-1..0; add rsp, 8
 func nc_emit_rax_field_store(buf, mag):
     do append_str(buf, "\x48\x89")
@@ -751,8 +751,8 @@ func nc_set_field_store_len(off, j, acc):
     return acc
 end
 
--- GET_FIELD (op 65): [ref record] -> the field's w words, read from the
--- record's one element at word offset s. Emitted only for a ref record, whose
+-- GET_FIELD (op 65): [record] -> the field's w words, read from the
+-- record's one element at word offset s. Emitted only for a record, whose
 -- element exists by construction, so there is no check.
 --   pop rax; mov rax, [rax + 16]; push qword [rax + 8(s + j)] for j = 0..w-1
 func nc_emit_get_field_loads(buf, s, j, w):
@@ -2612,11 +2612,14 @@ func nc_emit_fwriter(buf):
     return buf
 end
 
-func nc_emit_new_heap_header(buf, backing_size, oom_off):
+-- The header, 24 bytes: the length 0, the capacity room and the address of the
+-- storage, which is taken next.
+func nc_emit_new_heap_header(buf, backing_size, room, oom_off):
     do append_str(buf, "\xbf\x18\x00\x00\x00")
     buf = nc_emit_heap_alloc(buf, oom_off)
-    do append_str(buf, "\x49\x89\xc0\x49\xc7\x00\x00\x00\x00\x00\x49\xc7\x40\x08\x02\x00")
-    do append_str(buf, "\x00\x00\xbf")
+    do append_str(buf, "\x49\x89\xc0\x49\xc7\x00\x00\x00\x00\x00\x49\xc7\x40\x08")
+    buf = nc_append_le32(buf, room)
+    do append(buf, 191)
     buf = nc_append_le32(buf, backing_size)
     buf = nc_emit_heap_alloc(buf, oom_off)
     do append_str(buf, "\x49\x89\x40\x10\x41\x50")
@@ -2624,11 +2627,13 @@ func nc_emit_new_heap_header(buf, backing_size, oom_off):
 end
 
 func nc_emit_new_buffer(buf, oom_off):
-    return nc_emit_new_heap_header(buf, 2, oom_off)
+    return nc_emit_new_heap_header(buf, 2, 2, oom_off)
 end
 
-func nc_emit_new_array(buf, width, oom_off):
-    return nc_emit_new_heap_header(buf, nc_mul8(width + width), oom_off)
+-- An array starts with room for two items, and a record is one item for good.
+func nc_emit_new_array(buf, width, is_record, oom_off):
+    let room = 2 - is_record
+    return nc_emit_new_heap_header(buf, nc_mul8(width * room), room, oom_off)
 end
 
 func nc_emit_count(buf):
@@ -2725,7 +2730,7 @@ func nc_emit_arr_add(buf, width, oom_off):
     return nc_emit_arr_add_any(buf, width, 0, oom_off)
 end
 
--- ADD_KEEP (op 63) builds a ref record: add, leaving the array on the stack.
+-- ADD_KEEP (op 63) builds a record: add, leaving the array on the stack.
 func nc_emit_arr_add_keep(buf, width, oom_off):
     return nc_emit_arr_add_any(buf, width, 1, oom_off)
 end
@@ -2982,7 +2987,7 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
         elif op == 27:
             buf = nc_emit_freeze(buf, oom_off)
         elif op == 28:
-            buf = nc_emit_new_array(buf, get(meta.heap_meta, i).1, oom_off)
+            buf = nc_emit_new_array(buf, get(meta.heap_meta, i).1, a, oom_off)
         elif op == 29:
             buf = nc_emit_get(buf, get(meta.heap_meta, i).1, get(fn.6, i), diag_base + nc_fault_diag_get_rel(), instr_off, oom_off)
         elif op == 30:
