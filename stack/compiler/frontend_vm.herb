@@ -894,14 +894,23 @@ func parse_stmt(tokens, pos, pool):
     return parse_assign(tokens, pos, pool, ln)
 end
 
+-- let NAME = EXPR is ("let", [NAME], [expr]); let NAME, NAME = EXPR, which takes
+-- a tuple apart, is the same with every name.
 func parse_let(tokens, pos, pool, line):
-    let name_tok = get(tokens, pos)
-    let name = name_tok.1
+    let names = atoms1(get(tokens, pos).1)
+    while tok_is_punct_text(tokens, pos + 1, ","):
+        pos = pos + 2
+        do add(names, get(tokens, pos).1)
+    end
     let r = parse_expr(tokens, pos + 2, pool)
-    return (add_node(pool, "let", atoms1(name), kids1(r.0), line), r.1)
+    return (add_node(pool, "let", names, kids1(r.0), line), r.1)
 end
 
+-- A bare return, known by the end, elif or else after it, gives back ("nothing").
 func parse_return(tokens, pos, pool, line):
+    if is_body_terminator(tokens, pos):
+        return (add_node(pool, "return", atoms0(), kids1(add_node(pool, "nothing", atoms0(), kids0(), line)), line), pos)
+    end
     let r = parse_expr(tokens, pos, pool)
     return (add_node(pool, "return", atoms0(), kids1(r.0), line), r.1)
 end
@@ -911,18 +920,33 @@ func parse_do(tokens, pos, pool, line):
     return (add_node(pool, "do", atoms0(), kids1(r.0), line), r.1)
 end
 
-func parse_assign(tokens, pos, pool, line):
-    let name_tok = get(tokens, pos)
-    let name = name_tok.1
-    if tok_is_punct_text(tokens, pos + 1, "."):
-        let field_atoms = new_array(string)
-        do add(field_atoms, name)
-        do add(field_atoms, get(tokens, pos + 2).1)
-        let fr = parse_expr(tokens, pos + 4, pool)
-        return (add_node(pool, "field-assign", field_atoms, kids1(fr.0), line), fr.1)
+-- The last part of NAME.PART.PART..., each a field's name or a place in a tuple,
+-- from the name at pos; pos itself when it has none.
+func field_path_end(tokens, pos):
+    while tok_is_punct_text(tokens, pos + 1, ".") and (err_is_valid_name_token(tokens, pos + 2) or (pos + 2 < count(tokens) and get(tokens, pos + 2).0 == 1)):
+        pos = pos + 2
     end
-    let r = parse_expr(tokens, pos + 2, pool)
-    return (add_node(pool, "assign", atoms1(name), kids1(r.0), line), r.1)
+    return pos
+end
+
+-- NAME.PART.FIELD = EXPR is ("field-assign", [NAME, FIELD], [expr, record]), the
+-- record being what stands before the last dot, as an expression, and its place that dot.
+func parse_assign(tokens, pos, pool, line):
+    let atoms = atoms1(get(tokens, pos).1)
+    let last = field_path_end(tokens, pos)
+    if last == pos:
+        let r = parse_expr(tokens, pos + 2, pool)
+        return (add_node(pool, "assign", atoms, kids1(r.0), line), r.1)
+    end
+    let record = add_node(pool, "name", atoms, kids0(), line)
+    while pos + 2 < last:
+        record = add_node(pool, "dot", atoms1(get(tokens, pos + 2).1), kids1(record), get(tokens, pos + 1).2)
+        pos = pos + 2
+    end
+    let value = parse_expr(tokens, last + 2, pool)
+    let names = atoms1(get(atoms, 0))
+    do add(names, get(tokens, last).1)
+    return (add_node(pool, "field-assign", names, kids2(value.0, record), get(tokens, last - 1).2), value.1)
 end
 
 func parse_if(tokens, pos, pool, line):
@@ -1641,9 +1665,9 @@ func make_label(prefix, n):
     return freeze(buf)
 end
 
--- Lowering puts a RET behind a call that never comes back, so what follows on
--- that path never runs, and may work on values that are never made and have no
--- type. This leaves it out, up to the first label that a path which does run
+-- Lowering puts a RET behind process_exit and behind a call that never comes back,
+-- so what follows on that path never runs, and may work on values that are never made
+-- and have no type. This leaves it out, up to the first label that a path which does run
 -- comes to: forward branches are the only ones to a label not yet passed.
 func drop_dead_code(ir):
     let out = new_array((int, int, int, int, int, string, int))
@@ -1653,7 +1677,7 @@ func drop_dead_code(ir):
     while i < count(ir):
         let item = get(ir, i)
         if item.0 == 1:
-            live = live or err_name_seen(targets, item.5)
+            live = live or is_target(targets, item.5)
             do add(out, item)
         elif live:
             do add(out, item)
@@ -1667,17 +1691,54 @@ func drop_dead_code(ir):
     return out
 end
 
--- Whether a copy holds a call of one that never comes back. drop_dead_code changes
--- no other code; asking first saves its time and memory on a long function.
-func has_dead_code(copies, copy):
-    let i = 0
-    while i < count(copy.calls):
-        if get(copies, get(copy.calls, i).1).returns == nc_type_unknown():
+-- Whether a branch so far goes to label: looked for from the last one back, since most
+-- labels stand close behind theirs.
+func is_target(targets, label):
+    let i = count(targets)
+    while i > 0:
+        i = i - 1
+        if equal(get(targets, i), label):
             return true
         end
-        i = i + 1
     end
     return false
+end
+
+-- In a function that gives nothing, do f(x) as the last thing it does is a tail call when
+-- f gives nothing either: a RET takes the place of the store behind the call, and a walk
+-- of any length takes no more stack. The code is read from its end back: last is
+-- whether nothing but the function's end comes behind item i, and ends holds the labels
+-- where that is so. Gives back whether there was one: what stood behind it is dead now.
+func return_last_calls(ir, copies):
+    let ends = new_array(string)
+    let found = false
+    let last = false
+    let i = count(ir) - 1
+    while i > 0:
+        i = i - 1
+        let item = get(ir, i)
+        if item.0 == 1:
+            if last: do add(ends, item.5) end
+        elif item.1 == op_push_int():
+            last = get(ir, i + 1).1 == op_ret()
+        elif item.1 == op_br():
+            last = err_name_seen(ends, item.5)
+        else:
+            if last and item.1 == op_store_local() and gives_nothing(get(ir, i - 1), copies):
+                do set(ir, i, (0, op_ret(), 0, 0, 0, "", item.6))
+                found = true
+            end
+            last = false
+        end
+    end
+    return found
+end
+
+-- Whether an instruction calls a copy that gives nothing. One that is never made calls
+-- a copy that is not there (emit_user_call).
+func gives_nothing(item, copies):
+    if item.0 == 1 or item.1 != op_call() or item.2 >= count(copies): return false end
+    return get(copies, item.2).returns == nc_type_nothing()
 end
 
 func collect_labels_loop(ir, i, n, pc, labels):
@@ -2043,6 +2104,9 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
     if equal(tag, "int"):
         return emit_instr_line(ir, op_push_int(), parse_decimal(get(atoms, 0)), 0, line)
     end
+    if equal(tag, "nothing"):
+        return emit_instr_line(ir, op_push_int(), 0, 0, line)
+    end
     if equal(tag, "char"):
         return emit_instr_line(ir, op_push_int(), parse_decimal(get(atoms, 0)), 0, line)
     end
@@ -2154,6 +2218,41 @@ func stmt_ends_return(stmt_idx, nodes):
     if equal(stmt.0, "if"):
         return if_ends_return(stmt.2, 0, count(stmt.2), nodes)
     end
+    return is_endless(stmt, nodes)
+end
+
+-- while true: with no break of its own goes on for ever, or until a return: no path
+-- comes out at its end.
+func is_endless(stmt, nodes):
+    if not equal(stmt.0, "while"):
+        return false
+    end
+    let asks = get(nodes, get(stmt.2, 0))
+    return equal(asks.0, "bool") and equal(get(asks.1, 0), "true") and not body_holds("break", get(stmt.2, 1), nodes)
+end
+
+-- Whether a loop's body holds a break of that loop, for one in a loop inside it is not,
+-- or a return, in a loop inside it too, but not behind what ends its block.
+func body_holds(word, body_idx, nodes):
+    for idx in get(nodes, body_idx).2:
+        let stmt = get(nodes, idx)
+        if equal(stmt.0, word):
+            return true
+        end
+        if equal(stmt.0, "if"):
+            for arm_idx in stmt.2:
+                let kids = get(nodes, arm_idx).2
+                if body_holds(word, get(kids, count(kids) - 1), nodes):
+                    return true
+                end
+            end
+        elif word == "return" and is_loop_tag(stmt.0) and body_holds(word, get(stmt.2, count(stmt.2) - 1), nodes):
+            return true
+        end
+        if word == "return" and stmt_ends_return(idx, nodes):
+            return false
+        end
+    end
     return false
 end
 
@@ -2168,8 +2267,8 @@ func body_has_return(stmts, i, n, nodes):
 end
 
 func body_ends_return(body_idx, nodes):
-    -- A return or exhaustive returning if terminates this body. Inference,
-    -- branch joins and lowering must agree about that boundary, including nesting.
+    -- A return, an endless loop or an if whose every arm ends terminates this body.
+    -- Inference, branch joins and lowering must agree about that boundary, including nesting.
     let body = get(nodes, body_idx)
     return body_has_return(body.2, 0, count(body.2), nodes)
 end
@@ -2220,9 +2319,25 @@ func emit_do_call(call_idx, stmt_line, env, ir, strings, nodes, prog_idx, type_p
     end
     if equal(name, "process_exit"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_process_exit(), 0, 0, stmt_line)
+        return emit_exit(ir, stmt_line)
     end
     return fault("bad do call")
+end
+
+-- process_exit never comes back: the RET behind it lets what follows be dropped.
+func emit_exit(ir, line):
+    ir = emit_instr_line(ir, op_process_exit(), 0, 0, line)
+    return emit_instr_line(ir, op_ret(), 0, 0, line)
+end
+
+-- Nothing is the int 0 to all that runs, so a function that gives nothing is called
+-- and comes back as one that gives an int. A main that gives nothing ends the program
+-- there, the 0 its status, before the entry code would print it.
+func emit_ret(ir, copy, line):
+    if copy.number == 0 and copy.returns == nc_type_nothing():
+        return emit_exit(ir, line)
+    end
+    return emit_instr_line(ir, op_ret(), 0, 0, line)
 end
 
 func emit_if_arms(kids, i, n, env, ir, strings, nodes, prog_idx, type_pool, join_label, caller_inst_idx, poly):
@@ -2260,13 +2375,16 @@ func emit_if_stmt(kids, env, ir, strings, nodes, prog_idx, type_pool, caller_ins
     return env
 end
 
--- top: condition; br_if_false exit; body; br top; exit.
-func emit_while_stmt(kids, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+-- top: condition; br_if_false exit; body; br top; exit. An endless loop has no
+-- condition to work out, and no way to its exit.
+func emit_while_stmt(kids, endless, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let top_label = make_label("loop", count(ir))
     ir = emit_label(ir, top_label)
     let exit_label = make_label("exit", count(ir))
-    ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-    ir = emit_target_instr(ir, op_br_if_false(), exit_label, line)
+    if not endless:
+        ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_target_instr(ir, op_br_if_false(), exit_label, line)
+    end
     return emit_loop_body(get(kids, 1), top_label, exit_label, line, env, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
 end
 
@@ -2402,6 +2520,41 @@ func emit_field_update(k, n, i, slot, value_idx, line, env, ir, strings, nodes, 
     return ir
 end
 
+-- The record, then the value, as they are written; and the field's words go into the
+-- record's one element, in place. A record that is copied is made again whole, by the
+-- same code as x = (x.0, ..., e, ..., x.n-1) for a tuple.
+func emit_field_assign(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let shape = lowered_note(poly, caller_inst_idx, stmt_idx)
+    let value = get(stmt.2, 0)
+    let line = stmt.3
+    if equal(get(nodes, shape.3).0, "ref-record"):
+        let fields = nc_type_children(type_pool, nc_record_type(type_pool, nodes, shape.3, new_array(int)).1)
+        ir = emit_expr(get(stmt.2, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_expr(value, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_set_field(), nc_type_width_tuple(type_pool, fields, 0, shape.1, 0), nc_type_width(type_pool, get(fields, shape.1)), line)
+    end
+    let slot = env_lookup(env, get(stmt.1, 0))
+    ir = emit_field_update(shape.1, shape.2, 0, slot, value, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    ir = emit_instr_line(ir, op_make_tuple(), shape.2, 0, line)
+    return emit_store(ir, slot, line)
+end
+
+-- let NAME, NAME = e: the tuple goes into a slot no name stands for, then its parts
+-- out of it.
+func emit_let_parts(names, value, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let whole = env.2
+    ir = emit_expr(value, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    ir = emit_store(ir, whole, line)
+    env = env_hidden(env)
+    for part, name in names:
+        ir = emit_load(ir, whole, line)
+        ir = emit_instr_line(ir, op_tuple_get(), part, 0, line)
+        ir = emit_store(ir, env.2, line)
+        env = env_let(env, name)
+    end
+    return env
+end
+
 func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let stmt = get(nodes, stmt_idx)
     let tag = stmt.0
@@ -2409,6 +2562,9 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
     let kids = stmt.2
     let line = stmt.3
     if equal(tag, "let"):
+        if count(atoms) > 1:
+            return emit_let_parts(atoms, get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        end
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         ir = emit_instr_line(ir, op_store_local(), env.2, 0, line)
         return env_let(env, get(atoms, 0))
@@ -2419,25 +2575,12 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         return env
     end
     if equal(tag, "field-assign"):
-        -- The same code as x = (x.0, ..., e, ..., x.n-1) for a tuple.
-        let shape = lowered_note(poly, caller_inst_idx, stmt_idx)
-        let slot = env_lookup(env, get(atoms, 0))
-        if equal(get(nodes, shape.3).0, "ref-record"):
-            -- In place: the field's words go into the record's one element.
-            let fields = nc_type_children(type_pool, nc_record_type(type_pool, nodes, shape.3, new_array(int)).1)
-            ir = emit_instr_line(ir, op_load_local(), slot, 0, line)
-            ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-            ir = emit_instr_line(ir, op_set_field(), nc_type_width_tuple(type_pool, fields, 0, shape.1, 0), nc_type_width(type_pool, get(fields, shape.1)), line)
-            return env
-        end
-        ir = emit_field_update(shape.1, shape.2, 0, slot, get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        ir = emit_instr_line(ir, op_make_tuple(), shape.2, 0, line)
-        ir = emit_instr_line(ir, op_store_local(), slot, 0, line)
+        ir = emit_field_assign(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         return env
     end
     if equal(tag, "return"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        ir = emit_instr_line(ir, op_ret(), 0, 0, line)
+        ir = emit_ret(ir, get(poly, caller_inst_idx), line)
         return env
     end
     if equal(tag, "do"):
@@ -2448,7 +2591,7 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         return emit_if_stmt(kids, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     if equal(tag, "while"):
-        return emit_while_stmt(kids, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_while_stmt(kids, is_endless(stmt, nodes), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     if equal(tag, "for") or equal(tag, "for-range"):
         return emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -2471,8 +2614,14 @@ func lower_func_poly(func_idx, inst_idx, entry_pc, strings, nodes, prog_idx, typ
     let body_node = get(nodes, get(fn.2, 1))
     let env = env_from_params(params_node.1)
     let ir = new_array((int, int, int, int, int, string, int))
+    let copy = get(poly, inst_idx)
+    let nothing = copy.returns == nc_type_nothing()
     let out_env = emit_body(body_node.2, 0, count(body_node.2), env, ir, strings, nodes, prog_idx, type_pool, inst_idx, poly)
-    if has_dead_code(poly, get(poly, inst_idx)):
+    if nothing and not body_ends_return(get(fn.2, 1), nodes):
+        ir = emit_instr_line(ir, op_push_int(), 0, 0, body_node.3)
+        ir = emit_ret(ir, copy, body_node.3)
+    end
+    if (nothing and return_last_calls(ir, poly)) or copy.cut:
         ir = drop_dead_code(ir)
     end
     let code = resolve_ir(ir)
@@ -2700,8 +2849,9 @@ func lex_last_digit(tokens):
 end
 
 -- Whether the comment that starts at i may be meant as something else: in a--1
--- the 1 would be gone without a word, and i-- takes nothing away. So a comment
--- after a value, on the value's line, wants a blank on each side of its dashes.
+-- the 1 would be gone without a word, and i-- takes nothing away; and return --5
+-- would give nothing. So a comment after a value or a return, on the same line, wants a
+-- blank on each side of its dashes.
 func lex_comment_glued(source, i, line, tokens):
     let n = count(tokens)
     if n == 0 or place_line(get(tokens, n - 1).2) != line:
@@ -2710,7 +2860,7 @@ func lex_comment_glued(source, i, line, tokens):
     if is_ws(index(source, i - 1)) and (i + 2 == length(source) or is_ws(index(source, i + 2))):
         return false
     end
-    return err_ends_value(tokens, n - 1)
+    return err_ends_value(tokens, n - 1) or tok_is_ident_text(tokens, n - 1, "return")
 end
 
 func lex_source(source):
@@ -2732,7 +2882,7 @@ func lex_source(source):
             line_start = j
         elif c == '-' and next == '-':
             if lex_comment_glued(source, i, line, out):
-                do refuse(source, 113, place_of(line, j - line_start), atoms1(slice(source, i + 2, say_least(i + 3, n))))
+                do refuse(source, 113, place_of(line, j - line_start), say_three(slice(source, i + 2, say_least(i + 3, n)), get(out, count(out) - 1).1, ""))
             end
             j = end_of_line(source, j, n)
         elif not is_ws(c):
@@ -2980,6 +3130,9 @@ func err_parse_stmt(cx, pos):
         return err_parse_let(cx, pos + 1)
     end
     if equal(text, "return"):
+        if is_body_terminator(cx.tokens, pos + 1):
+            return pos + 1
+        end
         return err_parse_expr(cx, pos + 1).0
     end
     if equal(text, "do"):
@@ -3007,6 +3160,9 @@ func err_parse_stmt(cx, pos):
 end
 
 func err_parse_let(cx, pos):
+    while err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ","):
+        pos = pos + 2
+    end
     if not err_is_valid_name_token(cx.tokens, pos):
         return err_refuse(cx, 212, pos)
     end
@@ -3016,16 +3172,19 @@ func err_parse_let(cx, pos):
     return err_parse_expr(cx, pos + 2).0
 end
 
--- NAME = e, or NAME.FIELD = e in a program with records.
+-- NAME = e, or NAME.PART.FIELD = e in a program with records.
 func err_parse_assign(cx, pos):
-    let is_at = pos + 1
-    if err_has_records(cx) and tok_is_punct_text(cx.tokens, pos + 1, ".") and err_is_valid_name_token(cx.tokens, pos + 2):
-        is_at = pos + 3
+    let last = pos
+    if err_has_records(cx):
+        last = field_path_end(cx.tokens, pos)
     end
-    if not tok_is_op_text(cx.tokens, is_at, "="):
-        return err_refuse(cx, 212, pos)
+    if err_is_valid_name_token(cx.tokens, last) and tok_is_op_text(cx.tokens, last + 1, "="):
+        return err_parse_expr(cx, last + 2).0
     end
-    return err_parse_expr(cx, is_at + 1).0
+    if last > pos + 2 and not say_goes_on(cx.tokens, pos):
+        return err_refuse(cx, 6212, last + 1)
+    end
+    return err_refuse(cx, 212, pos)
 end
 
 func err_parse_do(cx, at):
@@ -3108,7 +3267,7 @@ func err_parse_for(cx, at):
         pos = pos + 2
     end
     if not (err_is_valid_name_token(cx.tokens, pos) and tok_is_ident_text(cx.tokens, pos + 1, "in")):
-        if err_for_reserved_name(cx.tokens, pos):
+        if err_for_reserved_name(cx.tokens, pos) or tok_is_punct_text(cx.tokens, pos, "("):
             return err_refuse(cx, 1216, pos)
         end
         return err_refuse(cx, 216, at)

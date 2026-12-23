@@ -894,14 +894,23 @@ func parse_stmt(tokens, pos, pool):
     return parse_assign(tokens, pos, pool, ln)
 end
 
+-- let NAME = EXPR is ("let", [NAME], [expr]); let NAME, NAME = EXPR, which takes
+-- a tuple apart, is the same with every name.
 func parse_let(tokens, pos, pool, line):
-    let name_tok = get(tokens, pos)
-    let name = name_tok.1
+    let names = atoms1(get(tokens, pos).1)
+    while tok_is_punct_text(tokens, pos + 1, ","):
+        pos = pos + 2
+        do add(names, get(tokens, pos).1)
+    end
     let r = parse_expr(tokens, pos + 2, pool)
-    return (add_node(pool, "let", atoms1(name), kids1(r.0), line), r.1)
+    return (add_node(pool, "let", names, kids1(r.0), line), r.1)
 end
 
+-- A bare return, known by the end, elif or else after it, gives back ("nothing").
 func parse_return(tokens, pos, pool, line):
+    if is_body_terminator(tokens, pos):
+        return (add_node(pool, "return", atoms0(), kids1(add_node(pool, "nothing", atoms0(), kids0(), line)), line), pos)
+    end
     let r = parse_expr(tokens, pos, pool)
     return (add_node(pool, "return", atoms0(), kids1(r.0), line), r.1)
 end
@@ -911,18 +920,33 @@ func parse_do(tokens, pos, pool, line):
     return (add_node(pool, "do", atoms0(), kids1(r.0), line), r.1)
 end
 
-func parse_assign(tokens, pos, pool, line):
-    let name_tok = get(tokens, pos)
-    let name = name_tok.1
-    if tok_is_punct_text(tokens, pos + 1, "."):
-        let field_atoms = new_array(string)
-        do add(field_atoms, name)
-        do add(field_atoms, get(tokens, pos + 2).1)
-        let fr = parse_expr(tokens, pos + 4, pool)
-        return (add_node(pool, "field-assign", field_atoms, kids1(fr.0), line), fr.1)
+-- The last part of NAME.PART.PART..., each a field's name or a place in a tuple,
+-- from the name at pos; pos itself when it has none.
+func field_path_end(tokens, pos):
+    while tok_is_punct_text(tokens, pos + 1, ".") and (err_is_valid_name_token(tokens, pos + 2) or (pos + 2 < count(tokens) and get(tokens, pos + 2).0 == 1)):
+        pos = pos + 2
     end
-    let r = parse_expr(tokens, pos + 2, pool)
-    return (add_node(pool, "assign", atoms1(name), kids1(r.0), line), r.1)
+    return pos
+end
+
+-- NAME.PART.FIELD = EXPR is ("field-assign", [NAME, FIELD], [expr, record]), the
+-- record being what stands before the last dot, as an expression, and its place that dot.
+func parse_assign(tokens, pos, pool, line):
+    let atoms = atoms1(get(tokens, pos).1)
+    let last = field_path_end(tokens, pos)
+    if last == pos:
+        let r = parse_expr(tokens, pos + 2, pool)
+        return (add_node(pool, "assign", atoms, kids1(r.0), line), r.1)
+    end
+    let record = add_node(pool, "name", atoms, kids0(), line)
+    while pos + 2 < last:
+        record = add_node(pool, "dot", atoms1(get(tokens, pos + 2).1), kids1(record), get(tokens, pos + 1).2)
+        pos = pos + 2
+    end
+    let value = parse_expr(tokens, last + 2, pool)
+    let names = atoms1(get(atoms, 0))
+    do add(names, get(tokens, last).1)
+    return (add_node(pool, "field-assign", names, kids2(value.0, record), get(tokens, last - 1).2), value.1)
 end
 
 func parse_if(tokens, pos, pool, line):
@@ -1641,9 +1665,9 @@ func make_label(prefix, n):
     return freeze(buf)
 end
 
--- Lowering puts a RET behind a call that never comes back, so what follows on
--- that path never runs, and may work on values that are never made and have no
--- type. This leaves it out, up to the first label that a path which does run
+-- Lowering puts a RET behind process_exit and behind a call that never comes back,
+-- so what follows on that path never runs, and may work on values that are never made
+-- and have no type. This leaves it out, up to the first label that a path which does run
 -- comes to: forward branches are the only ones to a label not yet passed.
 func drop_dead_code(ir):
     let out = new_array((int, int, int, int, int, string, int))
@@ -1653,7 +1677,7 @@ func drop_dead_code(ir):
     while i < count(ir):
         let item = get(ir, i)
         if item.0 == 1:
-            live = live or err_name_seen(targets, item.5)
+            live = live or is_target(targets, item.5)
             do add(out, item)
         elif live:
             do add(out, item)
@@ -1667,17 +1691,54 @@ func drop_dead_code(ir):
     return out
 end
 
--- Whether a copy holds a call of one that never comes back. drop_dead_code changes
--- no other code; asking first saves its time and memory on a long function.
-func has_dead_code(copies, copy):
-    let i = 0
-    while i < count(copy.calls):
-        if get(copies, get(copy.calls, i).1).returns == nc_type_unknown():
+-- Whether a branch so far goes to label: looked for from the last one back, since most
+-- labels stand close behind theirs.
+func is_target(targets, label):
+    let i = count(targets)
+    while i > 0:
+        i = i - 1
+        if equal(get(targets, i), label):
             return true
         end
-        i = i + 1
     end
     return false
+end
+
+-- In a function that gives nothing, do f(x) as the last thing it does is a tail call when
+-- f gives nothing either: a RET takes the place of the store behind the call, and a walk
+-- of any length takes no more stack. The code is read from its end back: last is
+-- whether nothing but the function's end comes behind item i, and ends holds the labels
+-- where that is so. Gives back whether there was one: what stood behind it is dead now.
+func return_last_calls(ir, copies):
+    let ends = new_array(string)
+    let found = false
+    let last = false
+    let i = count(ir) - 1
+    while i > 0:
+        i = i - 1
+        let item = get(ir, i)
+        if item.0 == 1:
+            if last: do add(ends, item.5) end
+        elif item.1 == op_push_int():
+            last = get(ir, i + 1).1 == op_ret()
+        elif item.1 == op_br():
+            last = err_name_seen(ends, item.5)
+        else:
+            if last and item.1 == op_store_local() and gives_nothing(get(ir, i - 1), copies):
+                do set(ir, i, (0, op_ret(), 0, 0, 0, "", item.6))
+                found = true
+            end
+            last = false
+        end
+    end
+    return found
+end
+
+-- Whether an instruction calls a copy that gives nothing. One that is never made calls
+-- a copy that is not there (emit_user_call).
+func gives_nothing(item, copies):
+    if item.0 == 1 or item.1 != op_call() or item.2 >= count(copies): return false end
+    return get(copies, item.2).returns == nc_type_nothing()
 end
 
 func collect_labels_loop(ir, i, n, pc, labels):
@@ -2043,6 +2104,9 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
     if equal(tag, "int"):
         return emit_instr_line(ir, op_push_int(), parse_decimal(get(atoms, 0)), 0, line)
     end
+    if equal(tag, "nothing"):
+        return emit_instr_line(ir, op_push_int(), 0, 0, line)
+    end
     if equal(tag, "char"):
         return emit_instr_line(ir, op_push_int(), parse_decimal(get(atoms, 0)), 0, line)
     end
@@ -2154,6 +2218,41 @@ func stmt_ends_return(stmt_idx, nodes):
     if equal(stmt.0, "if"):
         return if_ends_return(stmt.2, 0, count(stmt.2), nodes)
     end
+    return is_endless(stmt, nodes)
+end
+
+-- while true: with no break of its own goes on for ever, or until a return: no path
+-- comes out at its end.
+func is_endless(stmt, nodes):
+    if not equal(stmt.0, "while"):
+        return false
+    end
+    let asks = get(nodes, get(stmt.2, 0))
+    return equal(asks.0, "bool") and equal(get(asks.1, 0), "true") and not body_holds("break", get(stmt.2, 1), nodes)
+end
+
+-- Whether a loop's body holds a break of that loop, for one in a loop inside it is not,
+-- or a return, in a loop inside it too, but not behind what ends its block.
+func body_holds(word, body_idx, nodes):
+    for idx in get(nodes, body_idx).2:
+        let stmt = get(nodes, idx)
+        if equal(stmt.0, word):
+            return true
+        end
+        if equal(stmt.0, "if"):
+            for arm_idx in stmt.2:
+                let kids = get(nodes, arm_idx).2
+                if body_holds(word, get(kids, count(kids) - 1), nodes):
+                    return true
+                end
+            end
+        elif word == "return" and is_loop_tag(stmt.0) and body_holds(word, get(stmt.2, count(stmt.2) - 1), nodes):
+            return true
+        end
+        if word == "return" and stmt_ends_return(idx, nodes):
+            return false
+        end
+    end
     return false
 end
 
@@ -2168,8 +2267,8 @@ func body_has_return(stmts, i, n, nodes):
 end
 
 func body_ends_return(body_idx, nodes):
-    -- A return or exhaustive returning if terminates this body. Inference,
-    -- branch joins and lowering must agree about that boundary, including nesting.
+    -- A return, an endless loop or an if whose every arm ends terminates this body.
+    -- Inference, branch joins and lowering must agree about that boundary, including nesting.
     let body = get(nodes, body_idx)
     return body_has_return(body.2, 0, count(body.2), nodes)
 end
@@ -2220,9 +2319,25 @@ func emit_do_call(call_idx, stmt_line, env, ir, strings, nodes, prog_idx, type_p
     end
     if equal(name, "process_exit"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_process_exit(), 0, 0, stmt_line)
+        return emit_exit(ir, stmt_line)
     end
     return fault("bad do call")
+end
+
+-- process_exit never comes back: the RET behind it lets what follows be dropped.
+func emit_exit(ir, line):
+    ir = emit_instr_line(ir, op_process_exit(), 0, 0, line)
+    return emit_instr_line(ir, op_ret(), 0, 0, line)
+end
+
+-- Nothing is the int 0 to all that runs, so a function that gives nothing is called
+-- and comes back as one that gives an int. A main that gives nothing ends the program
+-- there, the 0 its status, before the entry code would print it.
+func emit_ret(ir, copy, line):
+    if copy.number == 0 and copy.returns == nc_type_nothing():
+        return emit_exit(ir, line)
+    end
+    return emit_instr_line(ir, op_ret(), 0, 0, line)
 end
 
 func emit_if_arms(kids, i, n, env, ir, strings, nodes, prog_idx, type_pool, join_label, caller_inst_idx, poly):
@@ -2260,13 +2375,16 @@ func emit_if_stmt(kids, env, ir, strings, nodes, prog_idx, type_pool, caller_ins
     return env
 end
 
--- top: condition; br_if_false exit; body; br top; exit.
-func emit_while_stmt(kids, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+-- top: condition; br_if_false exit; body; br top; exit. An endless loop has no
+-- condition to work out, and no way to its exit.
+func emit_while_stmt(kids, endless, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let top_label = make_label("loop", count(ir))
     ir = emit_label(ir, top_label)
     let exit_label = make_label("exit", count(ir))
-    ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-    ir = emit_target_instr(ir, op_br_if_false(), exit_label, line)
+    if not endless:
+        ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_target_instr(ir, op_br_if_false(), exit_label, line)
+    end
     return emit_loop_body(get(kids, 1), top_label, exit_label, line, env, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
 end
 
@@ -2402,6 +2520,41 @@ func emit_field_update(k, n, i, slot, value_idx, line, env, ir, strings, nodes, 
     return ir
 end
 
+-- The record, then the value, as they are written; and the field's words go into the
+-- record's one element, in place. A record that is copied is made again whole, by the
+-- same code as x = (x.0, ..., e, ..., x.n-1) for a tuple.
+func emit_field_assign(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let shape = lowered_note(poly, caller_inst_idx, stmt_idx)
+    let value = get(stmt.2, 0)
+    let line = stmt.3
+    if equal(get(nodes, shape.3).0, "ref-record"):
+        let fields = nc_type_children(type_pool, nc_record_type(type_pool, nodes, shape.3, new_array(int)).1)
+        ir = emit_expr(get(stmt.2, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_expr(value, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_set_field(), nc_type_width_tuple(type_pool, fields, 0, shape.1, 0), nc_type_width(type_pool, get(fields, shape.1)), line)
+    end
+    let slot = env_lookup(env, get(stmt.1, 0))
+    ir = emit_field_update(shape.1, shape.2, 0, slot, value, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    ir = emit_instr_line(ir, op_make_tuple(), shape.2, 0, line)
+    return emit_store(ir, slot, line)
+end
+
+-- let NAME, NAME = e: the tuple goes into a slot no name stands for, then its parts
+-- out of it.
+func emit_let_parts(names, value, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let whole = env.2
+    ir = emit_expr(value, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    ir = emit_store(ir, whole, line)
+    env = env_hidden(env)
+    for part, name in names:
+        ir = emit_load(ir, whole, line)
+        ir = emit_instr_line(ir, op_tuple_get(), part, 0, line)
+        ir = emit_store(ir, env.2, line)
+        env = env_let(env, name)
+    end
+    return env
+end
+
 func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let stmt = get(nodes, stmt_idx)
     let tag = stmt.0
@@ -2409,6 +2562,9 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
     let kids = stmt.2
     let line = stmt.3
     if equal(tag, "let"):
+        if count(atoms) > 1:
+            return emit_let_parts(atoms, get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        end
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         ir = emit_instr_line(ir, op_store_local(), env.2, 0, line)
         return env_let(env, get(atoms, 0))
@@ -2419,25 +2575,12 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         return env
     end
     if equal(tag, "field-assign"):
-        -- The same code as x = (x.0, ..., e, ..., x.n-1) for a tuple.
-        let shape = lowered_note(poly, caller_inst_idx, stmt_idx)
-        let slot = env_lookup(env, get(atoms, 0))
-        if equal(get(nodes, shape.3).0, "ref-record"):
-            -- In place: the field's words go into the record's one element.
-            let fields = nc_type_children(type_pool, nc_record_type(type_pool, nodes, shape.3, new_array(int)).1)
-            ir = emit_instr_line(ir, op_load_local(), slot, 0, line)
-            ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-            ir = emit_instr_line(ir, op_set_field(), nc_type_width_tuple(type_pool, fields, 0, shape.1, 0), nc_type_width(type_pool, get(fields, shape.1)), line)
-            return env
-        end
-        ir = emit_field_update(shape.1, shape.2, 0, slot, get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        ir = emit_instr_line(ir, op_make_tuple(), shape.2, 0, line)
-        ir = emit_instr_line(ir, op_store_local(), slot, 0, line)
+        ir = emit_field_assign(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         return env
     end
     if equal(tag, "return"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        ir = emit_instr_line(ir, op_ret(), 0, 0, line)
+        ir = emit_ret(ir, get(poly, caller_inst_idx), line)
         return env
     end
     if equal(tag, "do"):
@@ -2448,7 +2591,7 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         return emit_if_stmt(kids, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     if equal(tag, "while"):
-        return emit_while_stmt(kids, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_while_stmt(kids, is_endless(stmt, nodes), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     if equal(tag, "for") or equal(tag, "for-range"):
         return emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -2471,8 +2614,14 @@ func lower_func_poly(func_idx, inst_idx, entry_pc, strings, nodes, prog_idx, typ
     let body_node = get(nodes, get(fn.2, 1))
     let env = env_from_params(params_node.1)
     let ir = new_array((int, int, int, int, int, string, int))
+    let copy = get(poly, inst_idx)
+    let nothing = copy.returns == nc_type_nothing()
     let out_env = emit_body(body_node.2, 0, count(body_node.2), env, ir, strings, nodes, prog_idx, type_pool, inst_idx, poly)
-    if has_dead_code(poly, get(poly, inst_idx)):
+    if nothing and not body_ends_return(get(fn.2, 1), nodes):
+        ir = emit_instr_line(ir, op_push_int(), 0, 0, body_node.3)
+        ir = emit_ret(ir, copy, body_node.3)
+    end
+    if (nothing and return_last_calls(ir, poly)) or copy.cut:
         ir = drop_dead_code(ir)
     end
     let code = resolve_ir(ir)
@@ -2700,8 +2849,9 @@ func lex_last_digit(tokens):
 end
 
 -- Whether the comment that starts at i may be meant as something else: in a--1
--- the 1 would be gone without a word, and i-- takes nothing away. So a comment
--- after a value, on the value's line, wants a blank on each side of its dashes.
+-- the 1 would be gone without a word, and i-- takes nothing away; and return --5
+-- would give nothing. So a comment after a value or a return, on the same line, wants a
+-- blank on each side of its dashes.
 func lex_comment_glued(source, i, line, tokens):
     let n = count(tokens)
     if n == 0 or place_line(get(tokens, n - 1).2) != line:
@@ -2710,7 +2860,7 @@ func lex_comment_glued(source, i, line, tokens):
     if is_ws(index(source, i - 1)) and (i + 2 == length(source) or is_ws(index(source, i + 2))):
         return false
     end
-    return err_ends_value(tokens, n - 1)
+    return err_ends_value(tokens, n - 1) or tok_is_ident_text(tokens, n - 1, "return")
 end
 
 func lex_source(source):
@@ -2732,7 +2882,7 @@ func lex_source(source):
             line_start = j
         elif c == '-' and next == '-':
             if lex_comment_glued(source, i, line, out):
-                do refuse(source, 113, place_of(line, j - line_start), atoms1(slice(source, i + 2, say_least(i + 3, n))))
+                do refuse(source, 113, place_of(line, j - line_start), say_three(slice(source, i + 2, say_least(i + 3, n)), get(out, count(out) - 1).1, ""))
             end
             j = end_of_line(source, j, n)
         elif not is_ws(c):
@@ -2980,6 +3130,9 @@ func err_parse_stmt(cx, pos):
         return err_parse_let(cx, pos + 1)
     end
     if equal(text, "return"):
+        if is_body_terminator(cx.tokens, pos + 1):
+            return pos + 1
+        end
         return err_parse_expr(cx, pos + 1).0
     end
     if equal(text, "do"):
@@ -3007,6 +3160,9 @@ func err_parse_stmt(cx, pos):
 end
 
 func err_parse_let(cx, pos):
+    while err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ","):
+        pos = pos + 2
+    end
     if not err_is_valid_name_token(cx.tokens, pos):
         return err_refuse(cx, 212, pos)
     end
@@ -3016,16 +3172,19 @@ func err_parse_let(cx, pos):
     return err_parse_expr(cx, pos + 2).0
 end
 
--- NAME = e, or NAME.FIELD = e in a program with records.
+-- NAME = e, or NAME.PART.FIELD = e in a program with records.
 func err_parse_assign(cx, pos):
-    let is_at = pos + 1
-    if err_has_records(cx) and tok_is_punct_text(cx.tokens, pos + 1, ".") and err_is_valid_name_token(cx.tokens, pos + 2):
-        is_at = pos + 3
+    let last = pos
+    if err_has_records(cx):
+        last = field_path_end(cx.tokens, pos)
     end
-    if not tok_is_op_text(cx.tokens, is_at, "="):
-        return err_refuse(cx, 212, pos)
+    if err_is_valid_name_token(cx.tokens, last) and tok_is_op_text(cx.tokens, last + 1, "="):
+        return err_parse_expr(cx, last + 2).0
     end
-    return err_parse_expr(cx, is_at + 1).0
+    if last > pos + 2 and not say_goes_on(cx.tokens, pos):
+        return err_refuse(cx, 6212, last + 1)
+    end
+    return err_refuse(cx, 212, pos)
 end
 
 func err_parse_do(cx, at):
@@ -3108,7 +3267,7 @@ func err_parse_for(cx, at):
         pos = pos + 2
     end
     if not (err_is_valid_name_token(cx.tokens, pos) and tok_is_ident_text(cx.tokens, pos + 1, "in")):
-        if err_for_reserved_name(cx.tokens, pos):
+        if err_for_reserved_name(cx.tokens, pos) or tok_is_punct_text(cx.tokens, pos, "("):
             return err_refuse(cx, 1216, pos)
         end
         return err_refuse(cx, 216, at)
@@ -3372,6 +3531,13 @@ end
 
 func nc_type_buffer():
     return 4
+end
+
+-- What a function without a value gives back. No value has this type: a function's
+-- result alone can be it, and only do takes such a call (nc_infer_value). Past
+-- inference it is an int (nc_signatures), and the int is 0 (emit_ret).
+func nc_type_nothing():
+    return 0 - 1
 end
 
 func nc_type_struct_base():
@@ -4280,13 +4446,8 @@ func nc_body_count_name(nodes, stmts, i, n, name):
     let stmt = get(nodes, get(stmts, i))
     let tag = stmt.0
     let here = 0
-    if equal(tag, "let") or equal(tag, "assign") or equal(tag, "return") or equal(tag, "do"):
-        here = nc_expr_count_name(nodes, get(stmt.2, 0), name)
-    elif equal(tag, "field-assign"):
-        here = nc_expr_count_name(nodes, get(stmt.2, 0), name)
-        if equal(get(stmt.1, 0), name):
-            here = here + 1
-        end
+    if equal(tag, "let") or equal(tag, "assign") or equal(tag, "return") or equal(tag, "do") or equal(tag, "field-assign"):
+        here = nc_kids_count_name(nodes, stmt.2, 0, count(stmt.2), name)
     elif equal(tag, "if"):
         here = nc_if_count_name(nodes, stmt.2, 0, count(stmt.2), name)
     elif is_loop_tag(tag):
@@ -4362,7 +4523,7 @@ func nc_body_let_target_count_name(nodes, stmts, i, n, name):
     let tag = stmt.0
     let here = 0
     if equal(tag, "let"):
-        if equal(get(stmt.1, 0), name):
+        if err_name_seen(stmt.1, name):
             here = 1
         end
     elif equal(tag, "if"):
@@ -4520,8 +4681,10 @@ end
 --     mistake in the program and are refused where they meet; and the work ends,
 --     since a copy is visited again only when a result it waited for is known.
 --   * A value whose type is unknown at the end is never made: it waits for a call
---     that never comes back. Its path ends at that call, as at a return, and the
---     code after it is dropped (drop_dead_code).
+--     that never comes back. Its path ends at that call, as at a return and at
+--     process_exit, and the code after it is dropped (drop_dead_code).
+--   * A function gives nothing where a path comes to a bare return or to its end. That
+--     is a result like any other (nc_type_nothing), which no value may be.
 
 -- One copy of a function: the function for one list of parameter types.
 ref record Copy:
@@ -4530,7 +4693,7 @@ ref record Copy:
     parent: int                          -- the copy whose call it was made for, -1 for main
     call: int                            -- that call's node
     returns: int                         -- the type it gives back, unknown at first
-    gives: int                           -- the return that says so
+    gives: int                           -- the return that says so, or the body when its end does
     waiting: array(int)                  -- the copies to visit again once that is known
     fresh: bool                          -- whether no visit of this one has begun
     due: bool                            -- whether this one is to be visited (again)
@@ -4538,7 +4701,8 @@ ref record Copy:
     calls: array((int, int))             -- each call in it, as they stand: (node, copy)
     notes: array((int, int, int, int))   -- what lowering asks about a node (nc_note)
     traps: bool                          -- every return of it is a trap (nc_func_traps)
-    stops: bool                          -- it may end the program (nc_infer_stops)
+    stops: bool                          -- it may end the program, or go on for ever (nc_infer_stops)
+    cut: bool                            -- a path in it ends at a call: code to drop (drop_dead_code)
     number: int                          -- its place in call order, -1 before it has one
 end
 
@@ -4713,10 +4877,7 @@ func nc_infer_expr(cx, env, idx):
         return li.2
     end
     if equal(tag, "call"):
-        if err_is_builtin_name(get(node.1, 0)):
-            return nc_infer_builtin(cx, env, idx)
-        end
-        return nc_infer_user_call(cx, env, idx)
+        return nc_infer_value(cx, env, idx)
     end
     if equal(tag, "int") or equal(tag, "char"):
         return nc_type_int()
@@ -4756,6 +4917,9 @@ func nc_infer_expr(cx, env, idx):
     end
     if equal(tag, "record-new"):
         return nc_infer_record_new(cx, env, idx)
+    end
+    if equal(tag, "nothing"):
+        return nc_type_nothing()
     end
     return nc_fail(404, place_line(node.3), tag)
 end
@@ -4842,6 +5006,24 @@ func nc_infer_args(cx, env, idx, letters):
         i = i + 1
     end
     return 0
+end
+
+-- What the call idx gives: nothing when it has no value, and unknown, which ends the
+-- path, when it does not come back as far as is known.
+func nc_infer_call(cx, env, idx):
+    if err_is_builtin_name(get(get(cx.nodes, idx).1, 0)):
+        return nc_infer_builtin(cx, env, idx)
+    end
+    return nc_infer_user_call(cx, env, idx)
+end
+
+-- The same where the value is used, return EXPR too: there must be one (ERR 440).
+func nc_infer_value(cx, env, idx):
+    let t = nc_infer_call(cx, env, idx)
+    if t == nc_type_nothing():
+        do nc_no_value(cx, idx)
+    end
+    return t
 end
 
 func nc_infer_builtin(cx, env, idx):
@@ -4990,9 +5172,18 @@ func nc_infer_call_to(cx, idx, fn, n):
         if last == 0 or get(callee.waiting, last - 1) != cx.at:
             do add(callee.waiting, cx.at)
         end
-        cx.ended = true
+        do nc_infer_cut(cx)
     end
     return callee.returns
+end
+
+-- The path being typed ends at a call. Where one is known to come to it, there may be
+-- code behind the call to drop.
+func nc_infer_cut(cx):
+    let copy = get(cx.copies, cx.at)
+    copy.cut = copy.cut or nc_infer_reached(cx)
+    cx.ended = true
+    return 0
 end
 
 -- The copy of function fn for the n types in cx.parts, made for this call if there
@@ -5025,7 +5216,7 @@ func nc_infer_add_copy(cx, fn, params, call):
     do nc_check_input_scope(cx.pool, cx.nodes, node)
     let traps = nc_func_traps(cx.nodes, node)
     let at = count(cx.copies)
-    do add(cx.copies, Copy(fn, params, cx.at, call, nc_type_unknown(), 0, new_array(int), true, true, false, new_array((int, int)), new_array((int, int, int, int)), traps, false, 0 - 1))
+    do add(cx.copies, Copy(fn, params, cx.at, call, nc_type_unknown(), 0, new_array(int), true, true, false, new_array((int, int)), new_array((int, int, int, int)), traps, false, false, 0 - 1))
     return at
 end
 
@@ -5050,80 +5241,95 @@ func nc_infer_assign(cx, env, idx):
     return nc_class_env_set_idx(env, li.1, t)
 end
 
--- x.FIELD = e
+-- RECORD.FIELD = e, the record a name or a part of one. It is worked out first, then e.
 func nc_infer_field_assign(cx, env, idx):
     let node = get(cx.nodes, idx)
-    let li = nc_class_env_lookup_info(env, get(node.1, 0))
+    let name = get(node.1, 0)
+    let li = nc_class_env_lookup_info(env, name)
     if li.0 == 0:
-        do nc_unbound(cx, idx, get(node.1, 0))
+        do nc_unbound(cx, idx, name)
     end
+    let whose = nc_infer_expr(cx, env, get(node.2, 1))
     let t = nc_infer_expr(cx, env, get(node.2, 0))
-    if li.2 == nc_type_unknown():
+    if whose == nc_type_unknown():
         return env
     end
-    let at = nc_infer_field(cx, idx, get(node.1, 1), li.2)
-    -- A loop's name holds a copy of a value record; a ref record is the item.
-    if nc_class_env_is_loop_name(env, li.1) and not nc_type_is_ref_record(cx.pool, li.2):
-        let record = get(get(cx.nodes, nc_type_record_decl(cx.pool, li.2)).1, 0)
-        do refuse(cx.pool.source, 1450, node.3, say_three(get(node.1, 0), record, ""))
+    let at = nc_infer_field(cx, idx, get(node.1, 1), whose)
+    if nc_type_is_record(cx.pool, whose):
+        -- One that is copied: a loop's name and a part hold a copy of their own.
+        let texts = say_three(name, get(get(cx.nodes, nc_type_record_decl(cx.pool, whose)).1, 0), "")
+        if equal(get(cx.nodes, get(node.2, 1)).0, "dot"):
+            do refuse(cx.pool.source, 2450, node.3, texts)
+        end
+        if nc_class_env_is_loop_name(env, li.1):
+            do refuse(cx.pool.source, 1450, node.3, texts)
+        end
     end
-    do nc_infer_fit(cx, idx, 0, t, get(nc_type_children(cx.pool, li.2), at))
+    do nc_infer_fit(cx, idx, 0, t, get(nc_type_children(cx.pool, whose), at))
     return env
 end
 
--- The first return that a path comes to says what the copy gives back, and the
--- copies that wait for it are due again; every other must agree. One that no path
--- comes to gives nothing back, and says nothing; nor does a trap, which ends the
--- program instead.
 func nc_infer_return(cx, env, idx):
-    let node = get(cx.nodes, idx)
-    let t = nc_infer_expr(cx, env, get(node.2, 0))
-    let copy = get(cx.copies, cx.at)
-    let reached = nc_infer_reached(cx)
+    do nc_infer_gives(cx, idx, nc_infer_expr(cx, env, nc_infer_kid(cx, idx, 0)))
     cx.ended = true
-    copy.stops = copy.stops or (reached and copy.traps)
-    if copy.traps or not reached:
-        return env
+    return env
+end
+
+-- The copy gives back a t at node idx: a return, or the body when its end is come to.
+-- The first that a path comes to says what the copy gives, and the copies that wait for
+-- it are due again; every other must agree. One that no path comes to says nothing. A
+-- trap ends the program instead, so it does not say which value, but that it is one:
+-- gives holds where it stands, and nothing may be given beside it.
+func nc_infer_gives(cx, idx, t):
+    let copy = get(cx.copies, cx.at)
+    if not nc_infer_reached(cx):
+        return 0
     end
-    if copy.returns != nc_type_unknown():
-        if t != copy.returns and t != nc_type_unknown():
+    let known = copy.returns != nc_type_unknown()
+    if copy.traps and t != nc_type_nothing() and not known:
+        copy.stops = true
+        copy.gives = idx
+        return 0
+    end
+    if known or (copy.traps and copy.gives != 0):
+        if t != copy.returns:
             do nc_two_results(cx, idx, t)
         end
-        return env
+        return 0
     end
     copy.returns = t
     copy.gives = idx
-    let i = 0
-    while i < count(copy.waiting):
-        let caller = get(cx.copies, get(copy.waiting, i))
+    for i in copy.waiting:
+        let caller = get(cx.copies, i)
         caller.due = true
-        i = i + 1
     end
-    return env
+    return 0
 end
 
 -- do CALL(...) of a void builtin: every other do is a let (retag_do_calls).
+-- process_exit never comes back.
 func nc_infer_do(cx, env, idx):
-    let node = get(cx.nodes, idx)
-    let call = get(cx.nodes, get(node.2, 0))
+    let at = nc_infer_kid(cx, idx, 0)
+    let call = get(cx.nodes, at)
     if equal(call.0, "record-new"):
         do refuse_word(cx.pool, 448, call.3, "")
     end
     if not equal(call.0, "call"):
-        do nc_fail(404, place_line(node.3), "do")
+        do nc_fail(404, place_line(call.3), "do")
     end
     let name = get(call.1, 0)
     if count(call.2) != err_void_builtin_arity(name):
-        do nc_wrong_count(cx, get(node.2, 0))
+        do nc_wrong_count(cx, at)
     end
     if equal(name, "add") or equal(name, "set"):
-        do nc_infer_store(cx, env, get(node.2, 0))
+        do nc_infer_store(cx, env, at)
         return env
     end
-    do nc_infer_args(cx, env, get(node.2, 0), nc_builtin_types(cx.pool, name).0)
-    if equal(name, "process_exit") and nc_infer_reached(cx):
+    do nc_infer_args(cx, env, at, nc_builtin_types(cx.pool, name).0)
+    if equal(name, "process_exit"):
         let copy = get(cx.copies, cx.at)
-        copy.stops = true
+        copy.stops = copy.stops or nc_infer_reached(cx)
+        do nc_infer_cut(cx)
     end
     return env
 end
@@ -5225,37 +5431,48 @@ end
 -- The body and the end of every loop. The end is reached with no pass at all, and
 -- from the body's end and each break and continue that a path comes to; those two
 -- add where they are to cx.exits. So a local has its entry type again
--- wherever a pass ends, and typing the body once is enough. A loop ends no path
--- but at its header.
-func nc_infer_loop_body(cx, env, body_env, body, place):
+-- wherever a pass ends, and typing the body once is enough.
+func nc_infer_loop_body(cx, env, body_env, idx):
     let outer = cx.exits
     let before = cx.ended
     let dead = cx.dead
     let ends = nc_exits_new()
     cx.exits = ends
     cx.dead = dead or before
-    let out = nc_infer_body(cx, body_env, body, 1)
+    let out = nc_infer_body(cx, body_env, nc_infer_kid(cx, idx, count(get(cx.nodes, idx).2) - 1), 1)
     if nc_infer_reached(cx):
         do add(ends, out)
     end
-    do add(ends, env)
     cx.exits = outer
     cx.dead = dead
     cx.ended = before
-    return nc_infer_join(cx, env, ends, place)
+    return nc_infer_loop_end(cx, env, ends, idx)
+end
+
+-- A loop ends a path at its header alone, or when it is endless. One of those that
+-- comes round again and that no return leaves goes on for ever, which is a way not to
+-- come back. Where a return leaves it, what that return gives or calls decides: one
+-- that only calls the function again is no way out.
+func nc_infer_loop_end(cx, env, ends, idx):
+    let loop = get(cx.nodes, idx)
+    if is_endless(loop, cx.nodes):
+        let copy = get(cx.copies, cx.at)
+        copy.stops = copy.stops or (count(ends) > 0 and not body_holds("return", get(loop.2, 1), cx.nodes))
+        cx.ended = true
+    end
+    do add(ends, env)
+    return nc_infer_join(cx, env, ends, nc_infer_place(cx, idx))
 end
 
 func nc_infer_while(cx, env, idx):
-    let node = get(cx.nodes, idx)
     do nc_infer_want(cx, env, idx, 0, nc_type_bool())
-    return nc_infer_loop_body(cx, env, env, get(node.2, 1), node.3)
+    return nc_infer_loop_body(cx, env, env, idx)
 end
 
 -- A for loop's names are new locals of its body, set by its header.
 func nc_infer_for(cx, env, idx):
-    let node = get(cx.nodes, idx)
-    let body_env = nc_infer_loop_names(cx, env, node.1, nc_infer_for_header(cx, env, idx), node.3)
-    return nc_infer_loop_body(cx, env, body_env, get(node.2, count(node.2) - 1), node.3)
+    let body_env = nc_infer_loop_names(cx, env, idx, nc_infer_for_header(cx, env, idx))
+    return nc_infer_loop_body(cx, env, body_env, idx)
 end
 
 -- What NAME holds: an int for a range, a string and a buffer, an array's item.
@@ -5279,21 +5496,63 @@ func nc_infer_for_header(cx, env, idx):
     return nc_type_int()
 end
 
--- The body's environment, or ERR 452 for a name that already has a value: a loop
--- that hid it would leave the old value to be read after the end. PLACE, an int,
--- comes first when there are two names.
-func nc_infer_loop_names(cx, env, names, holds, place):
+-- The body's environment. PLACE, an int, comes first when there are two names.
+func nc_infer_loop_names(cx, env, idx, holds):
+    let names = get(cx.nodes, idx).1
     let i = 0
     while i < count(names):
-        if nc_class_env_lookup_info(env, get(names, i)).0 != 0:
-            do refuse_word(cx.pool, 452, place, get(names, i))
-        end
+        do nc_infer_new_name(cx, env, idx, get(names, i))
         let klass = nc_type_int()
         if i == count(names) - 1:
             klass = holds
         end
         env = nc_class_env_add_loop_name(env, get(names, i), klass)
         i = i + 1
+    end
+    return env
+end
+
+-- A name is made once: one that has a value where the let or loop idx makes it is
+-- refused (452). Hiding it would leave the old value to be read after the block.
+func nc_infer_new_name(cx, env, idx, name):
+    let old = nc_class_env_lookup_info(env, name)
+    if old.0 != 0:
+        do nc_name_taken(cx, idx, name, old.2)
+    end
+    return 0
+end
+
+-- let NAME = e. do CALL(...) is one too, of a name with a blank in front that nothing
+-- can read (retag_do_calls), and its call may give nothing.
+func nc_infer_let(cx, env, idx):
+    let node = get(cx.nodes, idx)
+    let name = get(node.1, 0)
+    if count(node.1) > 1:
+        return nc_infer_let_parts(cx, env, idx)
+    end
+    if index(name, 0) == ' ':
+        do nc_infer_call(cx, env, get(node.2, 0))
+        return env
+    end
+    do nc_infer_new_name(cx, env, idx, name)
+    return nc_class_env_add(env, name, nc_infer_expr(cx, env, get(node.2, 0)))
+end
+
+-- let NAME, NAME = e takes a tuple apart: as many names as it has parts (ERR 431).
+func nc_infer_let_parts(cx, env, idx):
+    let node = get(cx.nodes, idx)
+    let value = get(node.2, 0)
+    let t = nc_infer_expr(cx, env, value)
+    if t != nc_type_unknown() and not (nc_type_is_tuple(cx.pool, t) and count(nc_type_children(cx.pool, t)) == count(node.1)):
+        do nc_no_part(cx, 2431, value, int_to_str(count(node.1)), t)
+    end
+    for i, name in node.1:
+        do nc_infer_new_name(cx, env, idx, name)
+        let part = t
+        if t != nc_type_unknown():
+            part = get(nc_type_children(cx.pool, t), i)
+        end
+        env = nc_class_env_add(env, name, part)
     end
     return env
 end
@@ -5305,7 +5564,7 @@ func nc_infer_stmt(cx, env, idx):
     let node = get(cx.nodes, idx)
     let tag = node.0
     if equal(tag, "let"):
-        return nc_class_env_add(env, get(node.1, 0), nc_infer_expr(cx, env, get(node.2, 0)))
+        return nc_infer_let(cx, env, idx)
     end
     if equal(tag, "assign"):
         return nc_infer_assign(cx, env, idx)
@@ -5374,8 +5633,8 @@ func nc_infer_own_stmt(cx, env, idx):
 end
 
 -- Types a body from its start, and leaves in cx.ended whether it ends before its
--- last statement is done. What follows a return, a break or a continue is not
--- typed, nor lowered; what follows a call that may not come back is typed. block is
+-- last statement is done. What follows a return, a break, a continue or an endless
+-- loop is not typed, nor lowered; what follows a call that may not come back is typed. block is
 -- 1 for a block in a function's body and 0 for the body itself.
 func nc_infer_body(cx, env, body_idx, block):
     let stmts = get(cx.nodes, body_idx).2
@@ -5412,6 +5671,7 @@ func nc_infer_visit(cx, at):
     cx.dead = false
     copy.fresh = false
     copy.due = false
+    copy.cut = false
     copy.calls = new_array((int, int))
     copy.notes = new_array((int, int, int, int))
     let names = get(cx.nodes, get(fn.2, 0)).1
@@ -5422,10 +5682,7 @@ func nc_infer_visit(cx, at):
         i = i + 1
     end
     do nc_infer_body(cx, env, get(fn.2, 1), 0)
-    -- A path that has not ended by now falls off the end with nothing to give.
-    if not cx.ended:
-        do refuse_word(cx.pool, 406, fn.3, get(fn.1, 0))
-    end
+    do nc_infer_gives(cx, get(fn.2, 1), nc_type_nothing())
     copy.typed = true
     return 0
 end
@@ -5460,9 +5717,9 @@ func nc_infer_program(pool, nodes, prog_idx):
     return nc_in_call_order(cx.copies)
 end
 
--- A copy with no result by now never comes back to its caller. That is right
--- when it may end the program; one that can only call itself again has lost its
--- way out (ERR 424).
+-- A copy with no result by now never comes back to its caller. That is right when it
+-- may end the program or go on for ever; one that can only call itself again has lost
+-- its way out (ERR 424).
 func nc_infer_finish(cx):
     do nc_infer_stops(cx)
     let i = count(cx.copies)
@@ -5479,14 +5736,15 @@ func nc_infer_finish(cx):
     if main.returns == nc_type_unknown():
         main.returns = nc_type_int()
     end
-    if main.returns != nc_type_int() and main.returns != nc_type_bool() and not nc_type_is_renderable_aggregate(cx.pool, main.returns):
+    if main.returns != nc_type_nothing() and not nc_type_is_int_bool(main.returns) and not nc_type_is_renderable_aggregate(cx.pool, main.returns):
         do refuse_word(cx.pool, 432, nc_infer_fn_node(cx, main.fn).3, say_a(cx, main.returns))
     end
     return 0
 end
 
--- A copy may end the program when a path in it comes to a process_exit, to a
--- return that traps, or to a call of a copy that may.
+-- A copy may end the program, or go on for ever, when a path in it comes to a
+-- process_exit, to a return that traps or round an endless loop, or to a call of a copy
+-- that may.
 func nc_infer_stops(cx):
     let again = true
     while again:
@@ -5628,19 +5886,24 @@ func nc_type_erase(pool, t):
 end
 
 -- The copies' signatures as the later stages know them: (each copy's parameter
--- types, each copy's result). erase is whether there are records to erase.
+-- types, each copy's result, an int when that is nothing). erase is whether there are
+-- records to erase.
 func nc_signatures(pool, copies, erase):
     let params = new_array(array(int))
     let returns = new_array(int)
     let i = 0
     while i < count(copies):
         let copy = get(copies, i)
+        let gives = copy.returns
+        if gives == nc_type_nothing():
+            gives = nc_type_int()
+        end
         if erase:
             do add(params, nc_type_erase_list(pool, copy.params, 0, new_array(int)))
-            do add(returns, nc_type_erase(pool, copy.returns))
+            do add(returns, nc_type_erase(pool, gives))
         else:
             do add(params, copy.params)
-            do add(returns, copy.returns)
+            do add(returns, gives)
         end
         i = i + 1
     end
@@ -5699,8 +5962,8 @@ end
 
 -- Nesting limit (ERR 405). Lowering needs the most stack for each level (emit_expr,
 -- emit_stmt, emit_for_stmt and what they call): 1.1 KB for a call in a call, 1.2 KB
--- for an if and up to 1.8 KB for a loop (a for the most), so the default 8 MiB
--- stack would die near 4,700 nested fors with a bare SIGSEGV. Inference
+-- for an if and up to 1.7 KB for a loop (a for the most), so the default 8 MiB
+-- stack would die near 4,900 nested fors with a bare SIGSEGV. Inference
 -- (nc_infer_expr, nc_infer_stmt, nc_infer_body) needs 0.3 KB for a call and 0.6 KB
 -- for an if or a loop, on top of the chain of copies it is visiting: a copy is
 -- visited from the statement that is the first to call it (nc_infer_own_stmt), at
@@ -6111,11 +6374,12 @@ func nc_meta_merge_locals(a, b, i, n, out, line):
 end
 
 -- The targets of backward unconditional branches (a loop's branches back to its
--- top). Programs without a loop have none and skip the records below.
+-- top; while true: continue end is one to itself). Programs without a loop have
+-- none and skip the records below.
 func nc_meta_back_targets(code, i, n, out):
     while i < n:
         let instr = get(code, i)
-        if instr.0 == 16 and instr.1 < i:
+        if instr.0 == 16 and instr.1 <= i:
             do add(out, instr.1)
         end
         i = i + 1
@@ -6252,7 +6516,7 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             end
         end
         if op == 16:
-            if instr.1 == i or instr.1 >= n:
+            if instr.1 >= n:
                 return MetaScan(nc_fail(415, line, int_to_str(instr.1)), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
         end
@@ -6383,7 +6647,7 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             tuple_entry = (tw, es, ew)
             stack = nc_stack_push(p.1, elem_t)
         elif op == 16:
-            if instr.1 < i:
+            if instr.1 <= i:
                 let back = nc_meta_back_edge_ok(flow.4, instr.1, stack, local_types, line)
                 if back != 0:
                     return MetaScan(back, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
@@ -6715,7 +6979,8 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             if pe.0 != 0:
                 return MetaScan(pe.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
-            stack = pe.1
+            -- As a call that never comes back: lowering put a RET behind it.
+            stack = nc_stack_push(new_array(int), nc_sig_get_ret(sig, fn_idx))
         elif op == 55:
             let sw = nc_meta_pop_expect(stack, nc_type_string(), line)
             if sw.0 != 0:
@@ -6811,7 +7076,8 @@ func nc_build_one_meta(pool, prog, sig, fn_idx):
     if n > 0 and count(fn.6) == n:
         end_line = get(fn.6, n - 1)
     end
-    if n == 0 or get(code, n - 1).0 != 21:
+    -- The last instruction is a RET, or the branch back of an endless loop.
+    if n == 0 or (get(code, n - 1).0 != 21 and get(code, n - 1).0 != 16):
         return (nc_fail(416, end_line, ""), FunctionMeta(0, 0, 0, new_array(int), new_array(int), 0, 0, 0, 0, new_array(array(int)), new_array((int, int, int)), new_array((int, int, int)), 0, 0, heap_meta0, 0))
     end
     if count(fn.5) != n:
@@ -7849,12 +8115,12 @@ func nc_branch_and_rel_verify_loop(code, i, n, fn, funcs, meta, metas, layout, l
         let g = nc_group(code, i, n, fn, funcs, meta, metas)
         if op == 16 or op == 17 or op == 18 or op == 19:
             let target = instr.1
-            if target >= n or target == i:
+            if target >= n:
                 return nc_fail(415, 0, int_to_str(target))
             end
             -- Only an unconditional branch may go backward: a loop's branches back
-            -- to its top.
-            if target < i and op != 16:
+            -- to its top, or to itself (while true: continue end).
+            if target <= i and op != 16:
                 return nc_fail(415, 0, int_to_str(target))
             end
             if get(layout.2, target) == 0:
@@ -7867,7 +8133,7 @@ func nc_branch_and_rel_verify_loop(code, i, n, fn, funcs, meta, metas, layout, l
             if target > i and (dest < base or (dest == base and op != 16)):
                 return nc_fail(415, 0, int_to_str(target))
             end
-            if target < i and dest >= base:
+            if target <= i and dest >= base:
                 return nc_fail(415, 0, int_to_str(target))
             end
             if not nc_rel_ok(dest, base):
@@ -10164,6 +10430,7 @@ func say_lexical_rows():
         "108 -- nothing stands between these quotes; one blank is ' ', and text goes in double quotes\n",
         "109|110 -- single quotes hold one plain letter, digit or sign, as in 'a'; text, and a letter with an accent, goes in double quotes\n",
         "111 -- \\x needs two hex digits\n",
+        "113 ^ _ return -- '--' starts a comment: put a blank on each side of it, or write one '-' for a number below zero, as in return -5\n",
         "113 ^ I|N|(|-|\"|' -- '--' starts a comment: put a blank on each side of it, or write 'a - -1' to take away a number below zero\n",
         "113 -- '--' starts a comment and takes nothing away: put a blank on each side of it, or write i = i - 1 to count down\n")
 end
@@ -10208,7 +10475,7 @@ func say_line_rows():
         "205|207|212|215 . N x|X N|I|( -- write '*' to multiply\n",
         "205|207|212|215 . N _* -- a number has no '_' in it; write its digits alone\n",
         "207 . _ = -- a call takes values alone, without names for them; to compare, write '=='\n",
-        "212 . let = -- a name belongs after 'let', before the '='\n",
+        "212 . let|, = -- a name belongs after '{a}', before the '='\n",
         "205|212|215 . _ = -- '=' gives a name its value; to compare, write '=='\n")
 end
 
@@ -10221,7 +10488,7 @@ func say_value_rows():
         "205|207|212|215 . length|count|get|index|slice|concat|equal|decimal|freeze|new_array -- something is missing before '{b}'; if '{a}' is a call, its brackets: {a}(...)\n",
         "215 . -- an operator or a ':' is missing before '{b}'\n",
         "215 > -- this line needs a ':' at its end\n",
-        "1212 ^ _ : = -- a name takes its value with '=' alone: let {a} = ...\n",
+        "1212|6212 ^ _ : = -- a value is given with '=' alone: write '=' in place of ':='\n",
         "202 ^ (|, : -- a ')' is missing before the ':'\n",
         "1212 ^ _ : -- types are worked out, not written: a name stands alone\n",
         "3202 ^ _ : int|bool|string|buffer|array|(|I -- types are worked out, not written: a name stands alone\n",
@@ -10269,7 +10536,7 @@ func say_form_rows():
         "208|1211 < array -- a type belongs in brackets after 'array': array(int)\n",
         "208|1211 . -- a ')' is missing before '{b}'\n",
         "208|1211 ( -- this '(' is never closed\n",
-        "209 -- this function has nothing in it; a body needs at least one line that is no comment, such as return 0\n",
+        "209 -- this function has nothing in it; a body needs at least one line that is no comment, such as return\n",
         "210 -- this '{b}' has nothing in it; it needs at least one line that is no comment\n",
         "2211 > -- a type is missing after '{a}': int, bool, string, buffer, array(TYPE), (TYPE, TYPE) or a record's name\n",
         "211 ~ _ int|bool|string|buffer|array -- '{b}' is not a type; did you mean '{f}'?\n",
@@ -10283,6 +10550,8 @@ func say_form_rows():
         "213 -- a record needs at least two fields, each written NAME: TYPE\n",
         "214 -- this '{b}' has nothing in it; a loop's body needs at least one line that is no comment\n",
         "216 -- a for loop is written 'for NAME in ITEMS:', 'for PLACE, NAME in ITEMS:' or 'for NAME in START until STOP:'\n",
+        "1216 ^ _ ( _ , -- the names of a for stand without brackets; to take each item apart write for t in ITEMS: let a, b = t\n",
+        "1216 ^ _ ( -- a for has no brackets around it: for NAME in ITEMS:, or for NAME in START until STOP:\n",
         "1216 -- '{b}' is a word of the language and cannot be a name\n",
         "217 -- a range is written START until STOP, and STOP itself is left out: '1 until 11' counts from 1 to 10\n",
         "218 -- '{b}' belongs inside a while or for loop\n",
@@ -10294,24 +10563,25 @@ end
 -- A line that is no statement.
 func say_statement_rows():
     return concat(
-        "1212 ^ _ == -- one '=' gives a name its value: let {a} = ...\n",
-        "1212 ^ _ , -- one 'let' makes one name; give a tuple a name, and its parts are NAME.0 and NAME.1\n",
+        "1212|6212 ^ _ == -- '==' compares; to give a value, write '='\n",
         "1212 ^ mut|var|const|auto _ = -- a name is made with 'let' alone: let {b} = ...\n",
         "1212 ^ _ . I = -- a field takes a value without 'let': {a}.{c} = ...\n",
-        "1212 ^ _ . N -- a part of a tuple takes no value; make the tuple again whole: let {a} = (...)\n",
+        "1212 ^ _ . _ . I -- a field takes a value without 'let'; take that word out\n",
+        "1212 ^ _ . N -- a part of a tuple takes no value; make the tuple again whole: {a} = (...)\n",
         "1212 ^ _ +|-|*|/|% = -- write {a} = {a} {b} ..., without 'let'\n",
         "1212 ^ _ - N = -- a name is one word, with no '-' in it: {a}_{c}\n",
         "1212 ^ _ - N -- an '=' is missing after '{a}': let {a} = {c}, or let {a} = -{c}\n",
         "1212 ^ _ - I|W -- a name is one word, with no '-' in it: {a}_{c}\n",
-        "1212 . _ I = -- a name is one word, with no blank in it: {a}_{b}\n",
+        "1212 . _ I = -- a name is one word, with no blank in it: {a}_{b}; two names have a ',' between them\n",
         "1212 . _ I I = -- a name is one word, with no blank in it: {a}_{b}_{c}\n",
         "1212 . -- an '=' is missing before '{b}'\n",
         "1212 > -- an '=' is missing after '{a}'\n",
-        "212 > let -- a name belongs after 'let'\n",
-        "212 ^ let W -- '{b}' is a word of the language and cannot be a name\n",
-        "212 . let N -- a name starts with a letter, not with '{b}'\n",
-        "212 . let -- a name belongs after 'let', not '{b}'\n",
-        "205|212 ^ _ ) -- this ')' has no '(' to close\n",
+        "212 > let|, -- a name belongs after '{a}'\n",
+        "212 ^ let|, W -- '{b}' is a word of the language and cannot be a name\n",
+        "212 . let|, N -- a name starts with a letter, not with '{b}'\n",
+        "212 ^ let ( -- the names stand without brackets: let a, b = ...\n",
+        "212 . let|, -- a name belongs after '{a}', not '{b}'\n",
+        "205|212|6212 ^ _ ) -- this ')' has no '(' to close\n",
         "205|212 . _ : -- only a line that opens a block ends with ':'; take it out\n",
         "205|212 . _ N -- an operator is missing before '{b}', or it belongs on a line of its own\n",
         "205|212 . _ ( -- a call is a function's name and its brackets, as in f(x); nothing else takes brackets after it\n",
@@ -10325,14 +10595,19 @@ func say_statement_rows():
         "212 ^ _ _ + + -- write {b} = {b} + 1\n",
         "212 ^ _ _ == -- '==' compares; to give a name a value, write '='\n",
         "212 ^ _ _ . N -- a part of a tuple takes no value; make the tuple again whole: {b} = (...)\n",
-        "212 ^ _ _ . _ +|-|*|/|% -- write {b}.{d} = {b}.{d} {e} ...\n",
-        "212 ^ _ I , -- a line gives one name a value; to swap two, keep the old value first: let old = {b}\n",
+        "212 ^ _ _ . _ +|-|*|/|% -- write {b}.{d} = {b}.{d} {e} ... to change the field, or return {b}.{d} {e} ... to give the value back\n",
+        "212 ^ _ I , -- two names take values only where let makes them: let {b}, ... = ...; for names that exist, or a swap, let r = (...) and then {b} = r.0\n",
         "212 ^ _ console|System|sys . log|error|out|stdout -- a line of text is written with do flogger(\"hello\\n\")\n",
         "212 ^ _ _ . append|push|push_back|add ( -- an item goes into an array with do add({b}, item), a byte into a buffer with do append({b}, byte)\n",
         "212 ^ _ _ . _ ( -- a call names its function first: do {d}({b}, ...)\n",
         "212 ^ _ _ : = -- a name takes a value with '=' alone: {b} = ...\n",
-        "212 ^ _ _ . _ . -- only NAME.FIELD of a record takes a value; to change a field inside a field, copy the inner record out, change it and put it back\n",
-        "212 ^ _ _ . _ = -- only a field of a record takes a value, as in p.x = 1\n",
+        "212 ^ _ _ . _ =|. -- only a field of a record takes a value, as in p.x = 1\n",
+        "6212 < N -- a part of a tuple takes no value; make the tuple again whole, (...), and give that to its field or its name\n",
+        "6212 ^ _ , -- a line gives one field a value: ... .{a} = ..., and the next on a line of its own\n",
+        "6212 < _ +|-|*|/|% = -- a field takes a value with '=' alone: write all of it again, ... .{a} = ... .{a} {b} ...\n",
+        "6212 < _ +|-|*|/|% -- write ... .{a} = ... .{a} {b} ... to change the field, or return ... .{a} {b} ... to give the value back\n",
+        "6212 . _ I|N|\"*|'* -- an '=' is missing before '{b}'\n",
+        "6212 < -- this line works out a value and keeps it nowhere; a field takes one with '=', and return gives it back\n",
         "3212 -- a call on a line of its own starts with 'do': do {b}(...)\n")
 end
 
@@ -10365,7 +10640,7 @@ func say_word_rows():
         "201|205|212 ^ _ def|function|fn|fun|proc|sub -- a function starts with 'func' and stands outside every other one\n",
         "201|205|212 ^ _ class|struct|type|enum|interface -- a record is written outside every func: record NAME: ... end\n",
         "205|212 ^ _ try|catch|except|raise|throw|with|finally -- there are no exceptions: a function gives back a value that says it failed\n",
-        "201|205|212 ^ _ import|include|use|using|require|from|package|module -- libraries go in front of a program when it is built: make program SOURCE=... SUPPORT=\"linux text sha256 files program random\"\n",
+        "201|205|212 ^ _ import|include|use|using|require|from|package|module -- libraries go in front of a program when it is built: make program SOURCE=... SUPPORT=everyday\n",
         "205|212 ^ _ pass -- a body needs one line that does something\n",
         "2212 -- only a name takes a value with '='; an item of an array is replaced with do set(a, i, v)\n",
         "212 ^ _ _ ( -- a call on a line of its own starts with 'do': do {b}(...)\n",
@@ -10381,20 +10656,21 @@ func say_word_rows():
         "204 . =|return|(|, if|while|for -- '{b}' is a statement and gives no value: make the name with let before it, then give it its value inside\n",
         "204 . _ W -- a value belongs here, and '{b}' is a word of the language\n",
         "204 . -- a value belongs here, before '{b}'\n",
-        "204 < return -- 'return' needs a value: when there is nothing to give back, write return 0\n",
+        "204 < return -- a return that gives nothing is the last thing in its block: an end, elif or else comes after it\n",
         "204 > -- a value is missing after '{a}'\n")
 end
 
 -- What to do about a value of type A where B, an operator, a word or a call, takes
 -- one of type C: the end of a row that has {e}. A minus sign in front of the value is
 -- -x, one between two values -. A says more than the type where that
--- helps (say_what): "comparison", "whole", "letter", "byte" and "item"; or it is "part", for
+-- helps (say_what): "comparison", "whole", "letter", "byte", "item" and "place"; or it is "part", for
 -- which there is no row: another part of that tuple may have been meant.
 func say_advice_rows():
     return concat(
         "6 ^ letter -- ; a letter in single quotes is a number, and text goes in double quotes\n",
         "6 ^ byte -- ; one byte of a text is a number, and slice(s, i, i + 1) is that letter as text\n",
         "6 ^ item -- ; for gives a number for each letter: text_lines(s) gives lines, slice(s, i, i + 1) a letter\n",
+        "6 ^ place -- ; it is the item's place: write concat(decimal(n)), or let a, b = ITEM for a tuple\n",
         "6 ^ whole -- ; a part of a tuple is read by its place, as in t.0 or t.1\n",
         "6 ^ string + -- ; concat(a, b) joins texts, text_to_whole(s) reads a number from one\n",
         "6 ^ string * -- ; text_repeat(s, n) repeats a text, text_to_whole(s) reads a number from one\n",
@@ -10427,12 +10703,32 @@ func say_advice_rows():
         "6 -- \n")
 end
 
+-- How the names of the library's functions start: the everyday library's (EVERYDAY in the
+-- Makefile), and those of units that a program asks for by name.
+func say_everyday():
+    return "linux_*|text_*|sha256_*|files_*|program_*|random_*|csv_*|clock_*|terminal_*|json_*"
+end
+
+func say_other_units():
+    return "folder_*|child_*|net_*|x11_*|figures_*"
+end
+
+-- text_* for text_split.
+func say_family(name):
+    return concat(slice(name, 0, say_upto(name, 0, '_')), "_*")
+end
+
+func say_is_library(name):
+    let starts = concat(say_everyday(), "|", say_other_units())
+    return say_fits(starts, 0, length(starts), name)
+end
+
 -- Names, calls and functions, and a rule of the compiler's own.
 func say_name_rows():
     return concat(
         "4 ^ E -- the compiler broke a rule of its own; please report it\n",
         "4 -- the compiler broke a rule of its own ({a}); please report it\n",
-        "404|7404 ^ None|null|nil|NULL|Nil|undefined -- there is no '{a}'; use a value that cannot occur, or keep a bool beside it\n",
+        "404|7404 ^ None|null|nil|NULL|Nil|undefined|void|nothing -- there is no '{a}': return alone gives nothing back; where a value may be missing, use one that cannot occur, or keep a bool beside it\n",
         "404 ^ _ E -- there is no '{a}' here; make it first: let {a} = ...\n",
         "7404 ^ _ E -- there is no '{a}' here; make it first: let {a} = ..., or write \"{a}\" if it is text\n",
         "404|7404 -- there is no '{a}' here; did you mean '{b}'?\n",
@@ -10444,11 +10740,10 @@ func say_name_rows():
         "6404 -- there is no '{a}' here, and the one in '{b}' is that function's own; did you mean '{c}'?\n",
         "4404 -- '{a}' needs its brackets here: {b}\n",
         "405 -- this stands inside more than {a} brackets, signs and blocks, the compiler's limit; give an inner part a name with let, or its own function\n",
-        "406 ^ main -- main needs a return, and what it gives back is printed; return linux_done(\"\") prints nothing more (lib/linux.herb)\n",
-        "406 -- '{a}' can come to its 'end' with no value to give back; end every path with a return (return 0 when there is nothing to say)\n",
+        "406 -- function '{b}' gives a value on one path and nothing on another; give one on every path, or on none\n",
         "411 -- main reads standard input more than once; read it once with let input = stdin_read(), and pass input.1 on\n",
-        "419 ^ _ text_*|linux_*|folder_*|child_*|net_*|x11_*|sha256_*|figures_* _ E E -- there is no '{b}' in this program; a library goes in front when it is built, as in make program SOURCE=... SUPPORT=\"linux text\"\n",
-        "419 ^ _ files_*|program_*|random_* _ E E -- there is no '{b}' here; put the everyday library in front: make program SOURCE=... SUPPORT=\"linux text sha256 files program random\"\n",
+        "419 ^ _ ", say_everyday(), " _ E E -- there is no '{b}' here; put the everyday library in front: make program SOURCE=... SUPPORT=everyday\n",
+        "419 ^ _ ", say_other_units(), " _ E E -- there is no '{b}' in this program; a library goes in front when it is built, as in make program SOURCE=... SUPPORT=\"linux text net\"\n",
         "419 ^ _ _ _ E -- there is no function '{b}'; write it yourself: func {b}(...): ... end\n",
         "419|1419 -- there is no function '{b}'; did you mean '{d}'?\n",
         "420 -- {a} given, and the call is written {b}\n",
@@ -10465,6 +10760,7 @@ func say_type_rows():
     return concat(
         "7 ^ _ _ _ E -- '{b}' takes {c} here{e}\n",
         "7 -- '{b}' takes {c} for '{d}'{e}\n",
+        "8 ^ _ _ nothing -- '{b}' gives nothing back here\n",
         "8 -- '{b}' gives back {c} here\n",
         "9 -- '{a}' was called here with {b}\n",
         "430|435|436|437|438 ^ _ _ _ E -- this is {a}, and '{b}' takes {c} here{e}\n",
@@ -10473,6 +10769,7 @@ func say_type_rows():
         "1430 ^ _ E -- == and != compare two ints, two bools or two strings; here {a}\n",
         "1430 ^ int|string int|string -- == and != compare two of one kind; here {a} and {b} (a letter in single quotes, 'a', is an int)\n",
         "1430 -- == and != compare two ints, two bools or two strings; here {a} and {b}\n",
+        "6430 -- == and != compare two of one kind; here {a} and {b}; the int is the item's place, from 0: let a, b = ITEM takes a tuple apart\n",
         "2430 -- this gives back {a}, and '{b}' gives back {c} elsewhere; every return gives the same type\n",
         "4430 -- after this '{d}' the name '{a}' is {b} on one path and {c} on another; keep one type\n",
         "1433|1436|3430 ^ _ _ _ letter -- '{a}' holds {b} and cannot take {c}; a letter in single quotes is a number, and text goes in double quotes\n",
@@ -10480,8 +10777,16 @@ func say_type_rows():
         "1431 -- there are no numbers with a point: keep cents, or tenths, as an int\n",
         "431 ^ _ _ E -- this is {b}, and only a tuple is read by position\n",
         "431 -- this is {b}, whose last part is .{c}\n",
+        "2431 ^ int|bool|string|buffer -- this is {b}, and a let with {c} names takes a tuple of {c} apart\n",
+        "2431 ^ (* -- this is {b}, and a let with {c} names takes a tuple of {c} apart; give as many names as it has parts\n",
+        "2431 ^ array(* -- this is {b}, and a let with {c} names takes a tuple of {c} apart; an array's items are read with get(a, i)\n",
+        "2431 -- this is {b}, and a let with {c} names takes a tuple of {c} apart; its fields are read by name, as in p.x\n",
         "432 -- main gives back {a}, and only an int, a bool, a string, or a tuple of them up to 15 words wide is printed (a string is 2)\n",
-        "440 -- '{a}' gives nothing back; write it on a line of its own: do {b}\n",
+        "440 ^ process_exit _ return -- '{a}' ends the program and gives nothing back: write do {b}, and no return\n",
+        "440 ^ _ _ return -- '{a}' gives nothing back, so there is no value to return: write do {b} and a return to leave here\n",
+        "440 -- '{a}' gives nothing back, so it cannot be used as a value; call it on a line of its own: do {b}\n",
+        "1440 ^ _ _ return -- '{a}' gives nothing back, so there is no value to return: let it give one, below, or write do {b} and a return to leave here\n",
+        "1440 -- '{a}' gives nothing back, so it cannot be used as a value; call it on a line of its own, do {b}, or let it give one with a return\n",
         "441 -- '{a}' is given a type nested more than {b} deep here, the compiler's limit; put an inner part in a record, which counts as 1\n",
         "2441 -- '{a}' calls itself with a larger type each time, and a type may be nested {b} deep; give it the same kind of value each time\n",
         "1441 -- this call makes one version of a function too many: a function counts once for each set of types it is called with, up to {a}\n",
@@ -10501,11 +10806,15 @@ func say_type_rows():
         "1449 -- decimal writes a number into text, directly inside concat or extend, and a sign goes inside it: decimal(-n)\n",
         "449 -- decimal stands only directly inside concat or extend, as in concat(decimal(n)); a width is a number from 1 to 20\n",
         "1450 -- '{a}' is a copy of the item, so only the copy would change; write 'do set(ITEMS, PLACE, ...)', or declare 'ref record {b}'\n",
+        "2450 -- this {b} is a copy, a part of what '{a}' holds, so only the copy would change; declare 'ref record {b}'\n",
         "450 -- '{a}' belongs to its for loop, and only the loop changes it; to skip a pass write continue, to count another way use while\n",
         "451 ^ int -- for goes through an array, a string or a buffer, not a number; to count, write 'for NAME in 0 until STOP:'\n",
         "451 ^ (* -- for goes through an array, a string or a buffer, not a tuple; put its parts in an array, with new_array and add\n",
         "451 -- for goes through an array, a string or a buffer, and this is {b}\n",
-        "452 -- '{a}' already has a value here; give the loop another name\n",
+        "452 -- '{a}' already has a value here; give it another {b} with {a} = ..., or pick another name\n",
+        "1452 -- '{a}' already has a value here; pick another name\n",
+        "3452 -- '{a}' stands twice here; give each value a name of its own\n",
+        "2452 -- '{a}' already has a value here, and let makes new names; pick another, or give it another {b} with let r = ... and then {a} = r.{c}\n",
         "657 -- record '{a}' is wider than the compiler's limit of 1048576 words; make a record inside it a ref record, which is one word\n")
 end
 
@@ -11201,60 +11510,59 @@ end
 
 -- Whether the '=' at token at follows a value that the line above left out: after
 -- a return, a not, an and, an or or an operator that ends a line, NAME = ... on the next
--- was read as the value and then an '='.
+-- was read as the value and then an '='. A return before an end, elif or else lacks none.
 func say_value_left_out(tokens, at):
     if not tok_is_op_text(tokens, at, "="):
         return false
     end
     let words = "return|not|and|or"
     let first = say_line_first(tokens, at)
-    return first > 0 and first < at and (get(tokens, first - 1).0 == 5 or say_fits(words, 0, length(words), get(tokens, first - 1).1))
+    return first > 0 and first < at and not is_body_terminator(tokens, first) and (get(tokens, first - 1).0 == 5 or say_fits(words, 0, length(words), get(tokens, first - 1).1))
 end
 
--- What makes name a value where token at stands: "func" when it is a parameter of the
--- function around it, "let" or "for" when one of those above makes it in a block that
--- is still open; "" when nothing does.
-func say_made_by(tokens, at, name):
+-- Whether name is a parameter, or has its value from a let above in a block that is
+-- still open, where token at stands. begun counts the statements that begin on the way
+-- back to a let: its own '=' is one, so its names have their value when there are more.
+-- It is 1 at first for a token that begins one itself, and 0 inside one.
+func say_has_value(tokens, at, name, begun):
+    let words = "return|do|if|while|for"
     let closed = 0
-    let i = at
-    while i > 0:
-        i = i - 1
-        let word = get(tokens, i).1
+    while at > 0:
+        at = at - 1
+        let word = get(tokens, at).1
         if word == "end" or (closed == 0 and (word == "else" or word == "elif")):
             closed = closed + 1
-        elif closed > 0 and say_opens(tokens, i):
+        elif closed > 0 and say_opens(tokens, at):
             closed = closed - 1
-        elif closed == 0 and (word == "let" or word == "for" or word == "func"):
+        elif closed == 0 and (word == "func" or (word == "let" and begun > 1)):
             -- The first name behind the word, a parameter behind the '(', and each behind a ','.
-            let k = i + 1
-            if word == "func": k = i + 3 end
-            while k < at:
-                if get(tokens, k).1 == name: return word end
-                k = k + 2
-                if not tok_is_punct_text(tokens, k - 1, ","): break end
-            end
+            let k = at + 1
+            if word == "func": k = at + 3 end
+            while get(tokens, k).1 != name and tok_is_punct_text(tokens, k + 1, ","): k = k + 2 end
+            if get(tokens, k).1 == name: return true end
         end
+        if word == "=" or say_fits(words, 0, length(words), word): begun = begun + 1 end
     end
-    return ""
+    return false
 end
 
--- The place of the comment behind token at - 1 when no blank follows its two dashes, as
--- in let n = --5; 0 for none. Only a comment that begins with a number, or with a name
--- that has a value there, may be a value taken away; unless lost is 0, that byte must
--- stand in it too.
-func say_dashes(source, tokens, at, lost):
+-- The place of the comment behind token at - 1 when no blank follows its two dashes and
+-- what does is a value that may have been meant, as in let n = --5: a whole number, or a
+-- name that has a value there; 0 for none.
+func say_dashes(source, tokens, at):
     let place = say_place(tokens, at - 1)
     -- Past the 65,534th byte of a line no place is known.
     if place_column(place) > 65534: return 0 end
     let line = say_line(source, place)
     let i = line.2 + length(get(tokens, at - 1).1)
-    while i < line.1 and is_ws(index(source, i)):
-        i = i + 1
-    end
-    if i + 2 >= line.1 or slice(source, i, i + 2) != "--" or is_ws(index(source, i + 2)): return 0 end
-    if lost != 0 and say_upto(source, i, lost) >= line.1: return 0 end
+    while i < line.1 and is_ws(index(source, i)): i = i + 1 end
+    if i + 2 >= line.1 or slice(source, i, i + 2) != "--": return 0 end
     let word = slice(source, i + 2, end_of_ident(source, i + 2, line.1))
-    if not is_digit(index(source, i + 2)) and say_made_by(tokens, at, word) == "": return 0 end
+    let digits = 0
+    for c in word:
+        if is_digit(c): digits = digits + 1 end
+    end
+    if word == "" or (digits < length(word) and not say_has_value(tokens, at, word, 0)): return 0 end
     return place_after(place, i - line.2)
 end
 
@@ -11342,8 +11650,7 @@ func say_kept_nowhere(tokens, at):
         end
         k = k + 1
     end
-    let maker = say_made_by(tokens, at, get(tokens, at).1)
-    return maker == "let" or maker == "func"
+    return say_has_value(tokens, at, get(tokens, at).1, 1)
 end
 
 -- Whether token at is one word too many behind an end, the last on its line: end if,
@@ -11417,19 +11724,9 @@ func say_structural(source, tokens, code, at):
     elif code == 3202 and tok_is_punct_text(tokens, at, ":") and say_ends_line(tokens, at):
         code = 7202
     end
-    -- A comment may have taken the value that is missing: it is told there. In a call and
-    -- in the header of a block, NAME = ... on the next line was read as that value; there
-    -- the comment must hold the ')' or the ':' that is missed, or it is a harmless one.
-    let taken = 0
-    if code == 204:
-        taken = say_dashes(source, tokens, at, 0)
-    elif code == 207 and tok_is_op_text(tokens, at, "="):
-        taken = say_dashes(source, tokens, at - 1, ')')
-    elif code == 215 and tok_is_op_text(tokens, at, "="):
-        taken = say_dashes(source, tokens, at - 1, ':')
-    end
-    if taken != 0:
-        return refuse(source, 1204, taken, atoms0())
+    -- A comment may have taken the value that is missing: it is told there.
+    if code == 204 and say_dashes(source, tokens, at) != 0:
+        return refuse(source, 1204, say_dashes(source, tokens, at), atoms0())
     end
     let texts = atoms0()
     let k = at
@@ -11562,7 +11859,11 @@ func nc_unbound(cx, idx, name):
     let names = atoms1("true")
     do say_add(names, "false")
     let made = say_maker(cx, idx, name, names)
-    let place = nc_infer_place(cx, idx)
+    let first = idx
+    while say_whole(cx, first) != first:
+        first = say_whole(cx, first)
+    end
+    let place = nc_infer_place(cx, first)
     let texts = atoms1(name)
     if made != 0:
         let code = 2404
@@ -11598,7 +11899,8 @@ end
 
 -- The call idx names no function. Its row sees it as the parser would: a name and
 -- the bracket after it. A near function of the program comes first, then what is
--- known of the word, then a near record or builtin.
+-- known of the word, then a near record or builtin; for a name of the library's only one
+-- that starts as it does, linux_syscall6.
 func nc_no_function(cx, idx, name):
     let names = new_array(string)
     for fn in get(cx.nodes, cx.prog).2:
@@ -11608,18 +11910,19 @@ func nc_no_function(cx, idx, name):
         end
     end
     let code = 1419
+    let family = say_family(name)
     let all = say_names(names, 0, "|")
     let near = say_near(name, all, 0, length(all), '|')
     if length(near) == 0:
         code = 419
         all = concat(say_names(record_decl_names(cx.nodes, cx.prog), 0, "|"), "|", say_builtins())
         near = say_near(name, all, 0, length(all), '|')
+        if say_is_library(name) and not say_item_fits(family, near): near = "" end
     end
     let texts = say_three("", name, "(")
     do say_add(texts, near)
     -- The first name that starts as this one does, text_ for text_split: then that
     -- library is in front already.
-    let family = concat(slice(name, 0, say_upto(name, 0, '_')), "_*")
     for one in names:
         if count(texts) == 4 and say_item_fits(family, one):
             do say_add(texts, one)
@@ -11650,7 +11953,9 @@ end
 -- A type with its article.
 func say_a(cx, t):
     let article = "a "
-    if t == nc_type_int() or nc_type_is_array(cx.pool, t):
+    if t == nc_type_nothing():
+        return "nothing"
+    elif t == nc_type_int() or nc_type_is_array(cx.pool, t):
         article = "an "
     elif nc_type_is_tuple(cx.pool, t):
         article = "a tuple "
@@ -11680,26 +11985,26 @@ func say_parameters(cx, copy):
 end
 
 -- Which parameter of this copy's function node idx names: its position plus 1, or 0
--- for none, also where a let has made the name anew.
+-- for none.
 func say_parameter(cx, copy, idx):
     let used = get(cx.nodes, idx)
-    if (used.0 != "name" and used.0 != "field-assign") or get(cx.copies, copy).parent == 0 - 1:
+    if used.0 != "name" or get(cx.copies, copy).parent == 0 - 1:
         return 0
     end
     for i, param in say_parameters(cx, copy):
-        if param == get(used.1, 0) and say_let_of(cx, copy, idx, param) == 0:
+        if param == get(used.1, 0):
             return i + 1
         end
     end
     return 0
 end
 
--- Whether this copy's function has a let (or an assign) of name, but for node but.
-func say_makes(cx, copy, tag, name, but):
+-- Whether this copy's function gives name another value (NAME = e), but for node but.
+func say_assigns(cx, copy, name, but):
     let run = say_run(cx, copy)
     for i in run.0 until run.1:
         let node = get(cx.nodes, i)
-        if i != but and node.0 == tag and get(node.1, 0) == name:
+        if i != but and node.0 == "assign" and get(node.1, 0) == name:
             return true
         end
     end
@@ -11796,16 +12101,13 @@ end
 -- not. A for proves that something with items was wanted, not which; like an == with what
 -- is no parameter it says so once it has been typed, above up, and the == only when
 -- every value it may have held was known (say_sure). What stands behind a return is
--- never typed and proves nothing, nor does a name that some block makes anew. A call that
--- hands name on says what the function it calls does with it, one step far (deep).
+-- never typed and proves nothing. A call that hands name on says what the function it
+-- calls does with it, one step far (deep).
 func say_uses(cx, copy, up, name, kind, wants, deep):
     let run = say_run(cx, copy)
     let items = wants == 'a' or wants == 's' or wants == 'b'
     let sure = say_sure(cx, copy)
     let i = run.1
-    if say_makes(cx, copy, "let", name, 0 - 1):
-        return false
-    end
     while i > run.0:
         let node = get(cx.nodes, i)
         let equality = node.0 == "eq" or node.0 == "ne"
@@ -11906,7 +12208,7 @@ func say_origin(cx, up, idx, kind, wants):
     let given = say_parameter(cx, copy, idx)
     while given != 0:
         let name = get(get(cx.nodes, idx).1, 0)
-        if say_makes(cx, copy, "assign", name, 0 - 1) or (kind != wants and (say_uses(cx, copy, up, name, kind, wants, true) or say_swapped(cx, copy, up, kind, wants))):
+        if say_assigns(cx, copy, name, 0 - 1) or (kind != wants and (say_uses(cx, copy, up, name, kind, wants, true) or say_swapped(cx, copy, up, kind, wants))):
             return from
         end
         from = (copy, given, up, idx)
@@ -11959,20 +12261,28 @@ func say_is_part(cx, idx):
     return node.0 == "dot" and is_digit(index(get(node.1, 0), 0))
 end
 
--- Ends a refusal about the value of node idx, of the copy being typed: the return
--- that gave it is shown, or the call that did. For a part of a tuple that has a name,
--- it is where the tuple came from.
-func say_end_from(cx, out, idx):
-    if say_is_part(cx, idx):
+-- The node that the value of node idx, of the copy being typed, came from: idx itself, or,
+-- for a part of a tuple that has a name, or one that a let gave a name of its own, what
+-- the tuple was made by.
+func say_from(cx, idx):
+    let part = say_is_part(cx, idx)
+    if part:
         idx = nc_infer_kid(cx, idx, 0)
-        let whole = get(cx.nodes, idx)
-        if whole.0 == "name" and not say_makes(cx, cx.at, "assign", get(whole.1, 0), 0 - 1):
-            let made = say_let_of(cx, cx.at, idx, get(whole.1, 0))
-            if made != 0:
-                idx = nc_infer_kid(cx, made, 0)
-            end
+    end
+    let whole = get(cx.nodes, idx)
+    if whole.0 == "name" and not say_assigns(cx, cx.at, get(whole.1, 0), 0 - 1):
+        let made = say_let_of(cx, cx.at, idx, get(whole.1, 0))
+        if made != 0 and (part or count(get(cx.nodes, made).1) > 1):
+            return nc_infer_kid(cx, made, 0)
         end
     end
+    return idx
+end
+
+-- Ends a refusal about the value of node idx, of the copy being typed: the return
+-- that gave it is shown, or the call that did.
+func say_end_from(cx, out, idx):
+    idx = say_from(cx, idx)
     let to = say_called(cx, idx)
     if to != 0:
         let made = get(cx.copies, to)
@@ -11984,7 +12294,9 @@ end
 
 -- What the int of node idx in this copy is when a text gave it: "letter" for one in
 -- single quotes, "byte" for index(s, i), "item" for what a for through a text gives; or
--- "". A name is what its let gave it when the function gives it nothing else.
+-- "place" for that of a tuple in an array, or of an item not known yet, the first of a
+-- for's two names; or "". A name is what its let gave it when the function gives it
+-- nothing else.
 func say_letter(cx, copy, idx):
     let node = get(cx.nodes, idx)
     if node.0 == "name":
@@ -11992,7 +12304,7 @@ func say_letter(cx, copy, idx):
         if made == 0:
             return say_item(cx, copy, idx, get(node.1, 0))
         end
-        if say_makes(cx, copy, "assign", get(node.1, 0), 0 - 1):
+        if say_assigns(cx, copy, get(node.1, 0), 0 - 1):
             return ""
         end
         node = get(cx.nodes, nc_infer_kid(cx, made, 0))
@@ -12005,16 +12317,18 @@ func say_letter(cx, copy, idx):
     return ""
 end
 
--- "item" when name, at node idx in this copy, is the item of a loop through a text: the
+-- "item" or "place" when name, at node idx in this copy, is one that a loop makes: the
 -- loop around idx starts before it and is itself a later node.
 func say_item(cx, copy, idx, name):
     for i in idx until say_run(cx, copy).1:
         let loop = get(cx.nodes, i)
-        if loop.0 == "for" and get(loop.1, count(loop.1) - 1) == name and get(loop.2, 0) < idx:
-            if lowered_note(cx.copies, copy, i).1 == nc_type_string():
+        if loop.0 == "for" and err_name_seen(loop.1, name) and get(loop.2, 0) < idx:
+            let items = lowered_note(cx.copies, copy, i).1
+            if items == nc_type_string() and get(loop.1, count(loop.1) - 1) == name:
                 return "item"
+            elif items == nc_type_unknown() or (nc_type_is_array(cx.pool, items) and nc_type_is_tuple(cx.pool, nc_type_array_elem(cx.pool, items))):
+                return "place"
             end
-            return ""
         end
     end
     return ""
@@ -12040,6 +12354,15 @@ func say_what(cx, copy, idx, got, want):
     return nc_type_name(cx.pool, cx.nodes, got)
 end
 
+-- A name and the parts taken from it, as they are written.
+func say_path(cx, idx):
+    let node = get(cx.nodes, idx)
+    if node.0 == "dot":
+        return concat(say_path(cx, get(node.2, 0)), ".", get(node.1, 0))
+    end
+    return get(node.1, 0)
+end
+
 -- Kid k of node up is of type got, and one of type want belongs there. When the
 -- value is a parameter as the caller gave it, the mistake is the caller's, and the
 -- use comes second, unless the function itself uses it as what it was given. A
@@ -12050,6 +12373,7 @@ func nc_misfit(cx, code, up, k, got, want):
     let word = say_word_at(source, use.3)
     let part = ""
     if use.0 == "field-assign":
+        word = say_path(cx, get(use.2, 1))
         part = get(use.1, 1)
     elif use.0 == "record-new":
         part = get(get(cx.nodes, nc_record_decl_find(cx.nodes, cx.prog, get(use.1, 0))).1, k + 1)
@@ -12102,13 +12426,19 @@ func nc_unequal(cx, idx, l, r):
     if r != nc_type_unknown():
         do say_add(texts, nc_type_name(cx.pool, cx.nodes, r))
     end
-    let out = new_buffer()
-    do say(out, cx.pool.source, 1430, nc_infer_place(cx, idx), texts)
-    let side = nc_infer_kid(cx, idx, 0)
-    if say_parameter(cx, cx.at, side) + say_called(cx, side) == 0:
-        side = nc_infer_kid(cx, idx, 1)
+    let left = nc_infer_kid(cx, idx, 0)
+    let right = nc_infer_kid(cx, idx, 1)
+    let code = 1430
+    if (l == nc_type_int() and say_letter(cx, cx.at, left) == "place") or (r == nc_type_int() and say_letter(cx, cx.at, right) == "place"):
+        code = 6430
     end
-    return say_end_from(cx, out, side)
+    let out = new_buffer()
+    do say(out, cx.pool.source, code, nc_infer_place(cx, idx), texts)
+    let from = say_from(cx, left)
+    if say_parameter(cx, cx.at, from) + say_called(cx, from) == 0:
+        left = right
+    end
+    return say_end_from(cx, out, left)
 end
 
 -- The let that made name as node idx of this copy sees it, or 0 for a parameter or a
@@ -12121,7 +12451,7 @@ func say_let_of(cx, copy, idx, name):
         if body.0 == "body":
             for stmt in body.2:
                 let node = get(cx.nodes, stmt)
-                if made < stmt and stmt < idx and node.0 == "let" and get(node.1, 0) == name:
+                if made < stmt and stmt < idx and node.0 == "let" and err_name_seen(node.1, name):
                     made = stmt
                 end
             end
@@ -12137,7 +12467,7 @@ func nc_cannot_take(cx, code, idx, old, got):
     let texts = say_three(name, say_a(cx, old), say_a(cx, got))
     if old == nc_type_string():
         do say_add(texts, say_letter(cx, cx.at, nc_infer_kid(cx, idx, 0)))
-    elif got == nc_type_string() and made != 0 and not say_makes(cx, cx.at, "assign", name, idx):
+    elif got == nc_type_string() and made != 0 and not say_assigns(cx, cx.at, name, idx):
         do say_add(texts, say_letter(cx, cx.at, nc_infer_kid(cx, made, 0)))
     end
     let out = new_buffer()
@@ -12149,12 +12479,21 @@ func nc_cannot_take(cx, code, idx, old, got):
     return say_end(out)
 end
 
--- The return idx gives back a type t that another return does not.
+-- The copy being typed gives back a t at node idx, a return or its body's end, and
+-- another type, or nothing, at the one before. Returns that trap have no type.
 func nc_two_results(cx, idx, t):
     let copy = get(cx.copies, cx.at)
-    let texts = say_three(say_a(cx, t), say_fn_name(cx, cx.at), say_a(cx, copy.returns))
+    let other = "a value"
+    if copy.returns != nc_type_unknown():
+        other = say_a(cx, copy.returns)
+    end
+    let code = 2430
+    if t == nc_type_nothing() or copy.returns == nc_type_nothing():
+        code = 406
+    end
+    let texts = say_three(say_a(cx, t), say_fn_name(cx, cx.at), other)
     let out = new_buffer()
-    do say(out, cx.pool.source, 2430, nc_infer_place(cx, idx), texts)
+    do say(out, cx.pool.source, code, nc_infer_place(cx, idx), texts)
     do say(out, cx.pool.source, 8, nc_infer_place(cx, copy.gives), texts)
     return say_end(out)
 end
@@ -12168,28 +12507,113 @@ func nc_two_paths(cx, place, name, t, u):
     return say_end_called(cx, out, cx.at, false)
 end
 
--- The node of the value that node idx takes a part of: what stands before the dot, or
--- idx itself (NAME.FIELD = e names it, and a loop goes through it).
+-- The node of the value that node idx takes a part of: what stands before the last dot,
+-- or idx itself (a loop goes through it, a let takes it apart).
 func say_whole(cx, idx):
-    if get(cx.nodes, idx).0 == "dot":
-        return nc_infer_kid(cx, idx, 0)
+    let node = get(cx.nodes, idx)
+    if node.0 == "dot" or node.0 == "field-assign":
+        return get(node.2, count(node.2) - 1)
     end
     return idx
 end
 
 -- Node idx asks a value of type t for a part, or for items, that it does not have:
--- 431, 1431 for a number with a point, 446 and 451.
+-- 431, 1431 for a number with a point, 2431 for a let with several names, 446 and 451.
 func nc_no_part(cx, code, idx, part, t):
     let out = new_buffer()
     do say(out, cx.pool.source, code, nc_infer_place(cx, idx), say_three(nc_type_name(cx.pool, cx.nodes, t), say_a(cx, t), part))
     return say_end_from(cx, out, say_whole(cx, idx))
 end
 
+-- The call idx gives nothing back, and a value belongs there. Where a function of the
+-- program's own does so is shown: in any copy of it, since all agree about that, and a
+-- call that no path is known to come to is not written down (nc_infer_call_to).
 func nc_no_value(cx, idx):
     let name = get(get(cx.nodes, idx).1, 0)
+    -- The node after it is the return, when it is what a return gives.
+    let user = get(cx.nodes, idx + 1).0
+    let to = 0
+    for i, copy in cx.copies:
+        if copy.returns == nc_type_nothing() and say_fn_name(cx, i) == name:
+            to = i
+        end
+    end
+    let out = new_buffer()
+    let code = 440
+    if to != 0:
+        code = 1440
+    end
+    do say(out, cx.pool.source, code, nc_infer_place(cx, idx), say_three(name, say_shape(cx, name), user))
+    if to != 0:
+        do say(out, cx.pool.source, 8, nc_infer_place(cx, get(cx.copies, to).gives), say_three("", name, "nothing"))
+    end
+    return say_end(out)
+end
+
+-- The place of a name in the let, the for or the parameters at a place, where the names
+-- come first. Further into a line than a place can say, it is that place itself.
+func say_name_place(source, place, name):
+    if place_column(place) == 65535:
+        return place
+    end
+    for token in lex_source(slice(source, say_line(source, place).2, length(source))):
+        if token.0 == 0 and token.1 == name:
+            if place_line(token.2) == 1:
+                return place_after(place, place_column(token.2) - 1)
+            end
+            return place_of(place_line(place) + place_line(token.2) - 1, place_column(token.2))
+        end
+    end
+    return place
+end
+
+-- The let, the loop or the parameters that gave name its value where node idx stands.
+func say_name_maker(cx, idx, name):
+    let made = say_let_of(cx, cx.at, idx, name)
+    if made == 0:
+        made = nc_infer_kid(cx, say_run(cx, cx.at).1, 0)
+        for i in idx + 1 until say_run(cx, cx.at).1:
+            let loop = get(cx.nodes, i)
+            if is_loop_tag(loop.0) and err_name_seen(loop.1, name) and get(loop.2, 0) < idx:
+                made = i
+            end
+        end
+    end
+    return made
+end
+
+-- The let or the loop idx makes a name anew that has a value there, or makes it twice
+-- itself: then nothing before it has made the name, and the second is marked. held is the
+-- type of the value it has: name = ... takes no other.
+func nc_name_taken(cx, idx, name, held):
+    let node = get(cx.nodes, idx)
+    let source = cx.pool.source
+    let made = say_name_maker(cx, idx, name)
+    if not err_name_seen(get(cx.nodes, made).1, name):
+        let first = say_name_place(source, node.3, name)
+        return refuse_word(cx.pool, 3452, say_name_place(source, place_after(first, length(name)), name), name)
+    end
     let texts = atoms1(name)
-    do say_add(texts, say_shape(cx, name))
-    return refuse(cx.pool.source, 440, nc_infer_place(cx, idx), texts)
+    if held == nc_type_unknown():
+        do say_add(texts, "value")
+    else:
+        do say_add(texts, nc_type_name(cx.pool, cx.nodes, held))
+    end
+    let code = 452
+    if is_loop_tag(node.0) or is_loop_tag(get(cx.nodes, made).0):
+        code = 1452
+    elif count(node.1) > 1:
+        code = 2452
+        for i, one in node.1:
+            if one == name and count(texts) == 2:
+                do say_add(texts, int_to_str(i))
+            end
+        end
+    end
+    let out = new_buffer()
+    do say(out, source, code, say_name_place(source, node.3, name), texts)
+    do say(out, source, 3, say_name_place(source, nc_infer_place(cx, made), name), texts)
+    return say_end(out)
 end
 
 -- The call idx gives too many values, or too few. What a function or a record

@@ -41,7 +41,8 @@ composition, and so does the aggregate `make verify-local`.
 For a real compiler change, follow `VERIFYING.md`: qualify behavior and faults,
 run `make reseed` (which proves the self-hosting fixpoint and gives every
 case of `make answers`), then `make verify-local`; `make cli` holds the
-compiler's peak memory, time and stack on eleven shapes it was once too greedy on. When a change should leave
+compiler's peak memory, time and stack on eleven shapes it was once too greedy on
+and one more. When a change should leave
 the programs that do not use it byte for byte as they were, show that with
 `make answers COMPILER=/absolute/new SAME=/absolute/old` (the committed seed may
 be named as the old): its last line counts the programs both compilers built
@@ -116,6 +117,11 @@ once for each list of parameter types it is called with, a `Copy` each time. `nc
 statements in order, starting with `main`. A statement that is the first to call a copy has it visited there and then,
 and is typed again (`nc_infer_own_stmt`), so what a call gives back is mostly known where it is needed.
 
+**A function that gives nothing** has a result like any other, `nc_type_nothing`: a bare `return` gives it, and so does
+the end of the body when a path comes there (`nc_infer_gives`). No value may be of it: `nc_infer_value` refuses the call
+(440), behind a `return` too, and only `do` asks `nc_infer_call`, which may. To the later stages it is an int, and the int
+is 0, so they know nothing of it; a `main` that gives nothing ends in `process_exit` (`emit_ret`).
+
 **A type comes only from what makes a value**: a literal, `new_array`, a record, a builtin, a parameter, or what a
 function gives back. A use only checks: `x + 1` wants an int, and says nothing about `x`. One thing alone can be
 missing, what a function gives back, until a `return` of it has been typed. Until then a call of it is **unknown** (type
@@ -134,15 +140,16 @@ disagree are a mistake in the program, refused where they meet, and the work end
 brings a visit. Where they meet may be a right function that was handed a wrong type: the refusal then marks the call
 that did it (`nc_misfit`; a copy keeps the call it was made for).
 
-A path ends at a `return`, `break` or `continue`, and at a call that waits, for its result or for an argument's type
-(`cx.ended`, and `cx.dead` for the path that led to an arm or a loop's body). A later visit may find it going on, with a
-type nobody knew of. So after an `if` that no path is known to come out of, nothing is said of any local
-(`nc_infer_join`), and a `return`, `break` or call that no path is known to come to counts for nothing
-(`nc_infer_reached`).
+A path ends at a `return`, `break` or `continue`, at `process_exit`, at a `while true:` with no `break` of its own, and
+at a call that waits, for its result or for an argument's type (`cx.ended`, and `cx.dead` for the path that led to an
+arm or a loop's body). A later visit may find it going on, with a type nobody knew of. So after an `if` that no path is
+known to come out of, nothing is said of any local (`nc_infer_join`), and a `return`, `break` or call that no path is
+known to come to counts for nothing (`nc_infer_reached`).
 
 What is still unknown at the end waits for a call that never comes back (or reads an array that is always empty,
-`nc_func_traps`): the value is never made, and `drop_dead_code` takes out the code that would use it. Which instruction
-`==` is, the metadata scan decides from the types on its own stack, which the code itself makes.
+`nc_func_traps`): the value is never made, and `drop_dead_code` takes out the code that would use it. It runs only for a
+copy marked `cut`, with such a call or a `process_exit` on one of its paths, and for one in which a last `do` was made a
+tail call. Which instruction `==` is, the metadata scan decides from the types on its own stack, which the code itself makes.
 
 **The order of functions.** Inference meets the copies in an order of its own. They are numbered and emitted in call
 order (`nc_in_call_order`): `main`, then the copies `main` calls in the order the calls stand, then what those call. That
@@ -155,7 +162,7 @@ signatures (each one's parameter types, each one's result). `prog.0` holds
 functions, `prog.1` strings and `prog.2` the main index. Each function carries
 bytecode in field 4, NEW_ARRAY type metadata in field 5 and source-line metadata
 in field 6; both metadata arrays must match the instruction count, and the code
-must end in RET. It returns `(error, metas, has_input, has_heap)`; on nonzero
+must end in RET, or in the branch back of an endless loop. It returns `(error, metas, has_input, has_heap)`; on nonzero
 error, the partial metadata is not valid emission input. Each successful
 function has one `FunctionMeta` record, produced by `nc_build_one_meta`. Layout
 is in flattened machine words, not source parameter counts. Types, bytecode
@@ -180,9 +187,15 @@ At each instruction, merge only reachable predecessors. A local is definitely
 initialized only if every reaching predecessor initializes it. Unconditional
 BR and RET have no fallthrough; a returning arm cannot contaminate the types of
 the continuing arm. The shared `stmt_ends_return` predicate recognizes `return`,
-`break`, `continue` and exhaustive nested conditionals of them: neither inference
-nor lowering looks at what follows one in its body. What follows a call that never
-comes back both do look at, and `drop_dead_code` takes it out before the scan.
+`break`, `continue`, an endless loop (`is_endless`) and exhaustive nested conditionals of
+them: neither inference nor lowering looks at what follows one in its body. What follows
+`process_exit` or a call that never comes back both do look at, and `drop_dead_code` takes
+it out before the scan: a RET stands behind each of the two, and the scan gives it the
+function's own result.
+
+A `do f(x)` that is the last thing a function does is made a tail call after lowering, when
+neither gives anything: `return_last_calls` puts a RET in the place of the store behind the
+call, wherever nothing but the function's end follows.
 
 Branch snapshots are separate from frame layout. Each local slot records its
 stored types for layout even when its path returns before the final instruction;

@@ -40,9 +40,9 @@ folder, passes: this finds mistakes, not malice.
 - Write it before the code it holds, its answer from [the language guide](docs/LANGUAGE.md) or the library's
   documented contract, **never from what the compiler gives**.
 - The format is at the top of `checks/run.herb`. Basics and example programs go in `first`, the language in `language`,
-  `loops`, `types` and `numbers`, what a refusal says in `messages`, `lib/` in `libraries`, the older interpreters in `stack/` and
-  the compiler's lexer in `fragments`, failures the runner must find in `planted`. Each file ends with its count of
-  cases, which the runner checks.
+  `loops`, `types`, `numbers` and `nothing`, what a refusal says in `messages`, `lib/` in `libraries`, the older
+  interpreters in `stack/` and the compiler's lexer in `fragments`, failures the runner must find in `planted`. Each
+  file ends with its count of cases, which the runner checks.
 - The words of a refusal may be copied from the compiler; then read them as the person who made that mistake would. The
   runner holds the line shown under them to the source, so a case has the words alone, or the whole refusal where the
   place of the mark matters.
@@ -111,10 +111,10 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   already there; a checksum wrong in its last byte alone; a refusal said twice; a change after its last look, which is
   why it wants to be the only writer.
 - **The compiler:** where on its line the mark under a refusal stands, but for the cases that hold the mark; its ERR
-  439 guards but for a missing array type (`metadata.herb`); that `do f(x)` compiles to the same bytes as a `let`
-  nothing reads; the line a fault names in a call written over several lines; on the `ast-dump` route, line numbers and
-  the middle of a large tree. The older lexer's probe has no shift, the older emitter's no slice, unconditional jump or
-  string escape. That a `concat` past 4 GiB with a number in it is out of memory, and not a crash.
+  439 guards but for a missing array type (`metadata.herb`); the line a fault names in a call written over several
+  lines; on the `ast-dump` route, line numbers and the middle of a large tree. The older lexer's probe has no shift, the
+  older emitter's no slice, unconditional jump or string escape. That a `concat` past 4 GiB with a number in it is out of
+  memory, and not a crash.
 - **Numbers below zero in the older interpreters** (`stack/`) but for klondike, whose case holds how it compares and prints
   them: the evaluator and the bytecode machine print them the same way, but only ever run the probe inside them. The two
   suke programs nothing builds: the compiler refuses them (ERR 404).

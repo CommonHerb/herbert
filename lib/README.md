@@ -313,7 +313,6 @@ func main():
     end
     let chance = random_seeded(2026)
     do flogger(concat(text_repeat("-", 18), "\n", random_pick(chance, hat), " wins\n"))
-    return linux_done("")
 end
 ```
 
@@ -332,7 +331,7 @@ instead:
 
 ```herbert
     let given = program_arguments()
-    if count(given) != 1: return program_usage("TICKETS.txt") end
+    if count(given) != 1: do program_usage("TICKETS.txt") end
     for line in files_lines(get(given, 0)):
 ```
 
@@ -341,26 +340,27 @@ instead:
   or `json_read(path)`.
 - **A stop.** A function here that cannot do its work ends the program with status 1 and one line on standard error,
   the program's own name in front: `raffle: cannot read tickets.txt: there is no such file or folder`, or
-  `raffle: there is no ":" in "Ann 3"`. A program says its own the same way, `linux_fail("no tickets sold")`, and
-  `return linux_fail(...)` fits any function, for it never comes back:
+  `raffle: there is no ":" in "Ann 3"`. A program says its own the same way, `do linux_fail("no tickets sold")`. That
+  never comes back, so nothing has to stand after it, also at the end of a function that gives a value:
 
   ```herbert
   func owner(line):
-      if text_count(line, ':') != 1: return linux_fail(concat("not name: tickets: ", line)) end
-      return text_trim(text_before(line, ":"))
+      if text_count(line, ':') == 1: return text_trim(text_before(line, ":")) end
+      do linux_fail(concat("not name: tickets: ", line))
   end
   ```
 - **When the compiler shows a line of a file in `lib/`,** a call of yours gave the function there the wrong kind of
-  value. The call is marked too, [first or second](#function-tables). Most often a number went in where a text is wanted
-  (`text_commas(n)` or `concat(decimal(n))` makes one), or a mark is written the other way: a text, `","`, for
-  `text_split`, `text_before` and `text_after`; one byte, `','`, for `text_count`, `text_piece` and `text_nth`.
+  value, or took what it gives back for another kind. The call is marked too, [first or second](#function-tables). Most
+  often a number went in where a text is wanted (`text_commas(n)` or `concat(decimal(n))` makes one), or a mark is
+  written the other way: a text, `","`, for `text_split`, `text_before` and `text_after`; one byte, `','`, for
+  `text_count`, `text_piece` and `text_nth`.
 - **When the compiler asks `did you mean`,** the name it gives may be an internal step of the library. The functions to
   call are the ones in the tables below.
 - **When it stops at a line.** `herbert: line N: division by zero` counts the library's lines in front of yours too.
   `make program` says how many to take off.
 - **What a program prints** goes out with `flogger`, one text, its newline written; a page is built in a buffer with
   `extend`, `text_add_left`, `text_add_right` and `text_add_number` and printed once with `linux_print`.
-  `return linux_done("")` ends `main` with nothing more said and status 0.
+  A `main` that gives nothing says nothing more, and the status is 0.
 - **A text that grows** in a loop goes into a buffer. `concat` makes the whole text again each time round, which for
   15,000 lines uses up all the memory there is. So, to put the lines of a file back after a change:
 
@@ -426,7 +426,7 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | --- | --- |
 | `linux_error(r)` | true when `r` is a raw -errno (-4095 to -1) |
 | `linux_largest()` | 9223372036854775807, 2^63 - 1: the largest number there is |
-| `linux_die(message)` | never comes back: writes `message` (a string; include the newline) to stderr and exits 1. `return linux_die(m)` fits any function, whatever it gives |
+| `linux_die(message)` | never comes back: writes `message` (a string; include the newline) to stderr and exits 1. So `do linux_die(m)` may end a function or an arm that gives anything |
 | `linux_buffer(size)` | a buffer of `size` zero bytes; *allocates* |
 | `linux_range(b, offset, size)` | true when `size` bytes from `offset` lie inside `b` |
 | `linux_require_range(b, offset, size)` | 0, or stops the program with `linux: byte-buffer range is outside its allocation` |
@@ -459,8 +459,8 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_write_all(fd, b, at, count)` | 0 once all `count` bytes are written, going on after a part or an interruption, or -errno, when some may have been; a `count` of 0 is 0 and `at` is not looked at |
 | `linux_print(b)` | 0; all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message, as `flogger`'s does |
 | `linux_input(read, message)` | the text that was read: `linux_input(stdin_read(), message)` in `main`; a failed read ends the program as `linux_die(message)` does |
-| `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0; after `linux_print`, `return linux_done("")` ends `main` with no result shown. A write that fails ends it with status 1 and no message, as `flogger`'s does. It never comes back either |
-| `linux_fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. It never comes back either |
+| `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0, from any function; like `linux_die` it never comes back. A write that fails ends it with status 1 and no message, as `flogger`'s does |
+| `linux_fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. Like `linux_die` it never comes back |
 | `linux_program_name()` | the name the program was started by, without its folders; *allocates* |
 | `linux_one_line(s)` | `s` with its newlines, tabs and escape codes written out (`\n`, `\x1b`), as `linux_fail` shows every message; *allocates* |
 | `linux_close(fd)` | close(2): 0 or -errno |
@@ -594,7 +594,6 @@ func main():
         do extend(out, "\n")
     end
     do linux_print(out)
-    return linux_done("")
 end
 ```
 
@@ -616,13 +615,16 @@ func row(out, input, at, stop):
     if stop > at and buffer_get(input, stop - 1) == '\r': stop = stop - 1 end
     let bar = text_until(input, at, stop, '|')
     let n = text_whole(input, bar + 1, stop)
-    if not n.0 or n.2 != stop: return stderr_write("votes: a line that is not name|number\n") end
+    if not n.0 or n.2 != stop:
+        do stderr_write("votes: a line that is not name|number\n")
+        return
+    end
     do shorten(out, 0)
     do text_add_number(out, n.1, 8)
     do extend(out, "  ")
     do text_add_span(out, input, at, bar - at)
     do extend(out, "\n")
-    return linux_print(out)
+    do linux_print(out)
 end
 
 func main():
@@ -632,10 +634,10 @@ func main():
     let have = 0
     while true:
         let got = linux_read(0, input, have, buffer_length(input) - have)
-        if linux_error(got): return linux_die("votes: cannot read standard input\n") end
+        if linux_error(got): do linux_die("votes: cannot read standard input\n") end
         if got == 0:
             if have > 0: do row(out, input, 0, have) end
-            return linux_done("")
+            return
         end
         have = have + got
         let at = 0
@@ -647,9 +649,8 @@ func main():
         end
         have = have - at
         do buffer_copy(input, 0, input, at, have)
-        if have == buffer_length(input): return linux_die("votes: a line is longer than 255 bytes\n") end
+        if have == buffer_length(input): do linux_die("votes: a line is longer than 255 bytes\n") end
     end
-    return 0
 end
 ```
 
@@ -684,11 +685,10 @@ func main():
     at = text_put_padded(line, at, 5, 2)
     at = text_put(line, at, "\n")
     do linux_write(1, line, 0, at)
-    return 0
 end
 ```
 
-prints `up 2 days, 6:05` and then `main`'s `0` (built with `SUPPORT="linux text"`).
+prints `up 2 days, 6:05` (built with `SUPPORT="linux text"`).
 
 ### files.herb
 
@@ -736,7 +736,7 @@ mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, 
 | Function | Gives |
 | --- | --- |
 | `program_arguments()` | an array of what was typed after the program's name |
-| `program_usage(wants)` | never returns: `usage: NAME wants` on standard error, status 1 |
+| `program_usage(wants)` | never comes back: `usage: NAME wants` on standard error, status 1 |
 | `program_lines()` | an array of all the lines of standard input, up to its end, as `files_lines` gives a file's; a second call finds none left |
 | `program_input()` | all of it as one text, for `csv_table`, `json_of` or `text_words`; without the byte order mark in front |
 | `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. What comes after the line is still there to read |
@@ -775,7 +775,6 @@ func main():
         total = total + csv_whole(t, i, votes)
     end
     do flogger(concat(text_left("Total", 14), text_right(text_commas(total), 8), "\n"))
-    return linux_done("")
 end
 ```
 
@@ -860,7 +859,7 @@ each story, its length and its name, and says when each must start so that the s
 ```herbert
 func main():
     let given = program_arguments()
-    if count(given) != 1: return program_usage("END < STORIES") end
+    if count(given) != 1: do program_usage("END < STORIES") end
     let lines = program_lines()
     let at = clock_time(get(given, 0))
     for line in lines: at = at - clock_duration(text_before(line, " ")) end
@@ -869,7 +868,6 @@ func main():
         at = at + clock_duration(text_before(line, " "))
     end
     do flogger(concat(text_right(clock_time_text(at), 10), "  OFF THE AIR\n"))
-    return linux_done("")
 end
 ```
 
@@ -977,7 +975,7 @@ func main():
         if key == "right" and x < screen.wide - 1: x = x + 1 end
     end
     do terminal_close(screen)
-    return linux_done("Good-bye\n")
+    do flogger("Good-bye\n")
 end
 ```
 
@@ -1003,7 +1001,6 @@ func main():
             next = clock_milliseconds() + 200
         end
     end
-    return linux_done("")
 end
 ```
 
@@ -1026,8 +1023,8 @@ func main():
     let screen = terminal_open()
     let at = terminal_menu(screen, "Which one?", lines)
     do terminal_close(screen)
-    if at < 0: return linux_fail("nothing was picked") end
-    return linux_done(concat(get(lines, at), "\n"))
+    if at < 0: do linux_fail("nothing was picked") end
+    do flogger(concat(get(lines, at), "\n"))
 end
 ```
 
@@ -1077,7 +1074,6 @@ func main():
         if json_there(story, "authors.0.name"): by = json_as_text(story, "authors.0.name") end
         do flogger(concat(clock_duration_text(json_whole(story, "seconds")), "  ", json_as_text(story, "title"), " (", by, ")\n"))
     end
-    return linux_done("")
 end
 ```
 
@@ -1180,13 +1176,11 @@ ends of a checksum taken in steps, as `files_checksum` takes it. The checksum of
 ```herbert
 func main():
     let file = linux_read_file("bootstrap/seed/gen1.seed", 16777216)
-    if file.0 != 0: return linux_die("cannot read the file\n") end
+    if file.0 != 0: do linux_die("cannot read the file\n") end
     let s = sha256_new()
     do sha256_of(s, file.1, 0, file.2)
     do flogger(sha256_hex(s))
     do flogger("\n")
-    do process_exit(0)
-    return 0
 end
 ```
 
