@@ -276,6 +276,35 @@ end
 -- one.
 func text_continues(b): return b >= 128 and b < 192 end
 
+-- Where the letter of UTF-8 that begins at at in s ends; at itself when none
+-- does: one cut short, longer than it need be, half of a pair, or past the last
+-- letter there is (RFC 3629).
+func text_letter_end(s, at):
+    let a = index(s, at)
+    if a < 128: return at + 1 end
+    let size = 2
+    if a >= 224: size = 3 end
+    if a >= 240: size = 4 end
+    if a < 194 or a > 244 or at + size > length(s): return at end
+    for c in slice(s, at + 1, at + size):
+        if not text_continues(c): return at end
+    end
+    let b = index(s, at + 1)
+    if (a == 224 and b < 160) or (a == 237 and b >= 160) or (a == 240 and b < 144) or (a == 244 and b >= 144): return at end
+    return at + size
+end
+
+-- Whether all of s is UTF-8. A Windows or a Mac file with an é in it is not.
+func text_is_utf8(s):
+    let at = 0
+    while at < length(s):
+        let next = text_letter_end(s, at)
+        if next == at: return false end
+        at = next
+    end
+    return true
+end
+
 -- How many letters s has: its bytes, those 128 to 191 left out.
 func text_letters(s):
     let n = 0
@@ -585,18 +614,118 @@ func text_lower(s):
     return freeze(b)
 end
 
--- Whether all of s is a whole number that fits, and that number: text_number
--- in two calls. text_to_whole stops the program when it is not one. Digits
--- alone are read, no comma and no minus sign: "1,500" is no number here.
-func text_is_whole(s): return text_number(s).0 end
+-- Whether all of s is a whole number from 0 up that fits, and that number. It may
+-- have commas at its thousands, where text_commas puts them: "1,500" is 1500, and
+-- "1,50" and "0,500" are no numbers. text_to_whole stops the program when s is
+-- not one, a minus sign in front included.
+func text_is_whole(s): return text_grouped(s) and text_read(s, 0).0 == 1 end
 
 func text_to_whole(s):
-    let n = text_number(s)
-    if n.0: return n.1 end
+    if not text_grouped(s): do linux_fail(concat("this is not a whole number from 0 up: ", text_shown(s))) end
+    return text_rounded(s, 0)
+end
+
+-- Until numbers with a point come, money is counted in cents and a share in
+-- tenths. This is the number written in s, "1,249.50", "-30.25" or "880", to the
+-- nearest with places digits behind its point, and without the point: 124950
+-- with 2 places. A half goes away from 0. A $ in front, "-$30.25", is passed over.
+-- It stops when s is no such number.
+func text_rounded(s, places):
+    if places < 0 or places > 18: do linux_fail(concat("0 to 18 places after the point can be asked for, not ", decimal(places))) end
+    let n = text_read(s, places)
+    if n.0 == 0: do linux_fail(concat("this is not a number: ", text_shown(s))) end
+    if n.0 == 2: do linux_fail(concat("this number is too large: ", text_shown(s))) end
+    return n.1
+end
+
+-- The other way: 124950 with 2 places is "1249.50", and -5 is "-0.05".
+func text_with_point(n, places):
+    if places < 1: return concat(decimal(n)) end
+    let s = concat(decimal(n))
+    let sign = ""
+    if n < 0:
+        sign = "-"
+        s = slice(s, 1, length(s))
+    end
+    s = concat(text_repeat("0", places + 1 - length(s)), s)
+    let point = length(s) - places
+    return concat(sign, slice(s, 0, point), ".", slice(s, point, length(s)))
+end
+
+-- Cents as money is written: 124950 is "$1,249.50", and -5 is "-$0.05". A hundred
+-- is taken as half of them by 50, for the reason linux_digits gives.
+func text_dollars(cents):
+    let sign = "$"
+    if cents < 0:
+        sign = "-$"
+        cents = -cents
+    end
+    let dollars = (cents >> 1) / 50
+    return concat(sign, text_thousands(dollars), ".", decimal(cents - dollars * 100, 2))
+end
+
+-- For the readers of a number: (0, 0) when s is none, (1, the number as
+-- text_rounded gives it), or (2, 0) when it does not fit.
+func text_read(s, places):
+    let size = s
+    if text_begins(size, "-"): size = slice(size, 1, length(size)) end
+    if text_begins(size, "$"): size = slice(size, 1, length(size)) end
+    let whole = text_piece(size, 0, '.')
+    if whole.1 <= length(size):
+        for c in slice(size, whole.1, length(size)):
+            if not text_digit(c): return (0, 0) end
+        end
+        if whole.1 == length(size): return (0, 0) end
+    end
+    if not text_grouped(whole.0) and not (whole.0 == "" and size != ""): return (0, 0) end
+    let n = text_kept(s, length(whole.0) - text_count(whole.0, ',') + places)
+    if not n.0: return (2, 0) end
+    return (1, n.1)
+end
+
+-- Whether s is digits, one or more, with a comma at every thousand or with none.
+func text_grouped(s):
+    let commas = text_count(s, ',') > 0
+    for i, c in s:
+        if commas and (length(s) - i) % 4 == 0:
+            if c != ',': return false end
+        elif not text_digit(c):
+            return false
+        end
+    end
+    return s != "" and not (commas and (index(s, 0) == ',' or index(s, 0) == '0'))
+end
+
+-- The first keep digits in s as one number, whatever stands between them: the
+-- digit behind them rounds it, a half away from 0, and zeros make up for those
+-- that are not there: (whether it fits, the number, whether nothing was rounded
+-- off). It has the minus sign s begins with. It is worked out below zero, for the
+-- numbers go one further down than up.
+func text_kept(s, keep):
+    let value = 0
+    let exact = true
     let digits = 0
-    while digits < length(s) and text_digit(index(s, digits)): digits = digits + 1 end
-    if digits > 0 and digits == length(s): do linux_fail(concat("this number is too large: ", text_shown(s))) end
-    return linux_fail(concat("this is not a whole number from 0 up: ", text_shown(s)))
+    for c in s:
+        if not text_digit(c): continue end
+        if digits < keep:
+            if value < -922337203685477580 or (value == -922337203685477580 and c > '8'): return (false, 0, false) end
+            value = value * 10 - (c - '0')
+        else:
+            if digits == keep and c >= '5': value = value - 1 end
+            if c != '0': exact = false end
+        end
+        digits = digits + 1
+    end
+    while digits < keep and value < 0:
+        if value < -922337203685477580: return (false, 0, false) end
+        value = value * 10
+        digits = digits + 1
+    end
+    -- Rounded down from the lowest number, value has gone round and is above zero.
+    if value > 0: return (false, 0, false) end
+    if text_begins(s, "-"): return (true, value, exact) end
+    if value < -linux_largest(): return (false, 0, false) end
+    return (true, -value, exact)
 end
 
 -- s n times over, end to end. More than the heap could ever hold is refused
@@ -609,6 +738,35 @@ func text_repeat(s, n):
     let at = 0
     while at < buffer_length(b): at = text_put(b, at, s) end
     return freeze(b)
+end
+
+-- s parted into lines of at most width letters (at least 1), for a page or a
+-- column: between two words where it can be, and the blanks there left out; a word
+-- longer than that is cut. The line ends s has stay, an empty line too. A tab
+-- becomes one blank: a window makes up to eight columns of it, and the line's last
+-- words would then stand past the window's edge.
+func text_wrapped(s, width):
+    let lines = new_array(string)
+    if width < 1: width = 1 end
+    let plain = new_buffer()
+    do extend(plain, s)
+    for i, c in s:
+        if c == '\t': do buffer_set(plain, i, ' ') end
+    end
+    for line in text_lines(freeze(plain)):
+        let rest = text_trim_end(line)
+        let head = text_first(rest, width + 1)
+        while text_letters(head) > width:
+            let stop = length(head)
+            while stop > 0 and not text_blank(index(head, stop - 1)): stop = stop - 1 end
+            if text_trim(slice(head, 0, stop)) == "": stop = length(text_first(rest, width)) end
+            do add(lines, text_trim_end(slice(rest, 0, stop)))
+            rest = text_trim(slice(rest, stop, length(rest)))
+            head = text_first(rest, width + 1)
+        end
+        do add(lines, rest)
+    end
+    return lines
 end
 
 -- s in a column of width letters, as text_add_left and text_add_right set it:

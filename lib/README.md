@@ -4,8 +4,9 @@ These are Herbert source units, with no `main`. The Makefile concatenates the
 selected units before their application, then the Herbert seed compiles the
 result. This is explicit source composition, not a new import/module system or
 another language. Names use prefixes because the current function namespace is
-flat. The fixed `make first-steps`, `make maze`, `make notes`, `make scope`, `make scope-helper`, `make knock`,
-`make election` and `make snake` targets report locations in the combined source kept in their build directories.
+flat. The fixed targets (`make first-steps`, `make maze`, `make notes`, `make scope`, `make scope-helper`, `make knock`,
+`make election` and the other everyday programs) report locations in the combined source kept in their build
+directories.
 The developer [`make program` workflow](../docs/BUILDING.md) maps checked compiler rejections
 back to original files and lines. A fault while the program runs still names a line
 of the units and the program joined, and `make program` says how many lines stand in front of your
@@ -14,8 +15,7 @@ evidence folder it names last: `source-map.tsv` has a row for each file, its fir
 line and its path.
 
 For a program that runs once and ends (a report, a sorter, a small game) start with [the everyday
-library](#the-everyday-library): its arguments, its files, its text and chance, in calls that stop by themselves and
-say why.
+library](#the-everyday-library): its arguments, files, text and chance, in calls that stop by themselves and say why.
 
 - `linux.herb`: fixed byte buffers and endian fields; bounded file/environment
   reading; startup command-line arguments and their count; printing all of a buffer, and ending the program with a
@@ -24,22 +24,21 @@ say why.
   partial-transfer, EINTR, EOF, broken-peer and deadline handling; and the system calls and flags the programs here
   use most, by name (`linux_open`, `linux_read`, `linux_statfs`, `linux_socket`, `linux_o_cloexec()`, ...). Files are
   written by name with `files.herb`; the time of day has no name yet. Its functions are tabled [below](#linuxherb).
-- `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator,
-  by words, or whole as a number or a time; trimmed, cut to its first letters, made capitals; columns filled by
-  letters or with a number, and a clock or a length written; a span of a buffer read for a byte, a field or a number
-  with the 2^63 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
-  from the heap, the writers nothing while the buffer has room, and what makes a new string (`text_string`,
-  `text_upper`, `text_clock`, `text_duration`) takes heap every call. And, for [the everyday
-  library](#the-everyday-library), text looked for in a text, taken apart into arrays of pieces, lines or words, and
-  made in columns, small letters or with commas. Requires `linux.herb`. Used by the rundown sheet, election, snake,
-  knock, Scope and Scope's helper, by the seed maker, the allowlist scanner and the checks, and by `net.herb`,
-  `figures.herb`, `files.herb` and `program.herb`, which need it.
+- `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator, by
+  words, or whole as a number or a time; trimmed, cut to its first letters, made capitals; columns filled by letters or
+  with a number, and a clock or a length written; a span of a buffer read for a byte, a field or a number with the 2^63
+  check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing from the heap,
+  the writers nothing while the buffer has room, and what makes a new string (`text_string`, `text_upper`, `text_clock`,
+  `text_duration`) takes heap every call. And, for [the everyday library](#the-everyday-library), text looked for in a
+  text, taken apart into arrays of pieces, lines or words, parted into lines that fit a width, and made in columns,
+  small letters or with commas; and numbers with a point, held without it. Requires `linux.herb`. Used by the everyday
+  programs, the rundown sheet, knock, Scope and Scope's helper, by the seed maker, the allowlist scanner and the checks,
+  and by `net.herb`, `figures.herb` and the everyday units, which need it.
 - `files.herb`: files by name, whole: read as text or as lines, saved whole or not at all, added to, looked for,
   listed, and checksummed, [tabled below](#filesherb). A file it cannot read or write ends the program with a line that
   names the file and the reason. Requires `linux.herb` and `text.herb`, and `sha256.herb` for `files_checksum` alone.
-  Used by election, snake and their check, `checks/player.herb`.
 - `program.herb`: what a program is given, its arguments and what is typed or piped into it,
-  [tabled below](#programherb). Requires `linux.herb`, `text.herb` and `files.herb`. Used by the same three.
+  [tabled below](#programherb). Requires `linux.herb`, `text.herb` and `files.herb`.
 - `random.herb`: chance: a fair number below another, one thing picked, an array shuffled, and the same run again from
   the same seed, [tabled below](#randomherb). Requires `linux.herb`. Used by snake.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
@@ -125,7 +124,8 @@ say why.
   and decimal numbers, rendered without temporary per-frame strings.
 - `grid_map.herb`: bounded rectangular ASCII tile maps with enclosure, unique
   spawn and reachable collectible checks. Used by the maze.
-- `utf8.herb`: strict scalar decoding/encoding without allocation or normalization. Used by Notes and election.
+- `utf8.herb`: strict scalar decoding/encoding in buffers, without allocation or normalization. Used by Notes and
+  election. (A string is asked with `text_is_utf8`.)
 - `unicode_tables.herb` and `unicode_grapheme.herb`: pinned Unicode 18 data and
   extended grapheme boundaries. Data provenance and regeneration are documented
   in [the Unicode guide](../docs/UNICODE.md).
@@ -275,12 +275,12 @@ while typing. Drawing requests flush bounded batches into the retained pixmap;
 
 ## The everyday library
 
-Four units, `text`, `files`, `program` and `random`, and the two they stand on, for a program that runs once and ends.
-Build with all six, in this order; what a program does not call adds nothing to it. `OUTPUT` is the program to make, and
-the name its stops go by:
+For a program that runs once and ends: `files`, `program`, `text` and `random`, and the two they stand on, `linux` and
+`sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds nothing to it. `OUTPUT` is the
+program to make, and the name its stops go by:
 
 ```sh
-make program SOURCE=raffle.herb OUTPUT=build/raffle SUPPORT="linux text sha256 files program random"
+make program SOURCE=raffle.herb OUTPUT=build/raffle SUPPORT=everyday
 ./build/raffle < tickets.txt
 ```
 
@@ -288,18 +288,12 @@ This one reads a line for each person, `name: tickets`, prints the tickets in co
 
 ```herbert
 func main():
-    let lines = program_lines()
     let hat = new_array(string)
-    let i = 0
-    while i < count(lines):
-        let name = text_trim(text_before(get(lines, i), ":"))
-        let tickets = text_to_whole(text_trim(text_after(get(lines, i), ":")))
+    for line in program_lines():
+        let name = text_trim(text_before(line, ":"))
+        let tickets = text_to_whole(text_trim(text_after(line, ":")))
         do flogger(concat(text_left(name, 12), text_right(text_commas(tickets), 6), "\n"))
-        while tickets > 0:
-            do add(hat, name)
-            tickets = tickets - 1
-        end
-        i = i + 1
+        for i in 0 until tickets: do add(hat, name) end
     end
     let chance = random_seeded(2026)
     do flogger(concat(text_repeat("-", 18), "\n", random_pick(chance, hat), " wins\n"))
@@ -307,7 +301,7 @@ func main():
 end
 ```
 
-Given `Ann: 3`, `Bo Lee: 1200` and `Dvořák: 40`, a line each, on standard input, it prints:
+Given `Ann: 3`, `Bo Lee: 1,200` and `Dvořák: 40`, a line each, on standard input, it prints:
 
 ```
 Ann              3
@@ -318,23 +312,24 @@ Bo Lee wins
 ```
 
 `random_new()` in place of `random_seeded(2026)` draws afresh each time. To read a file named on the command line
-instead, the first line becomes:
+instead:
 
 ```herbert
     let given = program_arguments()
     if count(given) != 1: return program_usage("TICKETS.txt") end
-    let lines = files_lines(get(given, 0))
+    for line in files_lines(get(given, 0)):
 ```
 
+- **What comes in.** Standard input is `program_lines()`, or `program_input()` as one text. A file is `files_lines(path)`,
+  or `files_read(path)`.
 - **A stop.** A function here that cannot do its work ends the program with status 1 and one line on standard error,
   the program's own name in front: `raffle: cannot read tickets.txt: there is no such file or folder`, or
-  `raffle: there is no ":" in "Ann 3"`. A program says its own the same way, `linux_fail("no tickets sold")`. The
-  compiler does not know that this never comes back: `return linux_fail(...)` fits `main` and a function that gives a
-  number, and one that gives anything else needs a `return` of its own after it:
+  `raffle: there is no ":" in "Ann 3"`. A program says its own the same way, `linux_fail("no tickets sold")`, and
+  `return linux_fail(...)` fits any function, for it never comes back:
 
   ```herbert
   func owner(line):
-      if text_count(line, ':') != 1: do linux_fail(concat("not name: tickets: ", line)) end
+      if text_count(line, ':') != 1: return linux_fail(concat("not name: tickets: ", line)) end
       return text_trim(text_before(line, ":"))
   end
   ```
@@ -342,6 +337,8 @@ instead, the first line becomes:
   value. The call is marked too, [first or second](#function-tables). Most often a number went in where a text is wanted
   (`text_commas(n)` or `concat(decimal(n))` makes one), or a mark is written the other way: a text, `","`, for
   `text_split`, `text_before` and `text_after`; one byte, `','`, for `text_count`, `text_piece` and `text_nth`.
+- **When the compiler asks `did you mean`,** the name it gives may be an internal step of the library. The functions to
+  call are the ones in the tables below.
 - **When it stops at a line.** `herbert: line N: division by zero` counts the library's lines in front of yours too.
   `make program` says how many to take off.
 - **What a program prints** goes out with `flogger`, one text, its newline written; a page is built in a buffer with
@@ -352,26 +349,29 @@ instead, the first line becomes:
 
   ```herbert
   let page = new_buffer()
-  let i = 0
-  while i < count(lines):
-      do extend(page, get(lines, i), "\n")
-      i = i + 1
-  end
+  for line in lines: do extend(page, line, "\n") end
   do files_save("todo.txt", freeze(page))
   ```
+- **Money and shares.** There are no numbers with a point yet, so money is counted in cents and a share in tenths of a
+  percent. `text_rounded("$1,249.50", 2)` is 124950, with or without the `$` and the comma; `text_dollars(124950)` is
+  `$1,249.50` and `text_with_point(124950, 2)` is `1249.50`. Cents parted by hand, with `/ 100` and `% 100`, go wrong
+  below zero, where `/` rounds down.
+  The share that `part` has of `all`, once `all` is known not to be 0, is
+  `concat(text_with_point((part * 1000 + all / 2) / all, 1), "%")`. The `+ all / 2` is what rounds it to the nearest
+  tenth: without it 2,249 of 4,934 is 45.5% and not 45.6%.
 - **Below zero.** 500 - 620 is -120: `< 0` asks, and `text_commas`, `text_duration`, `text_add_number` and the rest
-  write it with its minus sign. The readers of a number (`text_number`, `text_to_whole`) take digits alone, no sign.
-  Where a minus sign may stand, a function of your own takes it off first:
-  `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, length(s))) end`. A width or a count worked out below zero
-  does no harm in this library ([the rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy` stop
-  the program. A place below zero is not the beginning: for the last 80 bytes of a text write `let at = length(s) - 80`
-  and then `if at < 0: at = 0 end`.
+  write it with its minus sign. `text_rounded` reads one. The readers of a whole number (`text_number` and
+  `text_to_whole`) take none, for what is counted is not below 0; where one may stand all the same, a function of your
+  own takes it off first: `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, length(s))) end`. A width or a
+  count worked out below zero does no harm in this library ([the rule](#function-tables)); the language's own
+  `buffer_fill` and `buffer_copy` stop the program. A place below zero is not the beginning: for the last 80 bytes of a
+  text write `let at = length(s) - 80` and then `if at < 0: at = 0 end`.
 - **Memory.** Nothing is given back during a run (3.5 GiB in all). A file read as text takes twice its size, and its
   lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
   A program that runs for days keeps to the calls that are not marked *allocates*; [text.herb](#textherb) shows one.
 - **Not here yet,** and coming to the language or to this library: order (a program sorts for itself, and `files_names`
-  and `files_under` give none), maps to count by name, `find` and `join` for arrays, numbers with a point (count money
-  in cents), and the date and the time of day ([linux.herb](#linuxherb) shows how to print the time in UTC).
+  and `files_under` give none), maps to count by name, `find` and `join` for arrays, numbers with a point, and the date
+  and the time of day ([linux.herb](#linuxherb) shows how to print the time in UTC).
 
 Two programs written on it, to read or to start from: [election](../examples/election.md) and
 [snake](../examples/snake.md).
@@ -405,7 +405,7 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | --- | --- |
 | `linux_error(r)` | true when `r` is a raw -errno (-4095 to -1) |
 | `linux_largest()` | 9223372036854775807, 2^63 - 1: the largest number there is |
-| `linux_die(message)` | writes `message` (a string; include the newline) to stderr and exits 1; never returns. The compiler does not know that: `return linux_die(m)` fits `main` and a function that gives an int; in one that gives anything else write `do linux_die(m)`, then a `return` of its own |
+| `linux_die(message)` | never comes back: writes `message` (a string; include the newline) to stderr and exits 1. `return linux_die(m)` fits any function, whatever it gives |
 | `linux_buffer(size)` | a buffer of `size` zero bytes; *allocates* |
 | `linux_range(b, offset, size)` | true when `size` bytes from `offset` lie inside `b` |
 | `linux_require_range(b, offset, size)` | 0, or stops the program with `linux: byte-buffer range is outside its allocation` |
@@ -438,8 +438,8 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_write_all(fd, b, at, count)` | 0 once all `count` bytes are written, going on after a part or an interruption, or -errno, when some may have been; a `count` of 0 is 0 and `at` is not looked at |
 | `linux_print(b)` | 0; all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message, as `flogger`'s does |
 | `linux_input(read, message)` | the text that was read: `linux_input(stdin_read(), message)` in `main`; a failed read ends the program as `linux_die(message)` does |
-| `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0; after `linux_print`, `return linux_done("")` ends `main` with no result shown. A write that fails ends it with status 1 and no message, as `flogger`'s does. In a function of your own it is written as `linux_die` is |
-| `linux_fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. In a function of your own it is written as `linux_die` is |
+| `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0; after `linux_print`, `return linux_done("")` ends `main` with no result shown. A write that fails ends it with status 1 and no message, as `flogger`'s does. It never comes back either |
+| `linux_fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. It never comes back either |
 | `linux_program_name()` | the name the program was started by, without its folders; *allocates* |
 | `linux_one_line(s)` | `s` with its newlines, tabs and escape codes written out (`\n`, `\x1b`), as `linux_fail` shows every message; *allocates* |
 | `linux_close(fd)` | close(2): 0 or -errno |
@@ -485,6 +485,7 @@ or an array of them. What `linux_read` fills is a *buffer*, and a span is a part
 | `text_begins(s, p)`, `text_ends(s, p)` | true when the string `s` begins, ends with the string `p` |
 | `text_number(s)` | (ok, value): all of `s` as a whole number, zeros in front allowed; (false, 0) for anything else, a blank and a minus sign included, so trim a typed field first |
 | `text_time(s)` | reads a time: (ok, seconds, parts), parts 2 for `:ss` and `m:ss`, 3 for `h:mm:ss`; (false, 0, 0) for anything else. `18:00` is 18 minutes: a time of day has 3 parts and is under 86400 |
+| `text_is_utf8(s)` | true when all of `s` is UTF-8. What a spreadsheet's plain `CSV` has for `é` is not |
 | `text_string_whole(s, at, stop)`, `text_string_whole_strict(s, at, stop)` | `text_whole` and `text_whole_strict` (below) for part of a string |
 
 **Making a string** (each *allocates*, every call)
@@ -508,12 +509,17 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_place(s, mark, at)` | where `mark` first comes in `s` from `at` on, or `length(s)` when it does not: `text_place(s, mark, 0) < length(s)` is true when it is in `s` at all |
 | `text_before(s, mark)`, `text_after(s, mark)` | what stands before, after the first mark; stops when it is not in `s` |
 | `text_trim_end(s)` | `s` without the spaces and tabs at its end |
-| `text_is_whole(s)` | true when all of `s` is a whole number below 2^63, as `text_number` reads it |
-| `text_to_whole(s)` | that number; stops when it is not one, or too large. Commas are not read (`1,500`). Where a program can name the line, it asks `text_is_whole` first |
+| `text_is_whole(s)` | true when all of `s` is a whole number from 0 up and below 2^63, with commas at its thousands (`1,500`), where `text_commas` puts them, or with none |
+| `text_to_whole(s)` | that number; stops when it is not one, or too large. Where a program can name the line, it asks `text_is_whole` first |
+| `text_rounded(s, places)` | the number written in `s` (`1,249.50`, `-30.25`, `880`) to the nearest with `places` digits behind its point, and without the point: cents with 2, tenths with 1. A half goes away from 0. A `$` in front (`$1,249.50`, `-$30.25`) is passed over. Stops when `s` is no number, and `48%` and `(30.25)` are none |
+| `text_with_point(n, places)` | the other way: `1249.50` for 124950 and 2, `-0.05` for -5 and 2 |
+| `text_dollars(cents)` | cents as money is written: `$1,249.50` for 124950, `-$0.05` for -5 |
 | `text_lower(s)` | `s` in small letters, the letters `text_upper` knows |
 | `text_commas(n)` | `n` with its commas: `1,234,567`, `-1,234` |
 | `text_repeat(s, n)` | `s` `n` times over; stops when that could never be held |
 | `text_left(s, width)`, `text_right(s, width)` | `s` with spaces after it (a name), before it (a figure), to `width` letters; a longer `s` is whole |
+| `text_wrapped(s, width)` | an array of lines of at most `width` letters: `s` parted between its words, a word too long cut. Its own line ends stay, and a tab becomes one blank |
+| `text_shown(s)` | `s` in quote marks, cut after 60 letters: how a stop shows a text |
 
 **Adding to a buffer's end** (nothing from the heap while the buffer has room)
 
@@ -548,8 +554,8 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_put_padded(b, at, n, width)` | the offset after `n` with zeros in front to `width` digits (`07`) |
 | `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3`, `-0.1` and never `-0.0` (`unit` 1 to 2^59; any other stops the program) |
 
-`text_gap`, `text_continues`, `text_digits`, `text_columns`, `text_spaces`, `text_minutes`, `text_thousands`,
-`text_marked` and `text_shown` are its internal steps.
+`text_gap`, `text_continues`, `text_letter_end`, `text_digits`, `text_columns`, `text_spaces`, `text_minutes`,
+`text_thousands`, `text_marked`, `text_read`, `text_grouped` and `text_kept` are its internal steps.
 
 A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two) though a
 screen gives it two columns.
@@ -674,7 +680,8 @@ prints `up 2 days, 6:05` and then `main`'s `0` (built with `SUPPORT="linux text"
 ### files.herb
 
 Paths are strings, of at most 4,095 bytes. Every function that cannot do its work stops the program and names the file
-and the reason. All allocate.
+and the reason. All allocate. The path comes first: a line of text given in its place, with its line break, is refused as
+the name of a new file.
 
 | Function | Gives |
 | --- | --- |
@@ -718,6 +725,7 @@ mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, 
 | `program_arguments()` | an array of what was typed after the program's name |
 | `program_usage(wants)` | never returns: `usage: NAME wants` on standard error, status 1 |
 | `program_lines()` | an array of all the lines of standard input, up to its end, as `files_lines` gives a file's; a second call finds none left |
+| `program_input()` | all of it as one text, for `text_words` say; without the byte order mark in front |
 | `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. What comes after the line is still there to read |
 | `program_piped()` | true when standard input is a file or another program, false at a keyboard |
 

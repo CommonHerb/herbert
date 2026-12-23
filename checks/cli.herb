@@ -9,8 +9,8 @@
 -- COMPILER is the compiler to check, RUNNER the built check runner, ROOT the
 -- checkout, whose compiler source (stack/native_compile_fragment.herb) is read
 -- and never written, UNDER a folder to work under, and MAKE the make that
--- runs this check, with which it runs the checkout's make answers once (see
--- below). All are absolute paths. The check makes its own folder,
+-- runs this check, with which it runs the checkout's make answers and make
+-- program (see below). All are absolute paths. The check makes its own folder,
 -- UNDER/herbert-cli-NUMBER (called WORK below), and removes it when every
 -- check passes; after any failure it stays and the check says where it is.
 -- Exit status 0 when every check gave its answer, 1 when one did not, 2 when
@@ -67,7 +67,12 @@
 --     environment over checks/first.cases, given a copy of the stand-in as
 --     SAME, must fail, its runner's last line counting every program it
 --     compared as differing, so a Makefile that does not hand SAME on to the
---     runner is found.
+--     runner is found;
+--   - make program: the first program that lib/README.md shows for the everyday
+--     library, taken from that page and built with SUPPORT=everyday, prints
+--     what the page says it does. Refused with nothing in front, it is told of
+--     SUPPORT=everyday; and what make program says of a program that stops
+--     leads from the line the stop names to the line in the program's own file.
 --
 -- Run with no arguments, this program is that stand-in compiler: it reads a
 -- source on standard input, and the source's first line, "-- stand-in WORD",
@@ -1270,6 +1275,40 @@ func cli_all_differed(out):
     return m.0 and m.1 != 0 and equal(slice(out, start, length(out)), concat(decimal(m.1), " programs compared with the other compiler's, ", decimal(m.1), " differed\n"))
 end
 
+-- The arguments words, for cli_start.
+func cli_words(words):
+    let argv = linux_buffer(8 * (count(words) + 1))
+    for i, word in words: do linux_put64(argv, 8 * i, buffer_address(cli_path(word))) end
+    return argv
+end
+
+-- A program written on the library units support, built by make program in the
+-- new folder d and run on input: "" when it prints wanted, or what is wrong.
+func cli_built(k, maker, d, program, support, input, wanted):
+    do cli_folder(k, d)
+    do cli_put(k, concat(d, "/source.herb"), program, 420)
+    do cli_put(k, concat(d, "/input"), input, 420)
+    let words = text_split(concat("make\n--no-print-directory\n-C\n", k.root, "\nprogram\nSOURCE=", d, "/source.herb\nOUTPUT=", d, "/program\nSUPPORT=", support), "\n")
+    let made = cli_wait(k, cli_start(k, d, maker, cli_words(words), cli_reading(k, "/dev/null"), cli_writing(k, concat(d, "/out")), cli_writing(k, concat(d, "/err")), 18, 0, 0, 0, 120))
+    if made.0 != 0 or made.1 != 0: return "make program did not build it" end
+    let ran = cli_wait(k, cli_start(k, d, cli_path(concat(d, "/program")), cli_words(text_split("program", "\n")), cli_reading(k, concat(d, "/input")), cli_writing(k, concat(d, "/said")), cli_writing(k, concat(d, "/err")), 18, 0, 0, 0, 60))
+    if ran.0 != 0 or ran.1 != 0: return "the program did not end with status 0" end
+    if not cli_holds(concat(d, "/said"), wanted): return "the program does not print what it should" end
+    return ""
+end
+
+-- A program that divides by 0 on its third line, built by make program in the new
+-- folder d with the library in front: "" when what the build said of a stop makes
+-- line 3 of the line this one names, or what is wrong.
+func cli_stopped(k, maker, d):
+    let why = cli_built(k, maker, d, "func main():\n    let none = 0\n    return 1 / none\nend\n", "everyday", "", "")
+    if why != "the program did not end with status 0": return why end
+    let front = concat(decimal(text_number(text_piece(cli_file(concat(d, "/err")).1, length("herbert: line "), ':').0).1 - 3))
+    let said = cli_file(concat(d, "/out")).1
+    if text_place(said, concat("\nIf it stops at a line N above ", front, ", that is line N - ", front, " of "), 0) == length(said): return "make program tells of another line" end
+    return ""
+end
+
 -- An argument that must be an absolute path.
 func cli_argument(args, k):
     let a = linux_argument(args, k)
@@ -1583,6 +1622,26 @@ func main():
         if not text_begins(cli_file(concat(a_under, "/err")).1, concat("answers: FAILED; what it left is in ", a_under, "/herbert-answers.")): why = "make answers did not say it failed, with what it left under the TMPDIR given" end
     end
     do cli_tally(k, "make answers, given as SAME a second compiler whose every program differs from the seed's, fails, its runner counting every program compared as differing", why, "")
+
+    -- make program, by the page a newcomer begins with: the first program under
+    -- its heading, the lines given to it, each between two backquotes, and what
+    -- it prints. The page and the Makefile cannot then say different things.
+    let page = text_after(cli_file(concat(root, "/lib/README.md")).1, "\n## The everyday library\n")
+    let program = text_before(text_after(page, "```herbert\n"), "```\n")
+    let given = text_after(page, "\nGiven ")
+    let wanted = text_before(text_after(given, "```\n"), "```\n")
+    let input = new_buffer()
+    for i, piece in text_split(text_line(given, 0).0, "`"):
+        if i % 2 == 1: do extend(input, piece, "\n") end
+    end
+    do cli_tally(k, "make program with SUPPORT=everyday builds the first program lib/README.md shows for that library, and it prints what the page says", cli_built(k, maker, concat(k.work, "/everyday"), program, "everyday", freeze(input), wanted), "")
+    do cli_tally(k, "planted: the same program without the units it needs", cli_built(k, maker, concat(k.work, "/units"), program, "linux text", freeze(input), wanted), "make program did not build it")
+    let none = cli_built(k, maker, concat(k.work, "/none"), program, "", freeze(input), wanted)
+    let told = cli_file(concat(k.work, "/none/err")).1
+    if text_place(told, "\nNo library was put in front. If this program uses one, add SUPPORT=everyday.\n", 0) == length(told): none = "make program does not name SUPPORT=everyday" end
+    do cli_tally(k, "planted: the same program with nothing in front, refused, and told of SUPPORT=everyday", none, "make program did not build it")
+    do cli_tally(k, "make program says which line of its own file a program stopped at", cli_stopped(k, maker, concat(k.work, "/fault")), "")
+    do cli_tally(k, "planted: the same program, given the first of its lines alone", cli_built(k, maker, concat(k.work, "/input"), program, "everyday", text_line(freeze(input), 0).0, wanted), "the program does not print what it should")
 
     -- The runner's planted cases, run with the stand-in.
     let r = cli_wait(k, runner_pid)

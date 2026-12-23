@@ -13,6 +13,10 @@ scans_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb lib/child.herb che
 
 .PHONY: all check reseed verify-local clean
 
+# The everyday library (lib/README.md), its units in the order they need one
+# another.
+EVERYDAY := linux text sha256 files program random
+
 all: $(SCANNER)
 
 check: $(SCANNER) $(BUILD)/scans compiler-source-check
@@ -88,9 +92,9 @@ seeds: $(BUILD)/seeds $(BUILD)/reseed $(BUILD)/run $(BUILD)/seed-stand-in
 # also runs the runner over planted cases with a stand-in compiler (the check
 # itself, run with no arguments), and with a copy of it as a second compiler
 # (run --same); and it runs this make's answers target once, with a copy of
-# it as SAME, which must fail with every program compared differing (the
-# make is named last here, by MAKE_COMMAND, so that make -n does not run this
-# line). It works in a folder it makes under the one given here and removes
+# it as SAME, which must fail with every program compared differing, and its
+# program target on the first program lib/README.md shows (the make is named
+# last here, by MAKE_COMMAND, so that make -n does not run this line). It works in a folder it makes under the one given here and removes
 # it when every check passes. About a minute: one planted compile waits out
 # the runner's 60 seconds. VERIFYING.md says what it holds the compiler to.
 .PHONY: cli
@@ -109,6 +113,7 @@ program: SHELL := /bin/bash
 unexport SOURCE SUPPORT OUTPUT
 program: export PROGRAM_SOURCE = $(value SOURCE)
 program: export PROGRAM_SUPPORT = $(value SUPPORT)
+program: export PROGRAM_EVERYDAY = $(EVERYDAY)
 program: export PROGRAM_OUTPUT = $(if $(value OUTPUT),$(value OUTPUT),build/program)
 program:
 	@set -euo pipefail; set -f; \
@@ -141,8 +146,8 @@ program:
 	    if git --literal-pathspecs ls-files --error-unmatch -- "$$relative" >/dev/null 2>&1; then die 'output would replace a tracked project file'; \
 	    else status=$$?; [[ "$$status" -eq 1 ]] || die 'cannot establish tracked-file protection'; fi; \
 	  fi; \
-	  units=(); \
-	  for alias in $$PROGRAM_SUPPORT; do \
+	  units=(); support=" $$PROGRAM_SUPPORT "; \
+	  for alias in $${support/ everyday / $$PROGRAM_EVERYDAY }; do \
 	    [[ "$$alias" =~ ^[a-zA-Z0-9_]+$$ && -f "$$root/lib/$$alias.herb" ]] || die "unknown support alias: $$alias"; \
 	    units+=("$$root/lib/$$alias.herb"); \
 	  done; \
@@ -190,6 +195,7 @@ program:
 	      fi; \
 	      [[ "$$mapped" -eq 1 ]] || printf '%s\n' "$$diagnostic" >&2; \
 	    done < "$$work/compiler.stderr"; \
+	    (( before > 0 )) || printf 'No library was put in front. If this program uses one, add SUPPORT=everyday.\n' >&2; \
 	    die "compiler exited with status $$status"; \
 	  fi; \
 	  printf '0\n' > "$$work/expected.stdout"; \
@@ -199,7 +205,7 @@ program:
 	  cp -- "$$work/a.out" "$$work/publish"; chmod u+x "$$work/publish"; \
 	  mv -T -- "$$work/publish" "$$output"; \
 	  printf 'Built %s\n' "$$output"; \
-	  if (( before > 0 )); then printf 'If it stops at a line N, that is line N - %s of %s\n' "$$before" "$$source"; fi
+	  if (( before > 0 )); then printf 'If it stops at a line N above %s, that is line N - %s of %s; a smaller N is in the library.\n' "$$before" "$$before" "$$source"; fi
 
 # Native Linux desktop checkpoint. These .herb library units are concatenated
 # as source, then compiled ONLY by the committed Herbert seed. No host compiler,
@@ -211,9 +217,9 @@ notes_SOURCES := $(DESKTOP_LIBS) lib/x11_clipboard.herb lib/utf8.herb lib/unicod
 scope_SOURCES := $(DESKTOP_LIBS) lib/text.herb lib/net.herb lib/figures.herb examples/scope.herb
 scope-helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb examples/scope_helper.herb
 knock_SOURCES := lib/linux.herb lib/text.herb lib/net.herb examples/knock.herb
-EVERYDAY_LIBS := lib/linux.herb lib/text.herb lib/files.herb lib/program.herb
+EVERYDAY_LIBS := $(EVERYDAY:%=lib/%.herb)
 election_SOURCES := $(EVERYDAY_LIBS) lib/utf8.herb examples/election.herb
-snake_SOURCES := $(EVERYDAY_LIBS) lib/random.herb examples/snake.herb
+snake_SOURCES := $(EVERYDAY_LIBS) examples/snake.herb
 player_SOURCES := $(EVERYDAY_LIBS) checks/player.herb
 hands_SOURCES := lib/linux.herb lib/text.herb lib/x11.herb checks/hands.herb
 stand-in_SOURCES := lib/linux.herb lib/x11.herb checks/stand_in.herb

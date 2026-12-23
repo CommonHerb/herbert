@@ -10,7 +10,7 @@ none of them would notice.
 | --- | --- | --- |
 | `make check` | every tracked file that is not `.herb` is in `BOOTSTRAP-ALLOWLIST`, and the reverse; the assembled compiler source is exactly its stage files | `checks/scans.herb`, the Makefile |
 | `make answers` | the compiler rebuilds the seed byte for byte; every case, a program with its right answer or its exact refusal | `checks/run.herb` |
-| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves | `checks/cli.herb` |
+| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves; that `make program` builds the everyday library's first program, and tells which line of your own file a stop means | `checks/cli.herb` |
 | `make hands` | Notes, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
@@ -119,8 +119,8 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
 - **`lib/fault.herb`** fails every call it names alike, never only the second, and cannot make an answer slow or
   short: that an interrupted call or a short read or write then ends with the right bytes is not held, nor that the
   filter stops a program that calls Linux the 32-bit way.
-- `folder_remove` stopping at a mount; the word counter's message for input it cannot read; `make program` and its
-  guards ([docs/BUILDING.md](docs/BUILDING.md)); `make reseed` on the real checkout.
+- `folder_remove` stopping at a mount; the word counter's message for input it cannot read; what `make program` refuses,
+  and how it names the line of a mistake the compiler finds ([docs/BUILDING.md](docs/BUILDING.md)); `make reseed` on the real checkout.
 - Any program for longer than a check runs, and the compiler on arbitrary programs.
 - The seed's origin: reproducing it shows consistency, not independence ([the seed guide](bootstrap/seed/README.md)).
 

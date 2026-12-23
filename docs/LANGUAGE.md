@@ -269,10 +269,10 @@ Create a buffer and fill its full initialized capacity once (`buffer_fill`, or a
 
 | kind | operations | heap |
 |---|---|---|
-| Look | `length`, `index`, `==`, `buffer_length`, `buffer_get`, lib `text_count`, `text_letters`, `text_begins`, `text_ends`, `text_number`, `text_time`, `text_place`, `text_is_whole`, `text_to_whole` and its readers of a buffer | never |
+| Look | `length`, `index`, `==`, `buffer_length`, `buffer_get`, lib `text_count`, `text_letters`, `text_begins`, `text_ends`, `text_number`, `text_time`, `text_place`, `text_is_whole`, `text_to_whole`, `text_rounded` and its readers of a buffer | never |
 | Cut | `slice`, lib `text_line`, `text_piece`, `text_nth`, `text_word`, `text_trim`, `text_trim_end`, `text_before`, `text_after`, `text_first` | never; a cut lives as long as its string, the whole run (strings only: part of a buffer stays the buffer and two positions) |
 | Write | `shorten` then `extend` into a buffer made once with room; `buffer_set`, `buffer_copy`, lib `text_put*`, `text_add*`, `linux_print` | never while the text fits; a buffer made too small grows to its peak, then never again |
-| Make | `concat`, `freeze`, `new_buffer`, `new_array`, a `ref record`, lib `text_string`, `text_upper`, `text_clock`, `text_duration`, and all in `files.herb`, `program.herb` and the arrays and new texts of `text.herb` | every call: `concat`, `text_clock` and `text_duration` exactly the result, `freeze` all of the buffer (at least 1 byte), `text_string` and `text_upper` 26 bytes and twice the text (from 4 bytes up) |
+| Make | `concat`, `freeze`, `new_buffer`, `new_array`, a `ref record`, lib `text_string`, `text_upper`, `text_clock`, `text_duration`, the arrays and new texts of `text.herb`, and nearly all in the rest of the everyday library | every call: `concat`, `text_clock` and `text_duration` exactly the result, `freeze` all of the buffer (at least 1 byte), `text_string` and `text_upper` 26 bytes and twice the text (from 4 bytes up) |
 | Read | `clogger`, `stdin_read` (one per program) | once, to hold the input |
 | Grow | `append`, `add`, `buffer_fill`, `extend` and lib `text_add*` past the capacity | on growth; the old storage is left behind |
 | Kept text that changes | a buffer made once; its `buffer_length` is the text's own count, with no separate field | once, then as Write |
@@ -389,7 +389,7 @@ func main():
 end
 ```
 
-**Files and the command line.** The language itself reads only standard input. The rest comes from the units in `lib/`, joined in front of a program ([BUILDING.md](BUILDING.md)). For a program that runs once and ends, take **the everyday library**, whole: `make program SOURCE=tally.herb OUTPUT=build/tally SUPPORT="linux text sha256 files program random"` makes `./build/tally`. Then `program_arguments()` is an array of what was typed after the program's name, `files_lines(path)` and `program_lines()` are arrays of the lines of a file and of standard input, `files_save(path, text)` writes a file whole or not at all, and `text_split`, `text_to_whole`, `text_left` and `random_below` do what they say; a call that cannot do its work ends the program with a line that names the file or the text. [lib/README.md](../lib/README.md#the-everyday-library) has a whole program and every function, and Example 9 is another. Below it, `lib/linux.herb` has the environment and Linux's other services, which give their errors back instead, and `lib/text.herb` reads lines, fields, words, numbers and times out of a string without taking heap (Example 8), and out of a buffer for a program that must go on for weeks ([lib/README.md](../lib/README.md#textherb) has one).
+**Files and the command line.** The language itself reads only standard input. The rest comes from the units in `lib/`, joined in front of a program ([BUILDING.md](BUILDING.md)). For a program that runs once and ends, take **the everyday library**, whole: `make program SOURCE=tally.herb OUTPUT=build/tally SUPPORT=everyday` makes `./build/tally`. Then `program_arguments()` is an array of what was typed after the program's name, `files_lines(path)` and `program_lines()` are arrays of the lines of a file and of standard input, `files_save(path, text)` writes a file whole or not at all, and `text_split`, `text_to_whole`, `text_left` and `random_below` do what they say; a call that cannot do its work ends the program with a line that names the file or the text. [lib/README.md](../lib/README.md#the-everyday-library) has a whole program and every function, and Example 9 is another. Below it, `lib/linux.herb` has the environment and Linux's other services, which give their errors back instead, and `lib/text.herb` reads lines, fields, words, numbers and times out of a string without taking heap (Example 8), and out of a buffer for a program that must go on for weeks ([lib/README.md](../lib/README.md#textherb) has one).
 
 **Print a line and exit 0.** `flogger` writes the line and `process_exit(0)` ends the program before `main`'s result is rendered; the `return` after it is never reached but must be there (d):
 
@@ -650,18 +650,15 @@ TOTAL          0:07
 *(a program that runs once: each line, field and word is a cut of the one input, and only the capitals, the times and the page take heap. Every library function is tabled in [lib/README.md](../lib/README.md).)*
 
 ### Example 9 — the same tool on the everyday library
-Built with `make program SOURCE=readtime.herb OUTPUT=build/readtime SUPPORT="linux text sha256 files program random"`. For a program that runs once this is the way to write it; Example 8 shows the pieces underneath.
+Built with `make program SOURCE=readtime.herb OUTPUT=build/readtime SUPPORT=everyday`. For a program that runs once this is the way to write it; Example 8 shows the pieces underneath.
 ```herbert
 func main():
-    let lines = program_lines()
     let total = 0
-    let i = 0
-    while i < count(lines):
-        let slug = text_upper(text_first(text_trim(text_before(get(lines, i), "|")), 12))
-        let seconds = (count(text_words(text_after(get(lines, i), "|"))) + 2) / 3
+    for line in program_lines():
+        let slug = text_upper(text_first(text_trim(text_before(line, "|")), 12))
+        let seconds = (count(text_words(text_after(line, "|"))) + 2) / 3
         do flogger(concat(text_left(slug, 14), text_right(text_duration(seconds), 5), "\n"))
         total = total + seconds
-        i = i + 1
     end
     do flogger(concat(text_left("TOTAL", 14), text_right(text_duration(total), 5), "\n"))
     return linux_done("")

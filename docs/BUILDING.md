@@ -3,13 +3,15 @@
 On Linux/x86-64, from a Git checkout (it uses Make, Bash, coreutils, `cmp`, awk and Git):
 
 ```sh
-make program SOURCE='my program.herb'                 # writes build/program
-make program SOURCE=my.herb OUTPUT='build/my program'
+make program SOURCE=my.herb SUPPORT=everyday          # writes build/program, the everyday library in front
+make program SOURCE=my.herb OUTPUT='build/my program' SUPPORT=everyday
+make program SOURCE='my program.herb'                 # nothing in front: the language alone
 make program SOURCE=my.herb SUPPORT='linux text'      # lib/linux.herb and lib/text.herb in front
 ```
 
-`SUPPORT` names [library units](../lib/README.md), joined in front of the source in the order given. Nothing works out
-or reorders what a unit needs: list each unit's requirements before it. Notes, the longest list:
+`SUPPORT` names [library units](../lib/README.md), joined in front of the source in the order given. `everyday` stands
+for all of [the everyday library](../lib/README.md#the-everyday-library), and others may be named behind it. Nothing works
+out or reorders what a unit needs: list each unit's requirements before it. Notes, the longest list:
 
 ```sh
 make program SOURCE=examples/notes.herb OUTPUT=build/my-notes \

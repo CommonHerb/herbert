@@ -38,15 +38,16 @@ make scope && ./build/scope
 To build your own program:
 
 ```sh
-make program SOURCE=my-program.herb
+make program SOURCE=my-program.herb SUPPORT=everyday
 ./build/program
 ```
 
-[docs/BUILDING.md](docs/BUILDING.md) covers support libraries, output names and source-file diagnostics, and
-[lib/README.md](lib/README.md) the reusable Herbert code the programs share. For a small tool of your own start with
-[the everyday library](lib/README.md#the-everyday-library): files, arguments, text and chance. The windowed programs
-need an X11 or XWayland desktop: Herbert speaks the X11 protocol itself, and no graphics library or foreign runtime is
-linked in. Linux and the desktop's display server and drivers are the host services Herbert relies on.
+`SUPPORT=everyday` puts [the everyday library](lib/README.md#the-everyday-library) in front of it: files, arguments,
+text and chance. What a program does not call adds nothing to it. [docs/BUILDING.md](docs/BUILDING.md) covers other
+support libraries, output names and source-file diagnostics, and [lib/README.md](lib/README.md) the reusable Herbert
+code the programs share. The windowed programs need an X11 or XWayland desktop: Herbert speaks the X11 protocol itself,
+and no graphics library or foreign runtime is linked in. Linux and the desktop's display server and drivers are the host
+services Herbert relies on.
 
 ## What it cannot do yet
 
