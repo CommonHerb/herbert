@@ -337,10 +337,10 @@ instead, the first line becomes:
       return text_trim(text_before(line, ":"))
   end
   ```
-- **When the compiler refuses** a line of a file in `lib/`, one of your own calls gave the function there the wrong kind
-  of value; [how to find it](#function-tables). Most often a number went in where a text is wanted (`text_commas(n)` or
-  `concat(decimal(n))` makes one), or a mark is written the other way: a text, `","`, for `text_split`, `text_before`
-  and `text_after`; one byte, `','`, for `text_count`, `text_piece` and `text_nth`.
+- **When the compiler shows a line of a file in `lib/`,** a call of yours gave the function there the wrong kind of
+  value. The call is marked too, [first or second](#function-tables). Most often a number went in where a text is wanted
+  (`text_commas(n)` or `concat(decimal(n))` makes one), or a mark is written the other way: a text, `","`, for
+  `text_split`, `text_before` and `text_after`; one byte, `','`, for `text_count`, `text_piece` and `text_nth`.
 - **When it stops at a line.** `herbert: line N: division by zero` counts the library's lines in front of yours too.
   `make program` says how many to take off.
 - **What a program prints** goes out with `flogger`, one text, its newline written; a page is built in a buffer with
@@ -377,11 +377,11 @@ to `stop`, `stop` not included. A *path* is a NUL-terminated buffer (`linux_cstr
 *allocates* make new storage each call: call them at startup or in output made once, never in a loop that runs for
 ever.
 
-**A compiler error at a line of a library file means that one of your calls gave that function the wrong kind of
-value.** `lib/text.herb:N: ... (ERR 430)` names no line of yours: open line N there to see which function it is, then
-look at your calls to it, or to one that uses it (`text_split` is made of `text_place`, `text_left` of `text_add_left`).
-ERR 430 is a value of another kind than the one wanted: a number for a string, `"|"` for the byte `'|'`, a string for a
-buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer where a string is wanted.
+**When a call of yours gives a library function the wrong kind of value,** the compiler marks the value in your file and
+shows below it where the library uses it. For some functions it is the other way round, as when `"|"` is given
+to `text_count` for the byte `'|'`: a line of `lib/text.herb` first, and under it your call, `'text_count' was called
+here with (string, string)`. ERR 430 is a value of another kind than the one wanted: a number for a string, a string for
+a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer where a string is wanted.
 
 ### linux.herb
 

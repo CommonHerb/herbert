@@ -55,7 +55,8 @@
 --     limit, 20 seconds of processor time (one in 3) and 30 seconds in all, and
 --     each program run the same way, giving its answer within 128 MiB;
 --   - a function whose copies grow without end, and one of thousands of copies
---     that call each other, refused within the same limits;
+--     that call each other, refused within the same limits, and 15,000 names in
+--     a row, refused within 2 seconds of it;
 --   - the check runner itself: given a stand-in compiler that breaks the
 --     compiler's contract one way at a time, it must find each (see below);
 --     and given a second compiler (run --same), it must find a program that
@@ -893,9 +894,9 @@ end
 
 -- The source f, compiled with the same limits: the compiler must refuse it in these
 -- words within ceiling KiB.
-func cli_refused_within(k, f, ceiling, words):
+func cli_refused_within(k, f, seconds, ceiling, words):
     let d = cli_stage(k, f)
-    let ran = cli_run(k, d, cli_reading(k, concat(d, "/source.herb")), cli_writing(k, concat(d, "/out")), cli_writing(k, concat(d, "/err")), 18, 0, 4294967296, 20, 30)
+    let ran = cli_run(k, d, cli_reading(k, concat(d, "/source.herb")), cli_writing(k, concat(d, "/out")), cli_writing(k, concat(d, "/err")), 18, 0, 4294967296, seconds, 30)
     let why = cli_judge(k, d, ran, 1, "", words)
     if length(why) == 0 and k.peak > ceiling: why = "the compiler used more memory than the check allows" end
     return why
@@ -985,6 +986,16 @@ func cli_sums():
         end
     end
     do extend(b, "end\nreturn s + 1\nend\nfunc main():\nlet r = h(0, 1, 1, 1, 1, 1)\nreturn r + \"bad\"\nend\n")
+    return freeze(b)
+end
+
+-- 15,000 names in a row, each given what the one before holds, a letter first, and the
+-- last one where text belongs.
+func cli_names():
+    let b = new_buffer()
+    do extend(b, "func main():\nlet x0 = 'a'\n")
+    for i in 1 until 15000: do extend(b, "let x", decimal(i), " = x", decimal(i - 1), "\n") end
+    do extend(b, "return concat(x14999)\nend\n")
     return freeze(b)
 end
 
@@ -1319,10 +1330,11 @@ func main():
     do cli_tally(k, "a row of 3,000 functions, each given what the one before gave, compiles within 64 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_row("", ""), 65536, "3000"), "")
     do cli_tally(k, "the same row inside an if, after 1,000 others, compiles within 64 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_row(concat(cli_times("if x > 0: x = 0 end\n", 1000), "if x == 0:\n"), "end\n"), 65536, "3000"), "")
     do cli_tally(k, "a function of 3,125 copies, each calling ten of them, compiles within 320 MiB and 3 seconds of processor time and runs within 128 MiB, under a 4 GiB address-space limit", cli_within(k, cli_choices(), 3, 327680, "1"), "")
-    do cli_tally(k, "a function of 26 lines whose copies grow without end, with four arguments that may be a number or a bool and 89 calls of itself in an if, is refused within 128 MiB and 20 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_growing(), 131072, "line 22: 'h' calls itself with a larger type each time, and a type may be nested 256 deep; give it the same kind of value each time (ERR 441)\n    s = h(s, (a, 1), b0, b1, b2, b3)\n        ^\n"), "")
+    do cli_tally(k, "a function of 26 lines whose copies grow without end, with four arguments that may be a number or a bool and 89 calls of itself in an if, is refused within 128 MiB and 20 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_growing(), 20, 131072, "line 22: 'h' calls itself with a larger type each time, and a type may be nested 256 deep; give it the same kind of value each time (ERR 441)\n    s = h(s, (a, 1), b0, b1, b2, b3)\n        ^\n"), "")
     do cli_tally(k, "1,000 ifs with a function of its own in each arm compile within 64 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arms(), 65536, "1000"), "")
     do cli_tally(k, "a program of 4,096 function instances, as many as there may be, compiles within 64 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_instances(4095), 65536, "4095"), "")
-    do cli_tally(k, "a function of 3,125 copies that calls ten of them in one statement, 25 times over, in an if, is refused for the mistake in main within 96 MiB and 20 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_sums(), 98304, "line 34: structural type conflict (ERR 430)\n    return r + \"bad\"\n               ^^^^^\n"), "")
+    do cli_tally(k, "a function of 3,125 copies that calls ten of them in one statement, 25 times over, in an if, is refused for the mistake in main within 96 MiB and 20 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_sums(), 20, 98304, "line 34: this is a string, and '+' takes an int here; concat(a, b) joins texts, text_to_whole(s) reads a number from one (ERR 430)\n    return r + \"bad\"\n               ^^^^^\n"), "")
+    do cli_tally(k, "15,000 names in a row, each given what the one before holds, and the last where text belongs, are refused within 64 MiB and 2 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_names(), 2, 65536, "line 15002: this is an int, and 'concat' takes a string here; a number goes into text as decimal(n) (ERR 430)\n    return concat(x14999)\n                  ^^^^^^\n"), "")
     do cli_tally(k, "a row of 4,096 functions, the last two 1,996 blocks deep, the compiler's worst use of its stack that is known, compiles within 192 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_deep(), 196608, "7"), "")
     do cli_tally(k, "2,000 calls compile within 128 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_calls(), 131072, "2000"), "")
     do cli_tally(k, "2,000 tuple projections compile within 128 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_tuples(), 131072, "2000"), "")
@@ -1370,6 +1382,8 @@ func main():
     do cli_tally(k, "a source with 3,001 blocks open is refused at the last of them, and leaves an old a.out as it was", cli_refusal(k, cli_times("for\n", 3001), "line 3001: this stands inside more than 3000 brackets, signs and blocks, the compiler's limit; give an inner part a name with let, or its own function (ERR 405)\n    for\n    ^^^\n"), "")
     do cli_tally(k, "a program of 4,097 function instances is refused at the call that makes the last, and leaves an old a.out as it was", cli_refusal(k, cli_instances(4096), "line 8194: this call makes one version of a function too many: a function counts once for each set of types it is called with, up to 4096 (ERR 441)\n    n = n + f4095()\n            ^^^^^\n"), "")
     do cli_tally(k, "a native refusal (a name bound nowhere) leaves an old a.out as it was", cli_refusal(k, "func main():\n    return unknown\nend\n", "line 2: there is no 'unknown' here; make it first: let unknown = ..., or write \"unknown\" if it is text (ERR 404)\n        return unknown\n               ^^^^^^^\n"), "")
+    let blanks = cli_times(" ", 70000)
+    do cli_tally(k, "a mistake whose sign stands past the 65,534th byte of its line is refused without naming another word, 120 bytes of the line shown", cli_refusal(k, concat("func main():\n    return \"a\"", blanks, "+ 1\nend\n"), concat("line 2: this is a string, and '...' takes an int here; text_to_whole(s) reads a number from text (lib/text.herb) (ERR 430)\n        return \"a\"", slice(blanks, 0, 106), "\n               ^^^\n")), "")
     do cli_tally(k, "a name, a blank and a text past the 65,534th byte of their line are not taken for a letter in front of its quotes", cli_refusal(k, concat("func main():\n    return ", cli_times("(1) + ", 11000), "f \"x\"\nend\n"), concat("line 2: an operator is missing before '\"x\"', or it belongs on a line of its own (ERR 205)\n    ", cli_times(" + (1)", 20), "\n", cli_times(" ", 64), "^\n")), "")
     let letters = cli_times("\xc3\xa9", 35000)
     let shown = concat("    ", slice(letters, 0, 120), "\n", cli_times(" ", 34), "^\n")

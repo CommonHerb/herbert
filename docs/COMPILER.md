@@ -93,7 +93,10 @@ To add a message:
    whatever stands there, and joins the numbers that the case `messages, table` goes through.
 2. Put the row above every wider row that would also fit. For what the parser refuses, the texts are the tokens around
    the place, so most messages about how a program is written are a row and no code. Elsewhere, call
-   `refuse_word(pool, code, place, word)`.
+   `refuse_word(pool, code, place, word)`. For a value of a wrong type call `nc_misfit(cx, code, node, kid, got, want)`,
+   which blames the caller, or the function when it is certain that this uses the parameter as it was given
+   (`say_uses`); what to do about it is a row numbered 6, held against the value's type (or what `say_what` calls the
+   value), the word and the type that belongs there.
 3. Take out or mend every row your change makes false: search the table for the words you replace. A new builtin goes
    into `say_builtins` too, written as it is called: near names and the refusals of a wrong call are read from there.
 4. Show it by a case in `checks/messages.cases`, and read what comes out as someone who has never programmed.
@@ -127,7 +130,8 @@ end
 The first `return` is unknown and says nothing; the second says that `pick` gives a string. The copies that waited for
 that are visited once more, to check what they made of it. **Once known, a type never changes.** So two known types that
 disagree are a mistake in the program, refused where they meet, and the work ends: only a result that has become known
-brings a visit.
+brings a visit. Where they meet may be a right function that was handed a wrong type: the refusal then marks the call
+that did it (`nc_misfit`; a copy keeps the call it was made for).
 
 A path ends at a `return`, `break` or `continue`, and at a call that waits, for its result or for an argument's type
 (`cx.ended`, and `cx.dead` for the path that led to an arm or a loop's body). A later visit may find it going on, with a

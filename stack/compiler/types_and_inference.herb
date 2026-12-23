@@ -394,17 +394,18 @@ func nc_type_rebind(pool, old, got):
         return 0
     end
     if nc_type_width(pool, old) != nc_type_width(pool, got):
-        return 433
+        return 1433
     end
     if nc_type_is_array(pool, old) or nc_type_is_array(pool, got):
-        return 436
+        return 1436
     end
-    return 430
+    return 3430
 end
 
--- A type as a program would write it, for messages. Once more than 60 bytes of it
--- stand there, the parts still to come are left out: a tuple of tuples of tuples
--- can be longer than the memory.
+-- A type as a program would write it, for messages; an array of items of a type
+-- that is not known is an "array". Once more than 60 bytes of it stand there, the
+-- parts still to come are left out: a tuple of tuples of tuples can be longer than
+-- the memory.
 func nc_type_name(pool, nodes, t):
     let out = new_buffer()
     if not nc_type_name_on(out, pool, nodes, t):
@@ -433,6 +434,9 @@ func nc_type_name_on(out, pool, nodes, t):
     end
     if nc_type_is_array(pool, t):
         do append_str(out, "array")
+        if nc_type_array_elem(pool, t) == nc_type_unknown():
+            return true
+        end
     end
     do append_str(out, "(")
     let kids = nc_type_children(pool, t)
@@ -1173,10 +1177,13 @@ ref record Copy:
     fn: int                              -- the function, by its place in the program
     params: array(int)                   -- its parameters' types, all known
     parent: int                          -- the copy whose call it was made for, -1 for main
+    call: int                            -- that call's node
     returns: int                         -- the type it gives back, unknown at first
+    gives: int                           -- the return that says so
     waiting: array(int)                  -- the copies to visit again once that is known
     fresh: bool                          -- whether no visit of this one has begun
     due: bool                            -- whether this one is to be visited (again)
+    typed: bool                          -- whether a visit of it has come to its end
     calls: array((int, int))             -- each call in it, as they stand: (node, copy)
     notes: array((int, int, int, int))   -- what lowering asks about a node (nc_note)
     traps: bool                          -- every return of it is a trap (nc_func_traps)
@@ -1201,20 +1208,24 @@ ref record Infer:
     depths: array(int)                   -- by type: how deep it is nested (nc_type_depth)
 end
 
--- The types of the two sides of one check: got must be want, or unknown.
-func nc_infer_same(cx, got, want, place):
-    if got != want and got != nc_type_unknown():
-        return refuse_word(cx.pool, 430, place, "")
+-- The value that is kid k of node up must be of type want, or unknown.
+func nc_infer_fit(cx, up, k, got, want):
+    if got == want or got == nc_type_unknown():
+        return 0
     end
-    return 0
+    return nc_misfit(cx, 430, up, k, got, want)
 end
 
 func nc_infer_place(cx, idx):
     return get(cx.nodes, idx).3
 end
 
-func nc_infer_want(cx, env, idx, want):
-    return nc_infer_same(cx, nc_infer_expr(cx, env, idx), want, nc_infer_place(cx, idx))
+func nc_infer_kid(cx, idx, k):
+    return get(get(cx.nodes, idx).2, k)
+end
+
+func nc_infer_want(cx, env, up, k, want):
+    return nc_infer_fit(cx, up, k, nc_infer_expr(cx, env, nc_infer_kid(cx, up, k)), want)
 end
 
 -- Types kids in order, and gives back whether every type is known. They are left in
@@ -1263,13 +1274,16 @@ func nc_infer_dot(cx, env, idx):
     if nc_type_any_record(cx.pool, t):
         do refuse_word(cx.pool, 445, node.3, "")
     end
+    if get(cx.nodes, get(node.2, 0)).0 == "int":
+        do nc_no_part(cx, 1431, idx, "", t)
+    end
     if not nc_type_is_tuple(cx.pool, t):
-        do refuse_word(cx.pool, 431, node.3, "")
+        do nc_no_part(cx, 431, idx, "", t)
     end
     let children = nc_type_children(cx.pool, t)
     let at = parse_decimal(field)
     if at >= count(children):
-        do refuse_word(cx.pool, 431, node.3, "")
+        do nc_no_part(cx, 431, idx, int_to_str(count(children) - 1), t)
     end
     return get(children, at)
 end
@@ -1277,7 +1291,7 @@ end
 -- The place of FIELD in the record type t, noted for the lowering of node idx.
 func nc_infer_field(cx, idx, field, t):
     if not nc_type_any_record(cx.pool, t):
-        do refuse_word(cx.pool, 446, nc_infer_place(cx, idx), field)
+        do nc_no_part(cx, 446, idx, field, t)
     end
     let decl = nc_type_record_decl(cx.pool, t)
     let at = nc_record_field_index(cx.nodes, decl, field)
@@ -1294,11 +1308,11 @@ func nc_infer_record_new(cx, env, idx):
     let made = nc_record_type(cx.pool, cx.nodes, nc_record_decl_find(cx.nodes, cx.prog, name), new_array(int)).1
     let fields = nc_type_children(cx.pool, made)
     if count(node.2) != count(fields):
-        do refuse_word(cx.pool, 420, node.3, name)
+        do nc_wrong_count(cx, idx)
     end
     let i = 0
     while i < count(fields):
-        do nc_infer_same(cx, nc_infer_expr(cx, env, get(node.2, i)), get(fields, i), node.3)
+        do nc_infer_want(cx, env, idx, i, get(fields, i))
         i = i + 1
     end
     return made
@@ -1316,29 +1330,23 @@ func nc_infer_equality(cx, env, idx):
     end
     let plain = nc_type_is_int_bool(either) or either == nc_type_string() or either == nc_type_unknown()
     if not plain or (r != either and r != nc_type_unknown()):
-        let texts = atoms1(nc_type_name(cx.pool, cx.nodes, either))
-        if l != nc_type_unknown() and r != nc_type_unknown():
-            do say_add(texts, nc_type_name(cx.pool, cx.nodes, r))
-        end
-        do refuse(cx.pool.source, 1430, node.3, texts)
+        do nc_unequal(cx, idx, l, r)
     end
     return nc_type_bool()
 end
 
--- An operator on two ints.
+-- An operator, or a range, of two ints.
 func nc_infer_two(cx, env, idx, result):
-    let kids = get(cx.nodes, idx).2
-    do nc_infer_want(cx, env, get(kids, 0), nc_type_int())
-    do nc_infer_want(cx, env, get(kids, 1), nc_type_int())
+    do nc_infer_want(cx, env, idx, 0, nc_type_int())
+    do nc_infer_want(cx, env, idx, 1, nc_type_int())
     return result
 end
 
 -- The left side may decide, so a path does not end at a call on the right.
 func nc_infer_and_or(cx, env, idx):
-    let kids = get(cx.nodes, idx).2
-    do nc_infer_want(cx, env, get(kids, 0), nc_type_bool())
+    do nc_infer_want(cx, env, idx, 0, nc_type_bool())
     let ended = cx.ended
-    do nc_infer_want(cx, env, get(kids, 1), nc_type_bool())
+    do nc_infer_want(cx, env, idx, 1, nc_type_bool())
     cx.ended = ended
     return nc_type_bool()
 end
@@ -1384,11 +1392,11 @@ func nc_infer_expr(cx, env, idx):
         return nc_infer_two(cx, env, idx, nc_type_int())
     end
     if equal(tag, "not"):
-        do nc_infer_want(cx, env, get(node.2, 0), nc_type_bool())
+        do nc_infer_want(cx, env, idx, 0, nc_type_bool())
         return nc_type_bool()
     end
     if equal(tag, "bnot"):
-        do nc_infer_want(cx, env, get(node.2, 0), nc_type_int())
+        do nc_infer_want(cx, env, idx, 0, nc_type_int())
         return nc_type_int()
     end
     if equal(tag, "tuple"):
@@ -1401,11 +1409,10 @@ func nc_infer_expr(cx, env, idx):
 end
 
 -- What a builtin of fixed types takes, a letter for each argument, and what it
--- gives back. The letters differ in what a wrong argument is told, and where:
---   i  an int, and m  a buffer: 430, at the argument's own line
---   w  a string to be written: 430, at the call's line
---   s  a string: 438 for a buffer, 430 for anything else, at the call's line
---   b  a buffer: 437, at the call's line
+-- gives back. The letters differ in the number a wrong argument is refused with:
+--   i  an int, m  a buffer, and w  a string to be written: 430
+--   s  a string: 438 for a buffer, 430 for anything else
+--   b  a buffer: 437
 -- A builtin whose types depend on its arguments, or that takes any number of
 -- them, has rules of its own (nc_infer_builtin, nc_infer_store): here it is "?".
 func nc_builtin_types(pool, name):
@@ -1460,25 +1467,25 @@ func nc_builtin_types(pool, name):
     return ("?", nc_type_unknown())
 end
 
--- Types the first arguments of a call, as many as there are letters.
-func nc_infer_args(cx, env, kids, letters, place):
+-- Types the first arguments of the call idx, as many as there are letters.
+func nc_infer_args(cx, env, idx, letters):
     let i = 0
     while i < length(letters):
         let letter = index(letters, i)
-        let t = nc_infer_expr(cx, env, get(kids, i))
+        let t = nc_infer_expr(cx, env, nc_infer_kid(cx, idx, i))
         if letter == 'i':
-            do nc_infer_same(cx, t, nc_type_int(), nc_infer_place(cx, get(kids, i)))
+            do nc_infer_fit(cx, idx, i, t, nc_type_int())
         elif letter == 'm':
-            do nc_infer_same(cx, t, nc_type_buffer(), nc_infer_place(cx, get(kids, i)))
+            do nc_infer_fit(cx, idx, i, t, nc_type_buffer())
         elif letter == 'b':
             if t != nc_type_buffer() and t != nc_type_unknown():
-                do refuse_word(cx.pool, 437, place, "")
+                do nc_misfit(cx, 437, idx, i, t, nc_type_buffer())
             end
         else:
             if letter == 's' and t == nc_type_buffer():
-                do refuse_word(cx.pool, 438, place, "")
+                do nc_misfit(cx, 438, idx, i, t, nc_type_string())
             end
-            do nc_infer_same(cx, t, nc_type_string(), place)
+            do nc_infer_fit(cx, idx, i, t, nc_type_string())
         end
         i = i + 1
     end
@@ -1490,7 +1497,7 @@ func nc_infer_builtin(cx, env, idx):
     let name = get(node.1, 0)
     let kids = node.2
     if err_is_void_builtin(name):
-        do refuse_word(cx.pool, 440, node.3, name)
+        do nc_no_value(cx, idx)
     end
     if equal(name, "decimal"):
         do refuse_word(cx.pool, 449, node.3, "")
@@ -1503,22 +1510,22 @@ func nc_infer_builtin(cx, env, idx):
     end
     -- The count comes first: no argument is typed in a call that has too many.
     if not err_value_builtin_arity_ok(name, count(kids)):
-        do refuse_word(cx.pool, 420, node.3, name)
+        do nc_wrong_count(cx, idx)
     end
     if equal(name, "get") or equal(name, "count"):
         return nc_infer_get(cx, env, idx)
     end
     if equal(name, "concat"):
-        do nc_infer_text_pieces(cx, env, kids, 0, node.3)
+        do nc_infer_text_pieces(cx, env, idx, 0)
         return nc_type_string()
     end
     if equal(name, "extend"):
-        do nc_infer_args(cx, env, kids, "b", node.3)
-        do nc_infer_text_pieces(cx, env, kids, 1, node.3)
+        do nc_infer_args(cx, env, idx, "b")
+        do nc_infer_text_pieces(cx, env, idx, 1)
         return nc_type_int()
     end
     let types = nc_builtin_types(cx.pool, name)
-    do nc_infer_args(cx, env, kids, types.0, node.3)
+    do nc_infer_args(cx, env, idx, types.0)
     return types.1
 end
 
@@ -1527,10 +1534,10 @@ func nc_infer_get(cx, env, idx):
     let node = get(cx.nodes, idx)
     let a = nc_infer_expr(cx, env, get(node.2, 0))
     if count(node.2) == 2:
-        do nc_infer_want(cx, env, get(node.2, 1), nc_type_int())
+        do nc_infer_want(cx, env, idx, 1, nc_type_int())
     end
     if a != nc_type_unknown() and not nc_type_is_array(cx.pool, a):
-        do refuse_word(cx.pool, 435, node.3, "")
+        do nc_misfit(cx, 435, idx, 0, a, nc_type_intern_array(cx.pool, nc_type_unknown()))
     end
     if count(node.2) == 1:
         return nc_type_int()
@@ -1541,16 +1548,17 @@ func nc_infer_get(cx, env, idx):
     return nc_type_array_elem(cx.pool, a)
 end
 
--- The pieces of concat and extend, from kids[i] on: each a string (438 for a
--- buffer, 430 for anything else), or decimal(n) or decimal(n, width) written in
--- place, n an int and width an int literal from 1 to 20 (449).
-func nc_infer_text_pieces(cx, env, kids, i, place):
+-- The pieces of concat and extend, the call idx, from kid i on: each a string (438
+-- for a buffer, 430 for anything else), or decimal(n) or decimal(n, width) written
+-- in place, n an int and width an int literal from 1 to 20 (449).
+func nc_infer_text_pieces(cx, env, idx, i):
+    let kids = get(cx.nodes, idx).2
     while i < count(kids):
         let piece = get(cx.nodes, get(kids, i))
         if nc_is_decimal_piece(piece):
             let args = piece.2
             if count(args) != 1 and count(args) != 2:
-                do refuse_word(cx.pool, 420, piece.3, "decimal")
+                do nc_wrong_count(cx, get(kids, i))
             end
             if count(args) == 2:
                 let wn = get(cx.nodes, get(args, 1))
@@ -1562,13 +1570,13 @@ func nc_infer_text_pieces(cx, env, kids, i, place):
                     do refuse_word(cx.pool, 449, piece.3, "")
                 end
             end
-            do nc_infer_want(cx, env, get(args, 0), nc_type_int())
+            do nc_infer_want(cx, env, get(kids, i), 0, nc_type_int())
         else:
             let t = nc_infer_expr(cx, env, get(kids, i))
             if t == nc_type_buffer():
-                do refuse_word(cx.pool, 438, place, "")
+                do nc_misfit(cx, 438, idx, i, t, nc_type_string())
             end
-            do nc_infer_same(cx, t, nc_type_string(), place)
+            do nc_infer_fit(cx, idx, i, t, nc_type_string())
         end
         i = i + 1
     end
@@ -1591,7 +1599,7 @@ func nc_infer_callee(cx, idx):
         do refuse_word(cx.pool, 421, node.3, "")
     end
     if callee.2 != count(node.2):
-        do refuse_word(cx.pool, 420, node.3, name)
+        do nc_wrong_count(cx, idx)
     end
     do set(cx.callees, idx, callee.1 + 1)
     return callee.1
@@ -1620,7 +1628,7 @@ end
 -- stands on ends here. A call that no path comes to is not compiled, so the copy
 -- it calls is typed and no more.
 func nc_infer_call_to(cx, idx, fn, n):
-    let to = nc_infer_copy_of(cx, fn, n, nc_infer_place(cx, idx))
+    let to = nc_infer_copy_of(cx, fn, n, idx)
     if nc_infer_reached(cx):
         do add(get(cx.copies, cx.at).calls, (idx, to))
     end
@@ -1635,8 +1643,9 @@ func nc_infer_call_to(cx, idx, fn, n):
     return callee.returns
 end
 
--- The copy of function fn for the n types in cx.parts, made if there is none.
-func nc_infer_copy_of(cx, fn, n, place):
+-- The copy of function fn for the n types in cx.parts, made for this call if there
+-- is none.
+func nc_infer_copy_of(cx, fn, n, call):
     let as_type = nc_type_intern(cx.pool, nc_copy_kind_base() + fn, cx.parts, cx.used, n)
     while count(cx.copy_at) <= as_type:
         do add(cx.copy_at, 0 - 1)
@@ -1645,26 +1654,26 @@ func nc_infer_copy_of(cx, fn, n, place):
         return get(cx.copy_at, as_type)
     end
     if count(cx.copies) >= nc_poly_max_instances():
-        do refuse_word(cx.pool, 1441, place, int_to_str(nc_poly_max_instances()))
+        do refuse_word(cx.pool, 1441, nc_infer_place(cx, call), int_to_str(nc_poly_max_instances()))
     end
     let params = nc_type_children(cx.pool, as_type)
     let i = 0
     while i < n:
         if nc_type_depth(cx, get(params, i)) > nc_type_depth_limit():
-            do nc_too_deep(cx, fn, place)
+            do nc_too_deep(cx, fn, nc_infer_place(cx, call))
         end
         i = i + 1
     end
     do set(cx.copy_at, as_type, count(cx.copies))
-    return nc_infer_add_copy(cx, fn, params)
+    return nc_infer_add_copy(cx, fn, params, call)
 end
 
-func nc_infer_add_copy(cx, fn, params):
+func nc_infer_add_copy(cx, fn, params, call):
     let node = nc_infer_fn_node(cx, fn)
     do nc_check_input_scope(cx.pool, cx.nodes, node)
     let traps = nc_func_traps(cx.nodes, node)
     let at = count(cx.copies)
-    do add(cx.copies, Copy(fn, params, cx.at, nc_type_unknown(), new_array(int), true, true, new_array((int, int)), new_array((int, int, int, int)), traps, false, 0 - 1))
+    do add(cx.copies, Copy(fn, params, cx.at, call, nc_type_unknown(), 0, new_array(int), true, true, false, new_array((int, int)), new_array((int, int, int, int)), traps, false, 0 - 1))
     return at
 end
 
@@ -1684,7 +1693,7 @@ func nc_infer_assign(cx, env, idx):
     let t = nc_infer_expr(cx, env, get(node.2, 0))
     let code = nc_type_rebind(cx.pool, li.2, t)
     if code != 0:
-        do refuse_word(cx.pool, code, node.3, "")
+        do nc_cannot_take(cx, code, idx, li.2, t)
     end
     return nc_class_env_set_idx(env, li.1, t)
 end
@@ -1706,7 +1715,7 @@ func nc_infer_field_assign(cx, env, idx):
         let record = get(get(cx.nodes, nc_type_record_decl(cx.pool, li.2)).1, 0)
         do refuse(cx.pool.source, 1450, node.3, say_three(get(node.1, 0), record, ""))
     end
-    do nc_infer_same(cx, t, get(nc_type_children(cx.pool, li.2), at), node.3)
+    do nc_infer_fit(cx, idx, 0, t, get(nc_type_children(cx.pool, li.2), at))
     return env
 end
 
@@ -1725,10 +1734,13 @@ func nc_infer_return(cx, env, idx):
         return env
     end
     if copy.returns != nc_type_unknown():
-        do nc_infer_same(cx, t, copy.returns, node.3)
+        if t != copy.returns and t != nc_type_unknown():
+            do nc_two_results(cx, idx, t)
+        end
         return env
     end
     copy.returns = t
+    copy.gives = idx
     let i = 0
     while i < count(copy.waiting):
         let caller = get(cx.copies, get(copy.waiting, i))
@@ -1750,13 +1762,13 @@ func nc_infer_do(cx, env, idx):
     end
     let name = get(call.1, 0)
     if count(call.2) != err_void_builtin_arity(name):
-        do refuse_word(cx.pool, 420, call.3, name)
+        do nc_wrong_count(cx, get(node.2, 0))
     end
     if equal(name, "add") or equal(name, "set"):
-        do nc_infer_store(cx, env, call.2, call.3)
+        do nc_infer_store(cx, env, get(node.2, 0))
         return env
     end
-    do nc_infer_args(cx, env, call.2, nc_builtin_types(cx.pool, name).0, call.3)
+    do nc_infer_args(cx, env, get(node.2, 0), nc_builtin_types(cx.pool, name).0)
     if equal(name, "process_exit") and nc_infer_reached(cx):
         let copy = get(cx.copies, cx.at)
         copy.stops = true
@@ -1764,21 +1776,23 @@ func nc_infer_do(cx, env, idx):
     return env
 end
 
--- add(a, v) and set(a, i, v): a is an array and v one of its items.
-func nc_infer_store(cx, env, kids, place):
+-- add(a, v) and set(a, i, v): a is an array and v one of its items (435, 436).
+func nc_infer_store(cx, env, idx):
+    let kids = get(cx.nodes, idx).2
     let a = nc_infer_expr(cx, env, get(kids, 0))
     if count(kids) == 3:
-        do nc_infer_want(cx, env, get(kids, 1), nc_type_int())
+        do nc_infer_want(cx, env, idx, 1, nc_type_int())
     end
     let v = nc_infer_expr(cx, env, get(kids, count(kids) - 1))
     if a == nc_type_unknown():
         return 0
     end
     if not nc_type_is_array(cx.pool, a):
-        do refuse_word(cx.pool, 435, place, "")
+        do nc_misfit(cx, 435, idx, 0, a, nc_type_intern_array(cx.pool, nc_type_unknown()))
     end
-    if v != nc_type_array_elem(cx.pool, a) and v != nc_type_unknown():
-        do refuse_word(cx.pool, 436, place, "")
+    let item = nc_type_array_elem(cx.pool, a)
+    if v != item and v != nc_type_unknown():
+        do nc_misfit(cx, 436, idx, count(kids) - 1, v, item)
     end
     return 0
 end
@@ -1805,7 +1819,7 @@ func nc_infer_join(cx, entry, ends, place):
             if t == nc_type_unknown():
                 t = u
             elif u != t and u != nc_type_unknown():
-                do refuse_word(cx.pool, 430, place, "")
+                do nc_two_paths(cx, place, nc_pget(entry.1, i), t, u)
             end
             j = j + 1
         end
@@ -1824,7 +1838,7 @@ end
 -- came in with. When none of these comes to its end, the path has ended.
 func nc_infer_if(cx, env, idx):
     let node = get(cx.nodes, idx)
-    do nc_infer_want(cx, env, get(get(cx.nodes, get(node.2, 0)).2, 0), nc_type_bool())
+    do nc_infer_want(cx, env, get(node.2, 0), 0, nc_type_bool())
     let before = cx.ended
     let dead = cx.dead
     let ends = nc_exits_new()
@@ -1837,7 +1851,7 @@ func nc_infer_if(cx, env, idx):
         if equal(arm.0, "else"):
             has_else = true
         elif i > 0:
-            do nc_infer_want(cx, env, get(arm.2, 0), nc_type_bool())
+            do nc_infer_want(cx, env, get(node.2, i), 0, nc_type_bool())
         end
         let stuck = cx.ended
         cx.dead = cx.dead or stuck
@@ -1881,7 +1895,7 @@ end
 
 func nc_infer_while(cx, env, idx):
     let node = get(cx.nodes, idx)
-    do nc_infer_want(cx, env, get(node.2, 0), nc_type_bool())
+    do nc_infer_want(cx, env, idx, 0, nc_type_bool())
     return nc_infer_loop_body(cx, env, env, get(node.2, 1), node.3)
 end
 
@@ -1897,9 +1911,7 @@ end
 func nc_infer_for_header(cx, env, idx):
     let node = get(cx.nodes, idx)
     if equal(node.0, "for-range"):
-        do nc_infer_want(cx, env, get(node.2, 0), nc_type_int())
-        do nc_infer_want(cx, env, get(node.2, 1), nc_type_int())
-        return nc_type_int()
+        return nc_infer_two(cx, env, idx, nc_type_int())
     end
     let t = nc_infer_expr(cx, env, get(node.2, 0))
     if t == nc_type_unknown():
@@ -1910,23 +1922,9 @@ func nc_infer_for_header(cx, env, idx):
         return nc_type_array_elem(cx.pool, t)
     end
     if t != nc_type_string() and t != nc_type_buffer():
-        do refuse_word(cx.pool, 451, node.3, nc_not_items(cx.pool, t))
+        do nc_no_part(cx, 451, get(node.2, 0), "", t)
     end
     return nc_type_int()
-end
-
--- What ERR 451 calls the value a for cannot go through.
-func nc_not_items(pool, t):
-    if t == nc_type_int():
-        return "a number; to count, write 'for NAME in 0 until STOP:'"
-    end
-    if t == nc_type_bool():
-        return "a true or false value"
-    end
-    if nc_type_any_record(pool, t):
-        return "a record"
-    end
-    return "a tuple; put its parts in an array, with new_array and add"
 end
 
 -- The body's environment, or ERR 452 for a name that already has a value: a loop
@@ -2076,6 +2074,7 @@ func nc_infer_visit(cx, at):
     if not cx.ended:
         do refuse_word(cx.pool, 406, fn.3, get(fn.1, 0))
     end
+    copy.typed = true
     return 0
 end
 
@@ -2092,7 +2091,7 @@ end
 -- they waited for has made due again.
 func nc_infer_program(pool, nodes, prog_idx):
     let cx = nc_infer_new(pool, nodes, prog_idx)
-    do nc_infer_add_copy(cx, nc_func_lookup(nodes, prog_idx, "main").1, new_array(int))
+    do nc_infer_add_copy(cx, nc_func_lookup(nodes, prog_idx, "main").1, new_array(int), 0)
     let again = true
     while again:
         again = false
@@ -2129,7 +2128,7 @@ func nc_infer_finish(cx):
         main.returns = nc_type_int()
     end
     if main.returns != nc_type_int() and main.returns != nc_type_bool() and not nc_type_is_renderable_aggregate(cx.pool, main.returns):
-        do refuse_word(cx.pool, 432, nc_infer_fn_node(cx, main.fn).3, "")
+        do refuse_word(cx.pool, 432, nc_infer_fn_node(cx, main.fn).3, say_a(cx, main.returns))
     end
     return 0
 end
