@@ -45,10 +45,14 @@
 --   - the source read from a pipe that does not wait, and from a pipe fed in
 --     pieces of 4,096 bytes, gives the same program or refusal as from a file;
 --   - the ast-dump route (docs/LANGUAGE.md section 8);
---   - the five memory shapes the compiler was once too greedy on, each
---     compiled within its ceiling under a 4 GiB address-space limit, 20
---     seconds of processor time and 30 seconds in all, and each program run
---     the same way, giving its answer within 128 MiB;
+--   - a program's functions stand in it in the order of the calls;
+--   - as many function instances as there may be, and one more, refused;
+--   - the eleven shapes the compiler was once too greedy on, eight in memory, two
+--     in time and one in stack, each compiled within its ceiling under a 4 GiB address-space
+--     limit, 20 seconds of processor time (one in 3) and 30 seconds in all, and
+--     each program run the same way, giving its answer within 128 MiB;
+--   - a function whose copies grow without end, and one of thousands of copies
+--     that call each other, refused within the same limits;
 --   - the check runner itself: given a stand-in compiler that breaks the
 --     compiler's contract one way at a time, it must find each (see below);
 --     and given a second compiler (run --same), it must find a program that
@@ -559,6 +563,24 @@ func cli_refusal(k, source, words):
     return why
 end
 
+-- A source the compiler must make a program of, and marks, four bytes for each:
+-- the program must hold each mark once, and in this order.
+func cli_in_order(k, source, marks):
+    let d = cli_stage(k, source)
+    let why = cli_judge(k, d, cli_compile(k, d), 0, "0\n", "")
+    if length(why) != 0: return why end
+    let made = cli_file(cli_aout(d)).1
+    let found = new_buffer()
+    for at in 0 until length(made):
+        for i in 0 until length(marks) / 4:
+            let mark = slice(marks, 4 * i, 4 * i + 4)
+            if text_begins(slice(made, at, length(made)), mark): do extend(found, mark) end
+        end
+    end
+    if equal(freeze(found), marks): return "" end
+    return concat("the program holds the marks ", freeze(found), " and not ", marks)
+end
+
 -- A good compile over an old a.out whose standard output is how: 1 closed,
 -- 2 /dev/full, 3 a pipe whose reader has gone. It must publish image whole,
 -- say that the marker could not be written and end with status 1.
@@ -826,13 +848,15 @@ func cli_pieces(k, f, status, out, err):
     return ""
 end
 
--- The source f, compiled with an address-space limit of 4 GiB, 20 seconds
+-- The source f, compiled with an address-space limit of 4 GiB, so many seconds
 -- of processor time and 30 in all: the compiler must succeed within ceiling
--- KiB, and the program, run the same way, must print answer (and a newline)
--- within 131,072 KiB.
-func cli_ceiling(k, f, ceiling, answer):
+-- KiB, and the program, run the same way but with 20 seconds of processor time,
+-- must print answer (and a newline) within 131,072 KiB.
+func cli_ceiling(k, f, ceiling, answer): return cli_within(k, f, 20, ceiling, answer) end
+
+func cli_within(k, f, seconds, ceiling, answer):
     let d = cli_stage(k, f)
-    let ran = cli_run(k, d, cli_reading(k, concat(d, "/source.herb")), cli_writing(k, concat(d, "/out")), cli_writing(k, concat(d, "/err")), 18, 0, 4294967296, 20, 30)
+    let ran = cli_run(k, d, cli_reading(k, concat(d, "/source.herb")), cli_writing(k, concat(d, "/out")), cli_writing(k, concat(d, "/err")), 18, 0, 4294967296, seconds, 30)
     let why = cli_judge(k, d, ran, 0, "0\n", "")
     if length(why) == 0 and k.peak > ceiling: why = "the compiler used more memory than the check allows" end
     if length(why) == 0 and not cli_program(k, cli_aout(d)): why = "what the compiler wrote is not a plain file holding a Linux x86-64 program" end
@@ -851,6 +875,16 @@ func cli_ceiling(k, f, ceiling, answer):
     return ""
 end
 
+-- The source f, compiled with the same limits: the compiler must refuse it in these
+-- words within ceiling KiB.
+func cli_refused_within(k, f, ceiling, words):
+    let d = cli_stage(k, f)
+    let ran = cli_run(k, d, cli_reading(k, concat(d, "/source.herb")), cli_writing(k, concat(d, "/out")), cli_writing(k, concat(d, "/err")), 18, 0, 4294967296, 20, 30)
+    let why = cli_judge(k, d, ran, 1, "", words)
+    if length(why) == 0 and k.peak > ceiling: why = "the compiler used more memory than the check allows" end
+    return why
+end
+
 -- s, n times over.
 func cli_times(s, n):
     let b = new_buffer()
@@ -861,11 +895,109 @@ func cli_times(s, n):
     return freeze(b)
 end
 
--- The five sources of the memory checks. Each answer is arithmetic: 2,000
--- steps of one; the sum of 1 to 2,000 plus get(a, 0).1 (1), get(a, 1).0 (1)
--- and a buffer's length (1); and for branch_dense(n), all locals kept,
--- n(n+1)/2 + 7n, one +3 instead of +7 (4 less), and an early return at n/2,
+-- The sources of those checks. Each answer is arithmetic: the 7 that goes down
+-- the chain; 2,000 steps of one; the sum of 1 to 2,000 plus get(a, 0).1 (1),
+-- get(a, 1).0 (1) and a buffer's length (1); and for branch_dense(n), all locals
+-- kept, n(n+1)/2 + 7n, one +3 instead of +7 (4 less), and an early return at n/2,
 -- (n/2+1)(n/2+2)/2 + 7(n/2).
+func cli_chain():
+    let b = new_buffer()
+    do extend(b, "func main(): return f0(7) end\n")
+    for i in 0 until 3000: do extend(b, "func f", decimal(i), "(x): return f", decimal(i + 1), "(x) end\n") end
+    do extend(b, "func f3000(x): return x end\n")
+    return freeze(b)
+end
+
+-- A main that adds up what n functions give, 1 each: n + 1 function instances.
+-- The call of function f stands on line n + 3 + f.
+func cli_instances(n):
+    let b = new_buffer()
+    for i in 0 until n: do extend(b, "func f", decimal(i), "(): return 1 end\n") end
+    do extend(b, "func main():\nlet n = 0\n")
+    for i in 0 until n: do extend(b, "n = n + f", decimal(i), "()\n") end
+    do extend(b, "return n\nend\n")
+    return freeze(b)
+end
+
+-- 3,000 functions in a row, each given what the one before gave: 1 is added 3,000
+-- times. open and close stand around the row.
+func cli_row(open, close):
+    let b = new_buffer()
+    for i in 0 until 3000: do extend(b, "func f", decimal(i), "(x): return x + 1 end\n") end
+    do extend(b, "func main():\nlet x = 0\n", open)
+    for i in 0 until 3000: do extend(b, "x = f", decimal(i), "(x)\n") end
+    do extend(b, close, "return x\nend\n")
+    return freeze(b)
+end
+
+-- h has a copy for each type of a, which grows, with each choice of a number or a
+-- bool for its last four arguments. Line 22 is the last call.
+func cli_growing():
+    let b = new_buffer()
+    let same = "h(s, a, b0, b1, b2, b3)"
+    do extend(b, "func h(n, a, b0, b1, b2, b3):\nlet s = 0\nif n > 0:\n")
+    for i in 0 until 10: do extend(b, "s = ", cli_times(concat(same, " + "), 7), same, "\n") end
+    do extend(b, "s = h(s, a, true, b1, b2, b3)\ns = h(s, a, 1, b1, b2, b3)\ns = h(s, a, b0, true, b2, b3)\ns = h(s, a, b0, 1, b2, b3)\n")
+    do extend(b, "s = h(s, a, b0, b1, true, b3)\ns = h(s, a, b0, b1, 1, b3)\ns = h(s, a, b0, b1, b2, true)\ns = h(s, a, b0, b1, b2, 1)\n")
+    do extend(b, "s = h(s, (a, 1), b0, b1, b2, b3)\nend\nreturn s + 1\nend\nfunc main(): return h(0, 1, 1, 1, 1, 1) end\n")
+    return freeze(b)
+end
+
+-- h has a copy for each choice of five kinds for its five arguments, 3,125, and each
+-- copy calls ten, met before it as often as not. main's call of it gives 1.
+func cli_choices():
+    let turns = "s = h(c, d, e, f, 1)\ns = h(c, d, e, f, true)\ns = h(c, d, e, f, \"s\")\ns = h(c, d, e, f, (1, 1))\ns = h(c, d, e, f, new_buffer())\n"
+    return concat("func h(b, c, d, e, f):\nlet s = 0\nif s > 0:\n", turns, turns, "end\nreturn s + 1\nend\nfunc main(): return h(1, 1, 1, 1, 1) end\n")
+end
+
+-- h has 3,125 copies, as above, and calls ten in each of 25 statements, so many are
+-- first called before one of them is known to come back. Line 34 is the mistake.
+func cli_sums():
+    let b = new_buffer()
+    let kinds = new_array(string)
+    do add(kinds, "1")
+    do add(kinds, "true")
+    do add(kinds, "\"s\"")
+    do add(kinds, "(1, 1)")
+    do add(kinds, "new_buffer()")
+    do extend(b, "func h(n, b, c, d, e, f):\nlet s = 0\nif n > 0:\n")
+    for x in kinds:
+        for y in kinds:
+            do extend(b, "s = 0")
+            for z in kinds: do extend(b, " + h(s, e, f, ", x, ", ", y, ", ", z, ") + h(s, ", x, ", ", y, ", ", z, ", b, c)") end
+            do extend(b, "\n")
+        end
+    end
+    do extend(b, "end\nreturn s + 1\nend\nfunc main():\nlet r = h(0, 1, 1, 1, 1, 1)\nreturn r + \"bad\"\nend\n")
+    return freeze(b)
+end
+
+-- 4,094 functions in a row, the first 1,000 each calling the next from inside a for
+-- and the last from inside 1,996 of them, and then one of 3,500 statements and 1,996
+-- ifs: with main, as many functions as there may be. main gives 7 without them.
+func cli_deep():
+    let b = new_buffer()
+    for i in 0 until 1000: do extend(b, "func f", decimal(i), "(): for k in 0 until 1: return f", decimal(i + 1), "() end return 0 end\n") end
+    for i in 1000 until 4093: do extend(b, "func f", decimal(i), "(): return f", decimal(i + 1), "() end\n") end
+    do extend(b, "func f4093():\n")
+    for i in 0 until 1996: do extend(b, "for k", decimal(i), " in 0 until 1:\n") end
+    do extend(b, "return leaf()\n", cli_times("end\n", 1996), "return 0\nend\nfunc leaf():\nlet a = new_array(int)\n")
+    do extend(b, cli_times("let u = 0\n", 3500), cli_times("if true:\n", 1996), "return get(a, 0)\n", cli_times("end\n", 1996), "return get(a, 0)\nend\n")
+    do extend(b, "func main():\nif 1 > 2: return f0() end\nreturn 7\nend\n")
+    return freeze(b)
+end
+
+-- 1,000 ifs in a row, each arm with a function of its own. x is never above the
+-- if's number, so each takes its else, which adds 1.
+func cli_arms():
+    let b = new_buffer()
+    for i in 0 until 2000: do extend(b, "func f", decimal(i), "(x): return x + 1 end\n") end
+    do extend(b, "func main():\nlet x = 0\n")
+    for i in 0 until 1000: do extend(b, "if x > ", decimal(i), ": x = f", decimal(i), "(x) else: x = f", decimal(i + 1000), "(x) end\n") end
+    do extend(b, "return x\nend\n")
+    return freeze(b)
+end
+
 func cli_calls(): return concat("func f(x): return x + 1 end\nfunc main():\nlet x = 0\n", cli_times("x = f(x)\n", 2000), "return x\nend\n") end
 
 func cli_tuples(): return concat("func main():\nlet x = 0\n", cli_times("x = (x + 1, (2, 3)).0\n", 2000), "return x\nend\n") end
@@ -1159,6 +1291,15 @@ func main():
 
     -- Memory, first, while this check holds little: what a compile's peak
     -- counts includes what this program held when it started it.
+    do cli_tally(k, "a chain of 3,000 functions, each giving back a call of the next, compiles within 64 MiB and 20 seconds of processor time and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_chain(), 65536, "7"), "")
+    do cli_tally(k, "a row of 3,000 functions, each given what the one before gave, compiles within 64 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_row("", ""), 65536, "3000"), "")
+    do cli_tally(k, "the same row inside an if, after 1,000 others, compiles within 64 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_row(concat(cli_times("if x > 0: x = 0 end\n", 1000), "if x == 0:\n"), "end\n"), 65536, "3000"), "")
+    do cli_tally(k, "a function of 3,125 copies, each calling ten of them, compiles within 320 MiB and 3 seconds of processor time and runs within 128 MiB, under a 4 GiB address-space limit", cli_within(k, cli_choices(), 3, 327680, "1"), "")
+    do cli_tally(k, "a function of 26 lines whose copies grow without end, with four arguments that may be a number or a bool and 89 calls of itself in an if, is refused within 128 MiB and 20 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_growing(), 131072, "line 22: native-subset: polymorphic instantiation does not terminate (ERR 441)\n"), "")
+    do cli_tally(k, "1,000 ifs with a function of its own in each arm compile within 64 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arms(), 65536, "1000"), "")
+    do cli_tally(k, "a program of 4,096 function instances, as many as there may be, compiles within 64 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_instances(4095), 65536, "4095"), "")
+    do cli_tally(k, "a function of 3,125 copies that calls ten of them in one statement, 25 times over, in an if, is refused for the mistake in main within 96 MiB and 20 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_sums(), 98304, "line 34: native-subset: structural type conflict (ERR 430)\n"), "")
+    do cli_tally(k, "a row of 4,096 functions, the last two 1,996 blocks deep, the compiler's worst use of its stack that is known, compiles within 192 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_deep(), 196608, "7"), "")
     do cli_tally(k, "2,000 calls compile within 128 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_calls(), 131072, "2000"), "")
     do cli_tally(k, "2,000 tuple projections compile within 128 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_tuples(), 131072, "2000"), "")
     do cli_tally(k, "2,000 array adds and reads and a buffer compile within 128 MiB, and the program reserves its heap and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_heap(), 131072, "2001003"), "")
@@ -1192,8 +1333,14 @@ func main():
     if length(why) == 0: why = cli_aout_holds(k, d, image42) end
     if length(why) == 0 and cli_mode(k, cli_aout(d)) != 384: why = "a.out's permissions are not 0600" end
     do cli_tally(k, "under umask 077 a.out is made readable and writable by its owner alone (0600)", why, "")
+    -- f adds the bytes AAAA to what it is given, p BBBB and q CCCC. The call of p
+    -- waits for what f gives, so inference meets q before it.
+    let calls = "func main():\n    let x = 1\n    if x == 1:\n        x = f(1)\n        x = p(x)\n    else:\n        x = q(1)\n    end\n    return x\nend\n"
+    let adds = "func q(n): return n + 1128481603 end\nfunc p(n): return n + 1111638594 end\nfunc f(n): return n + 1094795585 end\n"
+    do cli_tally(k, "a program's functions stand in it in the order of the calls, not in that of the source or of inference", cli_in_order(k, concat(calls, adds), "AAAABBBBCCCC"), "")
     do cli_tally(k, "a lexical refusal leaves an old a.out as it was", cli_refusal(k, "func main():\n    return $\nend\n", "line 2: unexpected character (ERR 101)\n"), "")
     do cli_tally(k, "a structural refusal leaves an old a.out as it was", cli_refusal(k, "func main():\n    return 42\n", "line 3: expected end (ERR 203)\n"), "")
+    do cli_tally(k, "a program of 4,097 function instances is refused at the call that makes the last, and leaves an old a.out as it was", cli_refusal(k, cli_instances(4096), "line 8194: native-subset: polymorphic instantiation does not terminate (ERR 441)\n"), "")
     do cli_tally(k, "a native refusal (a name bound nowhere) leaves an old a.out as it was", cli_refusal(k, "func main():\n    return unknown\nend\n", "line 2: native-subset: forbidden construct 'undefined-name' (ERR 404)\n"), "")
     do cli_tally(k, "with its standard output closed, a good compile publishes the whole program, says the marker could not be written and ends with status 1", cli_unmarked(k, image42, 1), "")
     do cli_tally(k, "with its standard output a full device, a good compile publishes the whole program, says the marker could not be written and ends with status 1", cli_unmarked(k, image42, 2), "")

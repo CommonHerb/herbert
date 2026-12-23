@@ -1753,6 +1753,45 @@ func make_label(prefix, n):
     return freeze(buf)
 end
 
+-- Lowering puts a RET behind a call that never comes back, so what follows on
+-- that path never runs, and may work on values that are never made and have no
+-- type. This leaves it out, up to the first label that a path which does run
+-- comes to: forward branches are the only ones to a label not yet passed.
+func drop_dead_code(ir):
+    let out = new_array((int, int, int, int, int, string, int))
+    let targets = new_array(string)
+    let live = true
+    let i = 0
+    while i < count(ir):
+        let item = get(ir, i)
+        if item.0 == 1:
+            live = live or err_name_seen(targets, item.5)
+            do add(out, item)
+        elif live:
+            do add(out, item)
+            if length(item.5) > 0:
+                do add(targets, item.5)
+            end
+            live = item.1 != op_br() and item.1 != op_ret()
+        end
+        i = i + 1
+    end
+    return out
+end
+
+-- Whether a copy holds a call of one that never comes back. drop_dead_code changes
+-- no other code; asking first saves its time and memory on a long function.
+func has_dead_code(copies, copy):
+    let i = 0
+    while i < count(copy.calls):
+        if get(copies, get(copy.calls, i).1).returns == nc_type_unknown():
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
 func collect_labels_loop(ir, i, n, pc, labels):
     while i < n:
         let item = get(ir, i)
@@ -2087,7 +2126,24 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
     if equal(name, "append") or equal(name, "add") or equal(name, "set") or equal(name, "flogger") or equal(name, "process_exit"):
         return fault("void builtin in expression")
     end
-    return emit_instr_line(ir, op_call(), nc_poly_lowered_call_target(type_pool, poly, caller_inst_idx, call_node_idx, call_line), count(kids), call_line)
+    return emit_user_call(call_node_idx, count(kids), call_line, ir, get(poly, caller_inst_idx), poly)
+end
+
+-- A call goes to the copy inference chose for it (nc_infer_call_to), and one
+-- that never comes back ends its path. A call that was given none waits for a
+-- value that is never made: drop_dead_code takes it out, and the copy it names
+-- here, one more than there are, is refused by the scan if it ever stayed (426).
+func emit_user_call(node_idx, argc, line, ir, caller, copies):
+    let i = nc_note_find(caller.calls, node_idx)
+    if i == 0 - 1:
+        return emit_instr_line(ir, op_call(), count(copies), argc, line)
+    end
+    let target = get(caller.calls, i).1
+    ir = emit_instr_line(ir, op_call(), target, argc, line)
+    if get(copies, target).returns == nc_type_unknown():
+        ir = emit_instr_line(ir, op_ret(), 0, 0, line)
+    end
+    return ir
 end
 
 func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
@@ -2162,12 +2218,12 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
     if equal(tag, "dot"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         if not is_digit(index(get(atoms, 0), 0)):
-            let shape = lowered_field(poly, nodes, caller_inst_idx, node_idx, node)
-            if equal(get(nodes, shape.4).0, "ref-record"):
+            let shape = lowered_note(poly, caller_inst_idx, node_idx)
+            if equal(get(nodes, shape.3).0, "ref-record"):
                 -- In place: the field's words straight from the record's element.
-                return emit_instr_line(ir, op_get_field(), shape.2, 0, line)
+                return emit_instr_line(ir, op_get_field(), shape.1, 0, line)
             end
-            return emit_instr_line(ir, op_tuple_get(), shape.2, 0, line)
+            return emit_instr_line(ir, op_tuple_get(), shape.1, 0, line)
         end
         return emit_instr_line(ir, op_tuple_get(), parse_decimal(get(atoms, 0)), 0, line)
     end
@@ -2355,7 +2411,7 @@ func emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool,
     let items_type = nc_type_unknown()
     ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if not is_range:
-        items_type = lowered_items_type(poly, caller_inst_idx, stmt_idx, line)
+        items_type = lowered_note(poly, caller_inst_idx, stmt_idx).1
         ir = emit_store(ir, items, line)
         env = env_hidden(env)
         ir = emit_instr_line(ir, op_push_int(), 0, 0, line)
@@ -2400,17 +2456,6 @@ func emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool,
     return emit_loop_body(get(kids, count(kids) - 1), top_label, exit_label, line, outer, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
 end
 
--- What a for loop goes through, as inference noted it for this instance beside
--- the field positions. A missing entry means its type stayed unknown there, as
--- after a never-returning helper.
-func lowered_items_type(poly, inst_idx, node_idx, line):
-    let i = nc_poly_field_find_loop(poly.3, inst_idx, node_idx, 0)
-    if i == 0 - 1:
-        return nc_fail(424, line, "")
-    end
-    return get(poly.3, i).2
-end
-
 -- How many items there are, and the item at a position: a string's and a
 -- buffer's are its bytes.
 func items_count_op(t):
@@ -2433,41 +2478,16 @@ func items_get_op(t):
     return op_get()
 end
 
--- (position, field count, declaration) of FIELD in the one record that
--- declares it, or (-1, 0, 0) when no record or more than one does.
-func unique_record_field_loop(nodes, field, i, found):
-    while i < count(nodes):
-        let node = get(nodes, i)
-        if is_record_decl_tag(node.0):
-            let fi = nc_record_field_index(nodes, i, field)
-            if fi != 0 - 1:
-                if found.0 != 0 - 1:
-                    return (0 - 1, 0, 0)
-                end
-                found = (fi, count(node.1) - 1, i)
-            end
-        end
-        i = i + 1
-    end
-    return found
-end
-
--- Inference records each field's position per instance. A missing entry means
--- the value's type stayed unknown there, as after a never-returning helper,
--- whose code the tuple form also compiles; resolve by the field's name when
--- exactly one record declares it.
-func lowered_field(poly, nodes, inst_idx, node_idx, node):
-    let i = nc_poly_field_find_loop(poly.3, inst_idx, node_idx, 0)
+-- What inference noted about a node of this copy (nc_note). One with no note
+-- works on a value that is never made, so it is dead code (drop_dead_code) and
+-- any answer does.
+func lowered_note(poly, caller_inst_idx, node_idx):
+    let notes = get(poly, caller_inst_idx).notes
+    let i = nc_note_find(notes, node_idx)
     if i == 0 - 1:
-        let field = get(node.1, count(node.1) - 1)
-        let u = unique_record_field_loop(nodes, field, 0, (0 - 1, 0, 0))
-        if u.0 == 0 - 1:
-            do nc_fail(446, node.3, field)
-            return (inst_idx, node_idx, 0, 0, 0)
-        end
-        return (inst_idx, node_idx, u.0, u.1, u.2)
+        return (node_idx, 0, 0, 0)
     end
-    return get(poly.3, i)
+    return get(notes, i)
 end
 
 func emit_field_update(k, n, i, slot, value_idx, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
@@ -2501,18 +2521,18 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
     end
     if equal(tag, "field-assign"):
         -- The same code as x = (x.0, ..., e, ..., x.n-1) for a tuple.
-        let shape = lowered_field(poly, nodes, caller_inst_idx, stmt_idx, stmt)
+        let shape = lowered_note(poly, caller_inst_idx, stmt_idx)
         let slot = env_lookup(env, get(atoms, 0))
-        if equal(get(nodes, shape.4).0, "ref-record"):
+        if equal(get(nodes, shape.3).0, "ref-record"):
             -- In place: the field's words go into the record's one element.
-            let fields = nc_type_children(type_pool, nc_record_type(type_pool, nodes, shape.4, new_array(int)).1)
+            let fields = nc_type_children(type_pool, nc_record_type(type_pool, nodes, shape.3, new_array(int)).1)
             ir = emit_instr_line(ir, op_load_local(), slot, 0, line)
             ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-            ir = emit_instr_line(ir, op_set_field(), nc_type_width_tuple(type_pool, fields, 0, shape.2, 0), nc_type_width(type_pool, get(fields, shape.2)), line)
+            ir = emit_instr_line(ir, op_set_field(), nc_type_width_tuple(type_pool, fields, 0, shape.1, 0), nc_type_width(type_pool, get(fields, shape.1)), line)
             return env
         end
-        ir = emit_field_update(shape.2, shape.3, 0, slot, get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        ir = emit_instr_line(ir, op_make_tuple(), shape.3, 0, line)
+        ir = emit_field_update(shape.1, shape.2, 0, slot, get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_instr_line(ir, op_make_tuple(), shape.2, 0, line)
         ir = emit_instr_line(ir, op_store_local(), slot, 0, line)
         return env
     end
@@ -2553,17 +2573,19 @@ func lower_func_poly(func_idx, inst_idx, entry_pc, strings, nodes, prog_idx, typ
     let env = env_from_params(params_node.1)
     let ir = new_array((int, int, int, int, int, string, int))
     let out_env = emit_body(body_node.2, 0, count(body_node.2), env, ir, strings, nodes, prog_idx, type_pool, inst_idx, poly)
+    if has_dead_code(poly, get(poly, inst_idx)):
+        ir = drop_dead_code(ir)
+    end
     let code = resolve_ir(ir)
     let new_array_meta = resolve_new_array_meta(ir)
     let instr_lines = resolve_instr_lines(ir)
     return (name, entry_pc, count(params_node.1), out_env.2, code, new_array_meta, instr_lines)
 end
 
-func lower_program_poly_loop(instances, i, entry_pc, funcs, strings, nodes, prog_idx, type_pool, poly):
-    while i < count(instances):
+func lower_program_poly_loop(i, entry_pc, funcs, strings, nodes, prog_idx, type_pool, poly):
+    while i < count(poly):
         let prog = get(nodes, prog_idx)
-        let inst = get(instances, i)
-        let fn = lower_func_poly(get(prog.2, inst.0), i, entry_pc, strings, nodes, prog_idx, type_pool, poly)
+        let fn = lower_func_poly(get(prog.2, get(poly, i).fn), i, entry_pc, strings, nodes, prog_idx, type_pool, poly)
         do add(funcs, fn)
         i = i + 1
         entry_pc = entry_pc + count(fn.4)
@@ -2571,19 +2593,13 @@ func lower_program_poly_loop(instances, i, entry_pc, funcs, strings, nodes, prog
     return funcs
 end
 
+-- poly is the program's copies in call order (nc_verify_ast), and caller_inst_idx
+-- everywhere above is the number of the one being lowered.
 func lower_program_poly(nodes, prog_idx, type_pool, poly):
     let strings = new_array(string)
     let funcs = new_array((string, int, int, int, array((int, int, int)), array(int), array(int)))
-    funcs = lower_program_poly_loop(poly.0, 0, 0, funcs, strings, nodes, prog_idx, type_pool, poly)
+    funcs = lower_program_poly_loop(0, 0, funcs, strings, nodes, prog_idx, type_pool, poly)
     return (funcs, strings, 0)
-end
-
-func lower_program(nodes, prog_idx, type_pool):
-    let ast_result = nc_verify_ast(nodes, prog_idx, type_pool)
-    if ast_result.0 != 0:
-        return (new_array((string, int, int, int, array((int, int, int)), array(int), array(int))), new_array(string), 0)
-    end
-    return lower_program_poly(nodes, prog_idx, type_pool, ast_result.2)
 end
 
 -- ====================================================================

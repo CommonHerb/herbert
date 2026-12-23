@@ -40,7 +40,7 @@ composition, and so does the aggregate `make verify-local`.
 For a real compiler change, follow `VERIFYING.md`: qualify behavior and faults,
 run `make reseed` (which proves the self-hosting fixpoint and gives every
 case of `make answers`), then `make verify-local`; `make cli` holds the
-compiler's peak memory on its five metadata shapes. When a change should leave
+compiler's peak memory, time and stack on eleven shapes it was once too greedy on. When a change should leave
 the programs that do not use it byte for byte as they were, show that with
 `make answers COMPILER=/absolute/new SAME=/absolute/old` (the committed seed may
 be named as the old): its last line counts the programs both compilers built
@@ -68,24 +68,51 @@ establish independent seed provenance. `make seeds` checks the seed maker itself
 ([VERIFYING.md](../VERIFYING.md)). The steps are set out at the top of
 `tools/reseed.herb`.
 
-## The order of functions
+## How types are found
 
-A function called with different types is compiled once for each, so a program is a list of copies. They are numbered and
-emitted in call order (`nc_in_call_order`): `main`, then the copies `main` calls in the order the calls stand, then what
-those call. The order comes from the program alone, so a change to inference moves no byte of a program it types as before.
+`nc_verify_ast` types the parsed program (`types_and_inference.herb`, the part marked INFERENCE). A function is compiled
+once for each list of parameter types it is called with, a `Copy` each time. `nc_infer_visit` walks one copy's
+statements in order, starting with `main`. A statement that is the first to call a copy has it visited there and then,
+and is typed again (`nc_infer_own_stmt`), so what a call gives back is mostly known where it is needed.
+
+**A type comes only from what makes a value**: a literal, `new_array`, a record, a builtin, a parameter, or what a
+function gives back. A use only checks: `x + 1` wants an int, and says nothing about `x`. One thing alone can be
+missing, what a function gives back, until a `return` of it has been typed. Until then a call of it is **unknown** (type
+0), and so are a part taken from it and a tuple that holds it. An unknown type passes every check and decides nothing.
+
+```herbert
+func pick(n):
+    if n > 0: return pick(n - 1) end
+    return "news"
+end
+```
+
+The first `return` is unknown and says nothing; the second says that `pick` gives a string. The copies that waited for
+that are visited once more, to check what they made of it. **Once known, a type never changes.** So two known types that
+disagree are a mistake in the program, refused where they meet, and the work ends: only a result that has become known
+brings a visit.
+
+What is still unknown at the end waits for a call that never comes back (or reads an array that is always empty,
+`nc_func_traps`): the value is never made, and `drop_dead_code` takes out the code that would use it. Which instruction
+`==` is, the metadata scan decides from the types on its own stack, which the code itself makes.
+
+**The order of functions.** Inference meets the copies in an order of its own. They are numbered and emitted in call
+order (`nc_in_call_order`): `main`, then the copies `main` calls in the order the calls stand, then what those call. That
+order comes from the program alone, so a change to inference moves no byte of a program it types as before.
 
 ## Metadata stage contract
 
-`nc_analyze_program(pool, prog, sig)` consumes emitted bytecode and resolved type
-signatures. `prog.0` holds functions, `prog.1` strings and `prog.2` the main
-index. Each function carries bytecode in field 4, NEW_ARRAY type metadata in
-field 5 and source-line metadata in field 6; both metadata arrays must match
-the instruction count, and the code must end in RET. It returns `(error, metas, has_input, has_heap)`; on nonzero error,
-the partial metadata is not valid emission input. Each successful function has
-one `FunctionMeta` record, produced by `nc_build_one_meta`. Layout is in flattened
-machine words, not source parameter counts. Types, bytecode opcode numbers and
-function layouts are supplied by the preceding stages; the following hosted
-emitter consumes the result.
+`nc_analyze_program(pool, prog, sig)` consumes emitted bytecode and the copies'
+signatures (each one's parameter types, each one's result). `prog.0` holds
+functions, `prog.1` strings and `prog.2` the main index. Each function carries
+bytecode in field 4, NEW_ARRAY type metadata in field 5 and source-line metadata
+in field 6; both metadata arrays must match the instruction count, and the code
+must end in RET. It returns `(error, metas, has_input, has_heap)`; on nonzero
+error, the partial metadata is not valid emission input. Each successful
+function has one `FunctionMeta` record, produced by `nc_build_one_meta`. Layout
+is in flattened machine words, not source parameter counts. Types, bytecode
+opcode numbers and function layouts are supplied by the preceding stages; the
+following hosted emitter consumes the result.
 
 The metadata walk advances through instruction positions in order. Each
 successful instruction contributes exactly one entry to each of `tuple_meta`,
@@ -120,8 +147,9 @@ itself from inside the loop: 104 bytes a call against 88); measure the stack aga
 converting a loop in a function that recurses.
 Frame layout takes the last stored type under those invariants; any future slot
 reuse must revisit layout width validation rather than assuming that remains
-safe. The unknown type ID marks an uninitialized local; initialized values with
-partially unresolved aggregate types may still be refined at a join.
+safe. The unknown type ID marks an uninitialized local; every value on the stack
+has a whole type, but in a function that never comes back, whose own result is
+unknown.
 No per-instruction stack/local snapshot table is built:
 states are saved on branch edges. This is a forward join pass, not a fixed-point
 algorithm for backward branches, and does not eliminate the existing copying

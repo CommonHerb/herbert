@@ -10,7 +10,7 @@ none of them would notice.
 | --- | --- | --- |
 | `make check` | every tracked file that is not `.herb` is in `BOOTSTRAP-ALLOWLIST`, and the reverse; the assembled compiler source is exactly its stage files | `checks/scans.herb`, the Makefile |
 | `make answers` | the compiler rebuilds the seed byte for byte; every case, a program with its right answer or its exact refusal | `checks/run.herb` |
-| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; that the runner finds a compiler that misbehaves | `checks/cli.herb` |
+| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves | `checks/cli.herb` |
 | `make hands` | Notes, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
@@ -39,8 +39,8 @@ folder, passes: this finds mistakes, not malice.
 
 - Write it before the code it holds, its answer from [the language guide](docs/LANGUAGE.md) or the library's
   documented contract, **never from what the compiler gives**.
-- The format is at the top of `checks/run.herb`. Basics and example programs go in `first`, the language in `language`
-  and `loops`, `lib/` in `libraries`, the older interpreters in `stack/` and the compiler's lexer in `fragments`,
+- The format is at the top of `checks/run.herb`. Basics and example programs go in `first`, the language in `language`,
+  `loops` and `types`, `lib/` in `libraries`, the older interpreters in `stack/` and the compiler's lexer in `fragments`,
   failures the runner must find in `planted`. Each file ends with its count of cases, which the runner checks.
 - Show that it fails, on a one-line fault planted in the code it holds.
 - All cases run in one folder, not emptied between them: use names of the case's own.
