@@ -50,7 +50,7 @@ linked in. Linux and the desktop's display server and drivers are the host servi
 
 ## What it cannot do yet
 
-- Whole numbers from zero up only (64-bit, wrapping): no negative numbers or decimals.
+- Whole numbers only (64-bit, and past the largest comes the smallest): no decimals.
 - Memory is not given back while a program runs; long-lived programs build their storage once and reuse it.
 - `==` compares numbers, true/false values and text, but not tuples, records or arrays.
 

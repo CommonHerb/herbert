@@ -2553,13 +2553,15 @@ func place_after(place, n):
     return place_of(place_line(place), place_column(place) + n)
 end
 
-func lex_number_end(source, i, place):
+-- Just past the number that starts at i. last is the largest last digit of one as
+-- long as the largest there is (lex_last_digit).
+func lex_number_end(source, i, place, last):
     let value = 0
     while i < length(source) and is_digit(index(source, i)):
         let d = index(source, i) - '0'
-        -- value fits in 64 bits, so its top bit may be set, and then it is past the
-        -- limit too, whether int has a sign or not.
-        if (value >> 63) == 1 or value > 1844674407370955161 or (value == 1844674407370955161 and d > 5):
+        -- value may be 2^63, and then it is past the limit whether the compiler that
+        -- built this one reads int with a sign or not.
+        if (value >> 63) == 1 or value > 922337203685477580 or (value == 922337203685477580 and d > last):
             return refuse(source, 103, place, atoms0())
         end
         value = times10(value) + d
@@ -2672,6 +2674,16 @@ func err_ends_value(tokens, i):
     return ends != taken
 end
 
+-- The largest last digit of a number as long as the largest there is, 2^63 - 1: 7,
+-- and 8 right after a minus that is its sign, for the smallest is -2^63. After a
+-- minus that takes away it is 7: 1 - 9223372036854775808 / 2 divides a number that
+-- there is not.
+func lex_last_digit(tokens):
+    let n = count(tokens)
+    if n > 0 and tok_is_op_text(tokens, n - 1, "-") and (n == 1 or not err_ends_value(tokens, n - 2)): return 8 end
+    return 7
+end
+
 -- Whether the comment that starts at i may be meant as something else: in a--1
 -- the 1 would be gone without a word, and i-- takes nothing away. So a comment
 -- after a value, on the value's line, wants a blank on each side of its dashes.
@@ -2716,7 +2728,7 @@ func lex_source(source):
                 j = end_of_ident(source, j, n)
             elif is_digit(c):
                 kind = 1
-                j = lex_number_end(source, i, place)
+                j = lex_number_end(source, i, place, lex_last_digit(out))
             elif c == '"':
                 kind = 2
                 j = lex_string_end(source, i, place)
@@ -3048,15 +3060,33 @@ func err_for_to(tokens, pos):
     return tok_is_ident_text(tokens, pos, "to") and say_goes_on(tokens, pos)
 end
 
--- Whether START, from start up to the `until` at at, and STOP, from there up to
--- stop_end, are two numbers written out, START the larger.
-func err_for_counts_down(tokens, start, at, stop_end):
-    if at != start + 1 or stop_end != at + 2:
-        return false
-    end
-    let a = get(tokens, start)
-    let b = get(tokens, at + 1)
-    return a.0 == 1 and b.0 == 1 and parse_decimal(a.1) > parse_decimal(b.1)
+-- (whether the tokens from start up to stop are one number written out, a minus
+-- sign before it or not, and that number).
+func err_plain_number(tokens, start, stop):
+    let below = tok_is_op_text(tokens, start, "-")
+    if below: start = start + 1 end
+    if stop != start + 1 or get(tokens, start).0 != 1: return (false, 0) end
+    let n = parse_decimal(get(tokens, start).1)
+    if below: n = 0 - n end
+    return (true, n)
+end
+
+-- Refuses NAME in START until STOP, START from token start up to the `until` at at
+-- and STOP from there up to stop_end, when they are two numbers written out and
+-- START is the larger: when one alone is below zero, that one is the smaller,
+-- whether the compiler that built this one reads int with a sign or not.
+func err_for_counts_down(cx, start, at, stop_end):
+    let a = err_plain_number(cx.tokens, start, at)
+    let b = err_plain_number(cx.tokens, at + 1, stop_end)
+    if not (a.0 and b.0 and a.1 != b.1): return 0 end
+    let down = a.1 > b.1
+    if (a.1 >> 63) != (b.1 >> 63): down = (b.1 >> 63) == 1 end
+    if not down: return 0 end
+    let from = get(cx.tokens, start).1
+    if at == start + 2: from = concat(from, get(cx.tokens, start + 1).1) end
+    let passes = concat(decimal(a.1 - b.1))
+    if ((a.1 - b.1) >> 63) == 1: passes = "" end
+    return refuse(cx.source, 219, get(cx.tokens, at).2, say_three(get(cx.tokens, start - 2).1, passes, from))
 end
 
 -- for NAME in ITEMS ':', for PLACE, NAME in ITEMS ':' or for NAME in START
@@ -3082,9 +3112,7 @@ func err_parse_for(cx, at):
     if tok_is_ident_text(cx.tokens, pos, "until") and not has_place:
         let until_at = pos
         pos = err_parse_expr(cx, until_at + 1).0
-        if err_for_counts_down(cx.tokens, start, until_at, pos):
-            return err_refuse(cx, 219, until_at)
-        end
+        do err_for_counts_down(cx, start, until_at, pos)
     end
     if tok_is_punct_text(cx.tokens, pos, "("):
         return err_refuse(cx, 205, pos)

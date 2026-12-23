@@ -318,11 +318,11 @@ end
 -- The fault-helper block, placed after the entry head. Offsets from its start:
 -- diag_index 0 (106), diag_get 106 (106), diag_append 212 (95), diag_div 307
 -- (50), diag_oom 357 (22), diag_reserve 379 (22), diag_write 401 (60), write_fd2
--- 461 (46), dec_fd2 507 (53), exit1 560 (12). 572 bytes (418 before K4).
+-- 461 (46), dec_fd2 507 (75), exit1 582 (12). 594 bytes.
 -- A program that stores with set (has_faultable 2) also carries diag_set at
--- 572 (106), after everything else: 678 bytes.
+-- 594 (106), after everything else: 700 bytes.
 func nc_fault_helper_len():
-    return 572
+    return 594
 end
 
 func nc_fault_diag_set_len():
@@ -334,7 +334,7 @@ func nc_write_helper_len():
 end
 
 func nc_render_int_body_len():
-    return 58
+    return 80
 end
 
 func nc_render_bool_body_len():
@@ -430,7 +430,7 @@ func nc_fault_dec_fd2_rel():
 end
 
 func nc_fault_exit1_rel():
-    return 560
+    return 582
 end
 
 func nc_fault_prefix_off():
@@ -635,10 +635,10 @@ func nc_group_single_len(op):
         return 142
     end
     if op == 69:
-        return 203
+        return 235
     end
     if op == 70:
-        return 253
+        return 285
     end
     if op == 71:
         return 27
@@ -658,15 +658,15 @@ func nc_group_single_len(op):
     -- Multiplicative (42-44). LOAD-BEARING for branch-displacement layout: a
     -- wrong length here silently rots every branch offset in any function that
     -- uses these ops. mul is 7 bytes (pop rcx; pop rax; imul rax,rcx [4 bytes];
-    -- push rax). div and mod are 24 bytes each: mov r10d,line [6]; pop rcx;
-    -- pop rax; test rcx,rcx [3]; jz diag_div [6]; xor rdx,rdx [3]; div rcx [3];
-    -- push rax|rdx [1]. These MUST match the byte counts emitted by nc_emit_mul /
-    -- nc_emit_div_or_mod.
+    -- push rax). div and mod are 50 bytes each: mov r10d,line [6]; pop rcx;
+    -- pop rax; test rcx,rcx [3]; jz diag_div [6]; the division, rounded down
+    -- [32]; push rax|rdx [1]. These MUST match the byte counts emitted by
+    -- nc_emit_mul / nc_emit_div_or_mod.
     if op == 42:
         return 7
     end
     if op == 43 or op == 44:
-        return 24
+        return 50
     end
     return 0
 end
@@ -1472,19 +1472,43 @@ func nc_emit_write_fd2(buf):
     return nc_emit_write_fd(buf, 2)
 end
 
-func nc_emit_dec_fd2(buf, write_off):
+-- rax becomes the size of the number it holds, and r8 keeps the number, for its
+-- sign: mov r8,rax; test rax,rax; jns +3; neg rax. The smallest number's size,
+-- 2^63, has no sign to the div that takes its digits. 11 bytes.
+func nc_emit_size_of_rax(buf):
+    do append_str(buf, "\x49\x89\xc0\x48\x85\xc0\x79\x03\x48\xf7\xd8")
+    return buf
+end
+
+-- A minus sign in front of the digits at rsi when the number r8 keeps is below
+-- zero: test r8,r8; jns +6; dec rsi; mov byte [rsi],'-'. 11 bytes.
+func nc_emit_minus_at_rsi(buf):
+    do append_str(buf, "\x4d\x85\xc0\x79\x06\x48\xff\xce\xc6\x06\x2d")
+    return buf
+end
+
+-- rax in decimal, a minus sign first below zero and no newline, through the
+-- write helper at write_off; ends in ret. At most 20 bytes. 75 bytes.
+func nc_emit_dec(buf, write_off):
+    buf = nc_emit_size_of_rax(buf)
     do append_str(buf, "\x48\x83\xec\x20\x4c\x8d\x54\x24\x14\x4c\x89\xd6\x48\xc7\xc1\x0a")
     do append_str(buf, "\x00\x00\x00\x31\xd2\x48\xf7\xf1\x80\xc2\x30\x48\xff\xce\x88\x16")
-    do append_str(buf, "\x48\x85\xc0\x75\xee\x4c\x89\xd2\x48\x29\xf2")
+    do append_str(buf, "\x48\x85\xc0\x75\xee")
+    buf = nc_emit_minus_at_rsi(buf)
+    do append_str(buf, "\x4c\x89\xd2\x48\x29\xf2")
     buf = nc_emit_call_abs(buf, write_off)
     do append_str(buf, "\x48\x83\xc4\x20\xc3")
     return buf
 end
 
+-- The same with a newline after it: main's result, an int. 80 bytes.
 func nc_emit_render_int_fd1(buf, write_off):
+    buf = nc_emit_size_of_rax(buf)
     do append_str(buf, "\x48\x83\xec\x20\x4c\x8d\x54\x24\x14\x41\xc6\x02\x0a\x4c\x89\xd6")
     do append_str(buf, "\x48\xc7\xc1\x0a\x00\x00\x00\x31\xd2\x48\xf7\xf1\x80\xc2\x30\x48")
-    do append_str(buf, "\xff\xce\x88\x16\x48\x85\xc0\x75\xee\x49\x8d\x52\x01\x48\x29\xf2")
+    do append_str(buf, "\xff\xce\x88\x16\x48\x85\xc0\x75\xee")
+    buf = nc_emit_minus_at_rsi(buf)
+    do append_str(buf, "\x49\x8d\x52\x01\x48\x29\xf2")
     buf = nc_emit_call_abs(buf, write_off)
     do append_str(buf, "\x48\x83\xc4\x20\xc3")
     return buf
@@ -1567,7 +1591,7 @@ func nc_emit_add_rsp_imm(buf, s):
 end
 
 func nc_render_int_noln_len():
-    return 53
+    return 75
 end
 
 func nc_render_bool_noln_len():
@@ -1674,17 +1698,6 @@ end
 -- PUTC')' + PUTC'\n', reproducing the garland flat byte length exactly.)
 func nc_render_agg_head_len(s, rplan):
     return nc_render_sret_head_len(s) + nc_rplan_body_len(rplan) + nc_render_tuple_tail_len(s)
-end
-
--- rax (unsigned 64-bit) -> decimal digits, NO newline, written to fd1 via the
--- shared write helper at write_off; ends in ret. 53 bytes.
-func nc_emit_render_int_noln(buf, write_off):
-    do append_str(buf, "\x48\x83\xec\x20\x4c\x8d\x54\x24\x14\x4c\x89\xd6\x48\xc7\xc1\x0a")
-    do append_str(buf, "\x00\x00\x00\x31\xd2\x48\xf7\xf1\x80\xc2\x30\x48\xff\xce\x88\x16")
-    do append_str(buf, "\x48\x85\xc0\x75\xee\x4c\x89\xd2\x48\x29\xf2")
-    buf = nc_emit_call_abs(buf, write_off)
-    do append_str(buf, "\x48\x83\xc4\x20\xc3")
-    return buf
 end
 
 -- rax (0/1) -> "false"/"true", NO newline, fd1 via write_off; ends in ret. 68 bytes.
@@ -1825,7 +1838,7 @@ func nc_emit_fault_helpers(buf, ro_base, helper_start):
     buf = nc_emit_diag_reserve(buf, ro_base, write_off, exit_off)
     buf = nc_emit_diag_write(buf, ro_base, write_off, dec_off, exit_off)
     buf = nc_emit_write_fd2(buf)
-    buf = nc_emit_dec_fd2(buf, write_off)
+    buf = nc_emit_dec(buf, write_off)
     return nc_emit_fault_exit1(buf)
 end
 
@@ -2009,7 +2022,7 @@ end
 
 -- Multiply: pop rhs->rcx (0x59), pop lhs->rax (0x58), imul rax,rcx
 -- (48 0F AF C1), push rax (0x50). imul keeps the low 64 bits, which is the
--- u64 modular-wrap product (identical for signed/unsigned). 7 bytes; must equal
+-- wrapped product (the same with a sign or without). 7 bytes; must equal
 -- nc_group_single_len(42).
 func nc_emit_mul(buf):
     do append_str(buf, "\x59\x58\x48\x0f\xaf\xc1\x50")
@@ -2018,13 +2031,16 @@ end
 
 -- Divide / modulo. mov r10d,line (41 BA imm32) first, so the pinned bytes
 -- below stay contiguous; then pop rhs(divisor)->rcx (0x59), pop lhs(dividend)
--- ->rax (0x58). Guard divide-by-zero BEFORE `div`: test rcx,rcx (48 85 C9); jz
+-- ->rax (0x58). Guard divide-by-zero BEFORE `idiv`: test rcx,rcx (48 85 C9); jz
 -- diag_div (0F 84 rel32), the fault block's located helper, which prints
 -- `herbert: line N: division by zero` (the C oracle's text) and exits 1; stdout
--- keeps what was written before. r10 is scratch at an op boundary. Then xor
--- rdx,rdx (48 31 D2) zero-extends the dividend, div rcx (48 F7 F1) gives the
--- unsigned 64-bit quotient in rax / remainder in rdx; push rax (0x50) for `/`,
--- push rdx (0x52) for `%`. 24 bytes; must equal nc_group_single_len(43/44). The
+-- keeps what was written before. r8 and r10 are scratch at an op boundary. Then
+-- cqo; idiv rcx gives the quotient cut off toward zero in rax and what is left in
+-- rdx. When something is left and its sign is not the divisor's, the quotient goes
+-- one down and the divisor is added to what is left: so `/` rounds down, and `%`
+-- is from 0 up to a divisor above zero. push rax (0x50) for `/`, push rdx (0x52)
+-- for `%`. A divisor of -1 is taken first, as 0 - n and 0: idiv would stop the
+-- program on the smallest number. 50 bytes; must equal nc_group_single_len(43/44). The
 -- jz rel32 base is instr_off + 17 (the byte after the rel32 field: 6 mov + 1+1+3
 -- + 2 jz opcode + 4 rel32).
 func nc_emit_div_or_mod(buf, is_mod, line, diag_off, instr_off):
@@ -2032,11 +2048,15 @@ func nc_emit_div_or_mod(buf, is_mod, line, diag_off, instr_off):
     buf = nc_append_le32(buf, line)
     do append_str(buf, "\x59\x58\x48\x85\xc9\x0f\x84")
     buf = nc_append_rel32(buf, diag_off, instr_off + 17)
-    do append_str(buf, "\x48\x31\xd2\x48\xf7\xf1")
+    -- cmp rcx,-1; je +23; cqo; idiv rcx; test rdx,rdx; jz +16; mov r8,rdx;
+    -- xor r8,rcx; jns +8 (offset 17).
+    do append_str(buf, "\x48\x83\xf9\xff\x74\x17\x48\x99\x48\xf7\xf9")
+    do append_str(buf, "\x48\x85\xd2\x74\x10\x49\x89\xd0\x49\x31\xc8\x79\x08")
+    -- One down, jump to the push; -1's answer; the push (offset 41, end 50).
     if is_mod != 0:
-        do append(buf, 82)
+        do append_str(buf, "\x48\x01\xca\xeb\x03\x48\x31\xd2\x52")
     else:
-        do append(buf, 80)
+        do append_str(buf, "\x48\xff\xc8\xeb\x03\x48\xf7\xd8\x50")
     end
     return buf
 end
@@ -2404,10 +2424,10 @@ end
 -- every k and mask. Scratch registers only (rax rcx rdx rsi rdi r8 r9 r10 r11);
 -- the direction flag is clear by the process ABI.
 --
--- Pass 1, 81 bytes: r9 = the total length. A decimal's digits are counted by
+-- Pass 1, 99 bytes: r9 = the total length. A decimal's digits are counted by
 -- dividing by 10, and its width word becomes its field's width, the larger of
--- the digits and the width, so that pass 2 reads either kind's length from the
--- same word. Leaves the mask in r8.
+-- the digits and the width and one more for a minus sign, so that pass 2 reads
+-- either kind's length from the same word. Leaves the mask in r8.
 func nc_emit_pieces_measure(buf, k, mask):
     -- r8 = mask; r11 = r8; r9 = 0; rcx = 10; r10 = piece 0.
     do append_str(buf, "\x49\xb8")
@@ -2415,43 +2435,50 @@ func nc_emit_pieces_measure(buf, k, mask):
     do append_str(buf, "\x4d\x89\xc3\x45\x31\xc9\xb9\x0a\x00\x00\x00\x4c\x8d\x94\x24")
     buf = nc_append_le32(buf, 16 * (k - 1))
     -- each piece (offset 29): its bit falls out of r11; a string adds its length.
-    do append_str(buf, "\x49\xd1\xeb\x72\x05\x4d\x03\x0a\xeb\x21")
-    -- a decimal (offset 39): rsi = the digits of n, at least one.
-    do append_str(buf, "\x49\x8b\x42\x08\x31\xf6\x31\xd2\x48\xf7\xf1\x48\xff\xc6\x48\x85\xc0\x75\xf3")
-    -- the larger of the digits and the width, kept and added (offset 58).
-    do append_str(buf, "\x49\x3b\x32\x73\x03\x49\x8b\x32\x49\x89\x32\x49\x01\xf1")
-    -- the next piece, until the top one is done (offset 72, end 81).
-    do append_str(buf, "\x49\x83\xea\x10\x49\x39\xe2\x73\xcc")
+    do append_str(buf, "\x49\xd1\xeb\x72\x05\x4d\x03\x0a\xeb\x33")
+    -- a decimal (offset 39): rax = the size of n, rsi = its digits, at least one.
+    do append_str(buf, "\x49\x8b\x42\x08\x48\x85\xc0\x79\x03\x48\xf7\xd8")
+    do append_str(buf, "\x31\xf6\x31\xd2\x48\xf7\xf1\x48\xff\xc6\x48\x85\xc0\x75\xf3")
+    -- the larger of the digits and the width (offset 66), and one more when n is
+    -- below zero (offset 74), kept and added (offset 84).
+    do append_str(buf, "\x49\x3b\x32\x73\x03\x49\x8b\x32")
+    do append_str(buf, "\x49\x83\x7a\x08\x00\x79\x03\x48\xff\xc6")
+    do append_str(buf, "\x49\x89\x32\x49\x01\xf1")
+    -- the next piece, until the top one is done (offset 90, end 99).
+    do append_str(buf, "\x49\x83\xea\x10\x49\x39\xe2\x73\xba")
     return buf
 end
 
--- Pass 2, 67 bytes: writes the pieces from rdi on, leaving rdi past the last.
+-- Pass 2, 81 bytes: writes the pieces from rdi on, leaving rdi past the last.
 func nc_emit_pieces_write(buf, k):
     do append_str(buf, "\x4c\x8d\x94\x24")
     buf = nc_append_le32(buf, 16 * (k - 1))
     -- each piece (offset 8): its bit, its length in rcx; a string is copied.
-    do append_str(buf, "\x49\xd1\xe8\x49\x8b\x0a\x72\x08\x49\x8b\x72\x08\xf3\xa4\xeb\x22")
-    -- a decimal (offset 24): the field filled with '0', then the digits of n
-    -- written backwards from its end.
-    do append_str(buf, "\xb0\x30\xf3\xaa\x49\x8b\x42\x08\x48\x89\xfe\xb9\x0a\x00\x00\x00")
+    do append_str(buf, "\x49\xd1\xe8\x49\x8b\x0a\x72\x08\x49\x8b\x72\x08\xf3\xa4\xeb\x30")
+    -- a decimal (offset 24): the field filled with '0', rdx its start; below zero
+    -- a '-' there and rax the size of n (offset 35); then the digits written
+    -- backwards from the field's end (offset 46).
+    do append_str(buf, "\x48\x89\xfa\xb0\x30\xf3\xaa\x49\x8b\x42\x08")
+    do append_str(buf, "\x48\x85\xc0\x79\x06\x48\xf7\xd8\xc6\x02\x2d")
+    do append_str(buf, "\x48\x89\xfe\xb9\x0a\x00\x00\x00")
     do append_str(buf, "\x31\xd2\x48\xf7\xf1\x80\xc2\x30\x48\xff\xce\x88\x16\x48\x85\xc0\x75\xee")
-    -- the next piece, until the top one is done (offset 58, end 67).
-    do append_str(buf, "\x49\x83\xea\x10\x49\x39\xe2\x73\xc5")
+    -- the next piece, until the top one is done (offset 72, end 81).
+    do append_str(buf, "\x49\x83\xea\x10\x49\x39\xe2\x73\xb7")
     return buf
 end
 
 -- concat: takes exactly the total from the bump heap (1 byte for an empty
 -- result, as freeze does), writes the pieces there and pushes the new string.
--- 203 bytes (nc_group_single_len).
+-- 235 bytes (nc_group_single_len).
 func nc_emit_concat(buf, k, mask, oom_off):
     buf = nc_emit_pieces_measure(buf, k, mask)
-    -- rdi = the total, or 1 (offset 81).
+    -- rdi = the total, or 1 (offset 99).
     do append_str(buf, "\x4c\x89\xcf\x48\x85\xff\x75\x05\xbf\x01\x00\x00\x00")
     buf = nc_emit_heap_alloc(buf, oom_off)
-    -- r11 and rdi = the new storage (offset 119).
+    -- r11 and rdi = the new storage (offset 137).
     do append_str(buf, "\x49\x89\xc3\x48\x89\xc7")
     buf = nc_emit_pieces_write(buf, k)
-    -- drop the pieces; push the address, then the length (offset 192, end 203).
+    -- drop the pieces; push the address, then the length (offset 224, end 235).
     do append_str(buf, "\x48\x81\xc4")
     buf = nc_append_le32(buf, 16 * k)
     do append_str(buf, "\x41\x53\x41\x51")
@@ -2464,28 +2491,28 @@ end
 -- in buffer_fill; the header changes only after that. A string never shares a
 -- buffer's storage, so the pieces are still good to read. Pushes the new
 -- length. No carry check on the lengths: each is a string that is in memory, or
--- at most 20. 253 bytes (nc_group_single_len).
+-- at most 21. 285 bytes (nc_group_single_len).
 func nc_emit_extend(buf, k, mask, oom_off):
     buf = nc_emit_pieces_measure(buf, k, mask)
     do append_str(buf, "\x4c\x8b\x9c\x24")
     buf = nc_append_le32(buf, 16 * k)
     -- r11 = header; rdx = old length; r9 = new length; rcx = capacity; room
-    -- when capacity >= new length: jump to offset 167 (offset 89).
+    -- when capacity >= new length: jump to offset 185 (offset 107).
     do append_str(buf, "\x49\x8b\x13\x49\x01\xd1\x49\x8b\x4b\x08\x4c\x39\xc9\x73\x3f")
     -- grow: rdi = 2 * capacity, or the new length when the doubling wraps or
-    -- falls short of it (offset 104).
+    -- falls short of it (offset 122).
     do append_str(buf, "\x48\xd1\xe1\x72\x05\x4c\x39\xc9\x73\x03\x4c\x89\xc9\x48\x89\xcf")
     buf = nc_emit_heap_alloc(buf, oom_off)
     -- rsi = old data; the header takes the new capacity and data; the old bytes
-    -- move, leaving rdi past them; jump to offset 174 (offset 145).
+    -- move, leaving rdi past them; jump to offset 192 (offset 163).
     do append_str(buf, "\x49\x8b\x73\x10\x49\x89\x7b\x08\x49\x89\x43\x10")
     do append_str(buf, "\x48\x89\xc7\x48\x89\xd1\xf3\xa4\xeb\x07")
-    -- room: rdi = data + old length (offset 167).
+    -- room: rdi = data + old length (offset 185).
     do append_str(buf, "\x49\x8b\x7b\x10\x48\x01\xd7")
-    -- the header takes the new length (offset 174).
+    -- the header takes the new length (offset 192).
     do append_str(buf, "\x4d\x89\x0b")
     buf = nc_emit_pieces_write(buf, k)
-    -- drop the pieces and the buffer; push the new length (offset 244, end 253).
+    -- drop the pieces and the buffer; push the new length (offset 276, end 285).
     do append_str(buf, "\x48\x81\xc4")
     buf = nc_append_le32(buf, 16 * k + 8)
     do append_str(buf, "\x41\x51")
@@ -2825,7 +2852,7 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
         if ck != 0:
             return (ck, buf)
         end
-        buf = nc_emit_render_int_noln(buf, write_off)
+        buf = nc_emit_dec(buf, write_off)
         buf = nc_emit_render_bool_noln(buf, write_off)
         buf = nc_emit_render_str_noln(buf, write_off)
         buf = nc_emit_write_fd1(buf, write_fail_off)
@@ -2885,13 +2912,13 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
         elif op == 6:
             buf = nc_emit_sub(buf)
         elif op == 7:
-            buf = nc_emit_cmp_setcc(buf, 146)
+            buf = nc_emit_cmp_setcc(buf, 156)
         elif op == 8:
-            buf = nc_emit_cmp_setcc(buf, 150)
+            buf = nc_emit_cmp_setcc(buf, 158)
         elif op == 9:
-            buf = nc_emit_cmp_setcc(buf, 151)
+            buf = nc_emit_cmp_setcc(buf, 159)
         elif op == 10:
-            buf = nc_emit_cmp_setcc(buf, 147)
+            buf = nc_emit_cmp_setcc(buf, 157)
         elif op == 11:
             buf = nc_emit_cmp_setcc(buf, 148)
         elif op == 12:

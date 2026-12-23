@@ -223,7 +223,7 @@ provide general reusable memory and the Linux x86-64 boundary:
 | `buffer_copy(dst, at, src, from, n)` | Move `n` bytes from `src[from..)` to `dst[at..)`, returning `n`; both spans are checked against the initialized lengths before any byte moves (destination first; a located bounds diagnostic names the first position outside the buffer); overlap-safe in both directions; does not grow or allocate. |
 | `buffer_fill(b, n, v)` | Append `n` copies of the byte `v` (what `n` appends would leave), returning `n`; the value is checked first (0..255, the located append diagnostic); one allocation sized to the need when the capacity is exceeded, so a fresh buffer filled once takes exactly its size. |
 | `buffer_address(b)` | **Unsafe borrowed address** of its backing storage. Appending can relocate it; reacquire after growth. An empty buffer gives no permission to dereference. |
-| `linux_syscall6(n, a1, a2, a3, a4, a5, a6)` | **Unsafe** raw Linux/x86-64 system call, all arguments and result are unsigned 64-bit integers. Unused arguments are normally zero. |
+| `linux_syscall6(n, a1, a2, a3, a4, a5, a6)` | **Unsafe** raw Linux/x86-64 system call, all arguments and the result are ints, 64 bits each. Unused arguments are normally zero. |
 
 All seven names are reserved builtin function names. They are value expressions;
 `do buffer_set(b, i, v)` discards the result, as `do` does for any call.
@@ -232,8 +232,8 @@ independent of later buffer changes; it copies, so it is not a per-frame view.
 Bounds diagnostics currently use the existing `get` wording and invalid byte
 diagnostics the existing `append` wording.
 
-System-call errors retain Linux's negative errno bits. Because Herbert integers
-are unsigned, use `linux_error(r)` or compare to `0 - errno`, never `r < 0`.
+A system call that fails gives Linux's errno with a minus sign, -4095 to -1:
+ask `linux_error(r)`, or compare with the one you mean (`r == -2`: no such file).
 Linux may modify memory at supplied addresses, and a read does not change the
 buffer's logical length: allocate/initialize its full destination span first.
 Raw calls and addresses can violate memory safety, terminate the process or
@@ -358,9 +358,8 @@ instead, the first line becomes:
   end
   do files_save("todo.txt", freeze(page))
   ```
-- **`int` has no sign yet:** in a `decimal` 500 - 620 is 18446744073709551496, and it is not `< 0`. Compare before you
-  take away. The library already takes such a number for one below zero: `text_commas(500 - 620)` is `-120`, and
-  `linux_negative(n)` asks.
+- **Below zero.** 500 - 620 is -120: `< 0` asks, and `text_commas`, `text_duration`, `text_add_number` and the rest
+  write it with its minus sign. The readers of a number (`text_number`, `text_to_whole`) take digits alone, no sign.
 - **Memory.** Nothing is given back during a run (3.5 GiB in all). A file read as text takes twice its size, and its
   lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
   A program that runs for days keeps to the calls that are not marked *allocates*; [text.herb](#textherb) shows one.
@@ -374,8 +373,7 @@ Two programs written on it, to read or to start from: [election](../examples/ele
 ## Function tables
 
 Results in parentheses are tuples, read with `.0`, `.1`, .... "-errno" is Linux's raw error, which `linux_error`
-tells from a result; Herbert integers are unsigned, so never test it with `< 0`. A number is *below zero* when its top
-bit is set, as that of `0 - 1` is, whatever `<` says of it. A *span* is the buffer `b` from `at` up
+tells from a result. A *span* is the buffer `b` from `at` up
 to `stop`, `stop` not included. A *path* is a NUL-terminated buffer (`linux_cstring(s)` makes one). Functions marked
 *allocates* make new storage each call: call them at startup or in output made once, never in a loop that runs for
 ever.
@@ -391,8 +389,8 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | Function | Gives |
 | --- | --- |
 | `linux_error(r)` | true when `r` is a raw -errno (-4095 to -1) |
-| `linux_negative(n)` | true when `n` is below zero, as `0 - 1` is |
-| `linux_largest()` | 9223372036854775807, 2^63 - 1: the largest number that is not below zero |
+| `linux_negative(n)` | true when `n` is below zero: the same as `n < 0` |
+| `linux_largest()` | 9223372036854775807, 2^63 - 1: the largest number there is |
 | `linux_die(message)` | writes `message` (a string; include the newline) to stderr and exits 1; never returns. The compiler does not know that: `return linux_die(m)` fits `main` and a function that gives an int; in one that gives anything else write `do linux_die(m)`, then a `return` of its own |
 | `linux_buffer(size)` | a buffer of `size` zero bytes; *allocates* |
 | `linux_range(b, offset, size)` | true when `size` bytes from `offset` lie inside `b` |
@@ -403,7 +401,7 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_text(dst, offset, s)` | 0; the bytes of string `s` into `dst` at `offset` (`text_put` also gives the offset after) |
 | `linux_cstring(s)` | a path: `s` and a NUL; *allocates* |
 | `linux_decimal(b, offset, n)` | the offset after `n` written in decimal, a minus sign first when it is below zero (the same as `text_put_whole`) |
-| `linux_number(n)` | the same as a string, for a `concat`: what `decimal(n)` is there, but `-1` for `0 - 1`; *allocates* |
+| `linux_number(n)` | the same as a string, for a `concat`: what `decimal(n)` is there; *allocates* |
 | `linux_nul_end(b, from, limit)` | the first NUL at or after `from`, or `limit` |
 | `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno, or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. *Allocates* `cap` bytes, however small the file |
 | `linux_environment()` | the environment as a buffer, read once; *allocates* 1 MiB |

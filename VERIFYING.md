@@ -110,11 +110,10 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   439 guards but for a missing array type (`metadata.herb`); that `do f(x)` compiles to the same bytes as a `let`
   nothing reads; the line a fault names in a call written over several lines; on the `ast-dump` route, line numbers and
   the middle of a large tree. The older lexer's probe has no shift, the older emitter's no slice, unconditional jump or
-  string escape.
-- **What a number below zero does once `int` has a sign.** It has none yet, and our own code is written to give the same
-  answers either way (`linux_negative`, [lib/README.md](lib/README.md)), but for the older interpreters in `stack/`,
-  whose programs' own numbers below zero wait for that change. The cases run under today's meaning alone, so a new line
-  that is right only under that one passes.
+  string escape. That a `concat` past 4 GiB with a number in it is out of memory, and not a crash.
+- **Numbers below zero in the older interpreters** (`stack/`) but for klondike, whose case holds how it compares and prints
+  them: the evaluator and the bytecode machine print them the same way, but only ever run the probe inside them. The two
+  suke programs nothing builds: the compiler refuses them (ERR 404).
 - **The runner:** a program wrong in its first byte, or the marker `1`, taken for good. A program starts with signals
   ignored or not as the runner was.
 - **`lib/fault.herb`** fails every call it names alike, never only the second, and cannot make an answer slow or
