@@ -40,7 +40,7 @@ folder, passes: this finds mistakes, not malice.
 - Write it before the code it holds, its answer from [the language guide](docs/LANGUAGE.md) or the library's
   documented contract, **never from what the compiler gives**.
 - The format is at the top of `checks/run.herb`. Basics and example programs go in `first`, the language in `language`,
-  `loops` and `types`, what a refusal says in `messages`, `lib/` in `libraries`, the older interpreters in `stack/` and
+  `loops`, `types` and `numbers`, what a refusal says in `messages`, `lib/` in `libraries`, the older interpreters in `stack/` and
   the compiler's lexer in `fragments`, failures the runner must find in `planted`. Each file ends with its count of
   cases, which the runner checks.
 - The words of a refusal may be copied from the compiler; then read them as the person who made that mistake would. The

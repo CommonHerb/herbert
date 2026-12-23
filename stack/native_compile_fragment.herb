@@ -683,21 +683,29 @@ func parse_mul_loop(tokens, pos, pool, lidx):
     return (lidx, pos)
 end
 
-func parse_not(tokens, pos, pool):
+-- The kind of node that a sign in front of a value makes, or "" for no sign: `not`
+-- takes a bool, `~` (one's complement) and `-` an int. All three stand at one level,
+-- so -t.0 is -(t.0), and -a * b is (-a) * b.
+func prefix_tag(tokens, pos):
     if tok_is_ident_text(tokens, pos, "not"):
-        let t = get(tokens, pos)
-        let r = parse_not(tokens, pos + 1, pool)
-        return (add_node(pool, "not", atoms0(), kids1(r.0), t.2), r.1)
+        return "not"
     end
-    -- `~` is the bitwise one's-complement unary: a distinct AST kind ("bnot")
-    -- from boolean `not`, with an int (not bool) type rule, at the same prefix
-    -- precedence level.
     if tok_is_op_text(tokens, pos, "~"):
-        let t = get(tokens, pos)
-        let r = parse_not(tokens, pos + 1, pool)
-        return (add_node(pool, "bnot", atoms0(), kids1(r.0), t.2), r.1)
+        return "bnot"
     end
-    return parse_dot(tokens, pos, pool)
+    if tok_is_op_text(tokens, pos, "-"):
+        return "neg"
+    end
+    return ""
+end
+
+func parse_not(tokens, pos, pool):
+    let tag = prefix_tag(tokens, pos)
+    if equal(tag, ""):
+        return parse_dot(tokens, pos, pool)
+    end
+    let r = parse_not(tokens, pos + 1, pool)
+    return (add_node(pool, tag, atoms0(), kids1(r.0), get(tokens, pos).2), r.1)
 end
 
 func parse_dot(tokens, pos, pool):
@@ -2073,6 +2081,17 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         return emit_instr_line(ir, op_bnot(), 0, 0, line)
     end
+    -- A minus sign on a number written out is that number; on anything else it is
+    -- 0 - x.
+    if equal(tag, "neg"):
+        let operand = get(nodes, get(kids, 0))
+        if equal(operand.0, "int"):
+            return emit_instr_line(ir, op_push_int(), 0 - parse_decimal(get(operand.1, 0)), 0, line)
+        end
+        ir = emit_instr_line(ir, op_push_int(), 0, 0, line)
+        ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_sub(), 0, 0, line)
+    end
     if equal(tag, "add") or equal(tag, "sub") or equal(tag, "mul") or equal(tag, "div") or equal(tag, "mod") or equal(tag, "eq") or equal(tag, "ne") or equal(tag, "lt") or equal(tag, "le") or equal(tag, "gt") or equal(tag, "ge") or equal(tag, "band") or equal(tag, "bor") or equal(tag, "bxor") or equal(tag, "shl") or equal(tag, "shr"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         ir = emit_expr(get(kids, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -2636,6 +2655,37 @@ func lex_depth(depth, word):
     return depth
 end
 
+-- Whether token i can end a value: a minus after it takes away, and after any
+-- other token it is a sign. `in` and `until` are names but for the one place in
+-- a for's header, and that is after a value, where no name can stand: there they
+-- end nothing, and what comes next is a value again.
+func err_ends_value(tokens, i):
+    let taken = false
+    while i > 0 and (tok_is_ident_text(tokens, i, "in") or tok_is_ident_text(tokens, i, "until")):
+        taken = not taken
+        i = i - 1
+    end
+    let t = get(tokens, i)
+    let ends = t.0 != 5
+    if t.0 == 0: ends = equal(t.1, "true") or equal(t.1, "false") or not err_is_reserved_word(t.1) end
+    if t.0 == 4: ends = equal(t.1, ")") end
+    return ends != taken
+end
+
+-- Whether the comment that starts at i may be meant as something else: in a--1
+-- the 1 would be gone without a word, and i-- takes nothing away. So a comment
+-- after a value, on the value's line, wants a blank on each side of its dashes.
+func lex_comment_glued(source, i, line, tokens):
+    let n = count(tokens)
+    if n == 0 or place_line(get(tokens, n - 1).2) != line:
+        return false
+    end
+    if is_ws(index(source, i - 1)) and (i + 2 == length(source) or is_ws(index(source, i + 2))):
+        return false
+    end
+    return err_ends_value(tokens, n - 1)
+end
+
 func lex_source(source):
     let out = new_array((int, string, int))
     let depth = 0
@@ -2654,6 +2704,9 @@ func lex_source(source):
             line = line + 1
             line_start = j
         elif c == '-' and next == '-':
+            if lex_comment_glued(source, i, line, out):
+                do refuse(source, 113, place_of(line, j - line_start), atoms1(slice(source, i + 2, say_least(i + 3, n))))
+            end
             j = end_of_line(source, j, n)
         elif not is_ws(c):
             let place = place_of(line, j - line_start)
@@ -2797,7 +2850,7 @@ func err_parse_expr(cx, pos):
 end
 
 func err_parse_not(cx, pos):
-    if tok_is_ident_text(cx.tokens, pos, "not") or tok_is_op_text(cx.tokens, pos, "~"):
+    if not equal(prefix_tag(cx.tokens, pos), ""):
         return (err_parse_not(cx, pos + 1).0, false)
     end
     let r = err_parse_atom(cx, pos)
@@ -4656,7 +4709,8 @@ func nc_infer_expr(cx, env, idx):
         do nc_infer_want(cx, env, idx, 0, nc_type_bool())
         return nc_type_bool()
     end
-    if equal(tag, "bnot"):
+    if equal(tag, "bnot") or equal(tag, "neg"):
+        if nc_is_decimal_piece(get(cx.nodes, get(node.2, 0))): do refuse_word(cx.pool, 1449, node.3, "") end
         do nc_infer_want(cx, env, idx, 0, nc_type_int())
         return nc_type_int()
     end
@@ -5633,7 +5687,7 @@ func nc_depth_node_cost(tag):
     if equal(tag, "add") or equal(tag, "sub") or equal(tag, "mul") or equal(tag, "div") or equal(tag, "mod"):
         return 1
     end
-    if equal(tag, "band") or equal(tag, "bor") or equal(tag, "bxor") or equal(tag, "shl") or equal(tag, "shr") or equal(tag, "bnot"):
+    if equal(tag, "band") or equal(tag, "bor") or equal(tag, "bxor") or equal(tag, "shl") or equal(tag, "shr") or equal(tag, "bnot") or equal(tag, "neg"):
         return 1
     end
     if equal(tag, "eq") or equal(tag, "ne") or equal(tag, "lt") or equal(tag, "le") or equal(tag, "gt") or equal(tag, "ge"):
@@ -10028,6 +10082,7 @@ func say_lexical_rows():
         "101 ^ ! = -- 'not equal' is written '!=', the '!' first\n",
         "101 ^ ! -- write 'not' in place of '!'\n",
         "101 ^ ? -- there is no '?': choose with if, elif and else\n",
+        "101 ^ [ I|N|)|] _ _ - -- there are no square brackets: the last item is get(a, count(a) - 1), do set(a, i, v) replaces one, slice(s, from, to) is a part of a text\n",
         "101 ^ [ I|N|)|] -- there are no square brackets: get(a, i) reads an item, do set(a, i, v) replaces it, and slice(s, from, to) is a part of a text\n",
         "101 ^ [|] -- there are no square brackets: let a = new_array(int) makes an empty array, and do add(a, item) puts an item in it\n",
         "101 ^ {|} -- there are no curly brackets: a block starts with ':' and closes with 'end', an 'if' once, after its last part\n",
@@ -10044,7 +10099,9 @@ func say_lexical_rows():
         "106|107 -- this text has no closing '\"' on its line\n",
         "108 -- nothing stands between these quotes; one blank is ' ', and text goes in double quotes\n",
         "109|110 -- single quotes hold one plain letter, digit or sign, as in 'a'; text, and a letter with an accent, goes in double quotes\n",
-        "111 -- \\x needs two hex digits\n")
+        "111 -- \\x needs two hex digits\n",
+        "113 ^ I|N|(|-|\"|' -- '--' starts a comment: put a blank on each side of it, or write 'a - -1' to take away a number below zero\n",
+        "113 -- '--' starts a comment and takes nothing away: put a blank on each side of it, or write i = i - 1 to count down\n")
 end
 
 -- The characters that cannot be seen or turn the rest of a line round (U+202A to
@@ -10122,7 +10179,9 @@ func say_value_rows():
         "204 + / / -- a comment starts with '--', and '/' divides, dropping the rest\n",
         "204 + < > -- 'not equal' is written '!='\n",
         "204 + == = -- write '==' in place of '==='\n",
-        "204 ^ _ - -- there are no numbers below zero: keep how far below it is, and a bool that says it is below\n",
+        "1204 -- '--' starts a comment, so a value is missing here; a number below zero has one '-', as in -5\n",
+        "204 + = + -- '=+' adds nothing: take the '+' out, or write n = n + ... to add to n\n",
+        "204 ^ _ + N -- a number above zero is written without a sign: {c}\n",
         "204 ^ _ . N -- there are no numbers with a point: keep cents, or tenths, as an int\n",
         "207 . \"* _ -- a ',' or a ')' is missing before '{b}'; a quote inside text is written \\\"\n",
         "207 . I : N|\"* -- a call takes values alone, without names for them\n",
@@ -10176,9 +10235,9 @@ func say_statement_rows():
         "1212 ^ _ . I = -- a field takes a value without 'let': {a}.{c} = ...\n",
         "1212 ^ _ . N -- a part of a tuple takes no value; make the tuple again whole: let {a} = (...)\n",
         "1212 ^ _ +|-|*|/|% = -- write {a} = {a} {b} ..., without 'let'\n",
-        "1212 ^ _ - _ = -- a name is one word, with no '-' in it: {a}_{c}\n",
-        "1212 ^ _ - N -- an '=' belongs here, not '-': let {a} = {c}\n",
-        "1212 ^ _ - _ -- a name is one word, with no '-' in it: {a}_{c}\n",
+        "1212 ^ _ - N = -- a name is one word, with no '-' in it: {a}_{c}\n",
+        "1212 ^ _ - N -- an '=' is missing after '{a}': let {a} = {c}, or let {a} = -{c}\n",
+        "1212 ^ _ - I|W -- a name is one word, with no '-' in it: {a}_{c}\n",
         "1212 . _ I = -- a name is one word, with no blank in it: {a}_{b}\n",
         "1212 . _ I I = -- a name is one word, with no blank in it: {a}_{b}_{c}\n",
         "1212 . -- an '=' is missing before '{b}'\n",
@@ -10196,6 +10255,7 @@ func say_statement_rows():
         "205|212 . \"* -- an operator is missing before '{b}'; a quote inside text is written \\\"\n",
         "205|212 . -- an operator is missing before '{b}', or it belongs on a line of its own\n",
         "205|212 ^ _ P|N -- a line cannot start with '{b}'\n",
+        "4212 ^ _ _ +|-|*|/|% I|N|(|- -- this line works out a value and keeps it nowhere; give it to a name, as in {b} = {b} {c} ...\n",
         "212 ^ _ _ +|-|*|/|%|&|^|| = -- write {b} = {b} {c} ...\n",
         "212 ^ _ _ + + -- write {b} = {b} + 1\n",
         "212 ^ _ _ == -- '==' compares; to give a name a value, write '='\n",
@@ -10260,7 +10320,8 @@ func say_word_rows():
 end
 
 -- What to do about a value of type A where B, an operator, a word or a call, takes
--- one of type C: the end of a row that has {e}. A says more than the type where that
+-- one of type C: the end of a row that has {e}. A minus sign in front of the value is
+-- -x, one between two values -. A says more than the type where that
 -- helps (say_what): "comparison", "whole", "letter", "byte" and "item"; or it is "part", for
 -- which there is no row: another part of that tuple may have been meant.
 func say_advice_rows():
@@ -10276,6 +10337,7 @@ func say_advice_rows():
         "6 ^ string <|>|<=|>= -- ; only numbers have an order, and text_to_whole(s) reads one from text\n",
         "6 ^ string get|index|slice int -- ; a place is a number, counted from 0\n",
         "6 ^ string append int -- ; text goes into a buffer with do extend(b, s)\n",
+        "6 ^ bool|comparison -x -- ; 'not' in front of a bool turns it round\n",
         "6 ^ string _ int -- ; text_to_whole(s) reads a number from text (lib/text.herb)\n",
         "6 ^ int|string and|or -- ; each side asks its own question, as in n == 1 or n == 2\n",
         "6 ^ int not -- ; write n == 0 for 'not n', and n != 4 for 'not n == 4'\n",
@@ -10370,6 +10432,7 @@ func say_type_rows():
         "3447 -- record '{a}' is made more than once; give each its own name\n",
         "4447 -- field '{a}' stands here more than once; give each field its own name\n",
         "448 -- making a record does nothing on a line of its own; give it a name with let\n",
+        "1449 -- decimal writes a number into text, directly inside concat or extend, and a sign goes inside it: decimal(-n)\n",
         "449 -- decimal stands only directly inside concat or extend, as in concat(decimal(n)); a width is a number from 1 to 20\n",
         "1450 -- '{a}' is a copy of the item, so only the copy would change; write 'do set(ITEMS, PLACE, ...)', or declare 'ref record {b}'\n",
         "450 -- '{a}' belongs to its for loop, and only the loop changes it; to skip a pass write continue, to count another way use while\n",
@@ -10627,7 +10690,8 @@ func say_words(out, words, texts, near):
 end
 
 -- For a character that starts no word, number, text or sign: itself, the byte
--- before it, the first word on its line and the byte that comes after that word.
+-- before it, the first word on its line, the byte that comes after that word and
+-- the one that comes after the character.
 func say_character(source, i):
     let from = i
     while from > 0 and index(source, from - 1) != '\n':
@@ -10647,6 +10711,8 @@ func say_character(source, i):
     end
     let texts = say_three(slice(source, i, i + say_step(source, i, length(source))), before, word)
     do say_add(texts, slice(source, from, from + 1))
+    i = i + length(get(texts, 0))
+    do say_add(texts, slice(source, i, say_least(i + 1, length(source))))
     return texts
 end
 
@@ -10674,7 +10740,7 @@ func say_mark_end(source, at, stop):
     if c == '.':
         return end_of_ident(source, i, stop)
     end
-    if i < stop and (c == '\\' or (is_two_byte_op_start(c) and index(source, i) == '=') or (is_shift_op_start(c) and index(source, i) == c)):
+    if i < stop and (c == '\\' or (is_two_byte_op_start(c) and index(source, i) == '=') or ((is_shift_op_start(c) or c == '-') and index(source, i) == c)):
         return i + 1
     end
     return i
@@ -11068,14 +11134,31 @@ func say_open_bracket(tokens, at):
 end
 
 -- Whether the '=' at token at follows a value that the line above left out: after
--- a return or an operator that ends a line, NAME = ... on the next was read as the
--- value and then an '='.
+-- a return, a not, an and, an or or an operator that ends a line, NAME = ... on the next
+-- was read as the value and then an '='.
 func say_value_left_out(tokens, at):
     if not tok_is_op_text(tokens, at, "="):
         return false
     end
+    let words = "return|not|and|or"
     let first = say_line_first(tokens, at)
-    return first > 0 and first < at and (tok_is_ident_text(tokens, first - 1, "return") or get(tokens, first - 1).0 == 5)
+    return first > 0 and first < at and (get(tokens, first - 1).0 == 5 or say_fits(words, 0, length(words), get(tokens, first - 1).1))
+end
+
+-- The place of the comment behind token at - 1 when no blank follows its two dashes, as
+-- in let n = --5, and the byte lost, unless that is 0, stands in it; 0 for none.
+func say_dashes(source, tokens, at, lost):
+    let place = say_place(tokens, at - 1)
+    -- Past the 65,534th byte of a line no place is known.
+    if place_column(place) > 65534: return 0 end
+    let line = say_line(source, place)
+    let i = line.2 + length(get(tokens, at - 1).1)
+    while i < line.1 and is_ws(index(source, i)):
+        i = i + 1
+    end
+    if i + 2 >= line.1 or slice(source, i, i + 2) != "--" or is_ws(index(source, i + 2)): return 0 end
+    if lost != 0 and say_upto(source, i, lost) >= line.1: return 0 end
+    return place_after(place, i - line.2)
 end
 
 -- Whether a type is missing before token at, the first on its line and itself no
@@ -11150,6 +11233,26 @@ func say_own_call(tokens, at):
     return false
 end
 
+-- Whether token at, where a line starts, is a name that stands above too and goes on as
+-- a value would, but takes none: n - 1, and no '=' on its line. Nor may a ':' stand
+-- there, for n % 2 == 0: lacks its if or while.
+func say_kept_nowhere(tokens, at):
+    if say_goes_on(tokens, at): return false end
+    let k = at + 1
+    while say_goes_on(tokens, k):
+        if tok_is_op_text(tokens, k, "=") or tok_is_punct_text(tokens, k, ":"):
+            return false
+        end
+        k = k + 1
+    end
+    for i in 0 until at:
+        if get(tokens, i).1 == get(tokens, at).1:
+            return true
+        end
+    end
+    return false
+end
+
 -- Whether token at is one word too many behind an end, the last on its line: end if,
 -- end func, end NAME. The parser takes the word for a new statement, goes on into
 -- the next line and is lost there. at may be 0 - 1, before the first token, where
@@ -11214,10 +11317,26 @@ func say_structural(source, tokens, code, at):
         code = 2212
     elif code == 212 and at < count(tokens) and say_own_call(tokens, at):
         code = 3212
+    elif code == 212 and at < count(tokens) and say_kept_nowhere(tokens, at):
+        code = 4212
     elif code == 211 and say_type_left_out(tokens, at):
         code = 2211
     elif code == 3202 and tok_is_punct_text(tokens, at, ":") and say_ends_line(tokens, at):
         code = 7202
+    end
+    -- A comment may have taken the value that is missing: it is told there. In a call and
+    -- in the header of a block, NAME = ... on the next line was read as that value, and
+    -- the comment holds the ')' or the ':' that is missed; else it is a harmless one.
+    let taken = 0
+    if code == 204:
+        taken = say_dashes(source, tokens, at, 0)
+    elif code == 207 and tok_is_op_text(tokens, at, "="):
+        taken = say_dashes(source, tokens, at - 1, ')')
+    elif code == 215 and tok_is_op_text(tokens, at, "="):
+        taken = say_dashes(source, tokens, at - 1, ':')
+    end
+    if taken != 0:
+        return refuse(source, 1204, taken, atoms0())
     end
     let texts = atoms0()
     let k = at
@@ -11521,7 +11640,7 @@ end
 -- The kind that a node takes as its kid k, a blank when it takes several, or * for an
 -- item, which may be of any kind.
 func say_takes(cx, node, k):
-    let ints = "lt|le|gt|ge|add|sub|mul|div|mod|band|bor|bxor|shl|shr|bnot|for-range"
+    let ints = "lt|le|gt|ge|add|sub|mul|div|mod|band|bor|bxor|shl|shr|bnot|neg|for-range"
     let bools = "and|or|not|clause|while"
     let letters = ""
     if say_fits(ints, 0, length(ints), node.0):
@@ -11855,7 +11974,11 @@ func nc_misfit(cx, code, up, k, got, want):
         copy = made.parent
     end
     let what = say_what(cx, copy, value, got, want)
-    let advice = say_find(6, say_three(what, word, nc_type_name(cx.pool, cx.nodes, want)), 0).1
+    let asked = word
+    if use.0 == "neg":
+        asked = "-x"
+    end
+    let advice = say_find(6, say_three(what, asked, nc_type_name(cx.pool, cx.nodes, want)), 0).1
     if from.1 == 0:
         do say_add(texts, advice)
         do say(out, source, code, nc_infer_place(cx, idx), texts)
