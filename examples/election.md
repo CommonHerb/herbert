@@ -32,41 +32,49 @@ and a race with two of them at the top says `Tied at the top`.
 
 ## The results file
 
-Plain text with commas, as a spreadsheet saves it (`CSV UTF-8`). The first line is
-`race,county,precinct,candidate,votes`, in capitals or not. Every line after it is one candidate's votes from one
-precinct. Leave the votes empty until the precinct reports: it then counts as a precinct, and not as one that is in. A
-candidate with no votes in a precinct that is in gets a 0. Blank lines, rows with nothing but commas and empty columns
-after the fifth are skipped. With no file named, the results can be piped in: `./build/election < results.csv`.
+A table as a spreadsheet saves it (`CSV UTF-8`), with commas, semicolons or tabs. Its first row names the columns; `race`,
+`county`, `precinct`, `candidate` and `votes` must be among them, in capitals or not, in any order and with others
+between them. Every row after it is one candidate's votes from one precinct. Leave the votes empty until the precinct
+reports: it then counts as a precinct, and not as one that is in. A candidate with no votes in a precinct that is in gets
+a 0. Votes may have a comma at the thousands, `1,204`, in quote marks where commas part the cells. Empty rows are
+skipped. With no file named, the results can be piped in: `./build/election < results.csv`.
 
 A precinct that lists no row at all for a candidate counts as nothing for them, and is in all the same, since write-ins
-are commonly listed that way. So a row left out by mistake is not noticed.
+are commonly listed that way. So a row left out by mistake is not noticed. A row that ends before its votes has none yet,
+for a spreadsheet may leave out the commas behind its last word.
+
+A file cut off on its way, or read while it was still being written, ends the program when its last row breaks off before
+the votes: `election: results.csv, row 6: the text ends inside this row, at cell 4 of 5, as when it was cut off`. **Not
+noticed is a cut inside the last number, which then counts for less, one right in front of it, and one right behind a
+row**: so look whether the precincts are as many as they should be.
 
 Capitals and the number of blanks make no difference to a name: `DANA PRUITT` in one county is `Dana Pruitt` in the
 next, and the table shows the first way it was written. Any other difference makes two names of it (`D. Pruitt`, or an
 `É` against an `e`), so look down the table for a candidate who is there twice. Accented capitals past `Þ`, such as `Ř`,
 are not matched with their small letters.
 
-A line it cannot read ends the program with status 1, no table, and the line's number, also when it is another county's
-than the one named:
+A row it cannot read ends the program with status 1, no table, and the row's number in the spreadsheet, also when it is
+another county's than the one named:
 
 ```text
-election: line 7: these are not a precinct's votes: 1.204
-election: line 9: Dana Pruitt already has votes from Ashby 002
-election: line 12: Bell 015 has votes for others and none for José Okafor; write 0 if there were none
+election: results.csv, row 7: these are not a precinct's votes: 1.204
+election: results.csv, row 9: Dana Pruitt already has votes from Ashby 002
+election: results.csv, row 12: Bell 015 has votes for others and none for José Okafor; write 0 if there were none
 ```
 
 So it is for a candidate counted twice in a precinct, for a precinct where some candidates have votes and another's
-field is still empty, for a name missing, for more than 99,999,999 votes in one precinct, for a file parted by
-semicolons, and for quote marks: a name with a comma in it cannot be read yet. And so it is for what nobody would see in
-the table: letters that are not in UTF-8 (a spreadsheet's plain `CSV` has them: save the file as `CSV UTF-8`), a control
-character, a tab among them, and the unseen mark that begins such a file when it stands further on, where two files were
-joined.
+cell is still empty, for a name missing, for a candidate who is a number, as when a comma was forgotten, for more than
+99,999,999 votes in one precinct, for a quote mark without its other half (`José "Joe" Okafor` has both), and for a row
+with more cells than there are columns ([csv.herb](../lib/README.md#csvherb) has the rules for both). And so it is for
+what nobody would see in the table: letters that are not in UTF-8 (a spreadsheet's plain `CSV` has them: save the file as
+`CSV UTF-8`), a control character, a line break or a tab among them, and the unseen mark that begins such a file when it
+stands further on, where two files were joined.
 
 ## How it is written
 
 `election.herb` is written in the language as it is today, on [the everyday
-library](../lib/README.md#the-everyday-library). It will get shorter: finding a race or a candidate by name, and putting
-the rows in order, are done by hand here, and maps, `for` and order are on their way to the language. For the same
+library](../lib/README.md#the-everyday-library), and will get shorter: finding a race or a candidate by name, and
+putting the rows in order, are done by hand here, and maps and order are on their way to the language. For the same
 reason twice the precincts take about four times as long. 1,700 precincts, a small state, take a fifth of a second for
 two races of ten candidates (34,000 lines); 9,000 take two seconds for three races of five (135,000 lines) and twelve
 for ten races of three (270,000). The cases of `make answers` (`checks/first.cases`) hold its table and its refusals,

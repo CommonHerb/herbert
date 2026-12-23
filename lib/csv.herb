@@ -1,0 +1,322 @@
+-- Tables as spreadsheets save them (CSV): a file or a text read into rows, a
+-- column found by its name, and rows written so that a spreadsheet opens them
+-- as they are. Requires lib/linux.herb, lib/text.herb and lib/files.herb; no
+-- main. For programs that run once: the whole table is held.
+--
+--   let t = csv_read("results.csv")
+--   let votes = csv_column(t, "votes")
+--   for i, row in t.rows: total = total + csv_whole(t, i, votes) end
+--
+-- What is read: cells in quote marks, with commas, line breaks and doubled quote
+-- marks in them; lines that end in LF, CR LF or CR, the last one with or without
+-- it; the byte order mark; semicolons or tabs in place of commas. A cell is kept
+-- letter for letter, blanks and all. What cannot be read for certain ends the
+-- program with the file and the row, counted as a spreadsheet counts them: a row
+-- and not a line, for a cell may have a line break in it. So does a last row that
+-- is too short and has no line end behind it: the file may have been cut off there.
+--
+-- A cell is a cut of the text it was read from; only one with a quote mark in it
+-- is a copy. A row of five cells takes some 310 bytes besides its text.
+
+-- names is the first row that has something in it, and rows all others, each as
+-- long as names: a shorter one is filled up with empty cells, for a spreadsheet
+-- may leave out the commas behind a row's last word. Rows with nothing in them
+-- are left out. mark is what stands between the cells, "," ";" or "\t", and
+-- csv_save writes it again. file is the path, "" for a text, and numbers the
+-- place of each row in the file, for csv_where.
+ref record CsvTable:
+    names: array(string)
+    rows: array(array(string))
+    mark: string
+    file: string
+    numbers: array(int)
+end
+
+-- The table in the file at path.
+func csv_read(path): return csv_parse(files_read(path), path) end
+
+-- The table in the text s. A table of your own begins with the names of its
+-- columns, csv_table("county,votes"), and gets its rows with add.
+func csv_table(s): return csv_parse(s, "") end
+
+func csv_parse(s, file):
+    s = files_unmarked(s)
+    let t = CsvTable(new_array(string), new_array(array(string)), ",", file, new_array(int))
+    let at = 0
+    let number = 0
+    while at < length(s):
+        number = number + 1
+        let first = count(t.names) == 0
+        if first: t.mark = csv_mark(s, at) end
+        let stop = csv_nothing_to(s, at, t.mark)
+        if stop > at:
+            at = stop
+            continue
+        end
+        let cells = new_array(string)
+        let start = at
+        let n = 0
+        -- How many cells there are up to the last that has something in it.
+        let used = 0
+        while true:
+            let cell = csv_cell(s, at, t.mark)
+            if cell.2 != "": do csv_refuse(t, number, cell.2) end
+            n = n + 1
+            if text_trim(cell.0) != "": used = n end
+            if first or n <= count(t.names): do add(cells, cell.0) end
+            at = cell.1
+            if csv_line_ends(s, at): break end
+            at = at + 1
+        end
+        if not text_is_utf8(slice(s, start, at)): do csv_refuse(t, number, "this is not in UTF-8; save the file as CSV UTF-8") end
+        if first and used > 0:
+            t.names = cells
+        elif used > count(t.names):
+            do csv_refuse(t, number, concat("there are ", decimal(used), " cells here and only ", decimal(count(t.names)), " in the first row, which names the columns; a cell with a ", csv_mark_name(t.mark), " in it must stand in quote marks"))
+        elif used > 0:
+            if at == length(s) and n < count(t.names): do csv_refuse(t, number, concat("the text ends inside this row, at cell ", decimal(n), " of ", decimal(count(t.names)), ", as when it was cut off; if nothing is missing, end the last line with a line break")) end
+            while count(cells) < count(t.names): do add(cells, "") end
+            do add(t.rows, cells)
+            do add(t.numbers, number)
+        end
+        at = csv_next(s, at)
+    end
+    if count(t.names) == 0: do linux_fail(concat(csv_called(t), " has nothing in it")) end
+    return t
+end
+
+func csv_line_ends(s, at): return at == length(s) or index(s, at) == '\n' or index(s, at) == '\r' end
+
+-- Past the line end at at. CR LF is one.
+func csv_next(s, at):
+    if text_begins(slice(s, at, length(s)), "\r\n"): return at + 2 end
+    return at + 1
+end
+
+-- Past the row at at when nothing but blanks and marks is in it, and at itself for
+-- any other: a sheet may go on for a million such rows, and none is to take room.
+func csv_nothing_to(s, at, mark):
+    let stop = at
+    while not csv_line_ends(s, stop):
+        if not text_blank(index(s, stop)) and index(s, stop) != index(mark, 0): return at end
+        stop = stop + 1
+    end
+    return csv_next(s, stop)
+end
+
+-- The cell of s that begins at at, up to the next byte that is one of marks, or
+-- the line's end: (its text, where it ends, "" or what is wrong with it). Quote
+-- marks count only when one is the cell's first letter, as in a spreadsheet:
+-- 5" is the text 5". Someone who types , "Lee, Ann" means more by them, and what
+-- cannot be known, so a blank in front of one is wrong.
+func csv_cell(s, at, marks):
+    let stop = at
+    if at == length(s) or index(s, at) != '"':
+        while not csv_line_ends(s, stop) and text_count(marks, index(s, stop)) == 0: stop = stop + 1 end
+        let cell = slice(s, at, stop)
+        if text_begins(text_trim(cell), "\""): return ("", stop, "a blank stands in front of a cell's quote mark; take it out") end
+        return (cell, stop, "")
+    end
+    let doubled = false
+    stop = at + 1
+    while stop < length(s):
+        if index(s, stop) == '"':
+            if stop + 1 == length(s) or index(s, stop + 1) != '"': break end
+            doubled = true
+            stop = stop + 1
+        end
+        stop = stop + 1
+    end
+    let cell = slice(s, at + 1, stop)
+    if stop == length(s): return ("", stop, concat("the quote mark in front of ", text_shown(cell), " is never closed")) end
+    stop = stop + 1
+    if not csv_line_ends(s, stop) and text_count(marks, index(s, stop)) == 0:
+        return ("", stop, concat("something stands behind the quote mark that closes ", text_shown(cell), "; a quote mark inside a cell must be written twice"))
+    end
+    if doubled: cell = csv_single(cell) end
+    return (cell, stop, "")
+end
+
+-- s with one quote mark for each two.
+func csv_single(s):
+    let out = new_buffer()
+    for i, piece in text_split(s, "\"\""):
+        if i > 0: do extend(out, "\"") end
+        do extend(out, piece)
+    end
+    return freeze(out)
+end
+
+-- What stands between the cells of the row that begins at at: a tab when one
+-- stands behind any of them (nobody types one into a name), or else a semicolon
+-- when there are more of those than commas.
+func csv_mark(s, at):
+    let seen = new_buffer()
+    let cell = csv_cell(s, at, ",;\t")
+    while cell.2 == "" and not csv_line_ends(s, cell.1):
+        do append(seen, index(s, cell.1))
+        cell = csv_cell(s, cell.1 + 1, ",;\t")
+    end
+    let marks = freeze(seen)
+    if text_count(marks, '\t') > 0: return "\t" end
+    if text_count(marks, ';') > text_count(marks, ','): return ";" end
+    return ","
+end
+
+func csv_mark_name(mark):
+    if mark == "\t": return "tab" end
+    if mark == ";": return "semicolon" end
+    return "comma"
+end
+
+-- The end of the program, at row number of the file.
+func csv_refuse(t, number, what): return linux_fail(concat(csv_row(t, "row ", number), ": ", what)) end
+
+func csv_row(t, kind, number):
+    if t.file == "": return concat(kind, decimal(number)) end
+    return concat(t.file, ", ", kind, decimal(number))
+end
+
+func csv_called(t):
+    if t.file == "": return "the table" end
+    return t.file
+end
+
+-- Where in the file the row stood that was read to place i of t.rows, as a stop
+-- should say it: "results.csv, row 7", or "row 7" of a text. A spreadsheet shows
+-- it at that number: the names are row 1, and empty rows count. Rows added at the
+-- end since are "new row 1" and on. Ask before rows are taken out or put in
+-- another order: the place is all it goes by.
+func csv_where(t, i):
+    if i >= 0 and i < count(t.numbers): return csv_row(t, "row ", get(t.numbers, i)) end
+    return csv_row(t, "new row ", i + 1 - count(t.numbers))
+end
+
+-- The place in every row, from 0, of the column with that name: get(row, place).
+-- Blanks round a name and capitals (those text_lower knows) make no difference. No
+-- such column, or two of them, ends the program.
+func csv_column(t, name):
+    let place = csv_look(t, name)
+    if place >= 0: return place end
+    let names = new_buffer()
+    for i, other in t.names:
+        if i > 0: do extend(names, ", ") end
+        do extend(names, text_shown(other))
+    end
+    return linux_fail(concat(csv_called(t), " has no column named ", text_shown(name), "; its columns are ", freeze(names)))
+end
+
+-- Whether there is such a column. Two of them end the program here too.
+func csv_there(t, name): return csv_look(t, name) >= 0 end
+
+-- The place csv_column gives, or -1 when no column has the name.
+func csv_look(t, name):
+    let place = -1
+    let wanted = text_lower(text_trim(name))
+    for i, other in t.names:
+        if text_lower(text_trim(other)) == wanted:
+            if place >= 0: do linux_fail(concat(csv_called(t), " has two columns named ", text_shown(name), "; give one of them another name")) end
+            place = i
+        end
+    end
+    return place
+end
+
+-- The number in the cell at place in row i, as text_to_whole and text_rounded read
+-- it, blanks round it aside. When there is none the stop names the file, the row
+-- and the column, which those two cannot know.
+func csv_whole(t, i, place):
+    let cell = csv_figure(t, i, place)
+    if not text_is_whole(cell): do csv_unfit(t, i, place, cell, "a whole number from 0 up is wanted there") end
+    return text_to_whole(cell)
+end
+
+func csv_rounded(t, i, place, places):
+    let cell = csv_figure(t, i, place)
+    if text_read(cell, places).0 != 1: do csv_unfit(t, i, place, cell, "a number is wanted there") end
+    return text_rounded(cell, places)
+end
+
+-- That cell. Where semicolons part the cells, as they do where people write 3,5
+-- for three and a half, a comma in it could be either, so it is refused.
+func csv_figure(t, i, place):
+    do csv_need(t, "row", i, count(t.rows))
+    do csv_need(t, "column", place, count(t.names))
+    let cell = ""
+    if place < count(get(t.rows, i)): cell = text_trim(get(get(t.rows, i), place)) end
+    if t.mark == ";" and text_count(cell, ',') > 0: do csv_unfit(t, i, place, cell, "where semicolons part the cells a comma may mean the point: write the number without one") end
+    return cell
+end
+
+func csv_need(t, what, n, there):
+    if n < 0 or n >= there: do linux_fail(concat("there is no ", what, " ", decimal(n), " in ", csv_called(t), ", which has ", decimal(there), ", counted from 0")) end
+    return 0
+end
+
+func csv_unfit(t, i, place, cell, why):
+    let what = concat("is ", text_shown(cell))
+    if cell == "": what = "is empty" end
+    return linux_fail(concat(csv_where(t, i), ": ", text_shown(get(t.names, place)), " ", what, ", and ", why))
+end
+
+-- t as a text, to print or to send on: its names and then its rows, t.mark between
+-- the cells. It begins with the byte order mark when it has any letter past ASCII,
+-- for without it Excel shows é as Ã©. A row with fewer cells than there are names
+-- gets empty ones at its end; one with more ends the program, since nothing would
+-- say what they are. So does a cell that is not in UTF-8, for no csv_read would
+-- take the file, and a name that two columns have, for csv_column would find neither.
+func csv_written(t): return csv_made(t, "cannot write the table") end
+
+-- The same as the whole of the file at path, new or in place of what was there, as
+-- files_save does it. Returns 0.
+func csv_save(path, t): return files_save(path, csv_made(t, concat("cannot save ", path))) end
+
+func csv_made(t, doing):
+    let out = new_buffer()
+    for name in t.names:
+        if text_trim(name) != "": do csv_look(t, name) end
+    end
+    do csv_put(out, t.names, t.mark, count(t.names))
+    for i, cells in t.rows:
+        if count(cells) > count(t.names): do linux_fail(concat(doing, ": row ", decimal(i + 2), " has ", decimal(count(cells)), " cells, and there are names for ", decimal(count(t.names)))) end
+        for cell in cells:
+            if not text_is_utf8(cell): do linux_fail(concat(doing, ": row ", decimal(i + 2), " is not in UTF-8")) end
+        end
+        do csv_put(out, cells, t.mark, count(t.names))
+    end
+    let s = freeze(out)
+    if text_letters(s) == length(s): return s end
+    return concat("\xef\xbb\xbf", s)
+end
+
+-- A line of width cells at out's end. One cell alone with nothing in it is
+-- written "", for other programs' sake: some take an empty line for no row.
+-- csv_read leaves such a row out either way.
+func csv_put(out, cells, mark, width):
+    for i in 0 until width:
+        let cell = ""
+        if i < count(cells): cell = get(cells, i) end
+        if i > 0: do extend(out, mark) end
+        if csv_plain(cell, mark) and (width > 1 or cell != ""):
+            do extend(out, cell)
+        else:
+            do extend(out, "\"")
+            for j, piece in text_split(cell, "\""):
+                if j > 0: do extend(out, "\"\"") end
+                do extend(out, piece)
+            end
+            do extend(out, "\"")
+        end
+    end
+    return extend(out, "\n")
+end
+
+-- Whether a cell can stand without quote marks. Any of the three marks asks for
+-- them, whichever is in use, so that no reader takes it for the one between the
+-- cells.
+func csv_plain(cell, mark):
+    for c in cell:
+        if c == '"' or c == ',' or c == ';' or c == '\t' or c == '\n' or c == '\r': return false end
+    end
+    return text_place(cell, mark, 0) == length(cell)
+end

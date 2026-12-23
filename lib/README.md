@@ -15,7 +15,8 @@ evidence folder it names last: `source-map.tsv` has a row for each file, its fir
 line and its path.
 
 For a program that runs once and ends (a report, a sorter, a small game) start with [the everyday
-library](#the-everyday-library): its arguments, files, text and chance, in calls that stop by themselves and say why.
+library](#the-everyday-library): its arguments, files, text, tables and chance, in calls that stop by themselves and say
+why.
 
 - `linux.herb`: fixed byte buffers and endian fields; bounded file/environment
   reading; startup command-line arguments and their count; printing all of a buffer, and ending the program with a
@@ -41,6 +42,9 @@ library](#the-everyday-library): its arguments, files, text and chance, in calls
   [tabled below](#programherb). Requires `linux.herb`, `text.herb` and `files.herb`.
 - `random.herb`: chance: a fair number below another, one thing picked, an array shuffled, and the same run again from
   the same seed, [tabled below](#randomherb). Requires `linux.herb`. Used by snake.
+- `csv.herb`: tables as spreadsheets save them, [tabled below](#csvherb): read into rows, a column found by its name, a
+  number read from a cell, and written so that a spreadsheet opens them. Requires `linux.herb`, `text.herb` and
+  `files.herb`. Used by election.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
   the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
   `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
@@ -124,8 +128,8 @@ library](#the-everyday-library): its arguments, files, text and chance, in calls
   and decimal numbers, rendered without temporary per-frame strings.
 - `grid_map.herb`: bounded rectangular ASCII tile maps with enclosure, unique
   spawn and reachable collectible checks. Used by the maze.
-- `utf8.herb`: strict scalar decoding/encoding in buffers, without allocation or normalization. Used by Notes and
-  election. (A string is asked with `text_is_utf8`.)
+- `utf8.herb`: strict scalar decoding/encoding in buffers, without allocation or normalization. Used by Notes. (A
+  string is asked with `text_is_utf8`.)
 - `unicode_tables.herb` and `unicode_grapheme.herb`: pinned Unicode 18 data and
   extended grapheme boundaries. Data provenance and regeneration are documented
   in [the Unicode guide](../docs/UNICODE.md).
@@ -275,9 +279,9 @@ while typing. Drawing requests flush bounded batches into the retained pixmap;
 
 ## The everyday library
 
-For a program that runs once and ends: `files`, `program`, `text` and `random`, and the two they stand on, `linux` and
-`sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds nothing to it. `OUTPUT` is the
-program to make, and the name its stops go by:
+For a program that runs once and ends: `files`, `program`, `text`, `random` and `csv`, and the two they stand on,
+`linux` and `sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds nothing to it.
+`OUTPUT` is the program to make, and the name its stops go by:
 
 ```sh
 make program SOURCE=raffle.herb OUTPUT=build/raffle SUPPORT=everyday
@@ -320,8 +324,8 @@ instead:
     for line in files_lines(get(given, 0)):
 ```
 
-- **What comes in.** Standard input is `program_lines()`, or `program_input()` as one text. A file is `files_lines(path)`,
-  or `files_read(path)`.
+- **What comes in.** Standard input is `program_lines()`, or `program_input()` as one text, which `csv_table` takes too:
+  `csv_table(program_input())`. A file is `files_lines(path)`, `files_read(path)` or `csv_read(path)`.
 - **A stop.** A function here that cannot do its work ends the program with status 1 and one line on standard error,
   the program's own name in front: `raffle: cannot read tickets.txt: there is no such file or folder`, or
   `raffle: there is no ":" in "Ann 3"`. A program says its own the same way, `linux_fail("no tickets sold")`, and
@@ -356,16 +360,18 @@ instead:
   percent. `text_rounded("$1,249.50", 2)` is 124950, with or without the `$` and the comma; `text_dollars(124950)` is
   `$1,249.50` and `text_with_point(124950, 2)` is `1249.50`. Cents parted by hand, with `/ 100` and `% 100`, go wrong
   below zero, where `/` rounds down.
+  `csv_rounded` reads a cell so.
   The share that `part` has of `all`, once `all` is known not to be 0, is
   `concat(text_with_point((part * 1000 + all / 2) / all, 1), "%")`. The `+ all / 2` is what rounds it to the nearest
   tenth: without it 2,249 of 4,934 is 45.5% and not 45.6%.
 - **Below zero.** 500 - 620 is -120: `< 0` asks, and `text_commas`, `text_duration`, `text_add_number` and the rest
-  write it with its minus sign. `text_rounded` reads one. The readers of a whole number (`text_number` and
-  `text_to_whole`) take none, for what is counted is not below 0; where one may stand all the same, a function of your
-  own takes it off first: `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, length(s))) end`. A width or a
-  count worked out below zero does no harm in this library ([the rule](#function-tables)); the language's own
-  `buffer_fill` and `buffer_copy` stop the program. A place below zero is not the beginning: for the last 80 bytes of a
-  text write `let at = length(s) - 80` and then `if at < 0: at = 0 end`.
+  write it with its minus sign. `text_rounded` and `csv_rounded` read one. The readers of a whole number (`text_number`,
+  `text_to_whole`, `csv_whole`) take none, for what is counted is not below 0; where one may stand all the same, a
+  function of your own takes it off first:
+  `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, length(s))) end`. A width or a count worked out below zero
+  does no harm in this library ([the rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy` stop
+  the program. A place below zero is not the beginning: for the last 80 bytes of a text write `let at = length(s) - 80`
+  and then `if at < 0: at = 0 end`.
 - **Memory.** Nothing is given back during a run (3.5 GiB in all). A file read as text takes twice its size, and its
   lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
   A program that runs for days keeps to the calls that are not marked *allocates*; [text.herb](#textherb) shows one.
@@ -510,7 +516,7 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_before(s, mark)`, `text_after(s, mark)` | what stands before, after the first mark; stops when it is not in `s` |
 | `text_trim_end(s)` | `s` without the spaces and tabs at its end |
 | `text_is_whole(s)` | true when all of `s` is a whole number from 0 up and below 2^63, with commas at its thousands (`1,500`), where `text_commas` puts them, or with none |
-| `text_to_whole(s)` | that number; stops when it is not one, or too large. Where a program can name the line, it asks `text_is_whole` first |
+| `text_to_whole(s)` | that number; stops when it is not one, or too large. Where a program can name the line, it asks `text_is_whole` first; for a cell of a table there is `csv_whole` |
 | `text_rounded(s, places)` | the number written in `s` (`1,249.50`, `-30.25`, `880`) to the nearest with `places` digits behind its point, and without the point: cents with 2, tenths with 1. A half goes away from 0. A `$` in front (`$1,249.50`, `-$30.25`) is passed over. Stops when `s` is no number, and `48%` and `(30.25)` are none |
 | `text_with_point(n, places)` | the other way: `1249.50` for 124950 and 2, `-0.05` for -5 and 2 |
 | `text_dollars(cents)` | cents as money is written: `$1,249.50` for 124950, `-$0.05` for -5 |
@@ -725,7 +731,7 @@ mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, 
 | `program_arguments()` | an array of what was typed after the program's name |
 | `program_usage(wants)` | never returns: `usage: NAME wants` on standard error, status 1 |
 | `program_lines()` | an array of all the lines of standard input, up to its end, as `files_lines` gives a file's; a second call finds none left |
-| `program_input()` | all of it as one text, for `text_words` say; without the byte order mark in front |
+| `program_input()` | all of it as one text, for `csv_table` or `text_words`; without the byte order mark in front |
 | `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. What comes after the line is still there to read |
 | `program_piped()` | true when standard input is a file or another program, false at a keyboard |
 
@@ -743,6 +749,95 @@ Standard input that cannot be read stops the program with the reason. All alloca
 
 For games, samples and draws, never for a password: whoever knows the seed knows the run. `random_bits` is its
 internal step.
+
+### csv.herb
+
+Tables as spreadsheets save them. The first row names the columns. This program reads `results.csv`, with a column
+`County` and a column `Votes` and whatever else, prints the votes of each row and adds them up:
+
+```herbert
+func main():
+    let t = csv_read("results.csv")
+    let county = csv_column(t, "county")
+    let votes = csv_column(t, "votes")
+    let total = 0
+    for i, row in t.rows:
+        do flogger(concat(text_left(get(row, county), 14), text_right(text_commas(csv_whole(t, i, votes)), 8), "\n"))
+        total = total + csv_whole(t, i, votes)
+    end
+    do flogger(concat(text_left("Total", 14), text_right(text_commas(total), 8), "\n"))
+    return linux_done("")
+end
+```
+
+```
+Ashby            5,612
+Bell, North      1,322
+Peña               940
+Total            7,874
+```
+
+With `1.204` for a county's votes it prints the rows before that one and stops: `tally: results.csv, row 3: "Votes" is
+"1.204", and a whole number from 0 up is wanted there`.
+
+| Function | Gives |
+| --- | --- |
+| `csv_read(path)` | the table in the file, a `CsvTable`: `names`, an array of the texts in the first row that has anything in it, and `rows`, an array with an array of cells for every row after it; *allocates* |
+| `csv_table(s)` | the same from the text `s`: `csv_table(program_input())` is what is piped in, and `csv_table("county,votes")` a new table without rows; *allocates* |
+| `csv_there(t, name)` | whether there is a column of that name, for a program that asks before it adds one; stops when there are two |
+| `csv_column(t, name)` | the place of the column of that name, for `get(row, place)`; blanks round the name and capitals (the letters `text_lower` knows) make no difference. Stops when there is none, and says which there are, or when there are two |
+| `csv_whole(t, i, place)` | the whole number in row `i` of `t.rows`, as [`text_to_whole`](#textherb) reads it, blanks round it aside; its stop names the file, the row and the column, and it stops for a row or a column that is not there |
+| `csv_rounded(t, i, place, places)` | any number there, as `text_rounded` reads it: `csv_rounded(t, i, paid, 2)` is an amount in cents |
+| `csv_where(t, i)` | where row `i` of `t.rows` was read, for a stop of your own: `results.csv, row 7`, the number a spreadsheet shows beside it, and `results.csv, new row 1` for one added since. It goes by the place, so ask before rows are taken out or put in another order; *allocates* |
+| `csv_save(path, t)` | 0; the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops at a row with more cells than there are names, at one that is not in UTF-8, and at two columns of one name; *allocates* |
+| `csv_written(t)` | the same as a text, to print or to send on; *allocates* |
+
+Names and rows are arrays like any others, so a column is added by a name and a cell for every row, and a row by its
+cells in order. A program that adds a column and saves the file finds it there the next time, so it asks first. To add to
+a file that is there, read it, add to `t.rows` and save it:
+
+```herbert
+    if not csv_there(t, "in"):
+        do add(t.names, "in")
+        for row in t.rows: do add(row, "") end
+    end
+    let place = csv_column(t, "in")
+    for row in t.rows: do set(row, place, "yes") end
+    do csv_save("checked.csv", t)
+
+    let best = csv_table("county,votes")
+    let new = new_array(string)
+    do add(new, "Ashby")
+    do add(new, concat(decimal(5612)))
+    do add(best.rows, new)
+    do csv_save("best.csv", best)
+```
+
+- **What it reads.** Cells in quote marks, with commas, line breaks and doubled quote marks in them; lines that end in LF,
+  CR LF or CR; the byte order mark. Commas, semicolons or tabs, by the first row: a tab outside quote marks means tabs,
+  more semicolons than commas mean semicolons. A cell is text, kept letter for letter: `001` stays `001`, and blanks stay
+  too (`text_trim` takes them off).
+- **Rows.** A row shorter than the names gets empty cells, so `get(row, place)` always finds one: a spreadsheet may leave out
+  the commas behind a row's last word. So a comma forgotten between two cells shows only in what is then in the wrong
+  one. Rows with nothing in them but blanks are left out, and counted by `csv_where`.
+- **A file cut off** on its way, or while another program was writing it, is found when the last row has too few cells
+  and no line end behind it: that stops. One cut inside its last cell, or right behind a row, looks whole.
+- **Numbers where semicolons part the cells.** People who save such files write 3,5 for three and a half, so `3,500` could
+  be either, and `csv_whole` and `csv_rounded` stop at a comma there.
+- **Where it stops,** with the file and the row, rather than guess: a quote mark that is never closed, something behind a
+  closing one, a blank in front of one (`Council, "Lee, Ann"`), more cells than names, letters that are not UTF-8 (Excel's
+  plain `CSV` has them: save it as `CSV UTF-8`), a file with nothing in it.
+- **A title above the names** is taken for the names; `csv_column` then stops and shows it. **A file without names** loses
+  its first row to `t.names`. Put them in front: `csv_table(concat("name,tickets\n", files_unmarked(files_read(path))))`,
+  with the mark the file has between them.
+- **What it saves** has the mark it was read with (`t.mark`: `","`, `";"` or `"\t"`; set it to change it), quote marks
+  only where they are needed, and the byte order mark when there is a letter past ASCII, without which Excel shows `é` as
+  `Ã©`. What a spreadsheet makes of a cell is its own doing: it shows `001` as 1, and works out what begins with `=`.
+
+A row of five cells takes some 310 bytes besides the text, which is held twice: 135,000 rows, a file of 5 MB, take 52 MB.
+`csv_parse`, `csv_line_ends`, `csv_next`, `csv_nothing_to`, `csv_cell`, `csv_single`, `csv_mark`, `csv_mark_name`,
+`csv_refuse`, `csv_row`, `csv_called`, `csv_look`, `csv_figure`, `csv_need`, `csv_unfit`, `csv_made`, `csv_put` and
+`csv_plain` are its internal steps.
 
 ### sha256.herb
 

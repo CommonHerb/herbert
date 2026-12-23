@@ -17171,4 +17171,615 @@ stdout until ----
 ----
 limit 5
 end
-cases 347
+case csv: a table as a spreadsheet saves it: the byte order mark, CR LF, a comma, a line break and doubled quote marks inside quote marks, empty cells, a row shorter than the names, a last row without a newline; every blank is kept
+libs linux text files csv
+source until ----
+func main():
+    let t = csv_table("\xef\xbb\xbfslug,\"note, or two\",time\r\n\"Lee, D\",\"said \"\"no\"\"\r\ntwice\",1:30\r\n\"\",,\r\nBREAK\r\n caf\xc3\xa9 ,\"\"\"\"\"\",\"\n\"")
+    for name in t.names: do flogger(concat("[", name, "]")) end
+    do flogger(concat(" ", decimal(count(t.rows)), "\n"))
+    for row in t.rows:
+        for cell in row: do flogger(concat("[", linux_one_line(cell), "]")) end
+        do flogger("\n")
+    end
+    return linux_done("")
+end
+----
+stdout until ----
+[slug][note, or two][time] 3
+[Lee, D][said "no"\r\ntwice][1:30]
+[BREAK][][]
+[ café ][""][\n]
+----
+end
+case csv: what stands between the cells is found in the first row, outside quote marks: a semicolon when there are more of those than commas, a comma when there are as many, a tab when there is any; one column alone has commas
+libs linux text files csv
+source until ----
+func show(s):
+    let t = csv_table(s)
+    do flogger(concat("(", t.mark, ")"))
+    for name in t.names: do flogger(concat(" [", name, "]")) end
+    for row in t.rows:
+        do flogger(" /")
+        for cell in row: do flogger(concat(" [", cell, "]")) end
+    end
+    do flogger("\n")
+    return 0
+end
+
+func main():
+    do show("Name;Preis, netto;Ort\nLee;3,50;Bonn")
+    do show("a,\"b;c;d;e\",f\n1;2,3,4")
+    do show("a,b;c\n1,2;3")
+    do show("Ann, Bo, Cy\tvotes\n1, 2, 3\t4;5")
+    do show("\"x;y\"\n\"1,2\"\n3;4")
+    do show(";;;\n\na,b\n1,2")
+    return linux_done("")
+end
+----
+stdout until ----
+(;) [Name] [Preis, netto] [Ort] / [Lee] [3,50] [Bonn]
+(,) [a] [b;c;d;e] [f] / [1;2] [3] [4]
+(,) [a] [b;c] / [1] [2;3]
+(	) [Ann, Bo, Cy] [votes] / [1, 2, 3] [4;5]
+(,) [x;y] / [1,2] / [3;4]
+(,) [a] [b] / [1] [2]
+----
+end
+case csv: rows with nothing in them, or only blanks, are left out and still counted where a row is named; a row with a line break in a cell is one row; a CR alone ends a line; empty cells past the last name are cut off; rows that a program adds at the end are counted by themselves
+libs linux text files csv
+source until ----
+func main():
+    let t = csv_table("\n , \r\na,b\r\r1,\"x\r\ny\"\r,,\n2\n\n  ,\t\n3,4,,, \r\n,5\n\n")
+    for i, row in t.rows:
+        do flogger(concat(csv_where(t, i), ":"))
+        for cell in row: do flogger(concat(" [", linux_one_line(cell), "]")) end
+        do flogger("\n")
+    end
+    do add(t.rows, text_split("1,2", ","))
+    do add(t.rows, text_split("1,2", ","))
+    do flogger(concat(csv_where(t, 4), ", ", csv_where(t, 5), "\n"))
+    do files_save("csv-own.csv", "a,b\n")
+    do flogger(concat(csv_where(csv_read("csv-own.csv"), 0), "\n"))
+    return linux_done("")
+end
+----
+stdout until ----
+row 5: [1] [x\r\ny]
+row 7: [2] []
+row 10: [3] [4]
+row 11: [] [5]
+new row 1, new row 2
+csv-own.csv, new row 1
+----
+end
+case csv: rows with nothing in them take no memory, however many there are and however wide
+libs linux text files csv
+source until ----
+func taken(rows):
+    let s = concat("a,b,c\n1,2,3\n", text_repeat(",,\r\n", rows), text_repeat("     \n", 50000 - rows))
+    let from = buffer_address(new_buffer())
+    let t = csv_table(s)
+    return (buffer_address(new_buffer()) - from, count(t.rows))
+end
+
+func main():
+    let none = taken(0)
+    let all = taken(50000)
+    return (none.0 == all.0, none.1, all.1)
+end
+----
+stdout until ----
+(true, 1, 1)
+----
+end
+case csv: a quote mark means something only as the first letter of a cell: 5" is 5 inches, and one further on is a letter like any other
+libs linux text files csv
+source until ----
+func main():
+    let t = csv_table("size,\"\",c\n5\" tape,a\"b\"\"c, x \"y\"\n\"\",\"\"\"\",\"\"\"\"\"\"")
+    for row in t.rows:
+        for cell in row: do flogger(concat("[", cell, "]")) end
+        do flogger("\n")
+    end
+    return linux_done("")
+end
+----
+stdout until ----
+[5" tape][a"b""c][ x "y"]
+[]["][""]
+----
+end
+case csv: a column is found by its name, whatever its capitals and the blanks round it, and its place counts from 0; accents are told from plain letters, and É is é; none of that name, or two, ends the program; csv_there asks for one first
+libs linux text files csv
+source until ----
+func try(t, name):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0:
+        let status = linux_buffer(8)
+        do linux_syscall6(61, -1, buffer_address(status), 0, 0, 0, 0)
+        return linux_u32(status, 0) >> 8
+    end
+    return linux_done(concat(decimal(csv_column(t, name)), "\n"))
+end
+
+func main():
+    let t = csv_table("Race, VOTES ,Caf\xc3\xa9,\"votes, total\",race,")
+    do csv_save("csv-column.csv", csv_table("a;\"b, c\""))
+    if csv_there(csv_read("csv-column.csv"), " A") and csv_there(t, "votes ") and csv_there(t, "") and not csv_there(t, "vote"): do flogger("three are there and one is not\n") end
+    let sum = try(t, "votes") + try(t, " Votes, Total ") + try(t, "CAF\xc3\xa9") + try(t, "")
+    return sum + try(t, "vote") + try(t, "CAF\xc3\x89") + try(t, "cafe") + try(t, "race") + try(csv_read("csv-column.csv"), "d")
+end
+----
+stdout until ----
+three are there and one is not
+1
+3
+2
+5
+2
+4
+----
+stderr until ----
+a.out: the table has no column named "vote"; its columns are "Race", " VOTES ", "Café", "votes, total", "race", ""
+a.out: the table has no column named "cafe"; its columns are "Race", " VOTES ", "Café", "votes, total", "race", ""
+a.out: the table has two columns named "race"; give one of them another name
+a.out: csv-column.csv has no column named "d"; its columns are "a", "b, c"
+----
+end
+case csv: what cannot be read for certain ends the program at its file and row: a quote mark never closed, something behind a closing one, a blank in front of one, more cells than names, letters that are not in UTF-8, a table with nothing in it, a file that is not there
+libs linux text files csv
+source until ----
+func ended(name):
+    let status = linux_buffer(8)
+    do linux_syscall6(61, -1, buffer_address(status), 0, 0, 0, 0)
+    if linux_u32(status, 0) == 256: do flogger(concat(name, " stopped\n")) end
+    return 0
+end
+
+func table(name, s):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0: return ended(name) end
+    do csv_table(s)
+    return linux_done(concat(name, " read\n"))
+end
+
+func file(name, s):
+    if s != "": do files_save("csv-stop.csv", s) end
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0: return ended(name) end
+    if s == "": do csv_read("csv-none.csv") else: do csv_read("csv-stop.csv") end
+    return linux_done(concat(name, " read\n"))
+end
+
+func main():
+    do file("open", "a,b\n1,\"2\n3,4\n")
+    do table("open names", "a,\"")
+    do table("open at the end", "a,\"b\"\"")
+    do file("behind", "a,b\n\n\"x\ny\",1\n\"said \"no\" twice\",2\n")
+    do table("behind a name", "a;\"b\" ;c")
+    do table("blank", "slug,reporter,status\nCouncil, \"Lee, Ann\"")
+    do table("tab as a blank", "slug,reporter\nCouncil,\t\"Lee\"")
+    do table("blank name", "a, \"b\"")
+    do file("cells", "name,votes\nLee, D,5\n")
+    do table("title", "Results\n\na,b\n")
+    do table("semicolons", "a;b\n1;2;;3\n")
+    do table("tabs", "a\tb\n1\t2\t3\n")
+    do table("one name", "a\n1,2\n")
+    do file("Windows", "a,b\nx,caf\xc3\xa9\nx,caf\xe9\n")
+    do table("UTF-16", "\xff\xfea\0,\0")
+    do table("cut short", "a\n\xc3\n")
+    do table("one byte more", "a\n\xc3\xa9\xa9")
+    do table("cut by a comma", "a\n\xe2\x82,")
+    do table("too long", "a\n\xe0\x9f\xbf")
+    do table("curly", "a\nit\xe2\x80\x99s \xe2\x82\xac5 \xf0\x9f\x97\xb3 \xc3\xa9")
+    do table("nothing", "")
+    do table("a mark", "\xef\xbb\xbf")
+    do table("commas", "\r\n,,\n \n")
+    do file("a newline", "\n")
+    do file("no file", "")
+    return linux_done("")
+end
+----
+stdout until ----
+open stopped
+open names stopped
+open at the end stopped
+behind stopped
+behind a name stopped
+blank stopped
+tab as a blank stopped
+blank name stopped
+cells stopped
+title stopped
+semicolons stopped
+tabs stopped
+one name stopped
+Windows stopped
+UTF-16 stopped
+cut short stopped
+one byte more stopped
+cut by a comma stopped
+too long stopped
+curly read
+nothing stopped
+a mark stopped
+commas stopped
+a newline stopped
+no file stopped
+----
+stderr until ----
+a.out: csv-stop.csv, row 2: the quote mark in front of "2\n3,4\n" is never closed
+a.out: row 1: the quote mark in front of "" is never closed
+a.out: row 1: the quote mark in front of "b""" is never closed
+a.out: csv-stop.csv, row 4: something stands behind the quote mark that closes "said "; a quote mark inside a cell must be written twice
+a.out: row 1: something stands behind the quote mark that closes "b"; a quote mark inside a cell must be written twice
+a.out: row 2: a blank stands in front of a cell's quote mark; take it out
+a.out: row 2: a blank stands in front of a cell's quote mark; take it out
+a.out: row 1: a blank stands in front of a cell's quote mark; take it out
+a.out: csv-stop.csv, row 2: there are 3 cells here and only 2 in the first row, which names the columns; a cell with a comma in it must stand in quote marks
+a.out: row 3: there are 2 cells here and only 1 in the first row, which names the columns; a cell with a comma in it must stand in quote marks
+a.out: row 2: there are 4 cells here and only 2 in the first row, which names the columns; a cell with a semicolon in it must stand in quote marks
+a.out: row 2: there are 3 cells here and only 2 in the first row, which names the columns; a cell with a tab in it must stand in quote marks
+a.out: row 2: there are 2 cells here and only 1 in the first row, which names the columns; a cell with a comma in it must stand in quote marks
+a.out: csv-stop.csv, row 3: this is not in UTF-8; save the file as CSV UTF-8
+a.out: row 1: this is not in UTF-8; save the file as CSV UTF-8
+a.out: row 2: this is not in UTF-8; save the file as CSV UTF-8
+a.out: row 2: this is not in UTF-8; save the file as CSV UTF-8
+a.out: row 2: this is not in UTF-8; save the file as CSV UTF-8
+a.out: row 2: this is not in UTF-8; save the file as CSV UTF-8
+a.out: the table has nothing in it
+a.out: the table has nothing in it
+a.out: the table has nothing in it
+a.out: csv-stop.csv has nothing in it
+a.out: cannot read csv-none.csv: there is no such file or folder
+----
+end
+case csv: a last row that is too short and has no line end behind it ends the program, in a file and in a text, for the rest may have been cut off; with all its cells, or a line end, or nothing in it, it is read
+libs linux text files csv
+source until ----
+func ended():
+    let status = linux_buffer(8)
+    do linux_syscall6(61, -1, buffer_address(status), 0, 0, 0, 0)
+    if linux_u32(status, 0) == 256: do flogger("stopped\n") end
+    return 0
+end
+
+func table(s):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0: return ended() end
+    let t = csv_table(s)
+    for row in t.rows:
+        for cell in row: do flogger(concat("[", cell, "]")) end
+    end
+    return linux_done("\n")
+end
+
+func main():
+    do files_save("csv-cut.csv", "race,name,votes\nClerk,Ann,1\nClerk,Bo L")
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0: do ended() else: do csv_read("csv-cut.csv") end
+    do table("a,b,c\n1,2,3\n4")
+    do table("a;b\n\"x\ny\"")
+    do table("a,b,c\n1,2\n")
+    do table("a,b,c\n1,2,")
+    do table("a,b,c\n1,2,3\n ,")
+    do table("a,b,c\r1\r")
+    do table("a\n1")
+    return linux_done("")
+end
+----
+stdout until ----
+stopped
+stopped
+stopped
+[1][2][]
+[1][2][]
+[1][2][3]
+[1][][]
+[1]
+----
+stderr until ----
+a.out: csv-cut.csv, row 3: the text ends inside this row, at cell 2 of 3, as when it was cut off; if nothing is missing, end the last line with a line break
+a.out: row 3: the text ends inside this row, at cell 1 of 3, as when it was cut off; if nothing is missing, end the last line with a line break
+a.out: row 2: the text ends inside this row, at cell 1 of 2, as when it was cut off; if nothing is missing, end the last line with a line break
+----
+end
+case csv: a table as text: quote marks only where a cell has one, a comma, a semicolon, a tab or a line break in it; those inside are doubled; a cell alone with nothing in it is written ""
+libs linux text files csv
+source until ----
+func main():
+    let t = csv_table("a")
+    t.names = text_split("a|b c| d |x,y|x;y|x\ty|5\"|one\ntwo|cr\r|\"\"||caf\xc3\xa9|'|", "|")
+    do flogger(concat(linux_one_line(csv_written(t)), "\n"))
+    let two = csv_table("a,b")
+    do add(two.rows, text_split(",", ","))
+    let one = csv_table("a")
+    do add(one.rows, text_split("", ","))
+    do add(one.rows, text_split("\"", ","))
+    return linux_done(concat(csv_written(two), csv_written(one)))
+end
+----
+stdout until ----
+﻿a,b c, d ,"x,y","x;y","x\ty","5""","one\ntwo","cr\r","""""",,café,',\n
+a,b
+,
+a
+""
+""""
+----
+end
+case csv: the number in a cell, whole or with a point, blanks round it aside; and where there is none, the stop names file, row and column
+libs linux text files csv
+source until ----
+func try(which, t, i, place):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0: return linux_syscall6(61, -1, 0, 0, 0, 0, 0) end
+    if which == "whole": do csv_whole(t, i, place) else: do csv_rounded(t, i, place, 2) end
+    return linux_done("TAKEN\n")
+end
+
+func main():
+    do files_save("csv-numbers.csv", "town, Votes ,paid\nAshby, 5612 ,\" 1,249.50 \"\nBell,\"1,322\",-30.255\n\nPe\xc3\xb1a,1.204,\nCove,-3,ten\n")
+    let t = csv_read("csv-numbers.csv")
+    do flogger(concat(decimal(csv_whole(t, 0, 1) + csv_whole(t, 1, 1)), " ", decimal(csv_rounded(t, 0, 2, 2)), " ", decimal(csv_rounded(t, 1, 2, 2)), " ", decimal(csv_rounded(t, 1, 2, 0)), " ", decimal(csv_rounded(t, 2, 1, 1)), "\n"))
+    do try("whole", t, 2, 1)
+    do try("whole", t, 3, 1)
+    do try("whole", t, 2, 2)
+    do try("point", t, 2, 2)
+    do try("point", t, 3, 2)
+    let own = csv_table("n,")
+    do add(own.rows, text_split("1,x", ","))
+    do try("whole", own, 0, 1)
+    return linux_done("")
+end
+----
+stdout until ----
+6934 124950 -3026 -30 12
+----
+stderr until ----
+a.out: csv-numbers.csv, row 5: " Votes " is "1.204", and a whole number from 0 up is wanted there
+a.out: csv-numbers.csv, row 6: " Votes " is "-3", and a whole number from 0 up is wanted there
+a.out: csv-numbers.csv, row 5: "paid" is empty, and a whole number from 0 up is wanted there
+a.out: csv-numbers.csv, row 5: "paid" is empty, and a number is wanted there
+a.out: csv-numbers.csv, row 6: "paid" is "ten", and a number is wanted there
+a.out: new row 1: "" is "x", and a whole number from 0 up is wanted there
+----
+end
+case csv: a number asked for in a row or a column that is not there stops in words that name the table, and one with a comma where semicolons part the cells is refused, since it may mean the point
+libs linux text files csv
+source until ----
+func try(which, t, i, place):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0: return linux_syscall6(61, -1, 0, 0, 0, 0, 0) end
+    if which == "whole": do csv_whole(t, i, place) else: do csv_rounded(t, i, place, 2) end
+    return linux_done("TAKEN\n")
+end
+
+func main():
+    do files_save("csv-places.csv", "town,votes\nAshby,5\nBell,7\n")
+    let t = csv_read("csv-places.csv")
+    do try("whole", t, 2, 1)
+    do try("point", t, -1, 1)
+    do try("whole", t, 1, 2)
+    do try("point", t, 1, -1)
+    do try("whole", csv_table("a"), 0, 0)
+    -- A row of the program's own may be shorter than the names.
+    do add(t.rows, text_split("Cove", ","))
+    do try("whole", t, 2, 1)
+    let euro = csv_table("Ort;Preis;Leute\nBonn;3,500;1.204\nKiel;3.50;1204\n")
+    do try("whole", euro, 0, 1)
+    do try("point", euro, 0, 1)
+    do try("whole", euro, 0, 2)
+    return (csv_rounded(euro, 1, 1, 2), csv_whole(euro, 1, 2), csv_whole(csv_table("a\tb\n1,204\t2\n"), 0, 0))
+end
+----
+stdout until ----
+(350, 1204, 1204)
+----
+stderr until ----
+a.out: there is no row 2 in csv-places.csv, which has 2, counted from 0
+a.out: there is no row -1 in csv-places.csv, which has 2, counted from 0
+a.out: there is no column 2 in csv-places.csv, which has 2, counted from 0
+a.out: there is no column -1 in csv-places.csv, which has 2, counted from 0
+a.out: there is no row 0 in the table, which has 0, counted from 0
+a.out: csv-places.csv, new row 1: "votes" is empty, and a whole number from 0 up is wanted there
+a.out: row 2: "Preis" is "3,500", and where semicolons part the cells a comma may mean the point: write the number without one
+a.out: row 2: "Preis" is "3,500", and where semicolons part the cells a comma may mean the point: write the number without one
+a.out: row 2: "Leute" is "1.204", and a whole number from 0 up is wanted there
+----
+end
+case csv: a table of its own is saved byte for byte: a newline ends each row, the last too; short rows are filled up; no byte order mark in front of plain letters, one as soon as there is another; what is saved over an old file replaces it
+libs linux text files csv
+source until ----
+func main():
+    let t = csv_table("county,\"votes, total\"")
+    do add(t.rows, text_split("Ashby|1204", "|"))
+    do add(t.rows, text_split("Bell", "|"))
+    do add(t.rows, new_array(string))
+    let saved = csv_save("csv-own.csv", t)
+    do flogger(files_read("csv-own.csv"))
+    do set(get(t.rows, 1), 0, "Pe\xc3\xb1a")
+    t.mark = "\t"
+    do csv_save("csv-own.csv", t)
+    do flogger(files_read("csv-own.csv"))
+    let one = csv_table("name")
+    do add(one.rows, new_array(string))
+    do csv_save("csv-own.csv", one)
+    do flogger(files_read("csv-own.csv"))
+    return saved
+end
+----
+stdout until ----
+county,"votes, total"
+Ashby,1204
+Bell,
+,
+﻿county	"votes, total"
+Ashby	1204
+Peña	
+	
+name
+""
+0
+----
+end
+case csv: a file is read, changed and saved as it was marked: the semicolons stay, a cell keeps its blanks, its line breaks and its quote marks, a new column has its name and its cells; given another mark, a comma or one that no table here is read with, cells that have it stand in quote marks
+libs linux text files csv
+source until ----
+func main():
+    do files_save("csv-back.csv", "slug;note\r\nA; two \"so\"\r\n\r\n\"B;C\";\"one\ntwo \"\"three\"\"\"")
+    let t = csv_read("csv-back.csv")
+    do add(t.names, "mark|")
+    for i, row in t.rows: do add(row, concat(decimal(i), "|")) end
+    do csv_save("csv-back.csv", t)
+    do flogger(files_read("csv-back.csv"))
+    t.mark = ","
+    do csv_save("csv-back.csv", t)
+    do flogger(files_read("csv-back.csv"))
+    t.mark = "|"
+    do csv_save("csv-back.csv", t)
+    do flogger(files_read("csv-back.csv"))
+    return linux_done("")
+end
+----
+stdout until ----
+slug;note;mark|
+A;" two ""so""";0|
+"B;C";"one
+two ""three""";1|
+slug,note,mark|
+A," two ""so""",0|
+"B;C","one
+two ""three""",1|
+slug|note|"mark|"
+A|" two ""so"""|"0|"
+"B;C"|"one
+two ""three"""|"1|"
+----
+end
+case csv: a row with more cells than there are names is not saved, nor one that is not in UTF-8, nor two columns of one name, and the old file stays; nor is a table over a folder
+libs linux text files csv
+source until ----
+func try(path, t):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) != 0:
+        let status = linux_buffer(8)
+        do linux_syscall6(61, -1, buffer_address(status), 0, 0, 0, 0)
+        return linux_u32(status, 0) >> 8
+    end
+    return csv_save(path, t)
+end
+
+func main():
+    do files_save("csv-kept.csv", "old\n")
+    let t = csv_table("a,b\n1,2")
+    let sum = try(".", t)
+    do add(t.rows, text_split("3,4,5", ","))
+    sum = sum + try("csv-kept.csv", t)
+    let odd = csv_table("a,b\n1,2")
+    do add(odd.rows, text_split("3,caf\xe9", ","))
+    sum = sum + try("csv-kept.csv", odd)
+    let twice = csv_table("a,b,,\n1,2,,\n")
+    do csv_save("csv-unnamed.csv", twice)
+    do add(twice.names, " B")
+    sum = sum + try("csv-kept.csv", twice)
+    do flogger(files_read("csv-kept.csv"))
+    do flogger(files_read("csv-unnamed.csv"))
+    do flogger(concat(decimal(sum), "\n"))
+    do csv_written(odd)
+    return sum
+end
+----
+stdout until ----
+old
+a,b,,
+1,2,,
+4
+----
+stderr until ----
+a.out: cannot save .: it is a folder
+a.out: cannot save csv-kept.csv: row 3 has 3 cells, and there are names for 2
+a.out: cannot save csv-kept.csv: row 3 is not in UTF-8
+a.out: the table has two columns named "b"; give one of them another name
+a.out: cannot write the table: row 3 is not in UTF-8
+----
+status 1
+end
+case csv: cells are cuts of the text they come from: long ones take the heap that short ones take, and only one with a quote mark in it is a copy
+libs linux text files csv
+source until ----
+func taken(cell):
+    let s = concat("a,b\n", cell, ",\"", cell, "\"\n")
+    let from = buffer_address(new_buffer())
+    do csv_table(s)
+    return buffer_address(new_buffer()) - from
+end
+
+func main():
+    let short = taken("x")
+    let long = taken(text_repeat("x", 100000))
+    let copied = taken(text_repeat("\"", 100000))
+    return (short == long, copied > long + 50000)
+end
+----
+stdout until ----
+(true, true)
+----
+end
+case csv: the examples of lib/README.md: votes set in columns and added up, up to a row that has none; a column and a new table saved
+libs linux text sha256 files program random csv
+source until ----
+func tally():
+    let t = csv_read("results.csv")
+    let county = csv_column(t, "county")
+    let votes = csv_column(t, "votes")
+    let total = 0
+    for i, row in t.rows:
+        do flogger(concat(text_left(get(row, county), 14), text_right(text_commas(csv_whole(t, i, votes)), 8), "\n"))
+        total = total + csv_whole(t, i, votes)
+    end
+    do flogger(concat(text_left("Total", 14), text_right(text_commas(total), 8), "\n"))
+    return linux_done("")
+end
+
+func save():
+    let t = csv_read("results.csv")
+    if not csv_there(t, "in"):
+        do add(t.names, "in")
+        for row in t.rows: do add(row, "") end
+    end
+    let place = csv_column(t, "in")
+    for row in t.rows: do set(row, place, "yes") end
+    do csv_save("checked.csv", t)
+
+    let best = csv_table("county,votes")
+    let new = new_array(string)
+    do add(new, "Ashby")
+    do add(new, concat(decimal(5612)))
+    do add(best.rows, new)
+    do csv_save("best.csv", best)
+    do flogger(concat(files_read("checked.csv"), files_read("best.csv")))
+    return 0
+end
+
+func main():
+    do files_save("results.csv", "County,Seat,Votes\nAshby,1,\"5,612\"\n\"Bell, North\",2,1322\nPe\xc3\xb1a,3,940\n")
+    do save()
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0: return tally() end
+    do linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+    do files_save("results.csv", "County,Seat,Votes\nAshby,1,\"5,612\"\n\"Bell, North\",2,1.204\n")
+    return tally()
+end
+----
+stdout until ----
+﻿County,Seat,Votes,in
+Ashby,1,"5,612",yes
+"Bell, North",2,1322,yes
+Peña,3,940,yes
+county,votes
+Ashby,5612
+Ashby            5,612
+Bell, North      1,322
+Peña               940
+Total            7,874
+Ashby            5,612
+----
+stderr until ----
+a.out: results.csv, row 3: "Votes" is "1.204", and a whole number from 0 up is wanted there
+----
+status 1
+end
+cases 363

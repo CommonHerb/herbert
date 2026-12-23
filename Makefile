@@ -15,7 +15,7 @@ scans_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb lib/child.herb che
 
 # The everyday library (lib/README.md), its units in the order they need one
 # another.
-EVERYDAY := linux text sha256 files program random
+EVERYDAY := linux text sha256 files program random csv
 
 all: $(SCANNER)
 
@@ -218,7 +218,7 @@ scope_SOURCES := $(DESKTOP_LIBS) lib/text.herb lib/net.herb lib/figures.herb exa
 scope-helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb examples/scope_helper.herb
 knock_SOURCES := lib/linux.herb lib/text.herb lib/net.herb examples/knock.herb
 EVERYDAY_LIBS := $(EVERYDAY:%=lib/%.herb)
-election_SOURCES := $(EVERYDAY_LIBS) lib/utf8.herb examples/election.herb
+election_SOURCES := $(EVERYDAY_LIBS) examples/election.herb
 snake_SOURCES := $(EVERYDAY_LIBS) examples/snake.herb
 player_SOURCES := $(EVERYDAY_LIBS) checks/player.herb
 hands_SOURCES := lib/linux.herb lib/text.herb lib/x11.herb checks/hands.herb

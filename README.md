@@ -43,11 +43,11 @@ make program SOURCE=my-program.herb SUPPORT=everyday
 ```
 
 `SUPPORT=everyday` puts [the everyday library](lib/README.md#the-everyday-library) in front of it: files, arguments,
-text and chance. What a program does not call adds nothing to it. [docs/BUILDING.md](docs/BUILDING.md) covers other
-support libraries, output names and source-file diagnostics, and [lib/README.md](lib/README.md) the reusable Herbert
-code the programs share. The windowed programs need an X11 or XWayland desktop: Herbert speaks the X11 protocol itself,
-and no graphics library or foreign runtime is linked in. Linux and the desktop's display server and drivers are the host
-services Herbert relies on.
+text, spreadsheets and chance. What a program does not call adds nothing to it. [docs/BUILDING.md](docs/BUILDING.md)
+covers other support libraries, output names and source-file diagnostics, and [lib/README.md](lib/README.md) the
+reusable Herbert code the programs share. The windowed programs need an X11 or XWayland desktop: Herbert speaks the X11
+protocol itself, and no graphics library or foreign runtime is linked in. Linux and the desktop's display server and
+drivers are the host services Herbert relies on.
 
 ## What it cannot do yet
 
