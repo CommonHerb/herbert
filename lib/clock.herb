@@ -1,0 +1,558 @@
+-- Dates, times of day and lengths of time: read, written and worked with; and the
+-- clock on the wall. Requires lib/linux.herb and lib/text.herb; no main.
+--
+-- Each is a whole number, so + and - and < do the work:
+--   A date is the number of a day, counted from the first of the year 1. date + 7
+--   is a week on, and later - earlier is how many days lie between. The years are
+--   1000 to 9999, by today's calendar all the way back.
+--   A time of day is seconds after midnight, and a length of time (a duration) is
+--   seconds too. end - runs is when a thing must start; that this may be before
+--   midnight, or past it, is no matter: what writes a time of day turns it round.
+-- Dates are 364,878 and up, and a time of day, however it was worked out, is under
+-- 360,000, a hundred hours. So where the one is given for the other the program
+-- ends and says so. Not seen are date + 3600, which is a day ten years on, and a
+-- date, or later - earlier, written as a length, for days are not seconds.
+--
+-- "Here" is where the variable TZ says (America/New_York), or without it where
+-- /etc/localtime does, with summer time as it is kept there. Both are looked at
+-- each time, so a call that asks for the time here takes 410 bytes of heap or, with
+-- TZ, up to 800: once a second is 35 to 70 MB a day.
+
+-- Dates.
+
+-- Whether the date is one that these functions take.
+func clock_known(date): return date >= 364878 and date <= 3652059 end
+
+func clock_need_date(date):
+    if clock_known(date): return 0 end
+    let other = "a time or a length"
+    if date > 3652059: other = "a moment, and clock_at(moment).0 is the date of one" end
+    return linux_fail(concat(decimal(date), " was used as a date, and is no day of the years 1000 to 9999; it may be ", other))
+end
+
+-- The number of a day by its year, month and day of the month. The year is taken
+-- to begin in March, so that a leap day is its last.
+func clock_number(year, month, day):
+    if month < 3:
+        year = year - 1
+        month = month + 12
+    end
+    return year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 - 457) / 5 + day - 306
+end
+
+-- The other way: (year, month, day of the month). 400 years have 146,097 days.
+func clock_split(date):
+    let day = (date + 305) % 146097
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365
+    let rest = day - year * 365 - year / 4 + year / 100
+    let month = (rest * 5 + 2) / 153
+    day = rest - (month * 153 + 2) / 5 + 1
+    year = year + (date + 305) / 146097 * 400
+    if month < 10: return (year, month + 3, day) end
+    return (year + 1, month - 9, day)
+end
+
+func clock_parts(date):
+    do clock_need_date(date)
+    return clock_split(date)
+end
+
+func clock_year(date): return clock_parts(date).0 end
+
+func clock_month(date): return clock_parts(date).1 end
+
+func clock_day(date): return clock_parts(date).2 end
+
+func clock_days_in(year, month): return clock_number(year + month / 12, month % 12 + 1, 1) - clock_number(year, month, 1) end
+
+func clock_month_name(month): return text_nth("January,February,March,April,May,June,July,August,September,October,November,December", month - 1, ',') end
+
+-- The date by its year, month and day of the month. One that no calendar has
+-- ends the program: 2027, 2, 29.
+func clock_date_from(year, month, day):
+    if year < 1000 or year > 9999: do linux_fail(concat("a year is wanted from 1000 to 9999, not ", decimal(year))) end
+    if month < 1 or month > 12: do linux_fail(concat("a month is wanted from 1 to 12, not ", decimal(month))) end
+    if day < 1 or day > clock_days_in(year, month):
+        do linux_fail(concat(clock_month_name(month), " ", decimal(year), " has the days 1 to ", decimal(clock_days_in(year, month)), ", not ", decimal(day)))
+    end
+    return clock_number(year, month, day)
+end
+
+-- A date written 2026-12-23, all of s: (written so, year, month, day). Whether
+-- the calendar has it is not asked.
+func clock_written(s):
+    if length(s) != 10 or index(s, 4) != '-' or index(s, 7) != '-': return (false, 0, 0, 0) end
+    let year = text_number(slice(s, 0, 4))
+    let month = text_number(slice(s, 5, 7))
+    let day = text_number(slice(s, 8, 10))
+    return (year.0 and month.0 and day.0, year.1, month.1, day.1)
+end
+
+func clock_is_date(s):
+    let d = clock_written(s)
+    return d.0 and d.1 >= 1000 and d.2 >= 1 and d.2 <= 12 and d.3 >= 1 and d.3 <= clock_days_in(d.1, d.2)
+end
+
+func clock_date(s):
+    let d = clock_written(s)
+    if not d.0: do linux_fail(concat("a date is written 2026-12-23, not ", text_shown(s))) end
+    return clock_date_from(d.1, d.2, d.3)
+end
+
+func clock_date_text(date):
+    let d = clock_parts(date)
+    return concat(decimal(d.0), "-", decimal(d.1, 2), "-", decimal(d.2, 2))
+end
+
+-- Wednesday, December 23, 2026.
+func clock_long_date(date):
+    let d = clock_parts(date)
+    return concat(clock_weekday(date), ", ", clock_month_name(d.1), " ", decimal(d.2), ", ", decimal(d.0))
+end
+
+-- Wednesday.
+func clock_weekday(date):
+    do clock_need_date(date)
+    return text_nth("Sunday,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday", date % 7, ',')
+end
+
+-- Times of day.
+
+-- All of s as a time of day: (ok, seconds after midnight). With AM or PM, in
+-- capitals or not and with points or not, it is by the 12-hour clock, 6 PM too;
+-- without, by the 24-hour clock, 6:30 being in the morning. The seconds may be
+-- left out.
+func clock_read_time(s):
+    let t = text_lower(s)
+    let cut = 0
+    if text_ends(t, "am") or text_ends(t, "pm"): cut = 2 end
+    if text_ends(t, "a.m.") or text_ends(t, "p.m."): cut = 4 end
+    let digits = slice(t, 0, length(t) - cut)
+    if cut > 0:
+        digits = text_trim_end(digits)
+        -- A program may write a blank there that does not break, or a narrow one.
+        if text_ends(digits, "\xc2\xa0"): digits = slice(digits, 0, length(digits) - 2) end
+        if text_ends(digits, "\xe2\x80\xaf"): digits = slice(digits, 0, length(digits) - 3) end
+    end
+    let colons = text_count(digits, ':')
+    if colons == 0 and cut > 0: digits = concat(digits, ":00:00") end
+    if colons == 1: digits = concat(digits, ":00") end
+    let read = clock_read_length(digits)
+    let time = read.1
+    if not read.0 or time >= 86400: return (false, 0) end
+    if cut == 0: return (true, time) end
+    if time < 3600 or time >= 46800: return (false, 0) end
+    time = time % 43200
+    if index(t, length(t) - cut) == 'p': time = time + 43200 end
+    return (true, time)
+end
+
+func clock_is_time(s): return clock_read_time(s).0 end
+
+func clock_time(s):
+    let t = clock_read_time(s)
+    if not t.0: do linux_fail(concat("a time of day is written 6:30 PM or 18:30:00, not ", text_shown(s))) end
+    return t.1
+end
+
+-- A time of day worked out from others, back on the day's clock: 10 past
+-- midnight for 23:50 and 20 minutes.
+func clock_turned(time):
+    if clock_known(time): do linux_fail(concat(decimal(time), " was used as a time of day, and is the date ", clock_date_text(time))) end
+    if time > 3652059: do linux_fail(concat(decimal(time), " was used as a time of day, and is far too large for one; it may be a moment, and clock_at(moment).1 is the time of day of one")) end
+    if time <= -360000 or time >= 360000: do linux_fail(concat(decimal(time), " was used as a time of day, and is 100 hours or more from midnight")) end
+    return time % 86400
+end
+
+-- 6:30 PM, and 6:30:15 PM when there are seconds.
+func clock_time_text(time):
+    let t = clock_turned(time)
+    let half = " AM"
+    if t >= 43200: half = " PM" end
+    let s = concat(decimal((t / 3600 + 11) % 12 + 1), ":", decimal(t / 60 % 60, 2))
+    if t % 60 == 0: return concat(s, half) end
+    return concat(s, ":", decimal(t % 60, 2), half)
+end
+
+-- 18:30:00, always eight letters.
+func clock_time_24(time):
+    let t = clock_turned(time)
+    return concat(decimal(t / 3600, 2), ":", decimal(t / 60 % 60, 2), ":", decimal(t % 60, 2))
+end
+
+-- Lengths of time.
+
+-- All of s as a length, :ss, m:ss or h:mm:ss: (ok, seconds). mm and ss are two
+-- digits under 60; m or h is one digit or more, and only :ss leaves it out.
+-- (false, 0) for anything else and for 2^63 seconds or more.
+func clock_read_length(s):
+    let lead = text_string_whole(s, 0, length(s))
+    let seconds = lead.1
+    let parts = 1
+    let i = lead.2
+    while i < length(s):
+        if parts == 3 or index(s, i) != ':': return (false, 0) end
+        let two = text_string_whole(s, i + 1, length(s))
+        if not two.0 or two.2 != i + 3 or two.1 >= 60 or seconds > (linux_largest() - two.1) / 60: return (false, 0) end
+        seconds = seconds * 60 + two.1
+        parts = parts + 1
+        i = i + 3
+    end
+    if parts == 1 or (parts == 3 and not lead.0): return (false, 0) end
+    return (true, seconds)
+end
+
+func clock_is_duration(s): return clock_read_length(s).0 end
+
+func clock_duration(s):
+    let t = clock_read_length(s)
+    if not t.0: do linux_fail(concat("a length of time is written 1:30 or 1:02:30, not ", text_shown(s))) end
+    return t.1
+end
+
+-- 1:30, 0:05 and 1:02:30, with a minus sign in front when it is below zero. A
+-- minute is taken as half a size by 30, for the reason linux_digits gives.
+func clock_duration_text(seconds):
+    let sign = ""
+    if seconds < 0:
+        sign = "-"
+        seconds = -seconds
+    end
+    let minutes = (seconds >> 1) / 30
+    let rest = seconds - minutes * 60
+    if minutes < 60: return concat(sign, decimal(minutes), ":", decimal(rest, 2)) end
+    return concat(sign, decimal(minutes / 60), ":", decimal(minutes % 60, 2), ":", decimal(rest, 2))
+end
+
+-- The clock.
+
+-- What one of Linux's clocks shows, into b: its seconds at 0, and at 8 the
+-- billionths. 0 is the wall's, in seconds since 1970 began in Greenwich; 7 runs
+-- from when the computer was started, through its sleep too, and nobody sets it.
+-- 228 is clock_gettime.
+func clock_look(which, b):
+    do linux_syscall6(228, which, buffer_address(b), 0, 0, 0, 0)
+    return linux_u64(b, 0)
+end
+
+-- (date, time of day) here at a moment given as Linux, files and other programs
+-- give one: in seconds since 1970 began in Greenwich.
+func clock_at(moment):
+    let here = moment + clock_ahead(moment)
+    let date = 719163 + here / 86400
+    if not clock_known(date): do linux_fail(concat(decimal(moment), " was used as seconds since 1970, and is not in the years 1000 to 9999")) end
+    return (date, here % 86400)
+end
+
+-- A moment as feeds and web services write one, 2026-12-23T23:30:00Z or
+-- 2026-12-23T18:30:00-05:00, in seconds since 1970: clock_at gives the date and
+-- the time of day it was here. The seconds may be left out, and a part of a second
+-- is dropped. It stops when s says no zone, for then nobody can tell when it was.
+func clock_moment(s):
+    let m = clock_read_moment(s)
+    if m.0 == 0: do linux_fail(concat("a moment is written 2026-12-23T18:30:00-05:00 or 2026-12-23T23:30:00Z, not ", text_shown(s))) end
+    if m.0 == 1: do linux_fail(concat(text_shown(s), " does not say in which time zone that is, as 2026-12-23T18:30:00-05:00 does")) end
+    return m.1
+end
+
+-- All of s as one: (2, the moment), (1, 0) when only the zone is missing, or
+-- (0, 0).
+func clock_read_moment(s):
+    if length(s) < 16 or not clock_is_date(slice(s, 0, 10)) or text_count("Tt ", index(s, 10)) == 0: return (0, 0) end
+    let stop = 16
+    if clock_there(s, 16, ':') and length(s) >= 19: stop = 19 end
+    let time = clock_read_time(slice(s, 11, stop))
+    if not time.0 or not text_digit(index(s, stop - 1)): return (0, 0) end
+    if clock_there(s, stop, '.'):
+        let part = text_string_whole(s, stop + 1, length(s))
+        if not part.0: return (0, 0) end
+        stop = part.2
+    end
+    if stop == length(s): return (1, 0) end
+    let zone = clock_read_zone(slice(s, stop, length(s)))
+    if not zone.0: return (0, 0) end
+    return (2, (clock_date(slice(s, 0, 10)) - 719163) * 86400 + time.1 - zone.1)
+end
+
+-- Z, or -05:00, or -0500 or -05, which some write: (ok, how many seconds ahead of
+-- Greenwich that is).
+func clock_read_zone(s):
+    if s == "Z" or s == "z": return (true, 0) end
+    let off = slice(s, 1, length(s))
+    if length(off) == 2: off = concat(off, ":00") end
+    if length(off) == 4: off = concat(slice(off, 0, 2), ":", slice(off, 2, 4)) end
+    let n = clock_read_time(off)
+    if length(off) != 5 or not text_digit(index(off, 4)): return (false, 0) end
+    if index(s, 0) == '-': return (n.0, -n.1) end
+    return (n.0 and index(s, 0) == '+', n.1)
+end
+
+-- The moment it is now, counted as clock_moment counts one: the difference says how
+-- long ago a story went up. clock_now, the time of day, is another count.
+func clock_moment_now(): return clock_look(0, linux_buffer(16)) end
+
+func clock_today(): return clock_at(clock_moment_now()).0 end
+
+func clock_now(): return clock_at(clock_moment_now()).1 end
+
+-- 2026-12-23 18:30:00, for a line of a log: today and now from one look at the
+-- clock, where two looks could fall either side of midnight.
+func clock_stamp():
+    let at = clock_at(clock_moment_now())
+    return concat(clock_date_text(at.0), " ", clock_time_24(at.1))
+end
+
+-- A count of thousandths of a second that only goes up. What it counts from
+-- means nothing: how long a thing took is one taken after it less one before.
+func clock_milliseconds(): return clock_thousandths(linux_buffer(16)) end
+
+-- The same through b, for lib/terminal.herb, whose waits must take no heap.
+func clock_thousandths(b): return clock_look(7, b) * 1000 + linux_u64(b, 8) / 1000000 end
+
+-- Waits that many seconds; none for 0 or less. Returns 0.
+func clock_wait(seconds):
+    let b = linux_buffer(16)
+    if seconds > 0: do clock_sleep(7, b, clock_look(7, b) + seconds) end
+    return 0
+end
+
+-- Waits until the clock here next shows time, as an alarm clock does: not at all
+-- when it shows it now, and until tomorrow when it has just been. A time that is
+-- skipped in the night the clocks go forward (2:30) comes when it would have come
+-- had they not (at 3:30). Returns 0.
+func clock_wait_until(time):
+    let b = linux_buffer(16)
+    let now = clock_look(0, b)
+    let next = clock_next(now, clock_turned(time))
+    do linux_put64(b, 8, 0)
+    if next > now: do clock_sleep(0, b, next) end
+    return 0
+end
+
+-- The moment at or after now, both in seconds since 1970, when the clock here
+-- shows time. It is worked out as if the clocks stayed as they are, and put right
+-- when they have changed by then: when they go back, time may come round again
+-- within the day.
+func clock_next(now, time):
+    let ahead = clock_ahead(now)
+    let next = now + (time - now - ahead) % 86400
+    let moved = next + ahead - clock_ahead(next)
+    if moved - 86400 >= now and clock_at(moved - 86400).1 == time: return moved - 86400 end
+    if moved >= now and clock_at(moved).1 == time: return moved end
+    return next
+end
+
+-- Sleeps until the clock which shows seconds and the billionths at 8 in b. 230 is
+-- clock_nanosleep, 1 a time on that clock and not a length: Linux itself sleeps on
+-- after a signal that does not end the program.
+func clock_sleep(which, b, seconds):
+    do linux_put64(b, 0, seconds)
+    if linux_syscall6(230, which, 1, buffer_address(b), 0, 0, 0) != 0: do linux_fail("Linux does not let this program wait") end
+    return 0
+end
+
+-- Where here is.
+
+func clock_no_zone(name): return linux_fail(concat("cannot tell the time here: TZ or /etc/localtime gives ", text_shown(name), ", which is no time zone known here")) end
+
+-- Up to size bytes of the open fd from at, into b's beginning: how many came. 17
+-- is pread64.
+func clock_bytes(fd, b, at, size): return linux_syscall6(17, fd, buffer_address(b), size, at, 0, 0) end
+
+-- What the variable TZ says: (set, what). The program's variables lie one behind
+-- the other, NAME=what, each ended by a NUL.
+func clock_variable(b):
+    let fd = linux_open(linux_cstring("/proc/self/environ"), linux_o_cloexec(), 0)
+    let size = buffer_length(b)
+    let at = 0
+    let got = clock_bytes(fd, b, at, size)
+    while got > 0 and not text_starts(b, 0, got, "TZ="):
+        let stop = linux_nul_end(b, 0, got)
+        while stop == got and got > 0:
+            at = at + got
+            got = clock_bytes(fd, b, at, size)
+            stop = linux_nul_end(b, 0, got)
+        end
+        at = at + stop + 1
+        got = clock_bytes(fd, b, at, size)
+    end
+    do linux_close(fd)
+    if got > 0: return (true, text_string(b, 3, linux_nul_end(b, 0, got))) end
+    return (false, "")
+end
+
+-- How many seconds the clock here is ahead of the one in Greenwich at a moment,
+-- in seconds since 1970. TZ is taken as Linux's own programs take it: the name of
+-- a zone file, or a rule as such a file has at its end, a : in front being
+-- nothing; nothing at all is Greenwich, as it is where there is no /etc/localtime.
+-- But a TZ that is neither ends the program, where those would take it for
+-- Greenwich.
+func clock_ahead(seconds):
+    let b = linux_buffer(256)
+    let variable = clock_variable(b)
+    let name = variable.1
+    if text_begins(name, ":"): name = slice(name, 1, length(name)) end
+    if variable.0 and name == "": return 0 end
+    let path = "/etc/localtime"
+    if variable.0: path = concat("/usr/share/zoneinfo/", name) end
+    if text_begins(name, "/"): path = name end
+    let fd = linux_open(linux_cstring(path), linux_o_cloexec(), 0)
+    if linux_error(fd) and variable.0: return clock_rule(name, seconds) end
+    if fd == -2: return 0 end
+    let ahead = clock_in_file(fd, b, path, seconds)
+    do linux_close(fd)
+    return ahead
+end
+
+-- The same from the open zone file fd (tzfile(5)): a head of 44 bytes and a block
+-- of old 32-bit numbers, which is passed over; then a head and a block again, in
+-- 64 bits: the moments at which the clocks changed, for each the kind of time it
+-- changed to, and the kinds; and last a line with the rule for all that follows.
+-- Only the few numbers wanted are read.
+func clock_in_file(fd, b, path, seconds):
+    do clock_need_bytes(fd, b, path, 0, 44)
+    if not text_starts(b, 0, 44, "TZif"): do clock_no_zone(path) end
+    let changes = 88 + clock_block(b, 4)
+    do clock_need_bytes(fd, b, path, changes - 44, 44)
+    -- One for computers whose clock counts leap seconds, which almost none does.
+    if clock_big(b, 28, 4) != 0: do clock_no_zone(path) end
+    let many = clock_big(b, 32, 4)
+    let kinds = changes + many * 8
+    let rule = changes + clock_block(b, 8) + 1
+    -- How many changes there were up to then.
+    let low = 0
+    let high = many
+    while low < high:
+        let middle = (low + high) / 2
+        do clock_need_bytes(fd, b, path, changes + middle * 8, 8)
+        if clock_big(b, 0, 8) <= seconds: low = middle + 1 else: high = middle end
+    end
+    if low == many:
+        let got = clock_bytes(fd, b, rule, buffer_length(b))
+        let stop = text_until(b, 0, got, '\n')
+        if stop > 0: return clock_rule(text_string(b, 0, stop), seconds) end
+    end
+    let kind = 0
+    if low > 0:
+        do clock_need_bytes(fd, b, path, kinds + low - 1, 1)
+        kind = buffer_get(b, 0)
+    end
+    do clock_need_bytes(fd, b, path, kinds + many + kind * 6, 4)
+    return clock_big(b, 0, 4)
+end
+
+func clock_need_bytes(fd, b, path, at, size):
+    if clock_bytes(fd, b, at, size) != size: do clock_no_zone(path) end
+    return 0
+end
+
+-- The size of the block after the head in b, its moments being of width bytes.
+func clock_block(b, width):
+    let changes = clock_big(b, 32, 4) * (width + 1)
+    return changes + clock_big(b, 36, 4) * 6 + clock_big(b, 40, 4) + clock_big(b, 28, 4) * (width + 4) + clock_big(b, 24, 4) + clock_big(b, 20, 4)
+end
+
+-- The size bytes of b from at as one number, the highest first, as a zone file
+-- has them, and below zero when the first is 128 or more.
+func clock_big(b, at, size):
+    let n = 0
+    if buffer_get(b, at) >= 128: n = -1 end
+    for i in at until at + size: n = (n << 8) | buffer_get(b, i) end
+    return n
+end
+
+-- The same by a rule: EST5EDT,M3.2.0,M11.1.0 is five hours behind, and an hour
+-- less from 2:00 on the second Sunday of March to 2:00 on the first of November.
+-- The first change may be the later one of a year, as it is in the south. The
+-- readers below give what they read and the place after it.
+func clock_rule(rule, seconds):
+    let usual = clock_hours(rule, clock_past_name(rule, 0))
+    let ahead = -usual.0
+    if usual.1 == length(rule): return ahead end
+    let summer = (ahead + 3600, clock_past_name(rule, usual.1))
+    if summer.1 < length(rule) and not clock_there(rule, summer.1, ','):
+        let own = clock_hours(rule, summer.1)
+        summer = (-own.0, own.1)
+    end
+    -- Without its dates, EST5EDT, it changes as the United States do.
+    if summer.1 == length(rule): rule = concat(rule, ",M3.2.0,M11.1.0") end
+    let year = clock_split(719163 + (seconds + ahead) / 86400).0
+    let first = clock_change(rule, clock_past(rule, summer.1, ','), year)
+    let second = clock_change(rule, clock_past(rule, first.1, ','), year)
+    if second.1 != length(rule): do clock_no_zone(rule) end
+    let begins = first.0 - ahead
+    let ends = second.0 - summer.0
+    let in_summer = seconds >= begins and seconds < ends
+    if begins > ends: in_summer = seconds >= begins or seconds < ends end
+    if in_summer: return summer.0 end
+    return ahead
+end
+
+func clock_there(rule, at, byte): return at < length(rule) and index(rule, at) == byte end
+
+func clock_past(rule, at, byte):
+    if not clock_there(rule, at, byte): do clock_no_zone(rule) end
+    return at + 1
+end
+
+-- Past a name: letters, or anything between < and >.
+func clock_past_name(rule, at):
+    if clock_there(rule, at, '<'): return text_piece(rule, at, '>').1 end
+    let from = at
+    while at < length(rule) and ((index(rule, at) | 32) >= 'a' and (index(rule, at) | 32) <= 'z'): at = at + 1 end
+    if at == from: do clock_no_zone(rule) end
+    return at
+end
+
+-- A whole number up to most.
+func clock_digits(rule, at, most):
+    let n = text_string_whole(rule, at, length(rule))
+    if not n.0 or n.1 > most: do clock_no_zone(rule) end
+    return (n.1, n.2)
+end
+
+-- Hours, or hours:minutes, or hours:minutes:seconds, with a sign or without.
+func clock_hours(rule, at):
+    let sign = 1
+    if clock_there(rule, at, '-'): sign = -1 end
+    if sign < 0 or clock_there(rule, at, '+'): at = at + 1 end
+    let n = clock_digits(rule, at, 167)
+    let total = n.0 * 3600
+    if clock_there(rule, n.1, ':'):
+        n = clock_digits(rule, n.1 + 1, 59)
+        total = total + n.0 * 60
+        if clock_there(rule, n.1, ':'):
+            n = clock_digits(rule, n.1 + 1, 59)
+            total = total + n.0
+        end
+    end
+    return (sign * total, n.1)
+end
+
+-- A day of year, and the time on it when it is not 2:00, as seconds since 1970 by
+-- that place's own clock. M3.2.0 is the second Sunday of March (5 for the last);
+-- J60 is 1 March, a leap day not counted, and 59 the day after 59 others.
+func clock_change(rule, at, year):
+    let date = clock_number(year, 1, 1)
+    let n = (0, at)
+    if clock_there(rule, at, 'M'):
+        let month = clock_digits(rule, at + 1, 12)
+        let week = clock_digits(rule, clock_past(rule, month.1, '.'), 5)
+        n = clock_digits(rule, clock_past(rule, week.1, '.'), 6)
+        if month.0 == 0 or week.0 == 0: do clock_no_zone(rule) end
+        date = clock_number(year, month.0, 1)
+        let last = date + clock_days_in(year, month.0) - 1
+        date = date + (n.0 - date) % 7 + (week.0 - 1) * 7
+        if date > last: date = date - 7 end
+    elif clock_there(rule, at, 'J'):
+        n = clock_digits(rule, at + 1, 365)
+        date = date + n.0 - 1
+        if n.0 >= 60: date = date + clock_days_in(year, 2) - 28 end
+    else:
+        n = clock_digits(rule, at, 365)
+        date = date + n.0
+    end
+    let time = (7200, n.1)
+    if clock_there(rule, n.1, '/'): time = clock_hours(rule, n.1 + 1) end
+    return ((date - 719163) * 86400 + time.0, time.1)
+end

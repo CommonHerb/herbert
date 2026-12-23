@@ -269,17 +269,17 @@ Create a buffer and fill its full initialized capacity once (`buffer_fill`, or a
 
 | kind | operations | heap |
 |---|---|---|
-| Look | `length`, `index`, `==`, `buffer_length`, `buffer_get`, lib `text_count`, `text_letters`, `text_begins`, `text_ends`, `text_number`, `text_time`, `text_place`, `text_is_whole`, `text_to_whole`, `text_rounded` and its readers of a buffer | never |
+| Look | `length`, `index`, `==`, `buffer_length`, `buffer_get`, lib `text_count`, `text_letters`, `text_begins`, `text_ends`, `text_number`, `text_place`, `text_is_whole`, `text_to_whole`, `text_rounded` and its readers of a buffer | never |
 | Cut | `slice`, lib `text_line`, `text_piece`, `text_nth`, `text_word`, `text_trim`, `text_trim_end`, `text_before`, `text_after`, `text_first` | never; a cut lives as long as its string, the whole run (strings only: part of a buffer stays the buffer and two positions) |
 | Write | `shorten` then `extend` into a buffer made once with room; `buffer_set`, `buffer_copy`, lib `text_put*`, `text_add*`, `linux_print` | never while the text fits; a buffer made too small grows to its peak, then never again |
-| Make | `concat`, `freeze`, `new_buffer`, `new_array`, a `ref record`, lib `text_string`, `text_upper`, `text_clock`, `text_duration`, the arrays and new texts of `text.herb`, and nearly all in the rest of the everyday library | every call: `concat`, `text_clock` and `text_duration` exactly the result, `freeze` all of the buffer (at least 1 byte), `text_string` and `text_upper` 26 bytes and twice the text (from 4 bytes up) |
+| Make | `concat`, `freeze`, `new_buffer`, `new_array`, a `ref record`, lib `text_string`, `text_upper`, the arrays and new texts of `text.herb`, and nearly all in the rest of the everyday library | every call: `concat` exactly the result, `freeze` all of the buffer (at least 1 byte), `text_string` and `text_upper` 26 bytes and twice the text (from 4 bytes up) |
 | Read | `clogger`, `stdin_read` (one per program) | once, to hold the input |
 | Grow | `append`, `add`, `buffer_fill`, `extend` and lib `text_add*` past the capacity | on growth; the old storage is left behind |
 | Kept text that changes | a buffer made once; its `buffer_length` is the text's own count, with no separate field | once, then as Write |
 
 A builtin not named here takes none, and neither does a tuple or a value record.
 
-**The loop rule: read strings, write buffers.** Code that runs as long as the program does (a frame, a timer, a connection) makes its buffers before its loop: `let b = new_buffer()`, `do buffer_fill(b, N, 0)` with `N` the longest text `b` will hold, `do shorten(b, 0)`. In the loop it writes with `do shorten(b, 0)` then `do extend(b, …)`, whose pieces are literals, slices and `decimal`, or lib `text_add_left` and `text_add_right`, which set a string in a column, `text_add_number`, which sets a number in one, and `text_add_span`, which adds part of another buffer. It never calls `concat`, `freeze`, `new_buffer`, `text_clock` or anything else under Make there: a time of day is `do extend(b, decimal(s / 3600, 2), ":", decimal(s / 60 % 60, 2), ":", decimal(s % 60, 2))`, and a length `do extend(b, decimal(s / 60), ":", decimal(s % 60, 2))`, with `if s < 0: do extend(b, "-") s = -s end` before it where `s` may be below zero (a show that runs over): -90 is `-1:30`, and would be `-2:30` without. [lib/README.md](../lib/README.md#textherb) has a whole program that reads a pipe for ever this way. The bytes go out by address and length, with no copy: lib `linux_print(b)` writes all of them to stdout, and ends the program with status 1 when it cannot, as `flogger` does. Without the library, `linux_syscall6(1, 1, buffer_address(b), buffer_length(b), 0, 0, 0)` writes them (Example 7), as lib `linux_write` does after a range check. Neither of those two ends the program when a write fails or stops short: each gives back the count written or an error, and under `do` nobody sees it, so compare the result with `buffer_length(b)` as Example 7 does. A program that runs once (a report, a tool, a message before it exits) uses `concat` freely for a line or a message, but not for a text that grows in a loop: each `concat` makes all of it again and nothing is given back, so 15,000 lines joined that way use up the heap. Such a text goes into a buffer, with `extend`, and out with `freeze(b)` or `linux_print(b)`.
+**The loop rule: read strings, write buffers.** Code that runs as long as the program does (a frame, a timer, a connection) makes its buffers before its loop: `let b = new_buffer()`, `do buffer_fill(b, N, 0)` with `N` the longest text `b` will hold, `do shorten(b, 0)`. In the loop it writes with `do shorten(b, 0)` then `do extend(b, …)`, whose pieces are literals, slices and `decimal`, or lib `text_add_left` and `text_add_right`, which set a string in a column, `text_add_number`, which sets a number in one, and `text_add_span`, which adds part of another buffer. It never calls `concat`, `freeze`, `new_buffer` or anything else under Make there: a time of day is `do extend(b, decimal(s / 3600, 2), ":", decimal(s / 60 % 60, 2), ":", decimal(s % 60, 2))`, and a length under an hour `do extend(b, decimal(s / 60), ":", decimal(s % 60, 2))`, with `if s < 0: do extend(b, "-") s = -s end` before it where `s` may be below zero (a show that runs over): -90 is `-1:30`, and would be `-2:30` without. [lib/README.md](../lib/README.md#textherb) has a whole program that reads a pipe for ever this way. The bytes go out by address and length, with no copy: lib `linux_print(b)` writes all of them to stdout, and ends the program with status 1 when it cannot, as `flogger` does. Without the library, `linux_syscall6(1, 1, buffer_address(b), buffer_length(b), 0, 0, 0)` writes them (Example 7), as lib `linux_write` does after a range check. Neither of those two ends the program when a write fails or stops short: each gives back the count written or an error, and under `do` nobody sees it, so compare the result with `buffer_length(b)` as Example 7 does. A program that runs once (a report, a tool, a message before it exits) uses `concat` freely for a line or a message, but not for a text that grows in a loop: each `concat` makes all of it again and nothing is given back, so 15,000 lines joined that way use up the heap. Such a text goes into a buffer, with `extend`, and out with `freeze(b)` or `linux_print(b)`.
 
 **One buffer, one style.** `buffer_set`, `buffer_copy` and the library's fixed-offset writers and readers (`text_put*`, `linux_read`) reach only the bytes below `buffer_length`: after `shorten(b, 0)` any of them that reaches a byte of `b` stops the program. So a buffer that is shortened is written at its end, with `extend`, `append` (one byte given as a number) or `buffer_fill` (a run of one byte, such as spaces up to a column), and in place only below its current length. To add another buffer's bytes, `buffer_fill(b, n, 0)` adds `n` bytes, then `buffer_copy(b, at, src, from, n)`, `at` being the length before the fill, fills them. A buffer written at fixed offsets (`text_put*`) or read into by system calls keeps its full length and is never shortened.
 
@@ -389,7 +389,7 @@ func main():
 end
 ```
 
-**Files and the command line.** The language itself reads only standard input. The rest comes from the units in `lib/`, joined in front of a program ([BUILDING.md](BUILDING.md)). For a program that runs once and ends, take **the everyday library**, whole: `make program SOURCE=tally.herb OUTPUT=build/tally SUPPORT=everyday` makes `./build/tally`. Then `program_arguments()` is an array of what was typed after the program's name, `files_lines(path)` and `program_lines()` are arrays of the lines of a file and of standard input, `files_save(path, text)` writes a file whole or not at all, `csv_read(path)` is a spreadsheet's table, and `text_split`, `text_to_whole`, `text_left` and `random_below` do what they say; a call that cannot do its work ends the program with a line that names the file or the text. [lib/README.md](../lib/README.md#the-everyday-library) has a whole program and every function, and Example 9 is another. Below it, `lib/linux.herb` has the environment and Linux's other services, which give their errors back instead, and `lib/text.herb` reads lines, fields, words, numbers and times out of a string without taking heap (Example 8), and out of a buffer for a program that must go on for weeks ([lib/README.md](../lib/README.md#textherb) has one).
+**Files and the command line.** The language itself reads only standard input. The rest comes from the units in `lib/`, joined in front of a program ([BUILDING.md](BUILDING.md)). For a program that runs once and ends, take **the everyday library**, whole: `make program SOURCE=tally.herb OUTPUT=build/tally SUPPORT=everyday` makes `./build/tally`. Then `program_arguments()` is an array of what was typed after the program's name, `files_lines(path)` and `program_lines()` are arrays of the lines of a file and of standard input, `files_save(path, text)` writes a file whole or not at all, `csv_read(path)` is a spreadsheet's table, `clock_today()` is the date, and `text_split`, `text_to_whole`, `text_left` and `random_below` do what they say; a call that cannot do its work ends the program with a line that names the file or the text. [lib/README.md](../lib/README.md#the-everyday-library) has a whole program and every function, and Example 9 is another. Below it, `lib/linux.herb` has the environment and Linux's other services, which give their errors back instead, and `lib/text.herb` reads lines, fields, words and numbers out of a string without taking heap (Example 8), and out of a buffer for a program that must go on for weeks ([lib/README.md](../lib/README.md#textherb) has one).
 
 **Print a line and exit 0.** `flogger` writes the line and `process_exit(0)` ends the program before `main`'s result is rendered; the `return` after it is never reached but must be there (d):
 
@@ -607,7 +607,7 @@ end
 **stdout:** `01 cold open\n02 weather\n03 sports\n3 stories in 24 bytes\n0\n`  *(the loop follows the loop rule: each line is written into the one buffer made before the loop and goes out by its address and length, with no copy, and a write that fails or stops short ends the program with status 1, as `flogger` would; the summary line is one `concat`, made once)*
 
 ### Example 8 — a news tool: how long each story reads
-Built with `make program SOURCE=readtime.herb SUPPORT="linux text"`. A line of the input is `slug|copy`, read at three words a second, rounded up.
+Built with `make program SOURCE=readtime.herb SUPPORT="linux text clock"`. A line of the input is `slug|copy`, read at three words a second, rounded up.
 ```herbert
 func read_time(copy):
     let words = 0
@@ -631,11 +631,11 @@ func main():
         let seconds = read_time(text_nth(line.0, 1, '|'))
         total = total + seconds
         do text_add_left(out, text_upper(text_first(text_trim(text_nth(line.0, 0, '|')), 12)), 14)
-        do text_add_right(out, text_duration(seconds), 5)
+        do text_add_right(out, clock_duration_text(seconds), 5)
         do extend(out, "\n")
     end
     do text_add_left(out, "TOTAL", 14)
-    do text_add_right(out, text_duration(total), 5)
+    do text_add_right(out, clock_duration_text(total), 5)
     do extend(out, "\n")
     do linux_print(out)
     return linux_done("")
@@ -657,10 +657,10 @@ func main():
     for line in program_lines():
         let slug = text_upper(text_first(text_trim(text_before(line, "|")), 12))
         let seconds = (count(text_words(text_after(line, "|"))) + 2) / 3
-        do flogger(concat(text_left(slug, 14), text_right(text_duration(seconds), 5), "\n"))
+        do flogger(concat(text_left(slug, 14), text_right(clock_duration_text(seconds), 5), "\n"))
         total = total + seconds
     end
-    do flogger(concat(text_left("TOTAL", 14), text_right(text_duration(total), 5), "\n"))
+    do flogger(concat(text_left("TOTAL", 14), text_right(clock_duration_text(total), 5), "\n"))
     return linux_done("")
 end
 ```

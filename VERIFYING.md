@@ -101,6 +101,8 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   signal, the command lines it refuses.
 - **Snake:** its speeds, WASD, HUP, INT and QUIT sent to the process that waits, that TSTP does not halt it, a window
   made narrower, a full board, a terminal that goes away.
+- **The clock:** that a wait goes on after the program is halted (Linux sees to it), a clock set by hand, the computer's
+  own zone files beyond the one a case makes.
 - **The seed maker:** a write or a sync failing while the new seed goes in; a run cut off between its two renames; one
   of its three files made a pipe or a folder during the run, or growing, or too large; a compile past its time limit;
   its own input or output closed; the runner stopped with it; two reads through one opening; its writes meeting a file

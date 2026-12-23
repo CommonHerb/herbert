@@ -3,12 +3,10 @@
 -- prints its page.
 --
 -- Input. The first line is start|planned: when the show starts, a time of day
--- h:mm:ss under 24:00:00, and how long it is planned to run. Every line after
--- it is one story, page|slug|format|talent|estimate, exactly five fields. A
--- length (planned, an estimate) is :ss, m:ss or h:mm:ss: mm and ss are two
--- digits under 60, m and h one digit or more, and the whole is under a day. A
--- carriage return just before a newline is dropped, the last line may end
--- without a newline, and an empty line after the first is skipped.
+-- (18:00:00 or 6:00 PM), and how long it is planned to run. Every line after it
+-- is one story, page|slug|format|talent|estimate, exactly five fields. A length
+-- (planned, an estimate) is :ss, m:ss or h:mm:ss, under a day. An empty line
+-- after the first is skipped.
 --
 -- Output. A line per story: page, slug, format, talent, estimate, front time
 -- (when it starts as timed) and back time (when it must start for the show to
@@ -17,22 +15,20 @@
 -- never split. Slugs and talent are upper-cased: a to z, and à to þ except ÷;
 -- other letters (š, ł) are left as they are. A wide letter, such as an emoji,
 -- fills one letter of a cell but two columns of a screen. Times of day go on
--- past midnight (23:59:50, then 00:00:05).
+-- past midnight (23:59:50, then 00:00:05). A length of an hour or more has its
+-- hours, 1:15:05, which is wider than its column.
 --
 -- A malformed show is refused with status 1 and one line on standard error:
 --   rundown_sheet: line 1: the first line must be start|planned, such as 18:00:00|28:30
 --   rundown_sheet: line N: a story must be page|slug|format|talent|estimate
 --   rundown_sheet: line N: an estimate must be :ss, m:ss or h:mm:ss, under a day
---   rundown_sheet: cannot read standard input
 --
--- It was first written byte by byte, with the builtins Herbert had then (178
--- code lines), as the baseline that the work on real text (cutting, joining
--- and formatting it) shortens step by step, leaving the page the same, byte for
--- byte. lib/text.herb now reads its lines, fields and times and sets its
--- columns; what is left here is what a rundown is.
+-- It was first written byte by byte (178 code lines). lib/text.herb now cuts its
+-- lines and sets its columns, and lib/clock.herb reads and writes its times; what
+-- is left here is what a rundown is.
 -- Build and run, from the checkout:
---   make program SOURCE=examples/rundown_sheet.herb SUPPORT="linux text"
---   ./build/program < show.txt
+--   make program SOURCE=examples/rundown_sheet.herb OUTPUT=build/rundown_sheet SUPPORT=everyday
+--   ./build/rundown_sheet < show.txt
 
 -- One story of the show, as read; estimate is in seconds.
 record Story:
@@ -43,64 +39,47 @@ record Story:
     estimate: int
 end
 
--- Stops the program with status 1, saying on standard error what is wrong
--- with line n of the show.
-func refuse(n, what): return linux_die(concat("rundown_sheet: line ", decimal(n), ": ", what, "\n")) end
+func refuse(n, what): return linux_fail(concat("line ", decimal(n), ": ", what)) end
+
+-- Whether s is a length of time under a day.
+func fits(s): return clock_is_duration(s) and clock_duration(s) < 86400 end
 
 -- How the show stands against its plan.
-func verdict(total, planned):
-    if total > planned: return concat("OVER ", text_duration(total - planned)) end
-    if total < planned: return concat("UNDER ", text_duration(planned - total)) end
+func verdict(over):
+    if over > 0: return concat("OVER ", clock_duration_text(over)) end
+    if over < 0: return concat("UNDER ", clock_duration_text(-over)) end
     return "ON TIME"
 end
 
 func main():
-    let s = linux_input(stdin_read(), "rundown_sheet: cannot read standard input\n")
-    let first = text_line(s, 0)
-    let start = text_time(text_nth(first.0, 0, '|'))
-    let planned = text_time(text_nth(first.0, 1, '|'))
-    if text_count(first.0, '|') != 1 or not start.0 or start.2 != 3 or start.1 >= 86400 or not planned.0 or planned.1 >= 86400:
+    let lines = program_lines()
+    let first = new_array(string)
+    if count(lines) > 0: first = text_split(get(lines, 0), "|") end
+    if count(first) != 2 or not clock_is_time(get(first, 0)) or not fits(get(first, 1)):
         return refuse(1, "the first line must be start|planned, such as 18:00:00|28:30")
     end
+    let planned = clock_duration(get(first, 1))
     let stories = new_array(Story)
     let total = 0
-    let line = 1
-    let at = first.1
-    while at < length(s):
-        let row = text_line(s, at)
-        at = row.1
-        line = line + 1
-        if length(row.0) > 0:
-            if text_count(row.0, '|') != 4: return refuse(line, "a story must be page|slug|format|talent|estimate") end
-            let estimate = text_time(text_nth(row.0, 4, '|'))
-            if not estimate.0 or estimate.1 >= 86400: return refuse(line, "an estimate must be :ss, m:ss or h:mm:ss, under a day") end
-            do add(stories, Story(text_nth(row.0, 0, '|'), text_nth(row.0, 1, '|'), text_nth(row.0, 2, '|'), text_nth(row.0, 3, '|'), estimate.1))
-            total = total + estimate.1
-        end
+    for i, line in lines:
+        if i == 0 or line == "": continue end
+        let cells = text_split(line, "|")
+        if count(cells) != 5: return refuse(i + 1, "a story must be page|slug|format|talent|estimate") end
+        if not fits(get(cells, 4)): return refuse(i + 1, "an estimate must be :ss, m:ss or h:mm:ss, under a day") end
+        do add(stories, Story(get(cells, 0), get(cells, 1), get(cells, 2), get(cells, 3), clock_duration(get(cells, 4))))
+        total = total + clock_duration(get(cells, 4))
     end
-    -- The first back time is when the first story must start for the show to
-    -- end planned after its start. A day is added before the total is taken
-    -- away, so a show that starts just after midnight and runs over goes back
-    -- into the evening before; the total is taken modulo a day for the same
-    -- reason, since many stories can add up to more than one.
-    let front = start.1
-    let back = start.1 + planned.1 + 86400 - total % 86400
-    let out = new_buffer()
-    do extend(out, "PG   SLUG             FMT     TAL      EST  FRONT     BACK\n")
-    let i = 0
-    while i < count(stories):
-        let story = get(stories, i)
+    let front = clock_time(get(first, 0))
+    -- The first back time is when the first story must start for the show to end
+    -- planned after its start; it may lie in the evening before.
+    let back = (front + planned - total) % 86400
+    do flogger("PG   SLUG             FMT     TAL      EST  FRONT     BACK\n")
+    for story in stories:
         -- Each cell is cut to its letters, then set in a column one wider.
-        do text_add_left(out, text_first(story.page, 4), 5)
-        do text_add_left(out, text_upper(text_first(story.slug, 16)), 17)
-        do text_add_left(out, text_first(story.format, 7), 8)
-        do text_add_left(out, text_upper(text_first(story.talent, 6)), 7)
-        do text_add_right(out, text_duration(story.estimate), 5)
-        do extend(out, "  ", text_clock(front % 86400), "  ", text_clock(back % 86400), "\n")
-        front = front + story.estimate
-        back = back + story.estimate
-        i = i + 1
+        let cells = concat(text_left(text_first(story.page, 4), 5), text_left(text_upper(text_first(story.slug, 16)), 17), text_left(text_first(story.format, 7), 8), text_left(text_upper(text_first(story.talent, 6)), 7))
+        do flogger(concat(cells, text_right(clock_duration_text(story.estimate), 5), "  ", clock_time_24(front), "  ", clock_time_24(back), "\n"))
+        front = (front + story.estimate) % 86400
+        back = (back + story.estimate) % 86400
     end
-    do extend(out, "TOTAL ", text_duration(total), "  PLANNED ", text_duration(planned.1), "  ", verdict(total, planned.1), "\n")
-    return linux_done(freeze(out))
+    return linux_done(concat("TOTAL ", clock_duration_text(total), "  PLANNED ", clock_duration_text(planned), "  ", verdict(total - planned), "\n"))
 end

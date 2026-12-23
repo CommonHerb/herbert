@@ -15,7 +15,7 @@ scans_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb lib/child.herb che
 
 # The everyday library (lib/README.md), its units in the order they need one
 # another.
-EVERYDAY := linux text sha256 files program random csv
+EVERYDAY := linux text sha256 files program random csv clock
 
 all: $(SCANNER)
 

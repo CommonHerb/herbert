@@ -15,8 +15,8 @@ evidence folder it names last: `source-map.tsv` has a row for each file, its fir
 line and its path.
 
 For a program that runs once and ends (a report, a sorter, a small game) start with [the everyday
-library](#the-everyday-library): its arguments, files, text, tables and chance, in calls that stop by themselves and say
-why.
+library](#the-everyday-library): its arguments, files, text, tables, dates and times, and chance, in calls that stop by
+themselves and say why.
 
 - `linux.herb`: fixed byte buffers and endian fields; bounded file/environment
   reading; startup command-line arguments and their count; printing all of a buffer, and ending the program with a
@@ -24,17 +24,17 @@ why.
   polling one descriptor or several at once; complete socket transfers with
   partial-transfer, EINTR, EOF, broken-peer and deadline handling; and the system calls and flags the programs here
   use most, by name (`linux_open`, `linux_read`, `linux_statfs`, `linux_socket`, `linux_o_cloexec()`, ...). Files are
-  written by name with `files.herb`; the time of day has no name yet. Its functions are tabled [below](#linuxherb).
-- `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator, by
-  words, or whole as a number or a time; trimmed, cut to its first letters, made capitals; columns filled by letters or
-  with a number, and a clock or a length written; a span of a buffer read for a byte, a field or a number with the 2^63
-  check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing from the heap,
-  the writers nothing while the buffer has room, and what makes a new string (`text_string`, `text_upper`, `text_clock`,
-  `text_duration`) takes heap every call. And, for [the everyday library](#the-everyday-library), text looked for in a
-  text, taken apart into arrays of pieces, lines or words, parted into lines that fit a width, and made in columns,
-  small letters or with commas; and numbers with a point, held without it. Requires `linux.herb`. Used by the everyday
-  programs, the rundown sheet, knock, Scope and Scope's helper, by the seed maker, the allowlist scanner and the checks,
-  and by `net.herb`, `figures.herb` and the everyday units, which need it.
+  written by name with `files.herb`, and the time of day is `clock.herb`'s. Its functions are tabled [below](#linuxherb).
+- `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator,
+  by words, or whole as a number; trimmed, cut to its first letters, made capitals; columns filled by
+  letters or with a number; a span of a buffer read for a byte, a field or a number
+  with the 2^63 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
+  from the heap, the writers nothing while the buffer has room, and what makes a new string (`text_string`,
+  `text_upper`) takes heap every call. And, for [the everyday
+  library](#the-everyday-library), text looked for in a text, taken apart into arrays of pieces, lines or words, parted
+  into lines that fit a width, and made in columns, small letters or with commas; and numbers with a point, held without
+  it. Requires `linux.herb`. Used by the everyday programs, knock, Scope and Scope's helper, by the seed maker, the
+  allowlist scanner and the checks, and by `net.herb`, `figures.herb` and the everyday units, which need it.
 - `files.herb`: files by name, whole: read as text or as lines, saved whole or not at all, added to, looked for,
   listed, and checksummed, [tabled below](#filesherb). A file it cannot read or write ends the program with a line that
   names the file and the reason. Requires `linux.herb` and `text.herb`, and `sha256.herb` for `files_checksum` alone.
@@ -45,6 +45,9 @@ why.
 - `csv.herb`: tables as spreadsheets save them, [tabled below](#csvherb): read into rows, a column found by its name, a
   number read from a cell, and written so that a spreadsheet opens them. Requires `linux.herb`, `text.herb` and
   `files.herb`. Used by election.
+- `clock.herb`: dates, times of day and lengths of time, [tabled below](#clockherb): read, written and worked with as
+  whole numbers; the date and the time here, summer time and all; the moments in feeds; and waiting. Requires
+  `linux.herb` and `text.herb`. Used by the rundown sheet.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
   the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
   `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
@@ -279,8 +282,8 @@ while typing. Drawing requests flush bounded batches into the retained pixmap;
 
 ## The everyday library
 
-For a program that runs once and ends: `files`, `program`, `text`, `random` and `csv`, and the two they stand on,
-`linux` and `sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds nothing to it.
+For a program that runs once and ends: `files`, `program`, `text`, `random`, `csv` and `clock`, and the two they stand
+on, `linux` and `sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds nothing to it.
 `OUTPUT` is the program to make, and the name its stops go by:
 
 ```sh
@@ -364,7 +367,7 @@ instead:
   The share that `part` has of `all`, once `all` is known not to be 0, is
   `concat(text_with_point((part * 1000 + all / 2) / all, 1), "%")`. The `+ all / 2` is what rounds it to the nearest
   tenth: without it 2,249 of 4,934 is 45.5% and not 45.6%.
-- **Below zero.** 500 - 620 is -120: `< 0` asks, and `text_commas`, `text_duration`, `text_add_number` and the rest
+- **Below zero.** 500 - 620 is -120: `< 0` asks, and `text_commas`, `clock_duration_text`, `text_add_number` and the rest
   write it with its minus sign. `text_rounded` and `csv_rounded` read one. The readers of a whole number (`text_number`,
   `text_to_whole`, `csv_whole`) take none, for what is counted is not below 0; where one may stand all the same, a
   function of your own takes it off first:
@@ -376,8 +379,7 @@ instead:
   lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
   A program that runs for days keeps to the calls that are not marked *allocates*; [text.herb](#textherb) shows one.
 - **Not here yet,** and coming to the language or to this library: order (a program sorts for itself, and `files_names`
-  and `files_under` give none), maps to count by name, `find` and `join` for arrays, numbers with a point, and the date
-  and the time of day ([linux.herb](#linuxherb) shows how to print the time in UTC).
+  and `files_under` give none), maps to count by name, `find` and `join` for arrays, and numbers with a point.
 
 Two programs written on it, to read or to start from: [election](../examples/election.md) and
 [snake](../examples/snake.md).
@@ -397,7 +399,8 @@ ends. But so many bytes of a buffer from a place must lie inside it, and so must
 (`linux_poll_entry`, `child_argument`): with a number below zero they are refused, as they are past the end (the program
 stops, or the answer is the function's error), and a new buffer of a size below zero ends the program out of memory. A
 time to wait is no count: to `linux_poll`, `linux_poll_many` and `child_run` one below zero is no limit, so where it is
-worked out, as `until - now` is, ask first whether it is still above 0. (A knock refuses a limit below 1.)
+worked out, as `until - now` is, ask first whether it is still above 0. (To `clock_wait` it is no wait at all, and a
+knock refuses a limit below 1.)
 
 **When a call of yours gives a library function the wrong kind of value,** the compiler marks the value in your file and
 shows below it where the library uses it. For some functions it is the other way round, as when `"|"` is given
@@ -462,14 +465,7 @@ are its internal steps.
 
 Files are written by name with `files_save` and `files_add_to` ([files.herb](#filesherb)), which end the program when
 they cannot. One that must go on after a failure adds to a file by hand: `linux_open(linux_cstring(name), 1089, 420)`
-opens it to add to its end, made if it is not there, and `linux_write_all` then adds to it. The time of day has no name
-yet. This prints it, in UTC (nothing here knows the local time):
-
-```
-    let b = linux_buffer(16)
-    do linux_syscall6(228, 0, buffer_address(b), 0, 0, 0, 0)
-    do flogger(text_clock(linux_u64(b, 0) % 86400))
-```
+opens it to add to its end, made if it is not there, and `linux_write_all` then adds to it.
 
 ### text.herb
 
@@ -490,9 +486,10 @@ or an array of them. What `linux_read` fills is a *buffer*, and a span is a part
 | `text_letters(s)` | how many letters `s` has |
 | `text_begins(s, p)`, `text_ends(s, p)` | true when the string `s` begins, ends with the string `p` |
 | `text_number(s)` | (ok, value): all of `s` as a whole number, zeros in front allowed; (false, 0) for anything else, a blank and a minus sign included, so trim a typed field first |
-| `text_time(s)` | reads a time: (ok, seconds, parts), parts 2 for `:ss` and `m:ss`, 3 for `h:mm:ss`; (false, 0, 0) for anything else. `18:00` is 18 minutes: a time of day has 3 parts and is under 86400 |
 | `text_is_utf8(s)` | true when all of `s` is UTF-8. What a spreadsheet's plain `CSV` has for `é` is not |
 | `text_string_whole(s, at, stop)`, `text_string_whole_strict(s, at, stop)` | `text_whole` and `text_whole_strict` (below) for part of a string |
+
+Times and lengths of time are read and written by [clock.herb](#clockherb).
 
 **Making a string** (each *allocates*, every call)
 
@@ -500,8 +497,6 @@ or an array of them. What `linux_read` fills is a *buffer*, and a span is a part
 | --- | --- |
 | `text_string(b, from, stop)` | the bytes of buffer `b` from `from` to `stop` as a string |
 | `text_upper(s)` | `s` in capitals, a to z and à to þ; the rest stays, so `Dvořák` is `DVOřÁK`. It has as many bytes as `s`, so a place found in the one is the same place in the other |
-| `text_clock(seconds)` | `seconds` written as a time of day, `18:00:00`. It does not turn over at midnight: 86400 is `24:00:00`, so give it `seconds % 86400` |
-| `text_duration(seconds)` | `seconds` written as a length, `1:30` for 90. It never shows hours: 3661 is `61:01` |
 
 **Taking a string apart and making one to show**, for a program that runs once ([the everyday
 library](#the-everyday-library)). A *mark* is a string of one letter or more (`", "`), where a *byte* above is one byte
@@ -560,8 +555,8 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_put_padded(b, at, n, width)` | the offset after `n` with zeros in front to `width` digits (`07`) |
 | `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3`, `-0.1` and never `-0.0` (`unit` 1 to 2^59; any other stops the program) |
 
-`text_gap`, `text_continues`, `text_letter_end`, `text_digits`, `text_columns`, `text_spaces`, `text_minutes`,
-`text_thousands`, `text_marked`, `text_read`, `text_grouped` and `text_kept` are its internal steps.
+`text_gap`, `text_continues`, `text_letter_end`, `text_digits`, `text_columns`, `text_spaces`, `text_thousands`,
+`text_marked`, `text_read`, `text_grouped` and `text_kept` are its internal steps.
 
 A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two) though a
 screen gives it two columns.
@@ -571,20 +566,20 @@ screen gives it two columns.
 
 A program that runs once has all lines, fields or words at once from `text_lines`, `text_split` and `text_words`. To
 step through them without taking heap, lines are walked with `while at < length(s)`, for a newline at the end starts no
-line; fields with `<=`, or an empty last one is lost. This one prints each field of a line, then the seconds and the
-parts `text_time` reads in it:
+line; fields with `<=`, or an empty last one is lost. This one prints each field of a line, cut to a column, and how many
+letters it has:
 
 ```herbert
 func main():
-    let s = "18:00:00|18:00| Dvořák at the museum |"
+    let s = "A1|cold open| Dvořák at the museum |"
     let out = new_buffer()
     let at = 0
     while at <= length(s):
         let field = text_piece(s, at, '|')
         at = field.1
-        let time = text_time(field.0)
         do text_add_left(out, text_upper(text_first(text_trim(field.0), 12)), 14)
-        do extend(out, decimal(time.1), " ", decimal(time.2), "\n")
+        do text_add_number(out, text_letters(field.0), 4)
+        do extend(out, "\n")
     end
     do linux_print(out)
     return linux_done("")
@@ -592,10 +587,10 @@ end
 ```
 
 ```
-18:00:00      64800 3
-18:00         1080 2
-DVOřÁK AT TH  0 0
-              0 0
+A1               2
+COLD OPEN        9
+DVOřÁK AT TH    22
+                 0
 ```
 
 **A program that reads for ever** (a pipe, a socket) keeps what it reads in one buffer and goes over it by positions.
@@ -830,6 +825,7 @@ a file that is there, read it, add to `t.rows` and save it:
 - **A title above the names** is taken for the names; `csv_column` then stops and shows it. **A file without names** loses
   its first row to `t.names`. Put them in front: `csv_table(concat("name,tickets\n", files_unmarked(files_read(path))))`,
   with the mark the file has between them.
+- **Dates** in an American spreadsheet are written `12/18/2026`; [clock.herb](#clockherb) shows how to read them.
 - **What it saves** has the mark it was read with (`t.mark`: `","`, `";"` or `"\t"`; set it to change it), quote marks
   only where they are needed, and the byte order mark when there is a letter past ASCII, without which Excel shows `é` as
   `Ã©`. What a spreadsheet makes of a cell is its own doing: it shows `001` as 1, and works out what begins with `=`.
@@ -838,6 +834,110 @@ A row of five cells takes some 310 bytes besides the text, which is held twice: 
 `csv_parse`, `csv_line_ends`, `csv_next`, `csv_nothing_to`, `csv_cell`, `csv_single`, `csv_mark`, `csv_mark_name`,
 `csv_refuse`, `csv_row`, `csv_called`, `csv_look`, `csv_figure`, `csv_need`, `csv_unfit`, `csv_made`, `csv_put` and
 `csv_plain` are its internal steps.
+
+### clock.herb
+
+Dates, times of day and lengths of time, and the clock on the wall. This one times a show backwards. It reads a line for
+each story, its length and its name, and says when each must start so that the show ends when it is told to:
+
+```herbert
+func main():
+    let given = program_arguments()
+    if count(given) != 1: return program_usage("END < STORIES") end
+    let lines = program_lines()
+    let at = clock_time(get(given, 0))
+    for line in lines: at = at - clock_duration(text_before(line, " ")) end
+    for line in lines:
+        do flogger(concat(text_right(clock_time_text(at), 10), "  ", text_after(line, " "), "\n"))
+        at = at + clock_duration(text_before(line, " "))
+    end
+    do flogger(concat(text_right(clock_time_text(at), 10), "  OFF THE AIR\n"))
+    return linux_done("")
+end
+```
+
+Given `:20 COLD OPEN`, `2:10 MINE FIRE LATEST`, `3:15 WEATHER` and `:40 GOODNIGHT`, a line each,
+`./build/backtime 6:58:30PM < show.txt` prints:
+
+```
+6:52:05 PM  COLD OPEN
+6:52:25 PM  MINE FIRE LATEST
+6:54:35 PM  WEATHER
+6:57:50 PM  GOODNIGHT
+6:58:30 PM  OFF THE AIR
+```
+
+All three are whole numbers, so `+`, `-` and `<` do the work:
+
+- **A date** is the number of a day. `date + 7` is a week on, and
+  `concat(decimal(clock_date("2027-05-11") - clock_today()), " days")` is how many are left.
+- **A time of day** is seconds after midnight. **A length of time** is seconds. `end - runs` is when to start, and if
+  that is before midnight, or after the next, it still comes out as the clock shows it then. How long it is from one time
+  to another that may be past midnight is `(end - start) % 86400`.
+
+| Function | Gives |
+| --- | --- |
+| `clock_today()`, `clock_now()` | the date, and the time of day, here |
+| `clock_stamp()` | both as text, `2026-12-23 18:30:00`, for a line of a log |
+| `clock_date(s)` | the date written `2026-12-23`; stops when `s` is not one |
+| `clock_date_from(year, month, day)` | the same by its numbers; stops at one no calendar has, such as 2027, 2, 29 |
+| `clock_year(date)`, `clock_month(date)`, `clock_day(date)` | its parts, as numbers |
+| `clock_weekday(date)` | `Wednesday` |
+| `clock_date_text(date)`, `clock_long_date(date)` | `2026-12-23`, and `Wednesday, December 23, 2026` |
+| `clock_time(s)` | the time of day written `6:30 PM`, `6:30:15 p.m.`, `6 PM`, `18:30` or `18:30:00`; stops when `s` is not one. Without AM or PM it is the 24-hour clock, so `6:30` is in the morning |
+| `clock_time_text(time)`, `clock_time_24(time)` | `6:30 PM` (`6:30:15 PM` when there are seconds), and `18:30:00`, always eight letters, for a column |
+| `clock_duration(s)` | the length written `1:30`, `:30` or `1:02:30`, in seconds; stops when `s` is not one. `1:30` is a minute and a half |
+| `clock_duration_text(seconds)` | `1:30`, and from an hour on `1:02:30`; `-0:35` below zero |
+| `clock_is_date(s)`, `clock_is_time(s)`, `clock_is_duration(s)` | true when `s` is one, for a program that names the line itself |
+| `clock_moment(s)` | the moment that feeds and web services write as `2026-12-23T23:30:00Z` or `2026-12-23T18:30:00-05:00`, in seconds since 1970; the difference of two is how long lies between. Stops when `s` is not one, and when it does not say its zone |
+| `clock_moment_now()` | the moment it is now, in the same count: `clock_moment_now() - clock_moment(s)` is how many seconds ago a story went up, and `clock_moment(s) > clock_moment_now()` whether an embargo still holds |
+| `clock_at(moment)` | (date, time of day) here at that moment: the story of `23:30:00Z` went up at 6:30 PM in New York |
+| `clock_wait(seconds)` | 0, after that many seconds; at once for 0 and below |
+| `clock_wait_until(time)` | 0, when the clock here next shows `time`, as an alarm clock does: at once if it shows it now, tomorrow if it has just been. In a loop it wants a second's wait behind the work: *Every day at six*, below |
+| `clock_milliseconds()` | a count of thousandths of a second: how long a thing took is one taken after it less one taken before. By itself it means nothing |
+
+A spreadsheet in the United States writes a date as `12/18/2026`. `clock_date` refuses it, since elsewhere the day comes
+first; a program that knows turns it round:
+
+```herbert
+func us_date(s):
+    let p = text_split(s, "/")
+    if count(p) != 3: return s end
+    return concat(get(p, 2), "-", text_repeat("0", 2 - length(get(p, 0))), get(p, 0), "-", text_repeat("0", 2 - length(get(p, 1))), get(p, 1))
+end
+```
+
+- **Every day at six.** The clock shows a time for a whole second, so a loop that only waited for it
+  would go round thousands of times in that second:
+
+  ```herbert
+      while true:
+          do clock_wait_until(clock_time("6:00 PM"))
+          do files_add_to("log.txt", concat(clock_stamp(), "  on the air\n"))
+          do clock_wait(1)
+      end
+  ```
+- **One for the other.** A time or a length given where a date is wanted ends the program, and so does a date given where
+  a time of day is: `rundown: 739973 was used as a time of day, and is the date 2026-12-23`. So does a moment given for
+  either; `clock_at` makes both of one. Slips it cannot see:
+  - a moment beside `clock_now()`, which is the time of day: `clock_moment(s) > clock_now()` holds for ever, and
+    `clock_moment_now()` is what is meant.
+  - `2:10` read by `clock_time`, which makes ten past two in the morning of it. A length is read by `clock_duration`.
+  - `date + 3600`, which is a day ten years on, and `clock_duration_text` of a date or of `later - earlier`, for days are
+    not seconds.
+- **Shown as it is** a date is only a number, 739973, and a time of day too: `clock_date_text` and `clock_time_text` make
+  text of them.
+- **The years** are 1000 to 9999, by today's calendar all the way back.
+- **Blanks** around a date or a time are refused, as `text_number` refuses them: `text_trim` first.
+- **The nights the clocks change.** What the clock shows is right on the second. But a day is always counted as 86,400
+  seconds, so times worked out across the change are an hour off. `clock_wait_until` is right on those nights too; a time
+  that is skipped (2:30 in March) comes an hour later.
+- **Where "here" is:** what the variable `TZ` says (`TZ=Europe/London ./build/rundown`), or else the computer's own zone.
+  A `TZ` that names no zone ends the program.
+- **Memory.** `clock_now`, `clock_today`, `clock_stamp` and `clock_at` take 410 to 800 bytes each time, so asked once a
+  second they take 35 to 70 MB a day.
+
+Its internal steps are the names not in the table.
 
 ### sha256.herb
 
