@@ -2,131 +2,32 @@
 --   snake [GAME]
 -- GAME is the number of a game played before: its food comes in the same
 -- places. examples/snake.md is the guide; make snake builds it.
---
--- This is written in the language as it is today, on lib/text.herb, files.herb,
--- program.herb and random.herb; what it knows of terminals is meant for a
--- library of its own later.
 
--- The terminal. While a game is on, each key is handed over as it is pressed
--- (Linux otherwise waits for Enter), is not shown, and stops nothing: Ctrl-C is
--- a key like the others, so that there is one way out of the game, and it puts
--- the terminal back. before is how the terminal was set, room is where Linux
--- answers, and keeper the process that waits for the game (main).
-ref record Screen:
-    before: buffer
-    out: buffer
-    room: buffer
-    wide: int
-    high: int
-    keeper: int
-end
-
--- The terminal as it is, nothing changed yet. A terminal's settings are 60
--- bytes, and 21505 reads them.
-func screen_new():
-    let s = Screen(linux_buffer(60), linux_buffer(8192), linux_buffer(16), 0, 0, linux_syscall6(39, 0, 0, 0, 0, 0, 0))
-    if terminal(1, 21505, s.before) or terminal(0, 21505, s.before): do linux_fail("this is played at a terminal, and this is not one") end
-    do screen_measure(s)
-    if s.wide < 24 or s.high < 11: do linux_fail("the terminal is too small: it needs 24 columns and 11 lines") end
-    return s
-end
-
--- The terminal set for the game: input flags at 0, local flags at 12, how many
--- bytes a read waits for at 23. 21508 sets them and drops the keys not yet read.
-func screen_open(s):
-    let raw = linux_buffer(60)
-    do linux_copy(raw, 0, s.before, 0, 60)
-    -- Ctrl-S does not hold the screen (1024); no line editing (2), echo (8),
-    -- signals from keys (1) or Ctrl-V (32768).
-    do linux_put32(raw, 0, linux_u32(raw, 0) & (~1024))
-    do linux_put32(raw, 12, linux_u32(raw, 12) & (~32779))
-    do buffer_set(raw, 22, 0)
-    do buffer_set(raw, 23, 1)
-    do terminal(0, 21508, raw)
-    -- A screen beside the one in use (1049), no cursor (25), no lines wrapped (7).
-    do flogger("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J")
-    return 0
-end
-
--- And back as it was.
-func screen_close(s):
-    do terminal(0, 21508, s.before)
-    do flogger("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
-    return 0
-end
-
--- Whether Linux refused the terminal call number on descriptor fd.
-func terminal(fd, number, b): return linux_error(linux_syscall6(16, fd, number, buffer_address(b), 0, 0, 0)) end
-
--- How large the terminal is now, into s: true when that is news.
-func screen_measure(s):
-    do terminal(1, 21523, s.room)
-    let news = s.high != linux_u16(s.room, 0) or s.wide != linux_u16(s.room, 2)
-    s.high = linux_u16(s.room, 0)
-    s.wide = linux_u16(s.room, 2)
-    return news
-end
-
-func now(s): return linux_clock_ms(s.room) end
-
--- The next byte typed before the clock says until, or 0. When the terminal has
--- gone, or the keeper (110 asks who that is now), it is Ctrl-C, 3.
-func typed(s, until):
-    if linux_syscall6(110, 0, 0, 0, 0, 0, 0) != s.keeper: return 3 end
-    let time = now(s)
-    if time >= until: return 0 end
-    let ready = linux_poll(0, s.room, 1, until - time)
-    if ready == 0 or linux_error(ready): return 0 end
-    if linux_read(0, s.room, 0, 1) != 1: return 3 end
-    return buffer_get(s.room, 0)
-end
-
--- What a key means. The four ways are 1 to 4, clockwise from up, so that one
--- way and the next always differ by an odd number. quit() and past it leave, but
--- for quit() while the snake is moving, which only pauses: Q lies beside W and
--- A, and a finger that slips must not cost the game.
+-- The four ways are 1 to 4, clockwise from up, so that one way and the next
+-- always differ by an odd number; 0 is none.
 func up(): return 1 end
 func right(): return 2 end
 func down(): return 3 end
 func left(): return 4 end
-func pause(): return 5 end
-func again(): return 6 end
-func quit(): return 7 end
-func leave(): return 8 end
 
--- The next key pressed before the clock says until, as what it means, or 0. An
--- arrow comes as Escape, [ or O, and a letter A to D, with numbers before the
--- letter when Shift or Ctrl is held.
-func key(s, until):
-    let c = typed(s, until)
-    if c == 27:
-        let soon = now(s) + 50
-        c = typed(s, soon)
-        if c != '[' and c != 'O': return 0 end
-        c = typed(s, soon)
-        while text_digit(c) or c == ';': c = typed(s, soon) end
-        if c == 'A': return up() end
-        if c == 'B': return down() end
-        if c == 'C': return right() end
-        if c == 'D': return left() end
-        return 0
-    end
-    if c == 'w' or c == 'W': return up() end
-    if c == 's' or c == 'S': return down() end
-    if c == 'd' or c == 'D': return right() end
-    if c == 'a' or c == 'A': return left() end
-    if c == ' ' or c == 'p' or c == 'P': return pause() end
-    if c == '\n' or c == '\r': return again() end
-    if c == 'q' or c == 'Q': return quit() end
-    if c == 3: return leave() end
+func way(key):
+    if key == "up" or key == "w" or key == "W": return up() end
+    if key == "right" or key == "d" or key == "D": return right() end
+    if key == "down" or key == "s" or key == "S": return down() end
+    if key == "left" or key == "a" or key == "A": return left() end
     return 0
 end
+
+func leaves(key): return key == "q" or key == "Q" or key == "escape" end
+
+func pauses(key): return key == " " or key == "p" or key == "P" end
 
 -- The game. cells is the board, a byte for each cell, row by row, with the wall
 -- round it: 0 empty, 1 to 4 a part of the snake and the way it went on from
 -- there, food() or wall(). So the snake is kept in the board itself, from tail
--- to head, and a move takes no memory however long the game. champion is the
--- number of the game the best score was made in.
+-- to head, and a move changes two cells however long it is. champion is the
+-- number of the game the best score was made in. looks is how each kind of cell
+-- is drawn, page what is on the window.
 ref record Game:
     number: int
     chance: Random
@@ -139,6 +40,8 @@ ref record Game:
     best: int
     champion: int
     face: string
+    looks: array(string)
+    page: buffer
 end
 
 func food(): return 5 end
@@ -146,11 +49,15 @@ func wall(): return 6 end
 
 -- A board as large as the terminal has room for, up to 30 by 18: a cell is two
 -- letters wide, and three lines stay free below it.
-func game_new(s, number):
-    let wide = least(30, (s.wide - 4) / 2)
-    let high = least(18, s.high - 5)
-    let across = wide + 2
-    return game_start(Game(number, random_seeded(number), linux_buffer(across * (high + 2)), across, 0, 0, 0, 0, 0, number, ""), number)
+func game_new(screen, number):
+    let across = least(30, (screen.wide - 4) / 2) + 2
+    let high = least(18, screen.high - 5)
+    let looks = new_array(string)
+    do add(looks, "  ")
+    for part in 0 until 4: do add(looks, terminal_paint("  ", "on green")) end
+    do add(looks, terminal_paint("()", "bold red"))
+    do add(looks, terminal_paint("  ", "on grey"))
+    return game_start(Game(number, random_seeded(number), linux_buffer(across * (high + 2)), across, 0, 0, 0, 0, 0, number, "", looks, new_buffer()), number)
 end
 
 func least(a, b):
@@ -163,43 +70,36 @@ func game_start(g, number):
     g.number = number
     g.chance = random_seeded(number)
     g.score = 0
-    g.face = ":)"
     let size = buffer_length(g.cells)
-    let i = 0
-    while i < size:
+    for i in 0 until size:
         let edge = i < g.across or i >= size - g.across or i % g.across == 0 or i % g.across == g.across - 1
         if edge: do buffer_set(g.cells, i, wall()) else: do buffer_set(g.cells, i, 0) end
-        i = i + 1
     end
-    g.way = right()
-    g.head = size / g.across / 2 * g.across + g.across / 2
-    g.tail = g.head - 2
-    i = g.tail
-    while i <= g.head:
-        do buffer_set(g.cells, i, right())
-        i = i + 1
-    end
+    let middle = size / g.across / 2 * g.across + g.across / 2
+    do game_lay(g, middle - 2, middle, right())
     do game_feed(g)
     return g
+end
+
+-- The snake from one cell to the other in its row, or back, going the way given.
+func game_lay(g, tail, head, way):
+    for i in least(tail, head) until least(tail, head) + 3: do buffer_set(g.cells, i, way) end
+    g.tail = tail
+    g.head = head
+    g.way = way
+    g.face = terminal_paint(":)", "bold black on green")
+    return 0
 end
 
 -- Food in one of the empty cells, each as likely as any other: false when none
 -- is left, and the game is won.
 func game_feed(g):
-    let empty = 0
-    let i = 0
-    while i < buffer_length(g.cells):
-        if buffer_get(g.cells, i) == 0: empty = empty + 1 end
-        i = i + 1
+    let empty = new_array(int)
+    for i, cell in g.cells:
+        if cell == 0: do add(empty, i) end
     end
-    if empty == 0: return false end
-    let pick = random_below(g.chance, empty) + 1
-    i = 0
-    while pick > 0:
-        if buffer_get(g.cells, i) == 0: pick = pick - 1 end
-        i = i + 1
-    end
-    do buffer_set(g.cells, i - 1, food())
+    if count(empty) == 0: return false end
+    do buffer_set(g.cells, random_pick(g.chance, empty), food())
     return true
 end
 
@@ -216,9 +116,8 @@ end
 func game_step(g):
     let to = beside(g, g.head, g.way)
     let there = buffer_get(g.cells, to)
-    g.face = ":)"
     if there == wall() or (there != 0 and there != food() and to != g.tail):
-        g.face = "xx"
+        g.face = terminal_paint("xx", "bold white on red")
         return false
     end
     do buffer_set(g.cells, g.head, g.way)
@@ -229,124 +128,89 @@ func game_step(g):
     end
     do buffer_set(g.cells, to, g.way)
     g.head = to
-    if there == food():
-        g.face = ":D"
-        g.score = g.score + 1
-        if g.score > g.best:
-            g.best = g.score
-            g.champion = g.number
-        end
-        return game_feed(g)
+    if there != food(): return true end
+    g.score = g.score + 1
+    if g.score > g.best:
+        g.best = g.score
+        g.champion = g.number
     end
-    return true
+    return game_feed(g)
 end
 
 -- The speed goes up one with every three eaten, from 1 to 10, and a step takes
 -- 160 ms at the first and 70 at the last.
 func speed(g): return least(10, 1 + g.score / 3) end
 
-func step_time(g): return 170 - 10 * speed(g) end
+func fits(screen, g): return screen.wide >= g.across * 2 and screen.high >= buffer_length(g.cells) / g.across + 3 end
 
--- Cell at of the board, in its colours, at the end of out.
-func paint(out, g, at):
-    let cell = buffer_get(g.cells, at)
-    if at == g.head: return extend(out, "\x1b[1;30;102m", g.face) end
-    if cell == 0: return extend(out, "\x1b[0m  ") end
-    if cell == food(): return extend(out, "\x1b[0;1;31m()") end
-    if cell == wall(): return extend(out, "\x1b[0;100m  ") end
-    return extend(out, "\x1b[0;42m  ")
-end
-
--- The whole screen, drawn over itself, and three lines below the board: the
--- score, the news and which keys there are; in a window lower than that they
--- stand on its last lines, over the board. It is wiped first when its size has
--- changed. No line is longer than 23 letters, for the narrowest terminal.
-func draw(s, g, news, keys):
-    let out = s.out
-    do shorten(out, 0)
-    if screen_measure(s): do extend(out, "\x1b[0m\x1b[2J") end
-    let i = 0
-    while i < buffer_length(g.cells):
-        if i % g.across == 0: do extend(out, "\x1b[", decimal(i / g.across + 1), ";1H") end
-        do paint(out, g, i)
-        i = i + 1
+-- The board, when the window has room for it, and three lines below it: the
+-- score, the news and which keys there are. No line is longer than 23 letters,
+-- for the narrowest terminal.
+func draw(screen, g, news, keys):
+    do shorten(g.page, 0)
+    if fits(screen, g):
+        for i, cell in g.cells:
+            if i == g.head: do extend(g.page, g.face) else: do extend(g.page, get(g.looks, cell)) end
+            if i % g.across == g.across - 1: do extend(g.page, "\n") end
+        end
     end
-    let line = buffer_length(g.cells) / g.across + 1
-    if s.high > 2: line = least(line, s.high - 2) end
-    do extend(out, "\x1b[0m\x1b[", decimal(line), ";1H Score ", decimal(g.score), "  Best ", decimal(g.best), "\x1b[K")
-    do extend(out, "\x1b[", decimal(line + 1), ";1H ", news, "\x1b[K")
-    if length(news) == 0: do extend(out, "Speed ", decimal(speed(g))) end
-    do extend(out, "\x1b[", decimal(line + 2), ";1H ", keys, "\x1b[K")
-    return linux_write(1, out, 0, buffer_length(out))
-end
-
-func fits(s, g): return s.wide >= g.across * 2 and s.high >= buffer_length(g.cells) / g.across + 3 end
-
--- The next key that means something within ms milliseconds, or 0.
-func wait_key(s, ms):
-    let until = now(s) + ms
-    let k = 0
-    while k == 0 and now(s) < until: k = key(s, until) end
-    return k
+    do extend(g.page, " Score ", decimal(g.score), "  Best ", decimal(g.best), "\n ", news, "\n ", keys)
+    return terminal_draw(screen, g.page)
 end
 
 -- The snake lies still until it is steered, so nobody loses a game while still
 -- reading the keys: false when the player leaves instead. It lies to the right,
 -- and steered to the left it turns round where it is.
-func ready(s, g):
-    let k = 0
-    while k < up() or k > left():
-        do draw(s, g, "Steer to start", "Q: quit")
-        k = wait_key(s, 200)
-        if k >= quit(): return false end
+func ready(screen, g):
+    let to = 0
+    while to == 0:
+        do draw(screen, g, "Steer to start", "Q: quit")
+        let key = terminal_key(screen)
+        if leaves(key): return false end
+        to = way(key)
     end
-    if k == left():
-        let i = g.tail
-        while i <= g.head:
-            do buffer_set(g.cells, i, left())
-            i = i + 1
-        end
-        g.head = g.tail
-        g.tail = g.head + 2
-    end
-    g.way = k
+    if to == left(): do game_lay(g, g.head, g.tail, left()) end
+    g.way = to
     return true
 end
 
 -- Holds the game until the player goes on with it, and as long as the window is
 -- smaller than the board: false when the player has had enough.
-func hold(s, g):
-    let k = 0
-    while k != pause() or not fits(s, g):
-        if fits(s, g): do draw(s, g, "Paused", "Space: go on, Q: quit") else: do draw(s, g, "Make the window larger", "Q: quit") end
-        k = wait_key(s, 200)
-        if k >= quit(): return false end
+func hold(screen, g):
+    let key = ""
+    while not pauses(key) or not fits(screen, g):
+        if fits(screen, g): do draw(screen, g, "Paused", "Space: go on, Q: quit") else: do draw(screen, g, "Make the window larger", "Q: quit") end
+        key = terminal_key(screen)
+        if leaves(key): return false end
     end
     return true
 end
 
 -- Plays one game to its end: false when the player leaves it. One turn is taken
 -- in a step, and one more waits for the next, so two quick ones both count; a
--- key held down does not hurry the snake.
-func play(s, g):
-    if not ready(s, g): return false end
+-- key held down does not hurry the snake. Q while the snake moves only pauses:
+-- it lies beside W and A, and a finger that slips must not cost the game.
+func play(screen, g):
+    if not ready(screen, g): return false end
     let alive = true
     let later = 0
     while alive:
-        do draw(s, g, "", "Space or Q: pause")
-        let next = now(s) + step_time(g)
+        do draw(screen, g, concat("Speed ", decimal(speed(g))), "Space or Q: pause")
+        let next = clock_milliseconds() + 170 - 10 * speed(g)
         let turned = later != 0
         if turned: g.way = later end
         later = 0
-        while now(s) < next:
-            let k = key(s, next)
-            if k == leave(): return false end
-            if k == pause() or k == quit() or not fits(s, g):
-                if not hold(s, g): return false end
-                next = now(s) + step_time(g)
+        while true:
+            let key = terminal_key_until(screen, next)
+            if pauses(key) or leaves(key) or not fits(screen, g):
+                if not hold(screen, g): return false end
+                next = clock_milliseconds() + 170 - 10 * speed(g)
+            elif key == "":
+                break
             end
-            if k >= up() and k <= left() and (k + g.way) % 2 == 1:
-                if turned: later = k else: g.way = k end
+            let to = way(key)
+            if to != 0 and (to + g.way) % 2 == 1:
+                if turned: later = to else: g.way = to end
                 turned = true
             end
         end
@@ -356,59 +220,31 @@ func play(s, g):
 end
 
 -- Games one after another until the player leaves.
-func play_on(s, g):
-    while play(s, g):
+func play_on(screen, g):
+    while play(screen, g):
         let news = "Ouch!"
         if g.best > 0 and g.champion == g.number: news = "Ouch! But a new best!" end
-        if equal(g.face, ":D"): news = "You filled the board!" end
-        let k = 0
-        while k != again():
-            do draw(s, g, news, "Enter: again, Q: quit")
-            k = wait_key(s, 200)
-            if k >= quit(): return 0 end
+        if g.score + 3 == (g.across - 2) * (buffer_length(g.cells) / g.across - 2): news = "You filled the board!" end
+        let key = ""
+        while key != "enter":
+            do draw(screen, g, news, "Enter: again, Q: quit")
+            key = terminal_key(screen)
+            if leaves(key): return 0 end
         end
         do game_start(g, random_below(g.chance, 1000000))
     end
     return 0
 end
 
--- The game is played in a process of its own (57, fork), and this one, its
--- keeper, waits: whatever ends the game, a kill from outside or a fault of its
--- own, the terminal is put back. Asked to stop itself, the keeper stops the
--- game first. The signals held back (14) and waited for (128) are 1, 2, 3 and
--- 15, which ask it to stop, 17, which says that the game has ended or halted,
--- and 20, which nobody answers. The game gets them back, so that it stops when
--- asked itself, all but 20: a game that is halted hears no key, not Ctrl-C
--- either. 17 is also set back to its ordinary way (13; all zeros): a program
--- that ignores it hands that on to what it starts, and Linux would then never
--- say that the game has ended.
 func main():
     let given = program_arguments()
-    if count(given) > 1 or (count(given) == 1 and (equal(get(given, 0), "--help") or equal(get(given, 0), "-h"))): return program_usage("[GAME]") end
+    if count(given) > 1 or (count(given) == 1 and (get(given, 0) == "--help" or get(given, 0) == "-h")): return program_usage("[GAME]") end
     let number = random_below(random_new(), 1000000)
     if count(given) == 1: number = text_to_whole(get(given, 0)) end
-    let s = screen_new()
-    let signals = linux_buffer(8)
-    do linux_put64(signals, 0, 606215)
-    do linux_syscall6(14, 0, buffer_address(signals), 0, 8, 0, 0)
-    do linux_syscall6(13, 17, buffer_address(linux_buffer(32)), 0, 8, 0, 0)
-    let game = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
-    if linux_error(game): do linux_fail("Linux starts no new process") end
-    if game == 0:
-        do linux_put64(signals, 0, 81927)
-        do linux_syscall6(14, 1, buffer_address(signals), 0, 8, 0, 0)
-        do screen_open(s)
-        let g = game_new(s, number)
-        do play_on(s, g)
-        do screen_close(s)
-        return linux_done(concat("Score ", decimal(g.score), ", best ", decimal(g.best), " in game ", decimal(g.champion), "; snake ", decimal(g.champion), " plays it again.\n"))
-    end
-    let status = linux_buffer(8)
-    while linux_syscall6(61, game, buffer_address(status), 1, 0, 0, 0) == 0:
-        let asked = linux_syscall6(128, buffer_address(signals), 0, 0, 8, 0, 0)
-        if asked == 1 or asked == 2 or asked == 3 or asked == 15: do linux_syscall6(62, game, 9, 0, 0, 0, 0) end
-    end
-    if linux_u32(status, 0) == 0: return linux_done("") end
-    do screen_close(s)
-    return linux_fail("the game was stopped before its end")
+    let screen = terminal_open()
+    if screen.wide < 24 or screen.high < 11: do linux_fail("the terminal is too small: it needs 24 columns and 11 lines") end
+    let g = game_new(screen, number)
+    do play_on(screen, g)
+    do terminal_close(screen)
+    return linux_done(concat("Score ", decimal(g.score), ", best ", decimal(g.best), " in game ", decimal(g.champion), "; snake ", decimal(g.champion), " plays it again.\n"))
 end

@@ -32,6 +32,9 @@ make scope && ./build/scope
 - [Snake](examples/snake.md) is the old game, in a terminal: `make snake && ./build/snake`.
 - [Election](examples/election.md) adds up precinct results and prints who leads each race, by how much, and how much
   of the vote is in: `make election && ./build/election examples/election.csv`.
+- Small tools for a newsroom: [overdue](examples/overdue.md) says which records requests nobody has answered yet,
+  [countdown](examples/countdown.md) fills a terminal with the time left, and [prompter](examples/prompter.md) rolls a
+  script up it.
 - [Knock](examples/knock.md) asks whether a computer answers at an IPv4 address and port (`./build/knock 127.0.0.1 22`).
 - [The rundown sheet](examples/rundown_sheet.herb) times a show, story by story; its first comment says how to run it.
 
@@ -43,7 +46,7 @@ make program SOURCE=my-program.herb SUPPORT=everyday
 ```
 
 `SUPPORT=everyday` puts [the everyday library](lib/README.md#the-everyday-library) in front of it: files, arguments,
-text, spreadsheets, dates and times, and chance. What a program does not call adds nothing to it.
+text, spreadsheets, dates and times, the terminal's window and chance. What a program does not call adds nothing to it.
 [docs/BUILDING.md](docs/BUILDING.md) covers other support libraries, output names and source-file diagnostics, and
 [lib/README.md](lib/README.md) the reusable Herbert code the programs share. The windowed programs need an X11 or
 XWayland desktop: Herbert speaks the X11 protocol itself, and no graphics library or foreign runtime is linked in. Linux

@@ -15,8 +15,8 @@ evidence folder it names last: `source-map.tsv` has a row for each file, its fir
 line and its path.
 
 For a program that runs once and ends (a report, a sorter, a small game) start with [the everyday
-library](#the-everyday-library): its arguments, files, text, tables, dates and times, and chance, in calls that stop by
-themselves and say why.
+library](#the-everyday-library): its arguments, files, text, tables, dates and times, the terminal's window and chance,
+in calls that stop by themselves and say why.
 
 - `linux.herb`: fixed byte buffers and endian fields; bounded file/environment
   reading; startup command-line arguments and their count; printing all of a buffer, and ending the program with a
@@ -44,10 +44,14 @@ themselves and say why.
   the same seed, [tabled below](#randomherb). Requires `linux.herb`. Used by snake.
 - `csv.herb`: tables as spreadsheets save them, [tabled below](#csvherb): read into rows, a column found by its name, a
   number read from a cell, and written so that a spreadsheet opens them. Requires `linux.herb`, `text.herb` and
-  `files.herb`. Used by election.
+  `files.herb`. Used by election and overdue.
 - `clock.herb`: dates, times of day and lengths of time, [tabled below](#clockherb): read, written and worked with as
   whole numbers; the date and the time here, summer time and all; the moments in feeds; and waiting. Requires
-  `linux.herb` and `text.herb`. Used by the rundown sheet.
+  `linux.herb` and `text.herb`. Used by the rundown sheet, overdue, countdown, prompter and snake.
+- `terminal.herb`: a program that takes over the terminal's window, [tabled below](#terminalherb): keys one by one, a
+  whole page drawn at a time, a line typed, a menu, and the window given back however the program ends; and words in
+  colour that stay out of files. Requires `linux.herb`, `text.herb` and `clock.herb`. Used by snake, countdown, prompter
+  and overdue.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
   the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
   `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
@@ -68,6 +72,8 @@ themselves and say why.
   carry their own forms of it.
 - `fault.herb`: making chosen system calls fail on purpose, for checks, [tabled below](#faultherb). Requires
   `linux.herb`. Used only by checks: cases and `checks/helper.herb`.
+- `stage.herb`: a terminal of its own for a check, and a program on it, [tabled below](#stageherb). Requires `linux.herb`
+  and `text.herb`. Used only by checks: the cases of `terminal.herb`.
 - `net.herb`: strict dotted IPv4, port and time-limit parsing, and a TCP knock:
   answered, refused, no answer, unreachable or a named error, within a time
   limit, never sending a byte, the socket closed on every path. A `Net` record
@@ -282,9 +288,9 @@ while typing. Drawing requests flush bounded batches into the retained pixmap;
 
 ## The everyday library
 
-For a program that runs once and ends: `files`, `program`, `text`, `random`, `csv` and `clock`, and the two they stand
-on, `linux` and `sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds nothing to it.
-`OUTPUT` is the program to make, and the name its stops go by:
+For a program that runs once and ends: `files`, `program`, `text`, `random`, `csv`, `clock` and `terminal`, and the two
+they stand on, `linux` and `sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds
+nothing to it. `OUTPUT` is the program to make, and the name its stops go by:
 
 ```sh
 make program SOURCE=raffle.herb OUTPUT=build/raffle SUPPORT=everyday
@@ -381,8 +387,9 @@ instead:
 - **Not here yet,** and coming to the language or to this library: order (a program sorts for itself, and `files_names`
   and `files_under` give none), maps to count by name, `find` and `join` for arrays, and numbers with a point.
 
-Two programs written on it, to read or to start from: [election](../examples/election.md) and
-[snake](../examples/snake.md).
+Programs written on it, to read or to start from: [election](../examples/election.md), [overdue](../examples/overdue.md)
+(a spreadsheet and dates), [countdown](../examples/countdown.md), [prompter](../examples/prompter.md) and
+[snake](../examples/snake.md) (the terminal's window).
 
 ## Function tables
 
@@ -730,7 +737,9 @@ mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, 
 | `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. What comes after the line is still there to read |
 | `program_piped()` | true when standard input is a file or another program, false at a keyboard |
 
-Standard input that cannot be read stops the program with the reason. All allocate.
+Standard input that cannot be read stops the program with the reason. So do the three that read it when they would wait for
+the keyboard while the window is taken over: there it is [`terminal_ask`](#terminalherb). All allocate. `program_seen` is
+their internal step.
 
 ### random.herb
 
@@ -939,6 +948,110 @@ end
 
 Its internal steps are the names not in the table.
 
+### terminal.herb
+
+A program that takes over the terminal window: keys one by one, a whole page drawn at a time, a line typed, a menu. And
+words in colour, in any program. Whatever way the program ends, the window is given back as it was. This one walks about.
+It draws a page, waits for a key, changes something and draws again, as every such program does:
+
+```herbert
+func main():
+    let screen = terminal_open()
+    let x = screen.wide / 2
+    let y = screen.high / 2
+    let key = ""
+    while key != "q":
+        do terminal_draw(screen, concat(text_repeat("\n", y), text_repeat(" ", x), terminal_paint("@", "bold yellow")))
+        key = terminal_key(screen)
+        if key == "up" and y > 0: y = y - 1 end
+        if key == "down" and y < screen.high - 1: y = y + 1 end
+        if key == "left" and x > 0: x = x - 1 end
+        if key == "right" and x < screen.wide - 1: x = x + 1 end
+    end
+    do terminal_close(screen)
+    return linux_done("Good-bye\n")
+end
+```
+
+**While the window is taken over only `terminal_draw`, `terminal_ask` and `terminal_menu` show anything:** what is printed
+with `flogger` comes out when it has been given back. A page is ordinary text, with a newline after each line: put it
+together with `concat`, or with `extend` in a buffer made once. There is no cursor to move and nothing to wipe; what the
+new page does not have is gone.
+
+A game or a clock also goes on when no key is pressed. It says until when it waits, and moves when that moment has come;
+a key pressed before then does not put it off:
+
+```herbert
+func main():
+    let screen = terminal_open()
+    let x = 0
+    let next = clock_milliseconds() + 200
+    let key = ""
+    while key != "q":
+        do terminal_draw(screen, concat(text_repeat(" ", x), "o"))
+        key = terminal_key_until(screen, next)
+        if key == "":
+            x = (x + 1) % screen.wide
+            next = clock_milliseconds() + 200
+        end
+    end
+    return linux_done("")
+end
+```
+
+| Function | Gives |
+| --- | --- |
+| `terminal_open()` | takes the window over and gives a `Terminal`, whose fields `wide` and `high` say how many letters and lines it has now. Stops when there is no terminal, and when it is taken over already; *allocates* |
+| `terminal_draw(screen, page)` | 0; `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit, but for letters that take two columns. Drawn over the old page in one piece, so nothing flickers |
+| `terminal_key(screen)` | the next key, as text, however long it takes: the letter itself (`"a"`, `"é"`, `" "`), or its name: `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"home"`, `"end"`, `"page up"`, `"page down"`. Also `"resize"` when the window has another size |
+| `terminal_key_until(screen, moment)` | the same, but `""` once it is that moment, as [`clock_milliseconds()`](#clockherb) counts: 1000 of them are a second |
+| `terminal_ask(screen, prompt)` | (more, line), as `program_ask` gives it: the line typed at the bottom of the window, up to Enter, which may be empty; (false, "") when Escape is pressed. Backspace takes back a letter |
+| `terminal_menu(screen, title, choices)` | the place in the array `choices`, from 0, of the one taken with the arrows and Enter; -1 when Escape is pressed. It starts at the first one, every time it is called, so it is for taking one thing and not for marking many. Longer than the window, it moves along. Stops when there is nothing to choose from |
+| `terminal_close(screen)` | 0; the window as it was, and then what the program printed meanwhile. For a program that goes on after it: one that only ends need not call it |
+| `terminal_paint(s, style)` | `s` in a style of plain words: `"red"`, `"bold green"`, `"white on red"`. The colours are black, red, green, yellow, blue, purple, cyan, white and grey. It needs no `terminal_open`, and then gives plain `s` when standard output is no terminal; *allocates* |
+
+A list to pick from, `ls | pick`, which prints the name taken and so works as `rm "$(ls | pick)"`:
+
+```herbert
+func main():
+    let lines = program_lines()
+    let screen = terminal_open()
+    let at = terminal_menu(screen, "Which one?", lines)
+    do terminal_close(screen)
+    if at < 0: return linux_fail("nothing was picked") end
+    return linux_done(concat(get(lines, at), "\n"))
+end
+```
+
+- **How it ends.** At its own end, at a stop, at a fault, at Ctrl-C and when it is asked from outside to stop, the window is
+  put back, and whoever started the program sees the same exit status or signal as without all this. `terminal_open`
+  sees to it: the program goes on in a new process, and the one that was started waits for it and puts things right. Only
+  a `kill -9` of that one leaves the window as it is; type `reset` then.
+- **Ctrl-C is no key.** It ends the program, also one stuck in a loop, so save what must be saved before you ask for a key.
+  Ctrl-Z does nothing.
+- **What is printed meanwhile,** by a stop too, comes out when the window has been given back. There is room for 1 MiB of
+  it: `flogger` past that ends the program with status 1, and a line says so. Output that goes to a file or another
+  program goes there at once.
+- **Files and pipes.** Keys and page go by the terminal itself, so standard input and output are free for lists and
+  results. Read what is piped in before `terminal_open`, or after it; but `program_ask` and `program_lines` stop when they
+  would wait for the keyboard of a window that is taken over. `terminal_paint` gives plain `s` when standard output is not
+  a terminal, so a report has colours on the screen and none in the file. While the window is taken over it always paints:
+  paint what belongs on the page after `terminal_open`.
+- **Another size.** `"resize"` needs no line of its own in a loop that draws, waits and draws again. After it, `wide` and
+  `high` are the new ones.
+- **What a page may hold.** Colours, and tabs, which become spaces. Every other byte that a terminal would obey shows as a
+  `?`, so a file with a strange name cannot wipe the window. A letter counts as one column, and an accent typed on its own
+  as none. A letter that takes two, as emoji and Chinese ones do, counts as one all the same, so what stands at the end
+  of a full line with some in it may be past the window's edge and not seen.
+- **Columns.** The codes of a colour count as letters for `text_left` and `text_right`: set the column first, then paint it.
+- **Keys not told** (F1, Ctrl with a letter, Alt, the mouse) are passed over whole. Shift or Ctrl held with an arrow
+  changes nothing.
+
+A page drawn again takes nothing from the heap; `terminal_paint` takes its result every time, so a program that runs for
+weeks paints what it can once, before its loop. `terminal_is`, `terminal_control`, `terminal_place`, `terminal_split`,
+`terminal_give_back`, `terminal_least`, `terminal_measure`, `terminal_send`, `terminal_byte`, `terminal_name`,
+`terminal_escape`, `terminal_fill`, `terminal_lay`, `terminal_one_line` and `terminal_colour` are its internal steps.
+
 ### sha256.herb
 
 | Function | Gives |
@@ -1008,6 +1121,23 @@ failed call, and by `checks/helper.herb`, which fails the helper's accepts.
 `fault_put` and `fault_room` are its internal steps. A filter sees an argument's whole 64-bit register, while Linux
 reads an `int` argument from its low half only: a call made with a 32-bit move (such as `AT_FDCWD`, -100, in
 `fwriter`) shows the filter 4294967196, so an equal test on `0 - 100` does not match it.
+
+### stage.herb
+
+A terminal of its own for a check, and a program on it: the check presses the keys and sees the page as a person would,
+an accent typed on its own with its letter. Requires `linux.herb` and `text.herb`. Used only by the cases of
+`terminal.herb` in `checks/libraries.cases`.
+
+| Function | Gives |
+| --- | --- |
+| `stage_new(wide, high)` | a `Stage`, twice: `s.on` is true in the program, which now has a terminal of its own, and false in the check; *allocates*, and so does all of this |
+| `stage_wait(s, words)` | 0 once `words` stand on a line of a finished page; after 20 seconds the check ends and shows the page |
+| `stage_press(s, keys)`, `stage_signal(s, signal)`, `stage_size(s, wide, high)` | keys typed, a signal to the program, another size of the window |
+| `stage_look(s)`, `stage_line(s, row)` | 0, the page printed, each line between two bars; one line of it as text |
+| `stage_finish(s)` | 0; waits for the program's end and prints how it ended, whatever it did not put back, and the page |
+
+`stage_lost`, `stage_control`, `stage_least`, `stage_blank`, `stage_read`, `stage_see` and `stage_obey` are its internal
+steps.
 
 ### figures.herb
 

@@ -18299,4 +18299,1140 @@ stderr until ----
 a.out: Linux does not let this program wait
 ----
 end
-cases 382
+case terminal: a program takes the window over and gives it back, and what it printed meanwhile comes out then, errors too, in its order
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(20, 4)
+    if s.on:
+        do flogger("before\n")
+        let screen = terminal_open()
+        do terminal_draw(screen, "a page")
+        do flogger("one ")
+        do stderr_write("two ")
+        do terminal_key(screen)
+        do terminal_close(screen)
+        return linux_done("three\n")
+    end
+    do stage_wait(s, "a page")
+    do stage_look(s)
+    if s.beside and s.hidden and s.unwrapped: do flogger("a page of its own, no cursor, long lines cut\n") end
+    do stage_press(s, "x")
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+|a page              |
+|                    |
+|                    |
+|                    |
+a page of its own, no cursor, long lines cut
+ended with status 0
+|before              |
+|one two three       |
+|                    |
+|                    |
+----
+end
+case terminal: output or error output that goes to a file goes there before, while and after the window is taken over, as in ls | pick > chosen, and only the other one comes out on the terminal
+libs linux text files clock terminal stage
+source until ----
+func main():
+    for stream in 1 until 3:
+        let path = concat("stream-", decimal(stream), ".txt")
+        let s = stage_new(36, 5)
+        if s.on:
+            do linux_syscall6(33, linux_open(linux_cstring(path), 577, 420), stream, 0, 0, 0, 0)
+            do flogger("out ")
+            do stderr_write("err ")
+            let screen = terminal_open()
+            do flogger("meanwhile ")
+            do stderr_write("too ")
+            let at = terminal_menu(screen, "Which one?", text_split("one|two", "|"))
+            do terminal_close(screen)
+            do stderr_write("done\n")
+            return linux_done(concat("took ", decimal(at), "\n"))
+        end
+        do stage_wait(s, "1 of 2")
+        do stage_press(s, "\x1b[B\r")
+        do stage_finish(s)
+        do flogger(concat("in the file: ", files_read(path)))
+    end
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 0
+|err too done                        |
+|                                    |
+|                                    |
+|                                    |
+|                                    |
+in the file: out meanwhile took 1
+ended with status 0
+|out meanwhile took 1                |
+|                                    |
+|                                    |
+|                                    |
+|                                    |
+in the file: err too done
+----
+end
+case terminal: a window that gives its size as 0 by 0 is taken for one of 80 letters by 24 lines
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(12, 1)
+    if s.on:
+        do linux_syscall6(16, 0, 21524, buffer_address(linux_buffer(8)), 0, 0, 0)
+        let screen = terminal_open()
+        return linux_done(concat(decimal(screen.wide), " by ", decimal(screen.high)))
+    end
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 0
+|80 by 24    |
+----
+end
+case terminal: the window comes back without a terminal_close too, at the program's end, at a stop, with a status of its own and at a full stack, and each ending is the program's own
+libs linux text clock terminal stage
+source until ----
+func deep(n):
+    if n < 0: return 0 end
+    let below = deep(n + 1)
+    return below + n
+end
+
+func ending(way):
+    let s = stage_new(24, 2)
+    if s.on:
+        let screen = terminal_open()
+        do terminal_draw(screen, "a page")
+        do terminal_key(screen)
+        if way == 1: do linux_done("the end\n") end
+        if way == 2: do linux_fail("it broke") end
+        if way == 3: do process_exit(7) end
+        return deep(0)
+    end
+    do stage_wait(s, "a page")
+    do stage_press(s, "x")
+    return stage_finish(s)
+end
+
+func main():
+    for way in 1 until 5: do ending(way) end
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 0
+|the end                 |
+|                        |
+ended with status 1
+|a.out: it broke         |
+|                        |
+ended with status 7
+|                        |
+|                        |
+ended by signal 11
+|                        |
+|                        |
+----
+end
+case terminal: all that was printed meanwhile comes out, thousands of lines of it; past a MiB the program ends with status 1, and a line says that there was more
+libs linux text clock terminal stage
+source until ----
+func printing(lines):
+    let s = stage_new(92, 3)
+    if s.on:
+        do terminal_open()
+        for i in 0 until lines: do flogger(concat("line ", decimal(i), " of ", decimal(lines), "\n")) end
+        return linux_done("the end")
+    end
+    return stage_finish(s)
+end
+
+func main():
+    do printing(3000)
+    do printing(70000)
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 0
+|line 2998 of 3000                                                                           |
+|line 2999 of 3000                                                                           |
+|the end                                                                                     |
+ended with status 1
+|line                                                                                        |
+|a.out: more than this was printed while the terminal was taken over, and is lost            |
+|                                                                                            |
+----
+end
+case terminal: when the process that waits is killed itself, the program goes with it
+libs linux text sha256 files clock terminal stage
+source until ----
+func main():
+    let s = stage_new(20, 2)
+    if s.on:
+        let screen = terminal_open()
+        do files_save("terminal-program", concat(decimal(linux_syscall6(39, 0, 0, 0, 0, 0, 0))))
+        do terminal_draw(screen, "a page")
+        while true: do terminal_key(screen) end
+    end
+    do stage_wait(s, "a page")
+    do stage_signal(s, 9)
+    do stage_finish(s)
+    let program = text_to_whole(files_read("terminal-program"))
+    let stop = clock_milliseconds() + 10000
+    -- 62 with signal 0 only asks: -3 is that there is no such process.
+    while linux_syscall6(62, program, 0, 0, 0, 0, 0) == 0 and clock_milliseconds() < stop: do clock_wait(1) end
+    return linux_syscall6(62, program, 0, 0, 0, 0, 0)
+end
+----
+stdout until ----
+ended by signal 9, the settings changed, the other page still up, no cursor, lines cut
+|a page              |
+|                    |
+-3
+----
+end
+case terminal: given back once it is not given back again when the program ends, and nothing it printed comes twice
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(20, 3)
+    if s.on:
+        let screen = terminal_open()
+        do flogger("one\n")
+        do terminal_close(screen)
+        do process_exit(0)
+    end
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 0
+|one                 |
+|                    |
+|                    |
+----
+end
+case terminal: while the window is taken over, program_ask and program_lines stop, for nobody would see what they ask or wait for; what is piped in is read as ever
+libs linux text sha256 files program clock terminal stage
+source until ----
+func asking(way):
+    let s = stage_new(170, 3)
+    if s.on:
+        do terminal_open()
+        if way == 0: do program_ask("Your name? ") end
+        if way == 1: do program_lines() end
+        do linux_syscall6(33, linux_open(linux_cstring("/dev/null"), 0, 0), 0, 0, 0, 0, 0)
+        return linux_done(concat(decimal(count(program_lines())), " lines\n"))
+    end
+    return stage_finish(s)
+end
+
+func main():
+    for way in 0 until 3: do asking(way) end
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 1
+|a.out: the window is taken over, so nothing can be typed to the program this way: read standard input before terminal_open, and ask with terminal_ask after it            |
+|                                                                                                                                                                          |
+|                                                                                                                                                                          |
+ended with status 1
+|a.out: the window is taken over, so nothing can be typed to the program this way: read standard input before terminal_open, and ask with terminal_ask after it            |
+|                                                                                                                                                                          |
+|                                                                                                                                                                          |
+ended with status 0
+|0 lines                                                                                                                                                                   |
+|                                                                                                                                                                          |
+|                                                                                                                                                                          |
+----
+end
+case terminal: Ctrl-C ends a program that never asks for a key, and one asked from outside to stop ends by that signal, the window given back
+libs linux text clock terminal stage
+source until ----
+func ending(signal):
+    let s = stage_new(24, 1)
+    if s.on:
+        let screen = terminal_open()
+        do terminal_draw(screen, "a page")
+        while true: signal = signal + 1 end
+    end
+    do stage_wait(s, "a page")
+    if signal == 2: do stage_press(s, "\x03") else: do stage_signal(s, signal) end
+    return stage_finish(s)
+end
+
+func main():
+    do ending(2)
+    do ending(1)
+    do ending(3)
+    do ending(15)
+    return linux_done("")
+end
+----
+stdout until ----
+ended by signal 2
+|                        |
+ended by signal 1
+|                        |
+ended by signal 3
+|                        |
+ended by signal 15
+|                        |
+----
+end
+case terminal: closed and opened again it works as before, with no second keeper; opened twice, or used after it was closed, it stops
+libs linux text clock terminal stage
+source until ----
+func keeper(): return linux_syscall6(110, 0, 0, 0, 0, 0, 0) end
+
+func use(way):
+    let s = stage_new(80, 3)
+    if s.on:
+        let screen = terminal_open()
+        let first = keeper()
+        if way == 1: do terminal_open() end
+        do terminal_close(screen)
+        if way == 2: do terminal_draw(screen, "x") end
+        if way == 3: do terminal_key(screen) end
+        do terminal_close(screen)
+        do flogger("between\n")
+        screen = terminal_open()
+        do terminal_draw(screen, "a page")
+        do terminal_key(screen)
+        do terminal_close(screen)
+        if keeper() == first: do linux_done("the same keeper\n") end
+        return linux_done("another keeper\n")
+    end
+    if way == 0:
+        do stage_wait(s, "a page")
+        do stage_press(s, "x")
+    end
+    return stage_finish(s)
+end
+
+func main():
+    for way in 0 until 4: do use(way) end
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 0
+|between                                                                         |
+|the same keeper                                                                 |
+|                                                                                |
+ended with status 1
+|a.out: the terminal is taken over already: terminal_open was called twice       |
+|                                                                                |
+|                                                                                |
+ended with status 1
+|a.out: the terminal was closed                                                  |
+|                                                                                |
+|                                                                                |
+ended with status 1
+|a.out: the terminal was closed                                                  |
+|                                                                                |
+|                                                                                |
+----
+end
+case terminal: a program started without a terminal stops and says so
+libs linux text clock terminal
+source until ----
+func main():
+    let program = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if program == 0:
+        do linux_syscall6(112, 0, 0, 0, 0, 0, 0)
+        do terminal_open()
+        return 0
+    end
+    let status = linux_buffer(8)
+    do linux_syscall6(61, program, buffer_address(status), 0, 0, 0, 0)
+    return linux_u32(status, 0) >> 8
+end
+----
+stdout until ----
+1
+----
+stderr until ----
+a.out: this program needs a terminal window, and it was started without one
+----
+end
+case terminal: a letter is itself, a key with a name has it however the terminal writes it, and any other key is passed over whole
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(80, 4)
+    if s.on:
+        let screen = terminal_open()
+        let seen = new_buffer()
+        let key = "open"
+        while key != "Q":
+            do extend(seen, key, " ")
+            if key == "enter": do extend(seen, "\n") end
+            do terminal_draw(screen, seen)
+            key = terminal_key(screen)
+        end
+        return linux_done("")
+    end
+    do stage_wait(s, "open")
+    -- Letters; the arrows in both writings, and with Shift and Ctrl held.
+    do stage_press(s, "aZ7~\xc3\xa9\xe0\xa4\x95\xe2\x82\xac\xf0\x9f\x98\x80 .\x1b[A\x1b[B\x1b[C\x1b[D\x1bOA\x1bOB\x1bOC\x1bOD\x1b[1;2A\x1b[1;5D\r")
+    do stage_press(s, "\t\x7f\x08\x1b[3~\x1b[3;2~\x1b[H\x1bOH\x1b[1~\x1b[7~\x1b[F\x1bOF\x1b[4~\x1b[8~\n")
+    -- Between a and b F1, F5, F12, F1 of a console, Insert, Shift and Tab, a code
+    -- with the number of page up and another end, Ctrl-A,
+    -- Ctrl-Z, Ctrl-\, Alt with x, a click, a number without end, a byte that is no
+    -- letter and one that begins a letter an x cannot end; between b and c a letter
+    -- that breaks off.
+    do stage_press(s, "\x1b[5~\x1b[6~a\x1bOP\x1b[15~\x1b[24;5~\x1b[[A\x1b[2~\x1b[Z\x1b[5u\x01\x1a\x1c\x1bx\x1b[<0;10;10M\x1b[99999999999999999999999~\xff\xc3xb\xe2\x82")
+    do stage_wait(s, "a b")
+    -- For 50 ms a c is taken for the rest of that letter, and lost with it: so c is
+    -- pressed until one is seen.
+    while text_place(stage_line(s, 2), "b c", 0) == length(stage_line(s, 2)):
+        do stage_press(s, "c")
+        for i in 0 until 20: do stage_read(s, 10) end
+    end
+    do flogger(concat(stage_line(s, 0), "|\n", stage_line(s, 1), "|\n", text_before(stage_line(s, 2), "b c"), "b c\n"))
+    do stage_press(s, "Q")
+    return linux_done("")
+end
+----
+stdout until ----
+open a Z 7 ~ é क € 😀   . up down right left up down right left up left enter    |
+tab backspace backspace delete delete home home home home end end end end enter |
+page up page down a b c
+----
+end
+case terminal: Escape alone is a key, held down it stays one, and Escape just before an arrow is lost and not the arrow
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(40, 1)
+    if s.on:
+        let screen = terminal_open()
+        let seen = new_buffer()
+        let key = "open"
+        while key != "Q":
+            do extend(seen, key, " ")
+            do terminal_draw(screen, seen)
+            key = terminal_key(screen)
+        end
+        return linux_done("")
+    end
+    do stage_wait(s, "open")
+    do stage_press(s, "\x1b")
+    do stage_wait(s, "open escape")
+    do stage_press(s, "\x1b\x1b\x1b")
+    do stage_wait(s, "escape escape")
+    do stage_press(s, "\x1b\x1b[Ax")
+    do stage_wait(s, "x")
+    do stage_look(s)
+    do stage_press(s, "Q")
+    return linux_done("")
+end
+----
+stdout until ----
+|open escape escape up x                 |
+----
+end
+case terminal: terminal_key_until gives the key, "" once it is that moment and at once for one that is past, and another size of the window is told once
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(30, 4)
+    if s.on:
+        let screen = terminal_open()
+        let size = concat(decimal(screen.wide), " by ", decimal(screen.high), "\n")
+        do terminal_draw(screen, concat(size, "waiting"))
+        let key = terminal_key_until(screen, clock_milliseconds() + 20000)
+        let sized = concat("[", key, "] ", decimal(screen.wide), " by ", decimal(screen.high), "\n")
+        let start = clock_milliseconds()
+        let late = terminal_key_until(screen, start + 300)
+        if clock_milliseconds() < start + 300: do linux_fail("it did not wait") end
+        -- A hundred moments that are past: a tenth of a second for each would be ten.
+        start = clock_milliseconds()
+        for i in 0 until 100: late = concat(late, terminal_key_until(screen, start - i)) end
+        if clock_milliseconds() > start + 8000: do linux_fail("it waited for what is past") end
+        do terminal_draw(screen, concat(size, sized, "[", late, "] enter"))
+        do terminal_draw(screen, concat(size, sized, "[", late, "] ", terminal_key_until(screen, clock_milliseconds() + 20000)))
+        do terminal_key(screen)
+        return linux_done("")
+    end
+    do stage_wait(s, "waiting")
+    do stage_size(s, 25, 5)
+    do stage_wait(s, "[] enter")
+    do stage_press(s, "\x1b[5~")
+    do stage_wait(s, "page up")
+    do stage_look(s)
+    do stage_press(s, "x")
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+|30 by 4                  |
+|[resize] 25 by 5         |
+|[] page up               |
+|                         |
+|                         |
+ended with status 0
+|                         |
+|                         |
+|                         |
+|                         |
+|                         |
+----
+end
+case terminal: a key held down does not begin the wait again, so what goes on by itself goes on; a length of time given for the moment is refused
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(140, 3)
+    if s.on:
+        let screen = terminal_open()
+        do terminal_draw(screen, "running")
+        let next = clock_milliseconds() + 200
+        let steps = 0
+        let keys = 0
+        while steps < 5 or keys < 5:
+            if terminal_key_until(screen, next) == "":
+                steps = steps + 1
+                next = next + 200
+            else:
+                keys = keys + 1
+            end
+        end
+        do terminal_draw(screen, "done")
+        while terminal_key(screen) != "Q": keys = keys + 1 end
+        do terminal_key_until(screen, 200)
+    end
+    do stage_wait(s, "running")
+    -- The key is held down until the five steps are made, a second's work. If each key
+    -- began the wait again, none would be, however long this goes on.
+    let stop = clock_milliseconds() + 40000
+    while not text_begins(stage_line(s, 0), "done"):
+        if clock_milliseconds() > stop: return stage_lost("no step is made while a key is held down") end
+        do stage_press(s, "k")
+        do stage_read(s, 20)
+    end
+    do stage_press(s, "Q")
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 1
+|a.out: terminal_key_until wants a moment as clock_milliseconds() counts, clock_milliseconds() + 1000 for a second from now, and not 200     |
+|                                                                                                                                            |
+|                                                                                                                                            |
+----
+limit 60
+end
+case terminal: a page is cut to the window, to its last letter and its last line, and nothing of the page before stays
+libs linux text clock terminal stage
+source until ----
+func main():
+    let pages = text_split("1234567890\n12345678901\nab\ncd|one\ntwo\n\nfour\nfive|a\tb\n1234567\tb\n12345678\tc\n123456789\td|éééééééééé\n€€€€€€€€€€€€\nx\nyyyyyyyyyy|1\n2\n3\n4\n|", "|")
+    let s = stage_new(10, 4)
+    if s.on:
+        let screen = terminal_open()
+        for i, page in pages:
+            -- The last one is a buffer, and shorter than all of them.
+            if i == count(pages) - 1:
+                let b = new_buffer()
+                do extend(b, "end")
+                do terminal_draw(screen, b)
+            else:
+                do terminal_draw(screen, page)
+            end
+            do terminal_key(screen)
+        end
+        return linux_done("")
+    end
+    let marks = text_split("ab|four|a       b|éé|4|end", "|")
+    for mark in marks:
+        do stage_wait(s, mark)
+        do stage_look(s)
+        do flogger("\n")
+        do stage_press(s, "x")
+    end
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+|1234567890|
+|1234567890|
+|ab        |
+|cd        |
+
+|one       |
+|two       |
+|          |
+|four      |
+
+|a       b |
+|1234567 b |
+|12345678  |
+|123456789 |
+
+|éééééééééé|
+|€€€€€€€€€€|
+|x         |
+|yyyyyyyyyy|
+
+|1         |
+|2         |
+|3         |
+|4         |
+
+|end       |
+|          |
+|          |
+|          |
+
+ended with status 0
+|          |
+|          |
+|          |
+|          |
+----
+end
+case terminal: the lines text_wrapped makes for a window lose no word when they are drawn, with tabs in the text too, which a window would make wider
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(24, 3)
+    if s.on:
+        let screen = terminal_open()
+        let page = new_buffer()
+        for line in text_wrapped("\tThe council voted\tfour to three\ttonight to close\tthe old bridge", screen.wide): do extend(page, line, "\n") end
+        do terminal_draw(screen, page)
+        do terminal_key(screen)
+        return linux_done("")
+    end
+    do stage_wait(s, "bridge")
+    do stage_look(s)
+    do stage_press(s, "x")
+    return linux_done("")
+end
+----
+stdout until ----
+| The council voted four |
+|to three tonight to     |
+|close the old bridge    |
+----
+end
+case terminal: a page's colours get through, and no other code: a file's name cannot wipe the window
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(30, 6)
+    if s.on:
+        let screen = terminal_open()
+        do terminal_draw(screen, concat("a\x1b[2Jb\x1bc\rd\x07e\x7ff\x1b\n", "x\xc2\x85y\xc2\x9b2Jz\xc2\xa1.\x1b[31\n", "\x1b\x1b[31mred\x1b[0m plain\n", terminal_paint("painted", "white on red"), "\n12345678901234567890123456789\xc2\x85\x1b[2J\n", "1234567890123456789012345678901\xc2\x85\x1b[3"))
+        do terminal_key(screen)
+        return linux_done("")
+    end
+    do stage_wait(s, "painted")
+    do stage_look(s)
+    do stage_press(s, "x")
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+|a?Jb?c?d?e?f?                 |
+|x?y?2Jz¡.?                    |
+|?red plain                    |
+|painted                       |
+|12345678901234567890123456789?|
+|123456789012345678901234567890|
+ended with status 0
+|                              |
+|                              |
+|                              |
+|                              |
+|                              |
+|                              |
+----
+end
+case terminal: the examples of lib/README.md: walking about, a thing that moves by itself, and a list to pick from
+libs linux text sha256 files program random csv clock terminal stage
+source until ----
+func walk():
+    let screen = terminal_open()
+    let x = screen.wide / 2
+    let y = screen.high / 2
+    let key = ""
+    while key != "q":
+        do terminal_draw(screen, concat(text_repeat("\n", y), text_repeat(" ", x), terminal_paint("@", "bold yellow")))
+        key = terminal_key(screen)
+        if key == "up" and y > 0: y = y - 1 end
+        if key == "down" and y < screen.high - 1: y = y + 1 end
+        if key == "left" and x > 0: x = x - 1 end
+        if key == "right" and x < screen.wide - 1: x = x + 1 end
+    end
+    do terminal_close(screen)
+    return linux_done("Good-bye\n")
+end
+
+func roll():
+    let screen = terminal_open()
+    let x = 0
+    let next = clock_milliseconds() + 200
+    let key = ""
+    while key != "q":
+        do terminal_draw(screen, concat(text_repeat(" ", x), "o"))
+        key = terminal_key_until(screen, next)
+        if key == "":
+            x = (x + 1) % screen.wide
+            next = clock_milliseconds() + 200
+        end
+    end
+    return linux_done("")
+end
+
+func pick():
+    let lines = program_lines()
+    let screen = terminal_open()
+    let at = terminal_menu(screen, "Which one?", lines)
+    do terminal_close(screen)
+    if at < 0: return linux_fail("nothing was picked") end
+    return linux_done(concat(get(lines, at), "\n"))
+end
+
+func main():
+    let s = stage_new(9, 3)
+    if s.on: return walk() end
+    do stage_wait(s, "    @")
+    do stage_press(s, "\x1b[A\x1b[A\x1b[D")
+    do stage_wait(s, "   @     ")
+    do stage_look(s)
+    do stage_press(s, "q")
+    do stage_finish(s)
+    s = stage_new(3, 1)
+    if s.on: return roll() end
+    do stage_wait(s, "o  ")
+    do stage_wait(s, "  o")
+    do stage_wait(s, "o  ")
+    do stage_press(s, "q")
+    do stage_finish(s)
+    s = stage_new(40, 5)
+    if s.on:
+        do files_save("list.txt", "one\ntwo\n")
+        do linux_syscall6(33, linux_open(linux_cstring("list.txt"), 0, 0), 0, 0, 0, 0, 0)
+        return pick()
+    end
+    do stage_wait(s, "1 of 2")
+    do stage_press(s, "\x1b[B\r")
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+|   @     |
+|         |
+|         |
+ended with status 0
+|Good-bye |
+|         |
+|         |
+ended with status 0
+|   |
+ended with status 0
+|two                                     |
+|                                        |
+|                                        |
+|                                        |
+|                                        |
+----
+end
+case terminal: an accent typed on its own, as in the names of a Mac's files, takes no column: the line is cut where the window ends, and nothing of the page before stays behind it
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(10, 4)
+    if s.on:
+        let screen = terminal_open()
+        do terminal_draw(screen, "XXXXXXXXXX\nXXXXXXXXXX\nXXXXXXXXXX\nXXXXXXXXXX")
+        do terminal_key(screen)
+        let e = "e\xcc\x81"
+        do terminal_draw(screen, concat("R", e, "sum", e, "\n", text_repeat("e\xcc\xb0", 12), "\n12345678", e, "o\xcc\x88x\na\xcd\xbfb\xcc"))
+        do terminal_key(screen)
+        return linux_done("")
+    end
+    do stage_wait(s, "XXXXXXXXXX")
+    do stage_press(s, "x")
+    do stage_wait(s, "sum")
+    do stage_look(s)
+    do stage_press(s, "x")
+    return linux_done("")
+end
+----
+stdout until ----
+|Résumé    |
+|ḛḛḛḛḛḛḛḛḛḛ|
+|12345678éö|
+|aͿb       |
+----
+end
+case terminal: painted words have the codes of their style on a terminal and none in a file, also when it is not the page that is printed
+libs linux text clock terminal stage
+source until ----
+func shades(): return text_split("red|bold|white on red|bold black on white|  on\tgrey bold |grey|green|yellow|blue|purple|cyan|black|", "|") end
+
+func painted():
+    let all = new_buffer()
+    for style in shades(): do extend(all, linux_one_line(terminal_paint("x", style)), "\n") end
+    return freeze(all)
+end
+
+func main():
+    let s = stage_new(28, 14)
+    if s.on: return linux_done(painted()) end
+    do stage_finish(s)
+    return linux_done(painted())
+end
+----
+stdout until ----
+ended with status 0
+|\x1b[0;31mx\x1b[0m          |
+|\x1b[0;1mx\x1b[0m           |
+|\x1b[0;97;41mx\x1b[0m       |
+|\x1b[0;1;30;107mx\x1b[0m    |
+|\x1b[0;100;1mx\x1b[0m       |
+|\x1b[0;90mx\x1b[0m          |
+|\x1b[0;32mx\x1b[0m          |
+|\x1b[0;33mx\x1b[0m          |
+|\x1b[0;34mx\x1b[0m          |
+|\x1b[0;35mx\x1b[0m          |
+|\x1b[0;36mx\x1b[0m          |
+|\x1b[0;30mx\x1b[0m          |
+|\x1b[0mx\x1b[0m             |
+|                            |
+x
+x
+x
+x
+x
+x
+x
+x
+x
+x
+x
+x
+x
+----
+end
+case terminal: a page is painted, and a menu's line marked, also when the program's output goes to a file
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(40, 2)
+    if s.on:
+        -- Standard output is /dev/null from here on.
+        do linux_syscall6(33, linux_open(linux_cstring("/dev/null"), 1, 0), 1, 0, 0, 0, 0)
+        let before = terminal_paint("x", "red")
+        let screen = terminal_open()
+        do terminal_draw(screen, linux_one_line(concat(before, terminal_paint("x", "red"))))
+        do terminal_key(screen)
+        return linux_done("not seen")
+    end
+    do stage_wait(s, "x")
+    do stage_look(s)
+    do stage_press(s, "x")
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+|x\x1b[0;31mx\x1b[0m                     |
+|                                        |
+ended with status 0
+|                                        |
+|                                        |
+----
+end
+case terminal: a style that is none stops the program, into a file as on a terminal; gray is grey
+libs linux text clock terminal
+source until ----
+func main():
+    do flogger(terminal_paint("late\n", "gray"))
+    do terminal_paint("LATE", "bold rde")
+    return 0
+end
+----
+stdout until ----
+late
+----
+stderr until ----
+a.out: there is no colour "rde": a style is made of bold, on, black, red, green, yellow, blue, purple, cyan, white and grey
+----
+status 1
+end
+case terminal: a line is typed at the bottom of the window: letters of any size, Backspace, Enter, also on an empty line, and Escape for no more
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(12, 3)
+    if s.on:
+        let screen = terminal_open()
+        let said = new_buffer()
+        while true:
+            do terminal_draw(screen, concat(freeze(said), "\nlast"))
+            let line = terminal_ask(screen, "Name: ")
+            if line.0: do extend(said, "[", line.1, "]") else: do extend(said, "-", line.1, "-") end
+            do terminal_draw(screen, "thank you")
+            -- The other size may be noticed only here, behind the Enter: that is no key pressed.
+            while terminal_key(screen) == "resize": do terminal_draw(screen, "thank you") end
+            if line.1 == "end": do linux_done(concat(freeze(said), "\n")) end
+        end
+    end
+    do stage_wait(s, "Name:")
+    do stage_press(s, "\x7fx\xc3\xa9\x7f\x7f\xc3\xa9l")
+    do stage_wait(s, "Name: él")
+    do stage_look(s)
+    if not s.hidden: do flogger("the cursor is there\n") end
+    -- The window is 12 wide and the cursor needs one: from the sixth letter on the
+    -- line moves to the left, and Backspace brings it back.
+    do stage_press(s, "abcdef")
+    do stage_wait(s, "f")
+    do stage_look(s)
+    do stage_press(s, "ghij")
+    do stage_wait(s, "j")
+    do stage_look(s)
+    do stage_press(s, "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x1b[A\t\x1b[3~")
+    do stage_wait(s, "Name: élabc")
+    do stage_size(s, 14, 3)
+    do stage_wait(s, "Name: élabc")
+    do stage_look(s)
+    let keys = text_split("\r|abc\x1b|\r|end\r", "|")
+    for key in keys:
+        do stage_press(s, key)
+        do stage_wait(s, "thank you")
+        if s.hidden: do flogger("no cursor now\n") end
+        do stage_press(s, "x")
+        if key != "end\r": do stage_wait(s, "Name:") end
+    end
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+|            |
+|last        |
+|Name: él    |
+the cursor is there
+|            |
+|last        |
+|e: élabcdef |
+|            |
+|last        |
+|labcdefghij |
+|              |
+|              |
+|Name: élabc   |
+no cursor now
+no cursor now
+no cursor now
+no cursor now
+ended with status 0
+|[élabc]--[][en|
+|d]            |
+|              |
+----
+end
+case terminal: a menu is moved through with the arrows, stops at its ends, and gives the place taken, or -1 at Escape; in a window two lines high it still shows where it is
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(36, 7)
+    if s.on:
+        let screen = terminal_open()
+        let first = terminal_menu(screen, "What now?", text_split("Play|Scores|Quit", "|"))
+        let second = terminal_menu(screen, "Again?", text_split("Yes", "|"))
+        return linux_done(concat(decimal(first), " and ", decimal(second), "\n"))
+    end
+    do stage_wait(s, "1 of 3")
+    do stage_look(s)
+    do stage_press(s, "\x1b[A\x1b[B\x1b[B\x1b[B\x1b[Bxq")
+    do stage_wait(s, "3 of 3")
+    do stage_look(s)
+    do stage_press(s, "\x1b[A\r")
+    do stage_wait(s, "Again?")
+    do stage_size(s, 36, 2)
+    do stage_wait(s, "> Yes")
+    do stage_look(s)
+    do stage_press(s, "\x1b")
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+|What now?                           |
+|> Play                              |
+|  Scores                            |
+|  Quit                              |
+|                                    |
+|1 of 3   Enter: take   Escape: leave|
+|                                    |
+|What now?                           |
+|  Play                              |
+|  Scores                            |
+|> Quit                              |
+|                                    |
+|3 of 3   Enter: take   Escape: leave|
+|                                    |
+|Again?                              |
+|> Yes                               |
+ended with status 0
+|1 and -1                            |
+|                                    |
+----
+end
+case terminal: a menu longer than the window moves along with the marked line, by a window at a time too, and fits itself to another size
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(12, 7)
+    if s.on:
+        let choices = new_array(string)
+        for i in 0 until 50: do add(choices, concat("clip ", decimal(i))) end
+        let screen = terminal_open()
+        let at = terminal_menu(screen, "Two\nlines", choices)
+        return linux_done(concat("took ", decimal(at), "\n"))
+    end
+    do stage_wait(s, "1 of 50")
+    let keys = text_split("\x1b[B\x1b[B|\x1b[B|\x1b[6~|\x1b[A\x1b[A|\x1b[A|\x1b[F|\x1b[5~|\x1b[H", "|")
+    let marks = text_split("3 of 50|4 of 50|7 of 50|5 of 50|4 of 50|50 of 50|47 of 50|1 of 50", "|")
+    for i, key in keys:
+        do stage_press(s, key)
+        do stage_wait(s, get(marks, i))
+        do flogger(concat(text_trim(stage_line(s, 2)), ", ", text_trim(stage_line(s, 3)), ", ", text_trim(stage_line(s, 4)), "\n"))
+    end
+    do stage_press(s, "\x1b[B\x1b[B")
+    do stage_wait(s, "3 of 50")
+    do stage_size(s, 12, 5)
+    do stage_wait(s, "3 of 50")
+    do stage_look(s)
+    do stage_press(s, "\r")
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+clip 0, clip 1, > clip 2
+clip 1, clip 2, > clip 3
+clip 4, clip 5, > clip 6
+> clip 4, clip 5, clip 6
+> clip 3, clip 4, clip 5
+clip 47, clip 48, > clip 49
+> clip 46, clip 47, clip 48
+> clip 0, clip 1, clip 2
+|Two         |
+|lines       |
+|> clip 2    |
+|            |
+|3 of 50   En|
+ended with status 0
+|took 2      |
+|            |
+|            |
+|            |
+|            |
+----
+end
+case terminal: a line break in a choice or in a prompt shows as a blank, so that each has its one line
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(24, 6)
+    if s.on:
+        let screen = terminal_open()
+        let at = terminal_menu(screen, "Which?", text_split("one\ntwo|three\r\n\nfour|five\n", "|"))
+        do terminal_draw(screen, "")
+        return linux_done(concat(decimal(at), " ", terminal_ask(screen, "Your\nname: ").1, "\n"))
+    end
+    do stage_wait(s, "1 of 3")
+    do stage_press(s, "\x1b[B")
+    do stage_wait(s, "2 of 3")
+    do stage_look(s)
+    do stage_press(s, "\r")
+    do stage_wait(s, "name:")
+    do stage_press(s, "Ann")
+    do stage_wait(s, "Your name: Ann")
+    do stage_press(s, "\r")
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+|Which?                  |
+|  one two               |
+|> three  four           |
+|  five                  |
+|                        |
+|2 of 3   Enter: take   E|
+ended with status 0
+|1 Ann                   |
+|                        |
+|                        |
+|                        |
+|                        |
+|                        |
+----
+end
+case terminal: a menu of nothing stops the program
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(56, 2)
+    if s.on:
+        do terminal_menu(terminal_open(), "Nothing", new_array(string))
+        return linux_done("")
+    end
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 1
+|a.out: terminal_menu was given nothing to choose from   |
+|                                                        |
+----
+end
+case terminal: what the stage says of a program that puts nothing back
+libs linux text clock terminal stage
+source until ----
+func main():
+    let s = stage_new(20, 2)
+    if s.on:
+        let b = linux_buffer(60)
+        do linux_syscall6(16, 0, 21505, buffer_address(b), 0, 0, 0)
+        do linux_put32(b, 12, linux_u32(b, 12) & (~10))
+        do linux_syscall6(16, 0, 21506, buffer_address(b), 0, 0, 0)
+        return linux_done("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[31m\x1b[?2026h\x1b[5nholding")
+    end
+    do stage_finish(s)
+    return linux_done("")
+end
+----
+stdout until ----
+ended with status 0, the settings changed, the other page still up, no cursor, lines cut, a colour on, a page half done, codes not known: \x1b[5n
+|holding             |
+|                    |
+----
+end
+cases 411

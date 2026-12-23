@@ -1,17 +1,20 @@
--- The player: election and snake as a person meets them, started at a terminal
--- with arguments and keys. Needs the everyday library in front.
+-- The player: election, snake and the smaller examples as a person meets them,
+-- started at a terminal with arguments and keys. Needs the everyday library in
+-- front.
 --
---   player ELECTION SNAKE RESULTS
+--   player BUILD EXAMPLES
 --
--- ELECTION and SNAKE are the built programs, RESULTS is examples/election.csv,
--- all absolute paths. The check asks Linux for a terminal of its own
+-- BUILD is the folder the built programs are in and EXAMPLES the one with their
+-- files, both absolute paths. The check asks Linux for a terminal of its own
 -- (/dev/ptmx: one end is the program's, the other the check's), starts a
 -- program on it, reads what it writes and presses its keys. For snake it keeps
 -- the screen as a person would see it, from the few codes snake writes, steers
 -- towards the food by what stands there, and plays again after a crash, until
 -- the score is 3; so it needs no quick machine, only a snake that hears its
 -- keys. Keys that must reach the snake before its next step are written
--- together with the one that starts it. Nothing is left on the disk.
+-- together with the one that starts it. The programs are told that they are where
+-- the clocks are five hours behind Greenwich in winter (TZ). Nothing is left on
+-- the disk.
 --
 -- Exit status 0 when every check gave its answer, 1 when one did not, 2 when
 -- the check could not do its own work.
@@ -24,14 +27,15 @@
 -- said is what was written since the screen beside was last left (or all of it),
 -- held which changes made with codes still stand (1 the screen beside, 2 the
 -- cursor hidden, 4 lines not wrapped, 8 a colour; 16, letters came since the
--- colours were last put back), and green how many parts of the snake the last
--- drawing had. head is where the snake's head is in the last whole drawing and
--- from where it was in the one before, 4000 for nowhere; lines how many of the
--- three lines below the board are drawn, the third being a drawing's end; leaps
--- how often the head moved by anything but one cell, which is two letters wide.
--- high is how many lines the window has: what is written below the last lands
--- on it. deaf is whether the next program is started with signal 17 ignored, as
--- some programs leave it.
+-- colours were last put back; 32, a drawing is only half read), and green how
+-- many parts of the snake the last drawing had, a living head among them; drawn
+-- counts them while it is drawn.
+-- head is where the snake's head is in the last whole drawing (they end with
+-- the code 2026) and from where it was in the one before, 4000 for nowhere;
+-- leaps how often the head moved by anything but one cell, which is two letters
+-- wide. high is how many lines the window has: what is written below the last
+-- lands on it. deaf is whether the next program is started with signal 17
+-- ignored, as some programs leave it.
 ref record Player:
     ours: int
     theirs: int
@@ -48,7 +52,6 @@ ref record Player:
     held: int
     green: int
     drawn: int
-    lines: int
     head: int
     from: int
     leaps: int
@@ -139,7 +142,9 @@ func player_start(p, path, given, wide, high):
         do linux_put64(p.room, 0, 1)
         do linux_put64(p.room, 8, 1)
         do linux_syscall6(160, 4, buffer_address(p.room), 0, 0, 0, 0)
-        do linux_syscall6(59, buffer_address(linux_cstring(path)), buffer_address(argv), 0, 0, 0, 0)
+        let names = linux_buffer(16)
+        do linux_put64(names, 0, buffer_address(linux_cstring("TZ=EST5EDT")))
+        do linux_syscall6(59, buffer_address(linux_cstring(path)), buffer_address(argv), buffer_address(names), 0, 0, 0)
         do process_exit(127)
     end
     return 0
@@ -177,10 +182,14 @@ func player_see(p, c):
         end
         p.code = 0
         do player_obey(p, c)
-    elif p.code == 0 and c != '\r':
+    elif p.code == 0 and c == '\r':
+        p.column = 0
+    elif p.code == 0:
         do append(p.said, c)
         do player_hold(p, 16, true)
-        if c != '\n' and p.row < 40 and p.column < 100:
+        if c == '\n':
+            if p.row < p.high - 1: p.row = p.row + 1 end
+        elif p.row < 40 and p.column < 100:
             do buffer_set(p.screen, p.row * 100 + p.column, c)
             p.column = p.column + 1
         end
@@ -196,17 +205,12 @@ func player_obey(p, letter):
         if p.row >= p.high: p.row = p.high - 1 end
         p.column = 0
         if p.number > 0: p.column = p.number - 1 end
-        if p.row == 0:
-            p.drawn = 0
-            p.lines = 0
-        end
     end
-    if letter == 'K':
-        do player_blank(p, p.row * 100 + p.column, p.row * 100 + 100)
-        p.lines = p.lines + 1
-        if p.lines == 3: do player_look(p) end
-    end
-    if letter == 'J': do player_blank(p, 0, 4000) end
+    if letter == 'K': do player_blank(p, p.row * 100 + p.column, p.row * 100 + 100) end
+    if letter == 'J': do player_blank(p, p.row * 100 + p.column, 4000) end
+    if letter == 'h' and p.number == 2026: p.drawn = 0 end
+    if (letter == 'h' or letter == 'l') and p.number == 2026: do player_hold(p, 32, letter == 'h') end
+    if letter == 'l' and p.number == 2026: do player_look(p) end
     if letter == 'm' and p.number == 42: p.drawn = p.drawn + 1 end
     -- A colour stands until a 0 with none behind it. The screen beside must not be
     -- left with letters since that 0, though the last drawing put the colours back
@@ -254,10 +258,11 @@ end
 
 func player_sees(p, text): return player_find(p, text) < 4000 end
 
--- Reads until text stands on the screen: false when it has not in 20 seconds.
+-- Reads until text stands on the screen and the drawing it is in is whole: false
+-- when it has not in 20 seconds.
 func player_wait(p, text):
     let stop = linux_clock_ms(p.room) + 20000
-    while not player_sees(p, text):
+    while (p.held & 32) != 0 or not player_sees(p, text):
         if linux_clock_ms(p.room) > stop: return false end
         do player_read(p, 100)
     end
@@ -325,8 +330,8 @@ func player_end(p):
     return (0, st >> 8)
 end
 
--- Whether the program ended by itself with the status wanted and left the
--- terminal as it was: "" or what is wrong.
+-- Whether the program ended by itself with the status wanted, or for one below
+-- zero by that signal, and left the terminal as it was: "" or what is wrong.
 func player_judge(p, wanted):
     let ended = player_end(p)
     if ended.0 == 2:
@@ -337,8 +342,8 @@ func player_judge(p, wanted):
     do player_control(p.theirs, 21505, after)
     do linux_close(p.ours)
     do linux_close(p.theirs)
-    if ended.0 == 1: return "it was stopped by a signal" end
-    if ended.1 != wanted: return concat("its exit status is ", decimal(ended.1)) end
+    if ended.0 == 1 and ended.1 != -wanted: return concat("it was stopped by signal ", decimal(ended.1)) end
+    if ended.0 == 0 and ended.1 != wanted: return concat("its exit status is ", decimal(ended.1)) end
     if not text_is(after, 0, 60, text_string(p.before, 0, 60)): return "the terminal's settings are not put back" end
     if (p.held & 1) != 0: return "the screen beside is not left" end
     if (p.held & 2) != 0: return "the cursor is not put back" end
@@ -445,11 +450,13 @@ end
 
 func player_goodbye(): return "Score 0, best 0 in game 7; snake 7 plays it again.\n" end
 
--- Leaves game 7 by key: where its first food was, and what was wrong.
+-- Leaves game 7 by key, which is q, or Ctrl-C, that ends it as any program: where
+-- its first food was, and what was wrong.
 func player_leave(p, path, key):
     do player_snake(p, path, "7", 30, 14)
     let food = player_find(p, "()")
     do player_press(p, key)
+    if key == "\x03": return (food, player_words(p, -2, "")) end
     return (food, player_words(p, 0, player_goodbye()))
 end
 
@@ -466,7 +473,7 @@ func player_pause(p, path, key, leaving):
         head = head - 4
     end
     if not player_wait(p, "Paused") or not player_wait(p, "Space: go on"): return "it did not pause" end
-    if p.head != head or p.green != 2: return "it does not lie where it should" end
+    if p.head != head or p.green != 3: return "it does not lie where it should" end
     let stop = linux_clock_ms(p.room) + 600
     while linux_clock_ms(p.room) < stop: do player_read(p, 100) end
     if p.head != head or not player_sees(p, "Paused"): return "it did not stay paused" end
@@ -478,9 +485,10 @@ func player_pause(p, path, key, leaving):
         p.leaps = 0
         stop = linux_clock_ms(p.room) + 20000
         while p.head + 8 > head and not player_sees(p, "Ouch!") and linux_clock_ms(p.room) < stop: do player_read(p, 100) end
-        if p.green != 2 or p.leaps > 0: return "the snake came apart" end
+        if p.green != 3 or p.leaps > 0: return "the snake came apart" end
     end
     do player_press(p, key)
+    if not leaving: return player_words(p, -2, "") end
     return player_words(p, 0, player_goodbye())
 end
 
@@ -508,7 +516,55 @@ func player_kill(p, path, inner, signal):
     else:
         do linux_syscall6(62, p.program, signal, 0, 0, 0, 0)
     end
-    return player_words(p, 1, "snake: the game was stopped before its end\n")
+    return player_words(p, -signal, "")
+end
+
+-- Countdown of two seconds in a window too low for large figures: past its end,
+-- held, a length typed that is none, left alone with Escape, and Q.
+func player_countdown(p, path):
+    do player_start(p, path, text_split(":02", "|"), 60, 5)
+    if not player_wait(p, "-0:0") or not player_wait(p, "Space: hold"): return "it does not go on past the end" end
+    do player_press(p, " ")
+    if not player_wait(p, "HELD"): return "it cannot be held" end
+    do player_press(p, "t")
+    if not player_wait(p, "New length (2:30):"): return "it asks for no length" end
+    do player_press(p, "x\r")
+    if not player_wait(p, "That is no length."): return "it takes x for a length" end
+    do player_press(p, "1:00:00\r")
+    if not player_wait(p, "1:00:00"): return "it does not take an hour" end
+    do player_press(p, "q")
+    return player_words(p, 0, "")
+end
+
+-- Countdown by its keys in capitals, as its bottom line names them: another length
+-- asked for and, with Escape, left as it was; and out.
+func player_capitals(p, path):
+    do player_start(p, path, text_split("1:00:00", "|"), 60, 3)
+    if not player_wait(p, "T: another length"): return "it does not begin" end
+    do player_press(p, "T")
+    if not player_wait(p, "New length (2:30):"): return "T asks for no length" end
+    do player_press(p, "\x1b")
+    if not player_wait(p, "Q: leave"): return "Escape does not leave the length alone" end
+    do player_press(p, "Q")
+    return player_words(p, 0, "")
+end
+
+-- Prompter with a script of four lines in a window of two, an unseen mark in front:
+-- it rolls on its own, also while keys come all the time, and stops at the end.
+func player_prompter(p, path):
+    do player_start(p, path, text_split(player_file("\xef\xbb\xbfalpha bravo\ncharlie\n\ndelta echo foxtrot\n"), "|"), 100, 3)
+    if not player_wait(p, "Space: roll") or player_find(p, " alpha bravo") != 0 or player_find(p, " charlie") != 100: return "the script does not begin at the top" end
+    do player_press(p, concat(" ", text_repeat("\x1b[A", 20)))
+    let stop = linux_clock_ms(p.room) + 40000
+    while not player_sees(p, "0:00 left   Space: roll") and linux_clock_ms(p.room) < stop:
+        do player_press(p, "x")
+        do player_read(p, 20)
+    end
+    if not player_sees(p, "0:00 left   Space: roll") or player_sees(p, "foxtrot"): return "it does not roll to its end" end
+    do player_press(p, "\x1b[H")
+    if not player_wait(p, "alpha bravo"): return "it does not go back to the top" end
+    do player_press(p, "q")
+    return player_words(p, 0, "")
 end
 
 -- This program as a stand-in that leaves the terminal's settings wrong on
@@ -519,6 +575,24 @@ func player_stand_in():
     do linux_put32(b, 12, linux_u32(b, 12) & (~8))
     do player_control(0, 21506, b)
     return linux_done("")
+end
+
+-- This program as a stand-in that draws in two halves, 0.3 seconds apart.
+func player_halves():
+    let b = linux_buffer(16)
+    do linux_put64(b, 8, 300000000)
+    do flogger("\x1b[?2026hhere")
+    do linux_sleep(b)
+    return linux_done("\x1b[?2026l")
+end
+
+-- Whether a wait for a word goes on to the end of the drawing it is in: the snake's
+-- place is known only then.
+func player_whole(p):
+    do player_start(p, "/proc/self/exe", text_split("--halves", "|"), 100, 40)
+    if not player_wait(p, "here"): return "the drawing is not seen" end
+    if (p.held & 32) != 0: return "half a drawing is taken for a whole one" end
+    return player_judge(p, 0)
 end
 
 -- Whether letters stand where a terminal of 40 lines puts them after an H with
@@ -539,12 +613,15 @@ func player_codes(p, codes): return player_run(p, "/proc/self/exe", concat("--wr
 func main():
     let given = program_arguments()
     if count(given) == 1 and equal(get(given, 0), "--settings"): return player_stand_in() end
+    if count(given) == 1 and equal(get(given, 0), "--halves"): return player_halves() end
     if count(given) == 2 and equal(get(given, 0), "--write"): return linux_done(get(given, 1)) end
-    if count(given) != 3: do player_lost("usage: player ELECTION SNAKE RESULTS") end
-    let election = get(given, 0)
-    let snake = get(given, 1)
-    let results = get(given, 2)
-    let p = Player(0, 0, 0, linux_buffer(60), linux_buffer(4112), linux_buffer(4000), 0, 0, 0, 0, 0, linux_buffer(8192), 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0)
+    if count(given) != 2: do player_lost("usage: player BUILD EXAMPLES") end
+    let build = concat(get(given, 0), "/")
+    let examples = concat(get(given, 1), "/")
+    let election = concat(build, "election")
+    let snake = concat(build, "snake")
+    let results = concat(examples, "election.csv")
+    let p = Player(0, 0, 0, linux_buffer(60), linux_buffer(4112), linux_buffer(4000), 0, 0, 0, 0, 0, linux_buffer(8192), 0, 0, 0, 0, 0, 0, 0, false, 0, 0)
     let bell = concat("Sheriff, Bell: 1 of 2 precincts in (50.0%)\n",
                       "  Harlan Voss                    633   47.9%\n",
                       "  Dana Pruitt                    598   45.2%\n",
@@ -592,7 +669,24 @@ func main():
     do player_start(p, snake, text_split("7", "|"), 23, 14)
     do player_tally(p, "snake: a terminal too small", player_words(p, 1, "snake: the terminal is too small: it needs 24 columns and 11 lines\n"), "")
     do player_tally(p, "snake: a game that is no number", player_run(p, snake, "seven", 1, "snake: this is not a whole number from 0 up: \"seven\"\n"), "")
+    let overdue = concat(build, "overdue")
+    do player_tally(p, "overdue: the example's requests on a day of the next week", player_run(p, overdue, concat(examples, "requests.csv|2026-12-30"), 0,
+        concat("12 days late    City of Bluefield             Overtime paid to police since July\n",
+               "7 days late     Mercer County, Schools        Contract with the bus company\n",
+               "due Tuesday     State Police                  Dash camera video of 11/28\n",
+               "6 days late     Princeton Water Board         Minutes of the closed meeting\n",
+               "4 open, 3 of them late, on Wednesday, December 30, 2026\n")), "")
+    let dates = player_file("due,agency,request,answered\n2026-12-31,Police,\"Tape, all\",\n 1/9/2027 ,Schools,Bus,no\nFriday,Water,Tests,\n")
+    do player_tally(p, "overdue: a day that is none is named by its row, an answered request is passed over", player_run(p, overdue, concat(dates, "|2026-12-31"), 1,
+        concat("due Thursday    Police                        Tape, all\noverdue: ", dates, ", row 4: this is no date: \"Friday\"\n")), "")
+    do player_tally(p, "countdown: past its end, held, given another length, and left", player_countdown(p, concat(build, "countdown")), "")
+    do player_tally(p, "countdown: T and Q in capitals, and Escape where a length is asked for", player_capitals(p, concat(build, "countdown")), "")
+    do player_tally(p, "countdown: a length that is none", player_run(p, concat(build, "countdown"), "2:3", 1, "countdown: this is not a length of time: \"2:3\"\n"), "")
+    do player_tally(p, "prompter: a script rolled to its end while keys are pressed, and back to its top", player_prompter(p, concat(build, "prompter")), "")
+    let latin = player_file("caf\xe9\n")
+    do player_tally(p, "prompter: a script that is not in UTF-8 is not shown", player_run(p, concat(build, "prompter"), latin, 1, concat("prompter: ", latin, " is not in UTF-8; save it as UTF-8\n")), "")
     do player_tally(p, "the screen as it is kept here: a letter after an H stands where a terminal puts it, numbers left out too", player_places(p), "")
+    do player_tally(p, "the screen as it is kept here: a word is waited for until the drawing it is in is whole", player_whole(p), "")
     do player_tally(p, "planted: a program that leaves the terminal's settings changed", player_run(p, "/proc/self/exe", "--settings", 0, ""), "the terminal's settings are not put back")
     do player_tally(p, "planted: a program that stays on the screen beside", player_codes(p, "\x1b[?1049h\x1b[?7l\x1b[?7h\x1b[?7h"), "the screen beside is not left")
     do player_tally(p, "planted: a program that leaves the cursor hidden", player_codes(p, "\x1b[?25l\x1b[?7l\x1b[?7h\x1b[?7h"), "the cursor is not put back")

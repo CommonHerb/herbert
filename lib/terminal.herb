@@ -1,0 +1,548 @@
+-- The terminal window, for a program that takes it over: keys one by one, a
+-- whole page drawn at a time, a line typed, a menu, and the window given back
+-- however the program ends. And words in colour. Requires lib/linux.herb,
+-- lib/text.herb and lib/clock.herb; no main.
+--
+--   let screen = terminal_open()
+--   let key = ""
+--   while key != "q":
+--       do terminal_draw(screen, concat("You pressed ", key, "\nq leaves"))
+--       key = terminal_key(screen)
+--   end
+--   do terminal_close(screen)
+--
+-- The keys come from the terminal and the page goes to it (/dev/tty) also when
+-- the program's input or output is a file or another program, so
+-- `ls | pick > chosen` works.
+--
+-- How the window is given back. A program cannot put things right after its
+-- own fault, so terminal_open splits it in two (57, fork): the program goes on
+-- in a new process, and the one that was started, its keeper, only waits. When
+-- the program has ended, in whatever way, the keeper puts the terminal back and
+-- ends in the same way itself: the same status, or by the same signal. Ctrl-C
+-- is no key here but Linux's own stop, so it also ends a program stuck in a
+-- loop.
+--
+-- What the program prints to the terminal while it holds it, a stop's message
+-- too, would be lost with the page. It goes into a file in memory instead, at
+-- most 1 MiB of it, and comes out when the terminal has been given back.
+--
+-- Two descriptors have fixed numbers, for whoever has no Terminal at hand: 99
+-- is the terminal, open only while a program holds it, and 98 that file. The
+-- place in 98 where the next word goes is above 0 while the terminal is held,
+-- and the keeper, who shares the file, can ask for it when the program is gone.
+-- (So this is not for a program with some 95 files open at once.)
+
+-- wide and high are how many letters and lines the window has. out is what is
+-- on its way to the terminal, room where Linux answers, before the terminal's
+-- settings as they were (60 bytes). caught has 1 in it when standard output
+-- goes to the file in memory and 2 when standard error does; changed is
+-- whether the window has another size and terminal_key has not said so yet;
+-- opened is when it was taken over, as clock_milliseconds counts.
+ref record Terminal:
+    wide: int
+    high: int
+    out: buffer
+    room: buffer
+    before: buffer
+    caught: int
+    changed: bool
+    opened: int
+end
+
+-- Takes the terminal over: a page of its own, no cursor, each key as it is
+-- pressed. 1049 is the page beside the one in use, 25 the cursor, 7 the
+-- wrapping of long lines.
+func terminal_open():
+    if terminal_is(99): do linux_fail("the terminal is taken over already: terminal_open was called twice") end
+    let fd = linux_open(linux_cstring("/dev/tty"), 2 | linux_o_cloexec(), 0)
+    if linux_error(fd): do linux_fail("this program needs a terminal window, and it was started without one") end
+    let t = Terminal(80, 24, new_buffer(), linux_buffer(4096), linux_buffer(60), 0, false, 0)
+    do terminal_place(fd, 99)
+    -- Started with & it halts here (62, 21) until fg lets it have the terminal:
+    -- till then the settings are the shell's own, not those to give back. 21519
+    -- gives the group of processes that has the terminal, 111 this one's.
+    do terminal_control(21519, t.room)
+    if linux_u32(t.room, 0) != linux_syscall6(111, 0, 0, 0, 0, 0, 0): do linux_syscall6(62, 0, 21, 0, 0, 0, 0) end
+    do terminal_control(21505, t.before)
+    -- 312 (kcmp) says 0 when the process that waits for this one has the same
+    -- file at 98: it is the keeper from an earlier terminal_open.
+    if linux_syscall6(312, linux_syscall6(39, 0, 0, 0, 0, 0, 0), linux_syscall6(110, 0, 0, 0, 0, 0, 0), 0, 98, 98, 0) != 0: do terminal_split(t) end
+    do linux_syscall6(8, 98, 1, 0, 0, 0, 0)
+    for stream in 1 until 3:
+        if terminal_is(stream):
+            do linux_syscall6(33, 98, stream, 0, 0, 0, 0)
+            t.caught = t.caught | stream
+        end
+    end
+    -- The settings: input flags at 0, local flags at 12, and from 17 on the keys
+    -- that mean something. Off go the stop at Ctrl-S (1024), the line editing (2),
+    -- the echo (8), Ctrl-V (32768), and Ctrl-\ and Ctrl-Z (18, 27); on stays
+    -- Ctrl-C (1). A read gives what there is, from one byte (23) on.
+    do linux_copy(t.room, 0, t.before, 0, 60)
+    do linux_put32(t.room, 0, linux_u32(t.room, 0) & (~1024))
+    do linux_put32(t.room, 12, (linux_u32(t.room, 12) & (~32778)) | 1)
+    do buffer_set(t.room, 18, 0)
+    do buffer_set(t.room, 27, 0)
+    do buffer_set(t.room, 22, 0)
+    do buffer_set(t.room, 23, 1)
+    do terminal_control(21507, t.room)
+    do extend(t.out, "\x1b[?1049h\x1b[?25l\x1b[?7l")
+    do terminal_send(t)
+    do terminal_measure(t)
+    t.changed = false
+    t.opened = clock_thousandths(t.room)
+    return t
+end
+
+-- Gives the terminal back as it was; what was printed meanwhile follows. A
+-- program that only ends need not call it: the keeper does the same.
+func terminal_close(screen):
+    do terminal_give_back(screen)
+    for stream in 1 until 3:
+        if (screen.caught & stream) != 0: do linux_syscall6(33, 99, stream, 0, 0, 0, 0) end
+    end
+    screen.caught = 0
+    do linux_close(99)
+    return 0
+end
+
+-- Whether descriptor fd is a terminal. Asked for its settings with no room to
+-- put them in, a terminal says that the room is bad (14), and anything else
+-- that it is no terminal: so this takes no heap.
+func terminal_is(fd): return linux_syscall6(16, fd, 21505, 0, 0, 0, 0) == -14 end
+
+func terminal_control(number, b): return linux_syscall6(16, 99, number, buffer_address(b), 0, 0, 0) end
+
+-- The descriptor fd under the number wanted, closed in programs started later.
+func terminal_place(fd, wanted):
+    if fd == wanted: return 0 end
+    do linux_syscall6(292, fd, wanted, linux_o_cloexec(), 0, 0, 0)
+    return linux_close(fd)
+end
+
+-- The split in two. It returns in the new process, the program. The other one
+-- waits and never returns. It holds back (14) and waits for (128) every signal
+-- that would end it, all but 18 to 22, which halt a program and let it go on:
+-- 17 says that the program has ended. 2, Ctrl-C, and 17 are first set back to
+-- their ordinary way (13; all zeros): one that is ignored hands that on to what
+-- it starts, and then Ctrl-C would not end the program, or Linux not say that
+-- it has ended.
+func terminal_split(t):
+    let fd = linux_syscall6(319, buffer_address(linux_cstring("terminal")), 3, 0, 0, 0, 0)
+    if linux_error(fd): do linux_fail("Linux gives no file in memory") end
+    -- 1 MiB, empty pages that take no memory yet, and sealed (1033, 4): no more.
+    do linux_syscall6(77, fd, 1048576, 0, 0, 0, 0)
+    do linux_syscall6(72, fd, 1033, 4, 0, 0, 0)
+    do terminal_place(fd, 98)
+    let signals = linux_buffer(8)
+    let free = linux_buffer(8)
+    let plain = linux_buffer(32)
+    do linux_put64(signals, 0, ~4063232)
+    do linux_syscall6(14, 0, buffer_address(signals), buffer_address(free), 8, 0, 0)
+    do linux_syscall6(13, 2, buffer_address(plain), 0, 8, 0, 0)
+    do linux_syscall6(13, 17, buffer_address(plain), 0, 8, 0, 0)
+    let program = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux_error(program): do linux_fail("Linux starts no new process") end
+    if program == 0:
+        -- 157, 1: should the keeper be killed, the program goes too (9).
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+        do linux_syscall6(14, 2, buffer_address(free), 0, 8, 0, 0)
+        return 0
+    end
+    -- What comes for the keeper is for the program, which ends by it, or does not.
+    let status = linux_buffer(8)
+    while linux_syscall6(61, program, buffer_address(status), 1, 0, 0, 0) == 0:
+        let asked = linux_syscall6(128, buffer_address(signals), 0, 0, 8, 0, 0)
+        if asked > 0 and asked != 17: do linux_syscall6(62, program, asked, 0, 0, 0, 0) end
+    end
+    -- Held is asked by the place in 98 (8, lseek), 0 when it was given back.
+    if linux_syscall6(8, 98, 0, 1, 0, 0, 0) > 0: do terminal_give_back(t) end
+    let signal = linux_u32(status, 0) & 127
+    if signal == 0: do process_exit(linux_u32(status, 0) >> 8) end
+    -- By the same signal, so that whoever started the program sees how it ended;
+    -- the core limit of one byte (160, 4) keeps a fault from being reported twice.
+    do linux_put64(t.room, 0, 1)
+    do linux_put64(t.room, 8, 1)
+    do linux_syscall6(160, 4, buffer_address(t.room), 0, 0, 0, 0)
+    do linux_put64(signals, 0, 0)
+    do linux_syscall6(14, 2, buffer_address(signals), 0, 8, 0, 0)
+    do linux_syscall6(62, linux_syscall6(39, 0, 0, 0, 0, 0, 0), signal, 0, 0, 0, 0)
+    do process_exit(128 + signal)
+    return 0
+end
+
+-- The page left, the settings as they were (21508 also drops keys not yet
+-- read, so none goes to the shell), then the words caught meanwhile (17,
+-- pread). What cannot be written now has no one to go to.
+func terminal_give_back(t):
+    do shorten(t.out, 0)
+    do extend(t.out, "\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
+    do linux_write_all(99, t.out, 0, buffer_length(t.out))
+    do terminal_control(21508, t.before)
+    let stop = linux_syscall6(8, 98, 0, 1, 0, 0, 0)
+    let at = 1
+    while at < stop:
+        let got = linux_syscall6(17, 98, buffer_address(t.room), terminal_least(stop - at, 4096), at, 0, 0)
+        if got < 1: break end
+        do linux_write_all(99, t.room, 0, got)
+        at = at + got
+    end
+    if stop == 1048576:
+        do shorten(t.out, 0)
+        do extend(t.out, "\n", linux_program_name(), ": more than this was printed while the terminal was taken over, and is lost\n")
+        do linux_write_all(99, t.out, 0, buffer_length(t.out))
+    end
+    return linux_syscall6(8, 98, 0, 0, 0, 0, 0)
+end
+
+func terminal_least(a, b):
+    if a < b: return a end
+    return b
+end
+
+-- The window's size now (21523), into t. One that says 0 is taken for 80 by 24.
+func terminal_measure(t):
+    if linux_error(terminal_control(21523, t.room)): return 0 end
+    let high = linux_u16(t.room, 0)
+    let wide = linux_u16(t.room, 2)
+    if high == 0: high = 24 end
+    if wide == 0: wide = 80 end
+    if high != t.high or wide != t.wide: t.changed = true end
+    t.high = high
+    t.wide = wide
+    return 0
+end
+
+func terminal_send(t):
+    if linux_write_all(99, t.out, 0, buffer_length(t.out)) != 0: do linux_fail("the terminal was closed") end
+    return shorten(t.out, 0)
+end
+
+-- Keys. A letter, digit or sign is itself, whatever its alphabet: "a", "A",
+-- "é", " ". The others have names: "up", "down", "left", "right", "enter",
+-- "escape", "tab", "backspace", "delete", "home", "end", "page up", "page down".
+-- Shift or Ctrl held with one of these changes nothing. And "resize": the
+-- window has another size, so draw again. Every other key (F1, Ctrl-A, Alt with
+-- a letter) is passed over.
+
+-- The next key, however long it takes.
+func terminal_key(screen):
+    while true:
+        let key = terminal_key_until(screen, clock_thousandths(screen.room) + 3600000)
+        if key != "": return key end
+    end
+    return ""
+end
+
+-- The next key, or "" once it is that moment, as clock_milliseconds() counts. It
+-- takes the moment and no length of time, so that a key pressed meanwhile does
+-- not begin the wait again and a game stands still while one is held down. The
+-- window's size is looked at ten times a second.
+func terminal_key_until(screen, moment):
+    -- A length given by mistake would be long past, and the program never rest.
+    if moment < screen.opened / 2: do linux_fail(concat("terminal_key_until wants a moment as clock_milliseconds() counts, clock_milliseconds() + 1000 for a second from now, and not ", decimal(moment))) end
+    while true:
+        do terminal_measure(screen)
+        if screen.changed:
+            screen.changed = false
+            return "resize"
+        end
+        let left = moment - clock_thousandths(screen.room)
+        let byte = terminal_byte(screen, terminal_least(left, 100))
+        if byte >= 0:
+            let key = terminal_name(screen, byte)
+            if key != "": return key end
+        elif left <= 0:
+            return ""
+        end
+    end
+    return ""
+end
+
+-- The next byte typed, or -1 when none comes within ms milliseconds.
+func terminal_byte(t, ms):
+    if ms < 0: ms = 0 end
+    let ready = linux_poll(99, t.room, 1, ms)
+    if ready == 0 or linux_error(ready): return -1 end
+    if linux_read(99, t.room, 0, 1) != 1: do linux_fail("the terminal was closed") end
+    return buffer_get(t.room, 0)
+end
+
+-- The key that begins with byte, or "" for one that has no name here. The rest
+-- of a letter of two to four bytes, and of a key that comes as Escape and more,
+-- comes at once: 50 ms is long enough for it.
+func terminal_name(t, byte):
+    if byte == 27: return terminal_escape(t) end
+    if byte == '\n' or byte == '\r': return "enter" end
+    if byte == '\t': return "tab" end
+    if byte == 127 or byte == 8: return "backspace" end
+    if byte < ' ' or text_continues(byte) or byte > 247: return "" end
+    let more = 0
+    if byte >= 192: more = 1 end
+    if byte >= 224: more = 2 end
+    if byte >= 240: more = 3 end
+    let letter = new_buffer()
+    do append(letter, byte)
+    for i in 0 until more:
+        let next = terminal_byte(t, 50)
+        if next < 0 or not text_continues(next): return "" end
+        do append(letter, next)
+    end
+    return freeze(letter)
+end
+
+-- After an Escape: the key itself when nothing follows. A named key goes on
+-- with [ or O, numbers with ; between them (the first is the key's, the others
+-- say that Shift or Ctrl is held), and a letter or ~. All of it is read, so
+-- that no part of a key without a name is taken for a letter.
+func terminal_escape(t):
+    let byte = terminal_byte(t, 50)
+    if byte < 0: return "escape" end
+    while byte == 27:
+        byte = terminal_byte(t, 50)
+        if byte < 0: return "escape" end
+    end
+    if byte != '[' and byte != 'O': return "" end
+    let number = 0
+    let first = true
+    byte = terminal_byte(t, 50)
+    if byte == '[':
+        -- F1 to F5 on the console of Linux, which has no window: one byte more.
+        do terminal_byte(t, 50)
+        return ""
+    end
+    while byte >= ' ' and byte < '@':
+        if not text_digit(byte): first = false end
+        if first and number < 100: number = number * 10 + byte - '0' end
+        byte = terminal_byte(t, 50)
+    end
+    if byte == 'A': return "up" end
+    if byte == 'B': return "down" end
+    if byte == 'C': return "right" end
+    if byte == 'D': return "left" end
+    if byte == 'H': return "home" end
+    if byte == 'F': return "end" end
+    if byte != '~': return "" end
+    if number == 1 or number == 7: return "home" end
+    if number == 4 or number == 8: return "end" end
+    if number == 3: return "delete" end
+    if number == 5: return "page up" end
+    if number == 6: return "page down" end
+    return ""
+end
+
+-- The page (a string or a buffer, its lines parted by newlines) on the whole
+-- window, in place of the page before. A line longer than the window is wide
+-- is cut, and so are the lines below its last. It is drawn over the old one
+-- and never wiped first, and goes out in one piece between two marks (2026) a
+-- newer terminal waits for, so nothing flickers. Takes no heap once t.out has
+-- grown to the page.
+func terminal_draw(screen, page):
+    do terminal_measure(screen)
+    do extend(screen.out, "\x1b[?2026h\x1b[0m\x1b[H")
+    let line = terminal_fill(screen, page, screen.high)
+    do extend(screen.out, "\x1b[0m")
+    if line < screen.high: do extend(screen.out, "\r\n\x1b[J") end
+    do extend(screen.out, "\x1b[?2026l")
+    return terminal_send(screen)
+end
+
+-- The first most lines of page into t.out, cut to the window, what stood there
+-- wiped; how many there were. A letter counts as one column, and an accent typed
+-- on its own (U+0300 to U+036F, as a Mac writes é in a file's name) as none, so
+-- only with the few that take two (an emoji) a line is cut a little late, at the
+-- window's edge. Only colours get through as codes: a tab becomes spaces, and any
+-- other byte a terminal would obey, which a file's name may hold, shows as a ?.
+func terminal_fill(t, page, most):
+    let out = t.out
+    let line = 1
+    let column = 0
+    let before = 0
+    -- Where in out a code began, or -1.
+    let code = -1
+    do extend(out, "\x1b[K")
+    for c in page:
+        if code >= 0:
+            let size = buffer_length(out) - code
+            if (size == 1 and c == '[') or (size > 1 and (text_digit(c) or c == ';' or c == 'm')):
+                do append(out, c)
+                if c == 'm': code = -1 end
+                continue
+            end
+            do shorten(out, code)
+            column = terminal_lay(t, column, '?')
+            code = -1
+        end
+        if c == 204 or c == 205:
+            -- An accent begins with one of these, and the next byte tells.
+            before = c
+            continue
+        end
+        if c == 27:
+            code = buffer_length(out)
+            do append(out, c)
+        elif c == '\n':
+            if line == most: return line end
+            do extend(out, "\r\n\x1b[K")
+            line = line + 1
+            column = 0
+        elif c == '\t':
+            let stop = terminal_least(column / 8 * 8 + 8, t.wide)
+            while column < stop: column = terminal_lay(t, column, ' ') end
+        elif c < ' ' or c == 127:
+            column = terminal_lay(t, column, '?')
+        elif not text_continues(c):
+            column = terminal_lay(t, column, c)
+        elif before == 204 or before == 205:
+            if before == 205 and c >= 176: column = terminal_lay(t, column, before) elif column <= t.wide: do append(out, before) end
+            if column <= t.wide: do append(out, c) end
+        elif before == 194 and c < 160:
+            -- 194 and one of these are the codes above 127.
+            if column <= t.wide: do buffer_set(out, buffer_length(out) - 1, '?') end
+        elif column <= t.wide:
+            do append(out, c)
+        end
+        before = c
+    end
+    if code >= 0:
+        do shorten(out, code)
+        do terminal_lay(t, column, '?')
+    end
+    return line
+end
+
+-- A letter's first byte at column, when there is room: the column after it,
+-- one past the window's width for all that have none.
+func terminal_lay(t, column, byte):
+    if column >= t.wide: return t.wide + 1 end
+    do append(t.out, byte)
+    return column + 1
+end
+
+-- s with a blank for each of its line breaks, where there is room for one line.
+func terminal_one_line(s):
+    let out = new_buffer()
+    for i, line in text_lines(s):
+        if i > 0: do extend(out, " ") end
+        do extend(out, line)
+    end
+    return freeze(out)
+end
+
+-- s in a style of plain words: "red", "bold green", "white on red". The colours
+-- are black, red, green, yellow, blue, purple, cyan, white and grey, the one
+-- after "on" is behind the letters. When standard output is no terminal (a
+-- file, another program) and none is taken over, it is s itself, so no code
+-- ever gets into a file. A style that is no style ends the program. Its codes
+-- count as letters for text_left and text_right: set the column first, then
+-- paint it.
+func terminal_paint(s, style):
+    let codes = "0"
+    let behind = 0
+    let word = text_word(style, 0)
+    while length(word.0) > 0:
+        if word.0 == "on":
+            behind = 10
+        elif word.0 == "bold":
+            codes = concat(codes, ";1")
+        else:
+            codes = concat(codes, ";", decimal(terminal_colour(word.0) + behind))
+        end
+        word = text_word(style, word.1)
+    end
+    if not terminal_is(99) and not terminal_is(1): return s end
+    return concat("\x1b[", codes, "m", s, "\x1b[0m")
+end
+
+func terminal_colour(name):
+    if name == "black": return 30 end
+    if name == "red": return 31 end
+    if name == "green": return 32 end
+    if name == "yellow": return 33 end
+    if name == "blue": return 34 end
+    if name == "purple": return 35 end
+    if name == "cyan": return 36 end
+    if name == "white": return 97 end
+    if name == "grey" or name == "gray": return 90 end
+    return linux_fail(concat("there is no colour ", text_shown(name), ": a style is made of bold, on, black, red, green, yellow, blue, purple, cyan, white and grey"))
+end
+
+-- One line typed at the bottom of the window, after prompt: (more, line), as
+-- program_ask gives it, but that Escape says there is no more. The line may be
+-- empty. Backspace takes back the last letter. When the line grows past the
+-- window its end stays in sight. The program's next terminal_draw covers it again.
+func terminal_ask(screen, prompt):
+    let line = new_buffer()
+    do extend(line, terminal_one_line(prompt))
+    let start = buffer_length(line)
+    let key = ""
+    while key != "enter" and key != "escape":
+        if text_letters(key) == 1:
+            do extend(line, key)
+        elif key == "resize":
+            do extend(screen.out, "\x1b[?2026h\x1b[2J")
+        elif key == "backspace" and buffer_length(line) > start:
+            let stop = buffer_length(line) - 1
+            while stop > start and text_continues(buffer_get(line, stop)): stop = stop - 1 end
+            do shorten(line, stop)
+        end
+        let all = freeze(line)
+        let from = 0
+        let over = text_letters(all) - screen.wide + 1
+        while over > 0 or (from < length(all) and text_continues(index(all, from))):
+            if not text_continues(index(all, from)): over = over - 1 end
+            from = from + 1
+        end
+        do extend(screen.out, "\x1b[0m\x1b[", decimal(screen.high), ";1H")
+        do terminal_fill(screen, slice(all, from, length(all)), 1)
+        do extend(screen.out, "\x1b[?25h\x1b[?2026l")
+        do terminal_send(screen)
+        key = terminal_key(screen)
+    end
+    do extend(screen.out, "\x1b[?25l")
+    do terminal_send(screen)
+    if key == "escape": return (false, "") end
+    return (true, text_string(line, start, buffer_length(line)))
+end
+
+-- The place in choices, from 0, of the one the user moves to with the arrows
+-- and takes with Enter, or -1 when Escape is pressed. title stands on top; each
+-- choice has one line, and a list longer than the window moves along. No choices
+-- at all end the program.
+func terminal_menu(screen, title, choices):
+    if count(choices) == 0: do linux_fail("terminal_menu was given nothing to choose from") end
+    let last = count(choices) - 1
+    let page = new_buffer()
+    let at = 0
+    let top = 0
+    while true:
+        let room = screen.high - 3 - text_count(title, '\n')
+        if room < 1: room = 1 end
+        if at < top: top = at end
+        if at >= top + room: top = at - room + 1 end
+        do shorten(page, 0)
+        do extend(page, terminal_paint(title, "bold"), "\n")
+        for i in top until terminal_least(top + room, count(choices)):
+            if i == at:
+                do extend(page, terminal_paint(concat("> ", terminal_one_line(get(choices, i))), "black on white"), "\n")
+            else:
+                do extend(page, "  ", terminal_one_line(get(choices, i)), "\n")
+            end
+        end
+        do extend(page, "\n", terminal_paint(concat(decimal(at + 1), " of ", decimal(count(choices)), "   Enter: take   Escape: leave"), "grey"))
+        do terminal_draw(screen, page)
+        let key = terminal_key(screen)
+        if key == "enter": return at end
+        if key == "escape": return -1 end
+        if key == "up": at = at - 1 end
+        if key == "down": at = at + 1 end
+        if key == "page up": at = at - room end
+        if key == "page down": at = at + room end
+        if key == "home": at = 0 end
+        if key == "end": at = last end
+        if at < 0: at = 0 end
+        if at > last: at = last end
+    end
+    return -1
+end

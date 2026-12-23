@@ -1,0 +1,105 @@
+-- countdown: the time left, as large as the window allows, for the wall of a
+-- control room. Green, yellow for the last 30 seconds, red for the last 10,
+-- and then how far over you are.
+--   countdown LENGTH
+-- LENGTH is minutes and seconds (2:30), hours too (1:00:00), or seconds (90).
+-- examples/countdown.md is the guide; make countdown builds it.
+
+-- 0 to 9, a minus sign and a colon, each three dots wide in a field of four: one
+-- string for each of their five rows.
+func digits():
+    let rows = new_array(string)
+    do add(rows, "### .#. ### ### #.# ### ### ### ### ### ... ... ")
+    do add(rows, "#.# ##. ..# ..# #.# #.. #.. ..# #.# #.# ... .#. ")
+    do add(rows, "#.# .#. ### .## ### ### ### ..# ### ### ### ... ")
+    do add(rows, "#.# .#. #.. ..# ..# ..# #.# ..# #.# ..# ... .#. ")
+    do add(rows, "### ### ### ### ..# ### ### ..# ### ### ... ... ")
+    return rows
+end
+
+-- The seconds in s, or -1 when it is no length, or one of 100 hours and more.
+func seconds(s):
+    let n = -1
+    if clock_is_duration(text_trim(s)): n = clock_duration(text_trim(s)) end
+    if text_is_whole(text_trim(s)): n = text_to_whole(text_trim(s)) end
+    if n >= 360000: return -1 end
+    return n
+end
+
+func least(a, b):
+    if a < b: return a end
+    return b
+end
+
+-- time in the middle of the window, as large as fits, a dot of a digit being
+-- size lines high and twice as many letters wide; and note below it. page is
+-- made once, before the loop: a clock runs for days, and a new page every second
+-- would use up the memory in one.
+func draw(screen, page, rows, time, style, note):
+    let size = least(screen.wide / (8 * length(time)), (screen.high - 2) / 5)
+    do shorten(page, 0)
+    if size < 1:
+        do extend(page, terminal_paint(time, style), "\n")
+    else:
+        let ink = terminal_paint(text_repeat(" ", 2 * size), style)
+        let gap = text_repeat(" ", 2 * size)
+        let margin = text_repeat(" ", (screen.wide - (8 * length(time) - 2) * size) / 2)
+        do extend(page, text_repeat("\n", (screen.high - 2 - 5 * size) / 2))
+        for line in 0 until 5 * size:
+            do extend(page, margin)
+            for c in time:
+                let place = c - '0'
+                if c == '-': place = 10 end
+                if c == ':': place = 11 end
+                for dot in slice(get(rows, line / size), 4 * place, 4 * place + 4):
+                    if dot == '#': do extend(page, ink) else: do extend(page, gap) end
+                end
+            end
+            do extend(page, "\n")
+        end
+    end
+    do extend(page, "\n", terminal_paint(note, "grey"))
+    return terminal_draw(screen, page)
+end
+
+func main():
+    let given = program_arguments()
+    if count(given) != 1: return program_usage("LENGTH (2:30, or seconds)") end
+    let long = seconds(get(given, 0))
+    if long < 0: return linux_fail(concat("this is not a length of time: ", text_shown(get(given, 0)))) end
+    let rows = digits()
+    let page = new_buffer()
+    let screen = terminal_open()
+    let left = long * 1000
+    let ends = clock_milliseconds() + left
+    let running = true
+    let key = ""
+    while key != "escape" and key != "q" and key != "Q":
+        if running: left = ends - clock_milliseconds() end
+        let style = "on green"
+        if left <= 30000: style = "on yellow" end
+        if left <= 10000: style = "on red" end
+        -- 2:30 stands until a whole second is gone, and -0:01 comes a second after 0:00.
+        let time = clock_duration_text(-(-left / 1000))
+        if running:
+            do draw(screen, page, rows, time, style, " Space: hold   T: another length   Q: leave")
+            key = terminal_key_until(screen, clock_milliseconds() + left % 1000 + 1)
+        else:
+            do draw(screen, page, rows, time, style, " HELD   Space: go on   T: another length   Q: leave")
+            key = terminal_key(screen)
+        end
+        if key == " ":
+            if running: left = ends - clock_milliseconds() else: ends = clock_milliseconds() + left end
+            running = not running
+        elif key == "t" or key == "T":
+            let typed = terminal_ask(screen, "New length (2:30): ")
+            while typed.0 and seconds(typed.1) < 0: typed = terminal_ask(screen, "That is no length. New length (2:30): ") end
+            if typed.0:
+                left = seconds(typed.1) * 1000
+                ends = clock_milliseconds() + left
+            end
+        end
+    end
+    do terminal_close(screen)
+    return linux_done("")
+end

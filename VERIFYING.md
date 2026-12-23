@@ -14,7 +14,7 @@ none of them would notice.
 | `make hands` | Notes, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
-| `make player` | election's command line; snake played at a terminal, and the terminal left as it was | `checks/player.herb` |
+| `make player` | the everyday programs' command lines; snake, countdown and prompter used at a terminal, and the terminal left as it was | `checks/player.herb` |
 
 ## Which to run
 
@@ -88,7 +88,8 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   nothing holds it. **Before `fwriter`'s code changes, write a check that cuts its writes short.**
 - **A fault in the language's own `equal`:** `make check`, `cli`, `seeds` and `player` compare with it, so they see no
   better than the seed that built them. The runner has a loop of its own, and its cases hold `equal` on long strings.
-- **Anything drawn**, so look at it: where a click puts the cursor, Scope's rows, snake's colours and board.
+- **Anything drawn**, so look at it: where a click puts the cursor, Scope's rows, snake's colours and board, countdown's
+  figures.
 - **Saving:** a disk that is really full; whether a save reaches the disk before a power cut; in Notes, the first
   fsync of a recovery copy failing or slow; in the everyday library, a file that belongs to somebody else, rights
   changed by another program in the middle of a save, how large a file fits.
@@ -99,8 +100,9 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
 - **Scope:** its real helper, and malformed one-line replies (cases hold the verdicts).
 - **Scope's helper:** the flags of each accept and send, that a connection is never read, an accept interrupted by a
   signal, the command lines it refuses.
-- **Snake:** its speeds, WASD, HUP, INT and QUIT sent to the process that waits, that TSTP does not halt it, a window
-  made narrower, a full board, a terminal that goes away.
+- **Snake:** its speeds, WASD, a window made narrower, a full board.
+- **The terminal's window, in `lib/terminal.herb`:** a program started in the background, a terminal that goes away, an
+  arrow key that comes slowly. How it looks: the screens the checks keep know the codes this library writes, no others.
 - **The clock:** that a wait goes on after the program is halted (Linux sees to it), a clock set by hand, the computer's
   own zone files beyond the one a case makes.
 - **The seed maker:** a write or a sync failing while the new seed goes in; a run cut off between its two renames; one
