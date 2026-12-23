@@ -1,0 +1,748 @@
+-- JSON, the format that feeds and web services speak: a file or a text taken
+-- in and asked, and JSON made and written. Requires lib/linux.herb,
+-- lib/text.herb and lib/files.herb; no main.
+--
+--   for story in json_items(json_read("feed.json"), "items"):
+--       do flogger(concat(json_as_text(story, "title"), "\n"))
+--   end
+--
+-- A Json is one value in a document: all of it, or a part. Every function that
+-- asks takes one and a path from there: "items.0.title", the names in objects
+-- and the places in lists, from 0, with a dot between; "" is the value itself.
+-- A name with a dot in it is found too, for the longest name that fits is
+-- taken, and no other tried; of one name given twice in an object the last, as
+-- other readers do.
+--
+-- JSON is read strictly (RFC 8259, in UTF-8). What is not JSON ends the program
+-- with the line, the column (counted in letters) and what is wrong there. So
+-- does a question the document has no answer to, with the path.
+--
+-- For programs that run once. A file takes twice its size from the heap, and
+-- each value and each name in it 8 bytes, or up to 48 with what growing arrays
+-- leave behind. A text without a backslash in it is a cut of the file.
+
+-- One document: hidden behind Json, and free to change. name is what a stop
+-- calls it, text what was read. A mark is one value: the place of its first byte
+-- in the low 32 bits, and for a list or an object above them the place in marks
+-- where its insides stand: how many marks they are, then those marks, in an
+-- object a name, its value, a name, its value. So the item at a place in a list
+-- is found at once. whole is the mark of all of it.
+-- Once something has been put in, made is all of the document without its last
+-- bracket, and names the names of an object; text and the marks are then behind
+-- until it is asked again. What was there stays where it was, so the marks of its
+-- parts stay good. even says that made has no blanks but those json_written
+-- puts, taken that the document has gone into another. room is for one name.
+ref record JsonDocument:
+    name: string
+    text: string
+    marks: array(int)
+    whole: int
+    made: buffer
+    names: array(string)
+    behind: bool
+    even: bool
+    taken: bool
+    room: buffer
+end
+
+record Json:
+    doc: JsonDocument
+    mark: int
+end
+
+-- Reading.
+
+-- The JSON in the file at path, and the JSON in a text. A byte order mark in
+-- front is passed over.
+func json_read(path): return json_parsed(path, files_unmarked(files_read(path))) end
+
+func json_of(s): return json_parsed("the JSON text", files_unmarked(s)) end
+
+func json_parsed(name, s):
+    let doc = JsonDocument(name, s, new_array(int), 0, new_buffer(), new_array(string), false, false, false, new_buffer())
+    do json_parse(doc)
+    return Json(doc, doc.whole)
+end
+
+-- text into marks and whole, in one pass that never calls itself, so no nesting
+-- is too deep. stack holds the marks whose list or object is still open. The
+-- innermost open one is at base, with the base before it, and 1, above its place;
+-- on top of it lie the marks of its insides so far, which move to doc.marks when
+-- it closes. open is its bracket, 0 when none is open; the one that closes it is
+-- always 2 further on ({ is 123 and } 125, [ is 91 and ] 93).
+func json_parse(doc):
+    let s = doc.text
+    doc.marks = new_array(int)
+    let stack = new_array(int)
+    let top = 0
+    let base = -1
+    let open = 0
+    let at = json_skip(s, 0)
+    while true:
+        if open == '{':
+            if json_byte(s, at) != '"': do json_wanted(doc, at, "a name in double quotes") end
+            top = json_push(stack, top, at)
+            at = json_skip(s, json_text_end(doc, at))
+            if json_byte(s, at) != ':': do json_wanted(doc, at, "a colon after the name") end
+            at = json_skip(s, at + 1)
+        end
+        let c = json_byte(s, at)
+        if c == '{' or c == '[':
+            top = json_push(stack, top, (at | ((base + 1) << 32)))
+            base = top - 1
+            open = c
+            at = json_skip(s, at + 1)
+            if json_byte(s, at) != open + 2: continue end
+        else:
+            top = json_push(stack, top, at)
+            at = json_skip(s, json_plain_end(doc, at))
+        end
+        -- A value has ended, or an empty list or object is about to: whatever
+        -- closes here does, and then the comma before the next value is due.
+        while open != 0 and json_byte(s, at) == open + 2:
+            let link = count(doc.marks)
+            do add(doc.marks, top - base - 1)
+            for i in base + 1 until top: do add(doc.marks, get(stack, i)) end
+            let mark = get(stack, base)
+            do set(stack, base, (json_place(mark) | (link << 32)))
+            top = base + 1
+            base = (mark >> 32) - 1
+            open = 0
+            if base >= 0: open = json_byte(s, json_place(get(stack, base))) end
+            at = json_skip(s, at + 1)
+        end
+        if open == 0:
+            if at < length(s): do json_refuse(doc, at, concat("the JSON has ended, and more follows: ", json_rest(s, at))) end
+            doc.whole = get(stack, 0)
+            return 0
+        end
+        if json_byte(s, at) != ',': do json_wanted(doc, at, concat("a comma or ", json_closing(open))) end
+        let comma = at
+        at = json_skip(s, at + 1)
+        if json_byte(s, at) == open + 2: do json_refuse(doc, comma, concat("a comma too many: only ", json_closing(open), " comes after it")) end
+    end
+    return 0
+end
+
+func json_push(stack, top, mark):
+    if top == count(stack): do add(stack, mark) else: do set(stack, top, mark) end
+    return top + 1
+end
+
+func json_place(mark): return (mark & 4294967295) end
+
+-- The byte of text at at, or -1 when at is its end.
+func json_byte(s, at):
+    if at < length(s): return index(s, at) end
+    return -1
+end
+
+-- The first byte from at on that is not blank: the spaces, tabs and line ends
+-- between values. The first question alone settles nearly all of them.
+func json_skip(s, at):
+    while at < length(s) and index(s, at) <= ' ' and text_gap(index(s, at)): at = at + 1 end
+    return at
+end
+
+func json_closing(open):
+    if open == '{': return "}" end
+    return "]"
+end
+
+-- Where the value at at ends, when it is no list and no object.
+func json_plain_end(doc, at):
+    let c = json_byte(doc.text, at)
+    if c == '"': return json_text_end(doc, at) end
+    if c == '-' or text_digit(c): return json_number_end(doc, at) end
+    let rest = slice(doc.text, at, length(doc.text))
+    if text_begins(rest, "true") or text_begins(rest, "null"): return at + 4 end
+    if text_begins(rest, "false"): return at + 5 end
+    return json_wanted(doc, at, "a value (a text in double quotes, a number, true, false, null, [ or {)")
+end
+
+func json_number_end(doc, at):
+    let s = doc.text
+    if index(s, at) == '-': at = at + 1 end
+    let start = at
+    at = json_digits_end(doc, at)
+    if index(s, start) == '0' and at > start + 1: do json_refuse(doc, start, "a number may not have a 0 in front of its other digits") end
+    if json_byte(s, at) == '.': at = json_digits_end(doc, at + 1) end
+    let c = json_byte(s, at)
+    if c == 'e' or c == 'E':
+        c = json_byte(s, at + 1)
+        if c == '+' or c == '-': at = at + 1 end
+        at = json_digits_end(doc, at + 1)
+    end
+    return at
+end
+
+func json_digits_end(doc, at):
+    let s = doc.text
+    let start = at
+    while at < length(s) and index(s, at) >= '0' and index(s, at) <= '9': at = at + 1 end
+    if at == start: do json_wanted(doc, at, "a digit") end
+    return at
+end
+
+-- One past the end of the text whose first double quote is at at. Every escape
+-- and every letter in it is looked at, so that what gives it later need not.
+func json_text_end(doc, at):
+    let s = doc.text
+    let start = at
+    at = at + 1
+    while at < length(s):
+        let c = index(s, at)
+        if c == '"': return at + 1 end
+        if c == '\\':
+            at = json_escape_end(doc, at)
+        elif c >= 128:
+            let next = text_letter_end(s, at)
+            if next == at: do json_refuse(doc, at, concat("the byte ", json_hex(c), " here is not UTF-8; save the file as UTF-8")) end
+            at = next
+        elif c >= 32:
+            at = at + 1
+        elif c == '\n' or c == '\r':
+            do json_refuse(doc, start, "this text has no closing double quote on its line")
+        else:
+            do json_refuse(doc, at, concat("the byte ", json_hex(c), " may not stand in a text as it is; JSON writes ", json_escape(c)))
+        end
+    end
+    return json_refuse(doc, start, "this text has no closing double quote")
+end
+
+func json_escape_end(doc, at):
+    let c = json_byte(doc.text, at + 1)
+    if c < 0: return at + 1 end
+    if c == 'u':
+        if json_unit(doc.text, at) < 0: do json_refuse(doc, at, "\\u wants four hex digits after it") end
+        return at + 6
+    end
+    if json_unescaped(c) < 0: do json_refuse(doc, at, "this backslash means nothing here; a backslash of the text's own is written \\\\") end
+    return at + 2
+end
+
+-- The byte that a backslash and c stand for, or -1.
+func json_unescaped(c):
+    if c == '"' or c == '\\' or c == '/': return c end
+    if c == 'n': return '\n' end
+    if c == 't': return '\t' end
+    if c == 'r': return '\r' end
+    if c == 'b': return 8 end
+    if c == 'f': return 12 end
+    return -1
+end
+
+-- The number in the \uXXXX at at, or -1 when there is none.
+func json_unit(s, at):
+    if json_byte(s, at) != '\\' or json_byte(s, at + 1) != 'u': return -1 end
+    let n = 0
+    for i in at + 2 until at + 6:
+        let c = json_byte(s, i)
+        if text_digit(c):
+            n = n * 16 + c - '0'
+        elif c >= 'a' and c <= 'f':
+            n = n * 16 + c - 'a' + 10
+        elif c >= 'A' and c <= 'F':
+            n = n * 16 + c - 'A' + 10
+        else:
+            return -1
+        end
+    end
+    return n
+end
+
+func json_hex(c): return concat("0x", slice("0123456789abcdef", c / 16, c / 16 + 1), slice("0123456789abcdef", c % 16, c % 16 + 1)) end
+
+-- The stop for text that is not JSON: where, and what is wrong there.
+func json_refuse(doc, at, what):
+    let start = at
+    while start > 0 and index(doc.text, start - 1) != '\n': start = start - 1 end
+    let line = concat(", line ", decimal(text_count(slice(doc.text, 0, start), '\n') + 1))
+    -- A text of one line may itself be a line of something else.
+    if text_count(doc.text, '\n') == 0: line = "" end
+    return linux_fail(concat(doc.name, line, ", column ", decimal(text_letters(slice(doc.text, start, at)) + 1), ": ", what))
+end
+
+func json_wanted(doc, at, what):
+    let rest = json_rest(doc.text, at)
+    if at == length(doc.text): return json_refuse(doc, at, concat(what, " is wanted, and the text ends here")) end
+    if rest == "": return json_refuse(doc, at, concat(what, " is wanted, and the line ends here")) end
+    return json_refuse(doc, at, concat(what, " is wanted here, not ", rest))
+end
+
+-- What stands at at, for a stop to show: up to 20 letters of its line.
+func json_rest(s, at): return text_first(text_line(s, at).0, 20) end
+
+-- Asking.
+
+-- The value at path. It stops when there is none, as all below but json_there.
+func json_at(v, path): return Json(v.doc, json_found(v, path)) end
+
+-- Whether there is a value at path. null is JSON's word for no value, and
+-- counts as none here; json_kind tells the two apart. A name asked of a list with
+-- something in it is a slip in the path and no missing value, so it stops.
+func json_there(v, path):
+    let found = json_reach(v.doc, json_mark(v), path)
+    if found.1 > length(path): return json_first(v.doc, found.0) != 'n' end
+    let name = text_piece(path, found.1, '.').0
+    if json_first(v.doc, found.0) == '[' and json_size(v.doc, found.0) > 0 and not text_grouped(name): do json_missing(v.doc, found.0, name) end
+    return false
+end
+
+-- What kind of value is at path: "text", "number", "list", "object", "bool"
+-- (true or false) or "null".
+func json_kind(v, path):
+    let first = json_first(v.doc, json_found(v, path))
+    if first == '"': return "text" end
+    if first == '0': return "number" end
+    if first == '[': return "list" end
+    if first == '{': return "object" end
+    if first == 't': return "bool" end
+    return "null"
+end
+
+-- The text at path, or a number the way it is written there ("72.40"). Half of
+-- a \u pair on its own is no letter, and is given as the mark for a lost one,
+-- U+FFFD.
+func json_as_text(v, path):
+    let mark = json_found(v, path)
+    if json_first(v.doc, mark) == '"': return json_plain(v.doc.text, json_place(mark)) end
+    if json_first(v.doc, mark) == '0': return json_source(v.doc, mark) end
+    return json_unfit(v.doc, mark, "a text or a number")
+end
+
+-- The whole number at path. 5.0 and 1e3 are whole numbers; 72.4 is not one and
+-- stops the program.
+func json_whole(v, path):
+    let mark = json_found(v, path)
+    let n = json_scaled(v.doc, mark, 0)
+    if not n.1: return json_unfit(v.doc, mark, "a whole number") end
+    return n.0
+end
+
+-- The number at path to the nearest one with places digits after its point, a
+-- half going away from 0, and given without the point: 72.46 is 72 with 0
+-- places, 725 with 1 (tenths) and 7246 with 2 (cents).
+func json_rounded(v, path, places):
+    if places < 0 or places > 18: do linux_fail(concat("json_rounded takes 0 to 18 places after the point, not ", decimal(places))) end
+    return json_scaled(v.doc, json_found(v, path), places).0
+end
+
+-- Whether what is at path is true, and not false.
+func json_is_true(v, path):
+    let mark = json_found(v, path)
+    if json_first(v.doc, mark) != 't': return json_unfit(v.doc, mark, "true or false") end
+    return index(v.doc.text, json_place(mark)) == 't'
+end
+
+-- The values in the list or the object at path, in their order: an array.
+func json_items(v, path):
+    let mark = json_found(v, path)
+    let first = json_first(v.doc, mark)
+    if first != '[' and first != '{': return json_unfit(v.doc, mark, "a list or an object") end
+    let items = new_array(Json)
+    for i in 0 until json_size(v.doc, mark):
+        if first == '[' or i % 2 == 1: do add(items, Json(v.doc, json_inside(v.doc, mark, i))) end
+    end
+    return items
+end
+
+-- The names in the object at path: an array, in the order of its json_items.
+func json_names(v, path):
+    let mark = json_found(v, path)
+    if json_first(v.doc, mark) != '{': return json_unfit(v.doc, mark, "an object") end
+    let names = new_array(string)
+    for i in 0 until json_size(v.doc, mark):
+        if i % 2 == 0: do add(names, json_plain(v.doc.text, json_place(json_inside(v.doc, mark, i)))) end
+    end
+    return names
+end
+
+-- The byte that tells the kind of the value at mark: its first, but '0' for any
+-- number and 't' for false too.
+func json_first(doc, mark):
+    let c = index(doc.text, json_place(mark))
+    if c == '-' or text_digit(c): return '0' end
+    if c == 'f': return 't' end
+    return c
+end
+
+-- How many marks the list or the object at mark has inside it, and the one at i:
+-- in an object a name when i is even, and its value after it.
+func json_size(doc, mark): return get(doc.marks, (mark >> 32)) end
+
+func json_inside(doc, mark, i): return get(doc.marks, (mark >> 32) + 1 + i) end
+
+-- Whether v is all of its document, and no part of it.
+func json_all(v): return json_place(v.mark) == json_place(v.doc.whole) end
+
+-- The mark of v. When it is the whole document, and more has been put into that,
+-- it is read again first.
+func json_mark(v):
+    let doc = v.doc
+    if not json_all(v): return v.mark end
+    if doc.behind:
+        doc.text = json_so_far(doc)
+        do json_parse(doc)
+        doc.behind = false
+    end
+    return doc.whole
+end
+
+-- The mark at path from v, or the stop that says where the way there ends.
+func json_found(v, path):
+    let found = json_reach(v.doc, json_mark(v), path)
+    if found.1 > length(path): return found.0 end
+    return json_missing(v.doc, found.0, text_piece(path, found.1, '.').0)
+end
+
+-- The way along path from mark: (the mark reached, the place in path of what is
+-- still to be found there), that place past the end of path when nothing is.
+func json_reach(doc, mark, path):
+    let from = 0
+    if path == "": from = 1 end
+    while from <= length(path):
+        let step = json_step(doc, mark, path, from)
+        if step.1 < 0: return (mark, from) end
+        mark = step.0
+        from = step.1 + 1
+    end
+    return (mark, from)
+end
+
+-- One step of it: (the mark that path names at from, where that name ends in
+-- path), or (0, -1).
+func json_step(doc, mark, path, from):
+    let best = (0, -1)
+    if json_first(doc, mark) == '[':
+        let n = text_string_whole(path, from, length(path))
+        if n.0 and n.1 < json_size(doc, mark) and json_name_ends(path, n.2): best = (json_inside(doc, mark, n.1), n.2) end
+    elif json_first(doc, mark) == '{':
+        let i = 0
+        while i < json_size(doc, mark):
+            let stop = json_fits(doc, json_place(json_inside(doc, mark, i)) + 1, path, from)
+            if stop >= 0 and stop >= best.1: best = (json_inside(doc, mark, i + 1), stop) end
+            i = i + 2
+        end
+    end
+    return best
+end
+
+func json_name_ends(path, at): return at == length(path) or index(path, at) == '.' end
+
+-- Where in path the name whose first letter is at at ends, when it is the one
+-- that path has at from; or -1. The name is compared as it stands in text, up
+-- to a backslash, and then without its escapes.
+func json_fits(doc, at, path, from):
+    let s = doc.text
+    let to = from
+    let i = at
+    let c = index(s, i)
+    while to < length(path) and c == index(path, to) and c != '"' and c != '\\':
+        i = i + 1
+        to = to + 1
+        c = index(s, i)
+    end
+    if c == '\\':
+        do shorten(doc.room, 0)
+        do json_add_plain(doc.room, s, at)
+        to = from + buffer_length(doc.room)
+        if to > length(path) or not text_is(doc.room, 0, to - from, slice(path, from, to)): return -1 end
+    elif c != '"':
+        return -1
+    end
+    if json_name_ends(path, to): return to end
+    return -1
+end
+
+-- A number, true, false or null as it stands in the text that was read; it ends
+-- where that does, or at a blank, a comma or a bracket.
+func json_source(doc, mark): return slice(doc.text, json_place(mark), json_word_end(doc.text, json_place(mark))) end
+
+func json_word_end(s, at):
+    while at < length(s) and index(s, at) > ' ' and index(s, at) != ',' and index(s, at) != ']' and index(s, at) != '}': at = at + 1 end
+    return at
+end
+
+-- The text whose first double quote is at at, without its escapes.
+func json_plain(s, at):
+    let from = at + 1
+    at = from
+    while index(s, at) != '"' and index(s, at) != '\\': at = at + 1 end
+    if index(s, at) == '"': return slice(s, from, at) end
+    let b = new_buffer()
+    do json_add_plain(b, s, from)
+    return freeze(b)
+end
+
+-- The same onto b's end, from the text's first letter at at.
+func json_add_plain(b, s, at):
+    let from = at
+    while index(s, at) != '"':
+        if index(s, at) != '\\':
+            at = at + 1
+            continue
+        end
+        do extend(b, slice(s, from, at))
+        let n = json_unit(s, at)
+        if n < 0:
+            do append(b, json_unescaped(index(s, at + 1)))
+            at = at + 2
+        else:
+            at = at + 6
+            let low = json_unit(s, at)
+            if n >= 55296 and n < 56320 and low >= 56320 and low < 57344:
+                n = 65536 + (n - 55296) * 1024 + low - 56320
+                at = at + 6
+            elif n >= 55296 and n < 57344:
+                n = 65533
+            end
+            do json_add_letter(b, n)
+        end
+        from = at
+    end
+    return extend(b, slice(s, from, at))
+end
+
+-- The letter numbered n onto b's end in UTF-8.
+func json_add_letter(b, n):
+    if n < 128:
+        do append(b, n)
+        return 0
+    end
+    if n < 2048:
+        do append(b, 192 + (n >> 6))
+    else:
+        if n < 65536:
+            do append(b, 224 + (n >> 12))
+        else:
+            do append(b, 240 + (n >> 18))
+            do append(b, 128 + ((n >> 12) & 63))
+        end
+        do append(b, 128 + ((n >> 6) & 63))
+    end
+    do append(b, 128 + (n & 63))
+    return 0
+end
+
+-- The number at mark to the nearest with places digits behind its point, and
+-- without the point: (that, whether nothing was rounded off). It is worked out
+-- from the digits as they are written.
+func json_scaled(doc, mark, places):
+    if json_first(doc, mark) != '0': return json_unfit(doc, mark, "a number") end
+    let s = json_source(doc, mark)
+    let e = 0
+    while e < length(s) and index(s, e) != 'e' and index(s, e) != 'E': e = e + 1 end
+    -- How many of the digits count: those before the point, places, and what the
+    -- exponent says.
+    let keep = length(text_piece(slice(s, 0, e), 0, '.').0) + places
+    if index(s, 0) == '-': keep = keep - 1 end
+    if e < length(s): keep = keep + json_exponent(slice(s, e + 1, length(s))) end
+    let n = text_kept(slice(s, 0, e), keep)
+    if not n.0: return json_large(doc, mark, places) end
+    return (n.1, n.2)
+end
+
+-- An exponent, "-3" or "+08"; one past any that matters is 4000000000.
+func json_exponent(s):
+    let n = 0
+    for c in s:
+        if text_digit(c) and n < 4000000000: n = n * 10 + c - '0' end
+    end
+    if n > 4000000000: n = 4000000000 end
+    if index(s, 0) == '-': return -n end
+    return n
+end
+
+-- The stops of asking.
+
+func json_large(doc, mark, places):
+    let size = "to give"
+    if places > 0: size = concat("to give with ", decimal(places), " places after its point") end
+    return linux_fail(concat(doc.name, ": ", json_called(doc, mark), " is ", json_shown(doc, mark), ", too large ", size))
+end
+
+func json_unfit(doc, mark, wanted): return linux_fail(concat(doc.name, ": ", json_called(doc, mark), " is ", json_shown(doc, mark), ", and ", wanted, " is wanted")) end
+
+func json_missing(doc, mark, name):
+    return linux_fail(concat(doc.name, ": there is no ", text_shown(name), " in ", json_called(doc, mark), ", which is ", json_shown(doc, mark)))
+end
+
+-- What stands at mark, for a stop: a text, a number or a word as it is, a list
+-- by its size and an object by its first names.
+func json_shown(doc, mark):
+    let first = json_first(doc, mark)
+    if first == '"': return concat("the text ", text_shown(json_plain(doc.text, json_place(mark)))) end
+    if first == '0': return concat("the number ", text_first(json_source(doc, mark), 60)) end
+    if first == '[': return concat("a list of ", text_commas(json_size(doc, mark)), ", counted from 0") end
+    if first != '{': return json_source(doc, mark) end
+    if json_size(doc, mark) == 0: return "an object with nothing in it" end
+    let b = new_buffer()
+    do extend(b, "an object with ")
+    let i = 0
+    while i < json_size(doc, mark) and i < 24:
+        if i > 0: do extend(b, ", ") end
+        do extend(b, text_first(json_plain(doc.text, json_place(json_inside(doc, mark, i))), 60))
+        i = i + 2
+    end
+    if i < json_size(doc, mark): do extend(b, ", ...") end
+    return freeze(b)
+end
+
+-- The path to mark from all of its document, which is "it": its first 300
+-- letters.
+func json_called(doc, mark):
+    let here = doc.whole
+    let b = new_buffer()
+    while here != mark:
+        -- The last value inside that does not begin after mark is it, or holds it.
+        let i = json_size(doc, here) - 1
+        while json_place(json_inside(doc, here, i)) > json_place(mark): i = i - 1 end
+        if buffer_length(b) > 0: do extend(b, ".") end
+        if json_first(doc, here) == '[': do extend(b, decimal(i)) else: do extend(b, json_plain(doc.text, json_place(json_inside(doc, here, i - 1)))) end
+        here = json_inside(doc, here, i)
+    end
+    if buffer_length(b) == 0: return "it" end
+    if buffer_length(b) > 300: return concat(text_first(freeze(b), 300), "...") end
+    return freeze(b)
+end
+
+-- Making.
+
+-- Each puts one more value at the end of v, a list or an object: json_of("[]") and
+-- json_of("{}") are new ones, and one that was read will do too. It is a text, a
+-- whole number, or any other Json, which is copied as it is then. In an object it
+-- goes under name, which must be new there; in a list there are no names, and
+-- name is "". Only a whole document can be put into, not a part of one. They
+-- return 0.
+func json_put_text(v, name, s): return json_quote(json_open(v, name), s) end
+
+func json_put_whole(v, name, n):
+    do extend(json_open(v, name), decimal(n))
+    return 0
+end
+
+func json_put(v, name, value):
+    let s = json_written(value)
+    let doc = value.doc
+    if json_all(value): doc.taken = true end
+    do extend(json_open(v, name), s)
+    return 0
+end
+
+-- v as JSON on one line, to print or to send on. What was read keeps its numbers
+-- and its texts as they are written there, and only the blanks between them are
+-- made even.
+func json_written(v):
+    if not json_all(v): return json_even(v.doc.text, json_place(v.mark)) end
+    if v.doc.even: return json_so_far(v.doc) end
+    return json_even(json_so_far(v.doc), json_place(v.mark))
+end
+
+-- The same as the whole of the file at path, and a newline, as files_save does it.
+func json_save(path, v): return files_save(path, concat(json_written(v), "\n")) end
+
+-- All of a document as text, what was put into it last too.
+func json_so_far(doc):
+    if not doc.behind: return doc.text end
+    let made = doc.made
+    do extend(made, json_closing(buffer_get(made, json_place(doc.whole))))
+    let s = freeze(made)
+    do shorten(made, buffer_length(made) - 1)
+    return s
+end
+
+-- The value at at in text that has been read already, with one blank after each
+-- comma and colon and no other outside its texts.
+func json_even(s, at):
+    let b = new_buffer()
+    let depth = 0
+    while true:
+        let c = index(s, at)
+        if c == '{' or c == '[': depth = depth + 1 end
+        if c == '}' or c == ']': depth = depth - 1 end
+        let next = at + 1
+        if c == '"': next = json_quoted_end(s, at) end
+        if c == '-' or text_digit(c) or (c >= 'a' and c <= 'z'): next = json_word_end(s, at) end
+        if not text_gap(c): do extend(b, slice(s, at, next)) end
+        if c == ',' or c == ':': do extend(b, " ") end
+        if depth == 0: return freeze(b) end
+        at = next
+    end
+    return ""
+end
+
+func json_quoted_end(s, at):
+    at = at + 1
+    while index(s, at) != '"':
+        if index(s, at) == '\\': at = at + 1 end
+        at = at + 1
+    end
+    return at + 1
+end
+
+-- What v holds so far, ready for the next value: after a comma and its name.
+func json_open(v, name):
+    let doc = v.doc
+    let made = doc.made
+    let open = index(doc.text, json_place(doc.whole))
+    if not json_all(v): do linux_fail("a part of JSON cannot be put into, only all of it: make a new one of the parts") end
+    if doc.taken: do linux_fail("JSON that has been put into another cannot be put into any more: the other would not have it") end
+    if open != '{' and open != '[': do json_unfit(doc, doc.whole, "a list or an object") end
+    if buffer_length(made) == 0:
+        let last = length(doc.text) - 1
+        while text_gap(index(doc.text, last)): last = last - 1 end
+        while text_gap(index(doc.text, last - 1)): last = last - 1 end
+        do extend(made, slice(doc.text, 0, last))
+        doc.even = last == 1
+        if open == '{': doc.names = json_names(v, "") end
+    end
+    if open == '{':
+        for other in doc.names:
+            if other == name: do linux_fail(concat("a JSON object has each name once, and there is a ", text_shown(name), " in this one already")) end
+        end
+        do add(doc.names, name)
+    elif name != "":
+        do linux_fail(concat("what is put into a JSON list has no name, and this has one: ", text_shown(name)))
+    end
+    if buffer_length(made) > json_place(doc.whole) + 1: do extend(made, ", ") end
+    if open == '{':
+        do json_quote(made, name)
+        do extend(made, ": ")
+    end
+    doc.behind = true
+    return made
+end
+
+-- s onto b's end as JSON writes a text. 0.
+func json_quote(b, s):
+    let from = 0
+    let at = 0
+    do extend(b, "\"")
+    while at < length(s):
+        let c = index(s, at)
+        if c >= 128:
+            let next = text_letter_end(s, at)
+            if next == at: do linux_fail(concat("the byte ", json_hex(c), " is not UTF-8, and JSON takes nothing else: ", text_shown(s))) end
+            at = next
+        else:
+            if c < 32 or c == '"' or c == '\\':
+                do extend(b, slice(s, from, at), json_escape(c))
+                from = at + 1
+            end
+            at = at + 1
+        end
+    end
+    do extend(b, slice(s, from, at), "\"")
+    return 0
+end
+
+-- The byte c as JSON must write it in a text.
+func json_escape(c):
+    if c == '"': return "\\\"" end
+    if c == '\\': return "\\\\" end
+    if c == '\n': return "\\n" end
+    if c == '\r': return "\\r" end
+    if c == '\t': return "\\t" end
+    return concat("\\u00", slice(json_hex(c), 2, 4))
+end

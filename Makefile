@@ -15,8 +15,8 @@ scans_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb lib/child.herb che
 
 # The everyday library (lib/README.md), its units in the order they need one
 # another, and the examples written on it.
-EVERYDAY := linux text sha256 files program random csv clock terminal
-EVERYDAY_APPS := election snake countdown prompter overdue
+EVERYDAY := linux text sha256 files program random csv clock terminal json
+EVERYDAY_APPS := election snake countdown prompter overdue feedsheet weather
 
 all: $(SCANNER)
 

@@ -19435,4 +19435,637 @@ ended with status 0, the settings changed, the other page still up, no cursor, l
 |                    |
 ----
 end
-cases 411
+case json: a file is read, a byte order mark in front of it passed over, and asked by paths; items of a list and of an object, names in their order, and the kind of each value
+libs linux text files json
+source until ----
+func main():
+    do files_save("feed.json", "\xef\xbb\xbf{\"title\": \"Two Rivers\",\r\n \"items\": [{\"id\": 7, \"live\": true}, {\"id\": 8, \"live\": false}],\n \"next\": null, \"rate\": -0.5, \"none\": [], \"more\": {}}\n")
+    let feed = json_read("feed.json")
+    do flogger(concat(json_as_text(feed, "title"), ", ", json_as_text(feed, "items.1.id"), "\n"))
+    for story in json_items(feed, "items"): do flogger(concat("story ", json_as_text(story, "id"), " ", json_kind(story, "live"), "\n")) end
+    let names = json_names(feed, "")
+    for i, v in json_items(feed, ""): do flogger(concat(get(names, i), ": ", json_kind(v, ""), "\n")) end
+    let first = json_at(feed, "items.0")
+    return (json_whole(first, "id"), json_is_true(first, "live"), json_is_true(feed, "items.1.live"), count(json_items(feed, "none")), count(json_items(feed, "more")), count(json_names(feed, "more")))
+end
+----
+stdout until ----
+Two Rivers, 8
+story 7 bool
+story 8 bool
+title: text
+items: list
+next: null
+rate: number
+none: list
+more: object
+(7, true, false, 0, 0, 0)
+----
+end
+case json: json_there is true for a value, and false for a name that is not there, for null, for a place past a list's end, for a path that goes on from a text, a number or null, and for one with a dot too many; a name asked of a list with something in it stops the program
+libs linux text files json
+source until ----
+func main():
+    let v = json_of("{\"a\": {\"b\": [1, {\"c\": false}, null]}, \"t\": \"x\", \"z\": null, \"e\": \"\", \"o\": 0}")
+    for path in text_split("|a|a.b|a.b.0|a.b.1.c|t|e|o", "|"):
+        if json_there(v, path): do flogger("yes ") else: do flogger("NO ") end
+    end
+    for path in text_split("b|z|z.a|a.b.2|a.b.3|a.b.99999999999999999999|a.b.1.c.d|t.0|o.0|a.|.a|a..b|A|a b|t ", "|"):
+        if json_there(v, path): do flogger("YES ") else: do flogger("no ") end
+    end
+    do flogger("\n")
+    for path in text_split("l.name|l.0.name", "|"):
+        if json_there(json_of("{\"l\": []}"), path): do flogger("YES") else: do flogger("no ") end
+    end
+    do flogger("\n")
+    for path in text_split("a.b.-1|a.b.+1|a.b.x|a.b.|a.b.0x|a.b.c.d", "|"):
+        if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0:
+            do json_there(v, path)
+            do linux_done("ANSWERED\n")
+        end
+        do linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+    end
+    return (json_there(json_of("null"), ""), json_there(json_of("[]"), ""), json_there(json_of("[]"), "0"), json_kind(json_at(v, "z"), ""))
+end
+----
+stdout until ----
+yes yes yes yes yes yes yes yes no no no no no no no no no no no no no no no 
+no no 
+(false, true, false, "null")
+----
+stderr until ----
+a.out: the JSON text: there is no "-1" in a.b, which is a list of 3, counted from 0
+a.out: the JSON text: there is no "+1" in a.b, which is a list of 3, counted from 0
+a.out: the JSON text: there is no "x" in a.b, which is a list of 3, counted from 0
+a.out: the JSON text: there is no "" in a.b, which is a list of 3, counted from 0
+a.out: the JSON text: there is no "0x" in a.b, which is a list of 3, counted from 0
+a.out: the JSON text: there is no "c" in a.b, which is a list of 3, counted from 0
+----
+end
+case json: a name with dots in it is found, the longest that fits first; of a name given twice the last; one written with escapes is the same name; and one that is empty stands between two dots
+libs linux text files json
+source until ----
+func main():
+    let v = json_of("{\"1\": \"one\", \"1.0\": {\"2\": \"in\"}, \"1.0.2\": \"whole\", \"f\": {\"main\": {\"py\": 1}, \"main.py\": {\"size\": 2}}, \"twice\": 3, \"twice\": 4, \"caf\\u00e9\": 5, \"\\u0061\\\"b\": 6, \"\": {\"\": 7}, \"p\": {\"\": {\"v\": 8}}}")
+    let paths = text_split("1|1.0.2|f.main.py.size|twice|caf\xc3\xa9|a\"b|.|p..v", "|")
+    for path in paths: do flogger(concat(json_as_text(v, path), "\n")) end
+    -- What a name from json_names leads to is always the thing itself, but for the empty name.
+    let names = json_names(v, "")
+    return (count(names), get(names, 6), get(names, 7), length(get(names, 8)), json_kind(v, "1.0"), json_there(v, "f.main.py"), json_there(v, "f.main.py.x"))
+end
+----
+stdout until ----
+one
+whole
+2
+4
+5
+6
+7
+8
+(10, "café", "a\"b", 0, "object", true, false)
+----
+end
+case json: a name with escapes in it is looked past, and found, without taking any memory
+libs linux text files json
+source until ----
+func mark(): return buffer_address(new_buffer()) end
+
+func main():
+    let v = json_of("{\"\\u6771\\u4eac\": 1, \"caf\\u00e9\\n\": 2, \"\\u0061b\": 3, \"last\": 4}")
+    let sum = json_whole(v, "last") + json_whole(v, "ab")
+    let m0 = mark()
+    let m1 = mark()
+    for i in 0 until 1000:
+        if json_there(v, "ab") and not json_there(v, "a") and not json_there(v, "abc"): sum = sum + 1 end
+    end
+    return (sum, json_whole(v, "\xe6\x9d\xb1\xe4\xba\xac"), mark() - m1 - (m1 - m0))
+end
+----
+stdout until ----
+(1007, 1, 0)
+----
+end
+case json: every escape of a text, letters of one to four bytes both ways, a pair of \u as one letter, and half of a pair on its own as U+FFFD; what has no backslash stays as it is, a DEL and U+2028 too
+libs linux text files json
+source until ----
+func show(s):
+    for c in json_as_text(json_of(concat("[", s, "]")), "0"): do flogger(concat(decimal(c), " ")) end
+    do flogger("\n")
+    return 0
+end
+
+func main():
+    do show("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"")
+    do show("\"\\u0000\\u007f\\u0080\\u07fF\\u0800\\uFFFF\"")
+    do show("\"\\ud800\\udc00\\uDBFF\\uDFFF\\ud840\\udc00\"")
+    do show("\"\\ud83dx\\ude00\\ud83d\\n\\ud83d\\ud83d\\ude00\\ud83d\"")
+    do show("\"\\ud7ff\\ud800x\\udfff\\ude00\"")
+    do show("\"\\ud83d\\ue000\\ud83d\\udbff\"")
+    do show("\"\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf\xee\x80\x80\xef\xbf\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf\"")
+    do show("\"\"")
+    let v = json_of("[72.40, -0, 1E+2, \"72\"]")
+    return (json_as_text(v, "0"), json_as_text(v, "1"), json_as_text(v, "2"), json_as_text(v, "3"))
+end
+----
+stdout until ----
+34 92 47 8 12 10 13 9 
+0 127 194 128 223 191 224 160 128 239 191 191 
+240 144 128 128 244 143 191 191 240 160 128 128 
+239 191 189 120 239 191 189 239 191 189 10 239 191 189 240 159 152 128 239 191 189 
+237 159 191 239 191 189 120 239 191 189 239 191 189 
+239 191 189 238 128 128 239 191 189 239 191 189 
+127 194 128 223 191 224 160 128 237 159 191 238 128 128 239 191 191 240 144 128 128 244 143 191 191 
+
+("72.40", "-0", "1E+2", "72")
+----
+end
+case json: a whole number is read however it is written, up to both ends of an int, and never rounded: 72.4 stops the program, and so does one past an end
+libs linux text files json
+source until ----
+func try(s):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0:
+        do flogger(concat(decimal(json_whole(json_of(s), "")), "\n"))
+        do process_exit(0)
+    end
+    return linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+end
+
+func main():
+    for s in text_split("5.0|1e3|12.50e1|1200e-2|-0|-0.0|0e99999999999999999999|9223372036854775807|-9223372036854775808|922337203685477580.70E1", "|"): do try(s) end
+    for s in text_split("72.4|0.0001|1e-99999999999999999999|-7.5|9223372036854775808|-9223372036854775809|1e19|1e99999999999999999999|1e18446744073709551617|\"5\"|true", "|"): do try(s) end
+    return 0
+end
+----
+stdout until ----
+5
+1000
+125
+12
+0
+0
+0
+9223372036854775807
+-9223372036854775808
+9223372036854775807
+0
+----
+stderr until ----
+a.out: the JSON text: it is the number 72.4, and a whole number is wanted
+a.out: the JSON text: it is the number 0.0001, and a whole number is wanted
+a.out: the JSON text: it is the number 1e-99999999999999999999, and a whole number is wanted
+a.out: the JSON text: it is the number -7.5, and a whole number is wanted
+a.out: the JSON text: it is the number 9223372036854775808, too large to give
+a.out: the JSON text: it is the number -9223372036854775809, too large to give
+a.out: the JSON text: it is the number 1e19, too large to give
+a.out: the JSON text: it is the number 1e99999999999999999999, too large to give
+a.out: the JSON text: it is the number 1e18446744073709551617, too large to give
+a.out: the JSON text: it is the text "5", and a number is wanted
+a.out: the JSON text: it is true, and a number is wanted
+----
+end
+case json: a number to the nearest one with so many places after its point, a half away from 0 on both sides, exactly; and its stops
+libs linux text files json
+source until ----
+func main():
+    let v = json_of("[72.46, 72.5, -72.5, 72.49999999999999999999, 0.5, -0.4, 1.005, 1e2, 0.05, 0.005, 99.995, 1e-30]")
+    for i, x in json_items(v, ""): do flogger(concat(decimal(json_rounded(x, "", 0)), " ", decimal(json_rounded(v, concat(decimal(i)), 1)), " ", decimal(json_rounded(x, "", 2)), "\n")) end
+    do flogger(concat(decimal(json_rounded(json_of("-9.223372036854775808"), "", 18)), " ", decimal(json_rounded(json_of("9223372036854775807.4"), "", 0)), "\n"))
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0: return json_rounded(json_of("{\"n\": 9.3}"), "n", 18) end
+    do linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0: return json_rounded(json_of("9223372036854775807.5"), "", 0) end
+    do linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0: return json_rounded(v, "0", 19) end
+    do linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+    return json_rounded(v, "0", -1)
+end
+----
+stdout until ----
+72 725 7246
+73 725 7250
+-73 -725 -7250
+72 725 7250
+1 5 50
+0 -4 -40
+1 10 101
+100 1000 10000
+0 1 5
+0 0 1
+100 1000 10000
+0 0 0
+-9223372036854775808 9223372036854775807
+----
+stderr until ----
+a.out: the JSON text: n is the number 9.3, too large to give with 18 places after its point
+a.out: the JSON text: it is the number 9223372036854775807.5, too large to give
+a.out: json_rounded takes 0 to 18 places after the point, not 19
+a.out: json_rounded takes 0 to 18 places after the point, not -1
+----
+status 1
+end
+case json: what is not JSON stops the program with the line, when it has more than one, the column in letters and what was wanted: values, names, colons, commas, and what follows the end
+libs linux text files json
+source until ----
+func try(s):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0:
+        do json_of(s)
+        do flogger("TAKEN\n")
+        do process_exit(0)
+    end
+    return linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+end
+
+func main():
+    for s in text_split("| \n |[1,\r\n  2,\n  x]|[1 2]|[1}|[1,]|{\"a\":1 , }|{\"a\"}|{\"a\":}|{a:1}|{1:2}|{\"a\":1 \"b\":2}|{,}|[,1]|[1,,2]|]|[1,2|{\"a\":1|{\"a\":|{\"a\"|{", "|"): do try(s) end
+    for s in text_split("True|'a'|nul|NaN|-Infinity|[\"\xc3\xa9\", \xc3\xbc]|1 2|{}{}|{\"a\":1}\n{\"a\":2}\n|[1] // one|nulls|\x00|\xc2\xa01", "|"): do try(s) end
+    return linux_done("")
+end
+----
+stdout until ----
+----
+stderr until ----
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted, and the text ends here
+a.out: the JSON text, line 2, column 2: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted, and the text ends here
+a.out: the JSON text, line 3, column 3: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not x]
+a.out: the JSON text, column 4: a comma or ] is wanted here, not 2]
+a.out: the JSON text, column 3: a comma or ] is wanted here, not }
+a.out: the JSON text, column 3: a comma too many: only ] comes after it
+a.out: the JSON text, column 8: a comma too many: only } comes after it
+a.out: the JSON text, column 5: a colon after the name is wanted here, not }
+a.out: the JSON text, column 6: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not }
+a.out: the JSON text, column 2: a name in double quotes is wanted here, not a:1}
+a.out: the JSON text, column 2: a name in double quotes is wanted here, not 1:2}
+a.out: the JSON text, column 8: a comma or } is wanted here, not "b":2}
+a.out: the JSON text, column 2: a name in double quotes is wanted here, not ,}
+a.out: the JSON text, column 2: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not ,1]
+a.out: the JSON text, column 4: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not ,2]
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not ]
+a.out: the JSON text, column 5: a comma or ] is wanted, and the text ends here
+a.out: the JSON text, column 7: a comma or } is wanted, and the text ends here
+a.out: the JSON text, column 6: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted, and the text ends here
+a.out: the JSON text, column 5: a colon after the name is wanted, and the text ends here
+a.out: the JSON text, column 2: a name in double quotes is wanted, and the text ends here
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not True
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not 'a'
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not nul
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not NaN
+a.out: the JSON text, column 2: a digit is wanted here, not Infinity
+a.out: the JSON text, column 7: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not ü]
+a.out: the JSON text, column 3: the JSON has ended, and more follows: 2
+a.out: the JSON text, column 3: the JSON has ended, and more follows: {}
+a.out: the JSON text, line 2, column 1: the JSON has ended, and more follows: {"a":2}
+a.out: the JSON text, column 5: the JSON has ended, and more follows: // one
+a.out: the JSON text, column 5: the JSON has ended, and more follows: s
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not \x00
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not  1
+----
+end
+case json: a number or a text that is not written as JSON has it stops the program at its place: digits, zeros in front, quotes, escapes, bytes below 32 and bytes that are not UTF-8
+libs linux text files json
+source until ----
+func try(s):
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0:
+        do json_of(s)
+        do flogger("TAKEN\n")
+        do process_exit(0)
+    end
+    return linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+end
+
+func main():
+    for s in text_split("01|-007|[1.]|.5|+1|1.e2|1e|1e+|- 1|-\n1|0x1F|1_000", "|"): do try(s) end
+    for s in text_split("\"abc|\"ab\ncd\"|\"ab\r\ncd\"|\"a\tb\"|\"a\x00\"|\"a\\qb\"|\"a\\|\"\\u12g4\"|\"\\u12G4\"|\"a\x1f\"|\"\\u12|\"C:\\Users\"", "|"): do try(s) end
+    for s in text_split("\"\x80\"|\"caf\xe9\"|\"\xc0\xaf\"|\"\xc1\xbf\"|\"\xc3\"|\"\xe0\x9f\xbf\"|\"\xed\xa0\x80\"|\"\xf0\x8f\xbf\xbf\"|\"\xf4\x90\x80\x80\"|\"\xf5\x80\x80\x80\"|\"\xf0\x9f\x98|\xff\xfe1\x00", "|"): do try(s) end
+    return linux_done("")
+end
+----
+stdout until ----
+----
+stderr until ----
+a.out: the JSON text, column 1: a number may not have a 0 in front of its other digits
+a.out: the JSON text, column 2: a number may not have a 0 in front of its other digits
+a.out: the JSON text, column 4: a digit is wanted here, not ]
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not .5
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not +1
+a.out: the JSON text, column 3: a digit is wanted here, not e2
+a.out: the JSON text, column 3: a digit is wanted, and the text ends here
+a.out: the JSON text, column 4: a digit is wanted, and the text ends here
+a.out: the JSON text, column 2: a digit is wanted here, not  1
+a.out: the JSON text, line 1, column 2: a digit is wanted, and the line ends here
+a.out: the JSON text, column 2: the JSON has ended, and more follows: x1F
+a.out: the JSON text, column 2: the JSON has ended, and more follows: _000
+a.out: the JSON text, column 1: this text has no closing double quote
+a.out: the JSON text, line 1, column 1: this text has no closing double quote on its line
+a.out: the JSON text, line 1, column 1: this text has no closing double quote on its line
+a.out: the JSON text, column 3: the byte 0x09 may not stand in a text as it is; JSON writes \t
+a.out: the JSON text, column 3: the byte 0x00 may not stand in a text as it is; JSON writes \u0000
+a.out: the JSON text, column 3: this backslash means nothing here; a backslash of the text's own is written \\
+a.out: the JSON text, column 1: this text has no closing double quote
+a.out: the JSON text, column 2: \u wants four hex digits after it
+a.out: the JSON text, column 2: \u wants four hex digits after it
+a.out: the JSON text, column 3: the byte 0x1f may not stand in a text as it is; JSON writes \u001f
+a.out: the JSON text, column 2: \u wants four hex digits after it
+a.out: the JSON text, column 4: this backslash means nothing here; a backslash of the text's own is written \\
+a.out: the JSON text, column 2: the byte 0x80 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 5: the byte 0xe9 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 2: the byte 0xc0 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 2: the byte 0xc1 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 2: the byte 0xc3 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 2: the byte 0xe0 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 2: the byte 0xed here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 2: the byte 0xf0 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 2: the byte 0xf4 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 2: the byte 0xf5 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 2: the byte 0xf0 here is not UTF-8; save the file as UTF-8
+a.out: the JSON text, column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not ��1\x00
+----
+end
+case json: a question the document has no answer to stops with the file, the path from its top and what is there instead
+libs linux text files json
+source until ----
+func ask(v, n):
+    if n == 0: do json_at(v, "itms") end
+    if n == 1: do json_as_text(v, "items.0.headline") end
+    if n == 2: do json_as_text(v, "items.2") end
+    if n == 3: do json_as_text(v, "items.first") end
+    if n == 4: do json_as_text(v, "items.0.title.main") end
+    if n == 5: do json_as_text(json_at(v, "items.1"), "x.y.z") end
+    if n == 6: do json_as_text(v, "items.0.by") end
+    if n == 7: do json_as_text(v, "items.0.live") end
+    if n == 8: do json_as_text(v, "items") end
+    if n == 9: do json_items(v, "items.0.title") end
+    if n == 10: do json_names(v, "items") end
+    if n == 11: do json_is_true(v, "items.0.words") end
+    if n == 12: do json_whole(json_at(v, "items.0"), "title") end
+    if n == 13: do json_names(json_of("[]"), "") end
+    if n == 14: do json_at(v, "items.0.") end
+    if n == 15: do json_at(json_of("{\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1,\"i\":1,\"j\":1,\"k\":1,\"l\":1,\"m\":1}"), "z") end
+    if n == 16: do json_kind(v, "z") end
+    if n == 17: do json_items(v, "z") end
+    if n == 18: do json_read("nowhere.json") end
+    do flogger("ANSWERED\n")
+    return 0
+end
+
+func main():
+    do files_save("feed.json", "{\"items\": [\n {\"title\": \"Snow\", \"by\": null, \"live\": true, \"words\": 210},\n {\"x\": {}}]}")
+    let v = json_read("feed.json")
+    for n in 0 until 19:
+        if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0:
+            do ask(v, n)
+            do process_exit(0)
+        end
+        do linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+    end
+    do files_save("feed.json", "{\"items\": [\n 1,\n]}")
+    do json_read("feed.json")
+    return 0
+end
+----
+stdout until ----
+----
+stderr until ----
+a.out: feed.json: there is no "itms" in it, which is an object with items
+a.out: feed.json: there is no "headline" in items.0, which is an object with title, by, live, words
+a.out: feed.json: there is no "2" in items, which is a list of 2, counted from 0
+a.out: feed.json: there is no "first" in items, which is a list of 2, counted from 0
+a.out: feed.json: there is no "main" in items.0.title, which is the text "Snow"
+a.out: feed.json: there is no "y" in items.1.x, which is an object with nothing in it
+a.out: feed.json: items.0.by is null, and a text or a number is wanted
+a.out: feed.json: items.0.live is true, and a text or a number is wanted
+a.out: feed.json: items is a list of 2, counted from 0, and a text or a number is wanted
+a.out: feed.json: items.0.title is the text "Snow", and a list or an object is wanted
+a.out: feed.json: items is a list of 2, counted from 0, and an object is wanted
+a.out: feed.json: items.0.words is the number 210, and true or false is wanted
+a.out: feed.json: items.0.title is the text "Snow", and a number is wanted
+a.out: the JSON text: it is a list of 0, counted from 0, and an object is wanted
+a.out: feed.json: there is no "" in items.0, which is an object with title, by, live, words
+a.out: the JSON text: there is no "z" in it, which is an object with a, b, c, d, e, f, g, h, i, j, k, l, ...
+a.out: feed.json: there is no "z" in it, which is an object with items
+a.out: feed.json: there is no "z" in it, which is an object with items
+a.out: cannot read nowhere.json: there is no such file or folder
+a.out: feed.json, line 2, column 3: a comma too many: only ] comes after it
+----
+status 1
+end
+case json: lists and objects 300,000 deep are taken in, asked, written and put into another
+libs linux text files json
+source until ----
+func deep(open, close, step):
+    let n = 300000
+    let v = json_of(concat(text_repeat(open, n), "7", text_repeat(close, n)))
+    let path = text_repeat(concat(step, "."), n)
+    let out = json_of("[]")
+    do json_put(out, "", v)
+    let again = json_of(json_written(out))
+    do flogger(concat(json_as_text(v, slice(path, 0, length(path) - 1)), " ", json_as_text(again, concat("0.", slice(path, 0, length(path) - 1))), "\n"))
+    return 0
+end
+
+func main():
+    do deep("[", "]", "0")
+    do deep("{\"a\": ", "}", "a")
+    return linux_done("")
+end
+----
+stdout until ----
+7 7
+7 7
+----
+end
+case json: an object and a list are made and written on one line, with what was read put in, its numbers and texts as they stood and its line ends gone; one goes on after it was written, and its text is what other readers take
+libs linux text files json
+source until ----
+func main():
+    let read = json_of("[ 1.50,\r\n\t{\"b\" :[ ]\n} , \"\\u00e9\\/\\\"]\" , null]")
+    let story = json_of("{}")
+    do json_put_text(story, "title", "\"Snow\" \\ caf\xc3\xa9 \xf0\x9f\x98\x80\n\r\t\x01\x1f\x7f")
+    do json_put_whole(story, "words", -210)
+    do json_put_whole(story, "least", -9223372036854775808)
+    do json_put(story, "price", json_at(read, "0"))
+    do json_put(story, "more", json_at(read, "1"))
+    do json_put(story, "live", json_of(" true "))
+    do json_put_text(story, "", "")
+    let page = json_of("[]")
+    do flogger(concat(json_written(page), json_written(json_of("{}")), "\n"))
+    do json_put(page, "", story)
+    do json_put(page, "", story)
+    do json_put(page, "", read)
+    do flogger(concat(json_written(page), "\n"))
+    do json_put_text(page, "", "last")
+    do json_put_whole(page, "", 0)
+    let back = json_of(json_written(page))
+    return (count(json_items(back, "")), json_as_text(back, "0.title") == "\"Snow\" \\ caf\xc3\xa9 \xf0\x9f\x98\x80\n\r\t\x01\x1f\x7f", json_as_text(back, "3"), json_as_text(back, "2.2"), json_written(back) == json_written(page))
+end
+----
+stdout until ----
+[]{}
+[{"title": "\"Snow\" \\ café 😀\n\r\t\u0001\u001f", "words": -210, "least": -9223372036854775808, "price": 1.50, "more": {"b": []}, "live": true, "": ""}, {"title": "\"Snow\" \\ café 😀\n\r\t\u0001\u001f", "words": -210, "least": -9223372036854775808, "price": 1.50, "more": {"b": []}, "live": true, "": ""}, [1.50, {"b": []}, "\u00e9\/\"]", null]]
+(5, true, "last", "é/\"]", true)
+----
+end
+case json: what cannot be made right is not made: a name in a list, one that is there already, bytes that are not UTF-8, more put into a part, into what has gone into another, into itself, into what is no list and no object
+libs linux text files json
+source until ----
+func try(n):
+    let list = json_of("[]")
+    let page = json_of("{\"old\": {}, \"\\u0061\": 0}")
+    if n == 0: do json_put_whole(list, "count", 1) end
+    if n == 1: do json_put_text(page, "town", "caf\xe9") end
+    if n == 2: do json_put_text(page, "caf\xe9", "town") end
+    if n == 3: do json_put_text(page, "a", "b") end
+    if n == 4:
+        do json_put_whole(page, "new", 1)
+        do json_put_whole(page, "new", 1)
+    end
+    if n == 5: do json_put_whole(json_at(page, "old"), "x", 1) end
+    if n == 6:
+        do json_put(page, "list", list)
+        do json_put_whole(list, "", 1)
+    end
+    if n == 7: do json_put(list, "", list) end
+    if n == 8: do json_put_whole(json_of("\"x\""), "", 1) end
+    if n == 9: do json_put_whole(json_at(page, "a"), "", 1) end
+    do flogger("DONE\n")
+    return 0
+end
+
+func main():
+    for n in 0 until 10:
+        if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0:
+            do try(n)
+            do process_exit(0)
+        end
+        do linux_syscall6(61, -1, 0, 0, 0, 0, 0)
+    end
+    return linux_done("")
+end
+----
+stdout until ----
+----
+stderr until ----
+a.out: what is put into a JSON list has no name, and this has one: "count"
+a.out: the byte 0xe9 is not UTF-8, and JSON takes nothing else: "caf�"
+a.out: the byte 0xe9 is not UTF-8, and JSON takes nothing else: "caf�"
+a.out: a JSON object has each name once, and there is a "a" in this one already
+a.out: a JSON object has each name once, and there is a "new" in this one already
+a.out: a part of JSON cannot be put into, only all of it: make a new one of the parts
+a.out: JSON that has been put into another cannot be put into any more: the other would not have it
+a.out: JSON that has been put into another cannot be put into any more: the other would not have it
+a.out: the JSON text: it is the text "x", and a list or an object is wanted
+a.out: a part of JSON cannot be put into, only all of it: make a new one of the parts
+----
+end
+case json: what was read can be put into, and what is being made can be asked, again and again; the parts taken from it before stay what they were
+libs linux text files json
+source until ----
+func main():
+    do files_save("json-kept.json", "\xef\xbb\xbf \n[ {\"n\" : [1, [2]]}\n , 7 \n ]\n\n")
+    let v = json_read("json-kept.json")
+    let first = json_at(v, "0")
+    let inner = json_at(v, "0.n.1")
+    let new = json_of(" { } ")
+    do json_put_whole(new, "n", 8)
+    if not json_there(new, "town"): do json_put_text(new, "town", "Bell") end
+    do json_put(v, "", new)
+    let second = json_at(v, "2")
+    do json_put(v, "", json_at(v, "0.n"))
+    do json_put(v, "", first)
+    do json_save("json-kept.json", v)
+    do flogger(files_read("json-kept.json"))
+    do flogger(concat(json_written(first), json_written(inner), json_written(second), json_as_text(second, "town"), json_as_text(inner, "0"), "\n"))
+    let sum = 0
+    for i, item in json_items(v, ""): sum = sum * 10 + count(json_items(json_of(concat("[", json_written(item), "]")), "")) end
+    let empty = json_of("[]")
+    do json_put_text(empty, "", "a, b")
+    do json_put_text(empty, "", "]")
+    return (sum, json_whole(v, "2.n"), json_as_text(v, "3.1.0"), json_written(empty), json_there(empty, "2"), json_kind(v, ""))
+end
+----
+stdout until ----
+[{"n": [1, [2]]}, 7, {"n": 8, "town": "Bell"}, [1, [2]], {"n": [1, [2]]}]
+{"n": [1, [2]]}[2]{"n": 8, "town": "Bell"}Bell2
+(11111, 8, "2", "[\"a, b\", \"]\"]", false, "list")
+----
+end
+case json: JSON that is piped in, and a file with a document on each line, read by its lines
+libs linux text files program json
+source until ----
+func main():
+    let sum = 0
+    let v = json_of(program_input())
+    do files_save("lines.json", "{\"n\": 1}\n{\"n\": 2}\r\n{\"n\": 3}")
+    for line in files_lines("lines.json"): sum = sum + json_whole(json_of(line), "n") end
+    return (json_as_text(v, "a"), sum)
+end
+----
+stdin until ----
+{"a": "piped"}
+----
+stdout until ----
+("piped", 6)
+----
+end
+case json: the examples of lib/README.md: the stories of a feed and how long each runs, scores kept from run to run, and one setting changed
+libs linux text sha256 files program random csv clock terminal json
+source until ----
+func stories():
+    let feed = json_read("feed.json")
+    do flogger(concat(json_as_text(feed, "title"), "\n"))
+    for story in json_items(feed, "items"):
+        let by = "staff"
+        if json_there(story, "authors.0.name"): by = json_as_text(story, "authors.0.name") end
+        do flogger(concat(clock_duration_text(json_whole(story, "seconds")), "  ", json_as_text(story, "title"), " (", by, ")\n"))
+    end
+    return 0
+end
+
+func keep():
+    let scores = json_of("[]")
+    if files_there("scores.json"): scores = json_read("scores.json") end
+    let new = json_of("{}")
+    do json_put_text(new, "name", "Ann")
+    do json_put_whole(new, "points", 40)
+    do json_put(scores, "", new)
+    do json_save("scores.json", scores)
+    do flogger(concat(decimal(count(json_items(scores, ""))), " scores so far\n"))
+    return 0
+end
+
+func change():
+    let old = json_read("settings.json")
+    let new = json_of("{}")
+    for name in json_names(old, ""):
+        if name == "volume": do json_put_whole(new, name, 7) else: do json_put(new, name, json_at(old, name)) end
+    end
+    do json_save("settings.json", new)
+    return 0
+end
+
+func main():
+    do files_save("feed.json", program_input())
+    do stories()
+    if files_there("scores.json"): do linux_syscall6(87, buffer_address(linux_cstring("scores.json")), 0, 0, 0, 0, 0) end
+    do keep()
+    do keep()
+    do files_save("settings.json", "{\"name\": \"Bell\", \"volume\": 3, \"sizes\": [1, 2.50]}")
+    do change()
+    return linux_done(concat(files_read("scores.json"), files_read("settings.json")))
+end
+----
+stdin until ----
+{"title": "Two Rivers News at Six",
+ "items": [{"title": "Council votes 4\u20133", "seconds": 95, "authors": [{"name": "Ana Dvořák"}]},
+           {"title": "Snow by morning", "seconds": 40, "authors": null}]}
+----
+stdout until ----
+Two Rivers News at Six
+1:35  Council votes 4–3 (Ana Dvořák)
+0:40  Snow by morning (staff)
+1 scores so far
+2 scores so far
+[{"name": "Ann", "points": 40}, {"name": "Ann", "points": 40}]
+{"name": "Bell", "volume": 7, "sizes": [1, 2.50]}
+----
+end
+cases 427

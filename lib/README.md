@@ -15,8 +15,8 @@ evidence folder it names last: `source-map.tsv` has a row for each file, its fir
 line and its path.
 
 For a program that runs once and ends (a report, a sorter, a small game) start with [the everyday
-library](#the-everyday-library): its arguments, files, text, tables, dates and times, the terminal's window and chance,
-in calls that stop by themselves and say why.
+library](#the-everyday-library): its arguments, files, text, tables, dates and times, JSON, the terminal's window and
+chance, in calls that stop by themselves and say why.
 
 - `linux.herb`: fixed byte buffers and endian fields; bounded file/environment
   reading; startup command-line arguments and their count; printing all of a buffer, and ending the program with a
@@ -44,14 +44,17 @@ in calls that stop by themselves and say why.
   the same seed, [tabled below](#randomherb). Requires `linux.herb`. Used by snake.
 - `csv.herb`: tables as spreadsheets save them, [tabled below](#csvherb): read into rows, a column found by its name, a
   number read from a cell, and written so that a spreadsheet opens them. Requires `linux.herb`, `text.herb` and
-  `files.herb`. Used by election and overdue.
+  `files.herb`. Used by election, overdue and feedsheet.
 - `clock.herb`: dates, times of day and lengths of time, [tabled below](#clockherb): read, written and worked with as
   whole numbers; the date and the time here, summer time and all; the moments in feeds; and waiting. Requires
-  `linux.herb` and `text.herb`. Used by the rundown sheet, overdue, countdown, prompter and snake.
+  `linux.herb` and `text.herb`. Used by the rundown sheet, overdue, feedsheet, weather, countdown, prompter and snake.
 - `terminal.herb`: a program that takes over the terminal's window, [tabled below](#terminalherb): keys one by one, a
   whole page drawn at a time, a line typed, a menu, and the window given back however the program ends; and words in
   colour that stay out of files. Requires `linux.herb`, `text.herb` and `clock.herb`. Used by snake, countdown, prompter
   and overdue.
+- `json.herb`: JSON, the format feeds and web services speak, [tabled below](#jsonherb): a file or a text read whole and
+  asked by paths (`"items.0.title"`), put into, and written. What is not JSON stops the program with its line, its
+  column and what was wanted there. Requires `linux.herb`, `text.herb` and `files.herb`. Used by feedsheet and weather.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
   the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
   `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
@@ -288,8 +291,8 @@ while typing. Drawing requests flush bounded batches into the retained pixmap;
 
 ## The everyday library
 
-For a program that runs once and ends: `files`, `program`, `text`, `random`, `csv`, `clock` and `terminal`, and the two
-they stand on, `linux` and `sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds
+For a program that runs once and ends: `files`, `program`, `text`, `random`, `csv`, `clock`, `terminal` and `json`, and
+the two they stand on, `linux` and `sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds
 nothing to it. `OUTPUT` is the program to make, and the name its stops go by:
 
 ```sh
@@ -333,8 +336,9 @@ instead:
     for line in files_lines(get(given, 0)):
 ```
 
-- **What comes in.** Standard input is `program_lines()`, or `program_input()` as one text, which `csv_table` takes too:
-  `csv_table(program_input())`. A file is `files_lines(path)`, `files_read(path)` or `csv_read(path)`.
+- **What comes in.** Standard input is `program_lines()`, or `program_input()` as one text, which `csv_table` and
+  `json_of` take too: `csv_table(program_input())`. A file is `files_lines(path)`, `files_read(path)`, `csv_read(path)`
+  or `json_read(path)`.
 - **A stop.** A function here that cannot do its work ends the program with status 1 and one line on standard error,
   the program's own name in front: `raffle: cannot read tickets.txt: there is no such file or folder`, or
   `raffle: there is no ":" in "Ann 3"`. A program says its own the same way, `linux_fail("no tickets sold")`, and
@@ -369,7 +373,7 @@ instead:
   percent. `text_rounded("$1,249.50", 2)` is 124950, with or without the `$` and the comma; `text_dollars(124950)` is
   `$1,249.50` and `text_with_point(124950, 2)` is `1249.50`. Cents parted by hand, with `/ 100` and `% 100`, go wrong
   below zero, where `/` rounds down.
-  `csv_rounded` reads a cell so.
+  `csv_rounded` and `json_rounded` read a cell and a value so.
   The share that `part` has of `all`, once `all` is known not to be 0, is
   `concat(text_with_point((part * 1000 + all / 2) / all, 1), "%")`. The `+ all / 2` is what rounds it to the nearest
   tenth: without it 2,249 of 4,934 is 45.5% and not 45.6%.
@@ -388,8 +392,9 @@ instead:
   and `files_under` give none), maps to count by name, `find` and `join` for arrays, and numbers with a point.
 
 Programs written on it, to read or to start from: [election](../examples/election.md), [overdue](../examples/overdue.md)
-(a spreadsheet and dates), [countdown](../examples/countdown.md), [prompter](../examples/prompter.md) and
-[snake](../examples/snake.md) (the terminal's window).
+(a spreadsheet and dates), [feedsheet](../examples/feedsheet.md) and [weather](../examples/weather.md) (JSON),
+[countdown](../examples/countdown.md), [prompter](../examples/prompter.md) and [snake](../examples/snake.md) (the terminal's
+window).
 
 ## Function tables
 
@@ -733,7 +738,7 @@ mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, 
 | `program_arguments()` | an array of what was typed after the program's name |
 | `program_usage(wants)` | never returns: `usage: NAME wants` on standard error, status 1 |
 | `program_lines()` | an array of all the lines of standard input, up to its end, as `files_lines` gives a file's; a second call finds none left |
-| `program_input()` | all of it as one text, for `csv_table` or `text_words`; without the byte order mark in front |
+| `program_input()` | all of it as one text, for `csv_table`, `json_of` or `text_words`; without the byte order mark in front |
 | `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. What comes after the line is still there to read |
 | `program_piped()` | true when standard input is a file or another program, false at a keyboard |
 
@@ -1051,6 +1056,105 @@ A page drawn again takes nothing from the heap; `terminal_paint` takes its resul
 weeks paints what it can once, before its loop. `terminal_is`, `terminal_control`, `terminal_place`, `terminal_split`,
 `terminal_give_back`, `terminal_least`, `terminal_measure`, `terminal_send`, `terminal_byte`, `terminal_name`,
 `terminal_escape`, `terminal_fill`, `terminal_lay`, `terminal_one_line` and `terminal_colour` are its internal steps.
+
+### json.herb
+
+JSON, the format that feeds and web services speak. This prints the stories of a saved feed and how long each one runs:
+
+```herbert
+func main():
+    let feed = json_read("feed.json")
+    do flogger(concat(json_as_text(feed, "title"), "\n"))
+    for story in json_items(feed, "items"):
+        let by = "staff"
+        if json_there(story, "authors.0.name"): by = json_as_text(story, "authors.0.name") end
+        do flogger(concat(clock_duration_text(json_whole(story, "seconds")), "  ", json_as_text(story, "title"), " (", by, ")\n"))
+    end
+    return linux_done("")
+end
+```
+
+Given this as `feed.json`:
+
+```json
+{"title": "Two Rivers News at Six",
+ "items": [{"title": "Council votes 4\u20133", "seconds": 95, "authors": [{"name": "Ana Dvořák"}]},
+           {"title": "Snow by morning", "seconds": 40, "authors": null}]}
+```
+
+it prints:
+
+```
+Two Rivers News at Six
+1:35  Council votes 4–3 (Ana Dvořák)
+0:40  Snow by morning (staff)
+```
+
+A **path** is the names in objects and the places in lists, from 0, with a dot between: `items.0.authors.0.name`. It starts
+at the value given with it, and `""` is that value itself. A story from `json_items` is a value like the whole feed is,
+so the same functions ask it. When nothing is at the path, or another kind of thing than was asked for, the program
+stops: `headlines: feed.json: there is no "titel" in items.0, which is an object with title, seconds, authors`.
+
+| Function | Gives |
+| --- | --- |
+| `json_read(path)` | the JSON in the file at `path`: a `Json`, `v` below |
+| `json_of(s)` | the JSON in the text `s`; `json_of(program_input())` is what is piped in, and `json_of("{}")` and `json_of("[]")` are a new object and a new list |
+| `json_as_text(v, path)` | the text there, or a number the way it is written, `72.40` |
+| `json_whole(v, path)` | the whole number there; `5.0` and `1e3` are whole, `72.4` stops the program |
+| `json_rounded(v, path, places)` | the number there to the nearest with `places` digits after its point, without the point, [as `text_rounded` gives it](#textherb): of `72.46`, 72 with 0 places, 7246 with 2 (cents) |
+| `json_is_true(v, path)` | true when `true` is there, false when `false` is |
+| `json_items(v, path)` | an array of the values in the list there, or in the object there, to go through with `for` |
+| `json_names(v, path)` | an array of the names in the object there, in the order of its `json_items` |
+| `json_there(v, path)` | whether there is a value at `path`; `null`, JSON's word for no value, is none. Ask it first where one may be missing. A name asked of a list with something in it (`authors.name`) stops the program all the same: that is a slip in the path |
+| `json_kind(v, path)` | `"text"`, `"number"`, `"list"`, `"object"`, `"bool"` or `"null"` |
+| `json_at(v, path)` | the value there, to ask further: `let now = json_at(all, "properties.periods.0")` |
+| `json_put_text(v, name, s)` | 0; the text `s` goes in at the end of `v`, its quotes and line ends written as JSON has them |
+| `json_put_whole(v, name, n)` | 0; the whole number `n` |
+| `json_put(v, name, value)` | 0; any other value: one made here, one from a file that was read, or one written out, `json_of("12.99")`, `json_of("true")`, `json_of("null")`. Not a bare `40` or `"Ann"`: those go in with `json_put_whole` and `json_put_text` |
+| `json_save(path, v)` | 0; `v` as the whole of the file, on one line, [as `files_save` does it](#filesherb) |
+| `json_written(v)` | the same as a text, to print or to send on; of what was read, the numbers and texts are as they stood in the file |
+
+**Making.** Start with an empty object or list, or with one that was read, and put things in at its end; a list's things
+have no name, so theirs is `""`. This keeps every score of a game, and begins the file when there is none:
+
+```herbert
+    let scores = json_of("[]")
+    if files_there("scores.json"): scores = json_read("scores.json") end
+    let new = json_of("{}")
+    do json_put_text(new, "name", "Ann")
+    do json_put_whole(new, "points", 40)
+    do json_put(scores, "", new)
+    do json_save("scores.json", scores)
+    do flogger(concat(decimal(count(json_items(scores, ""))), " scores so far\n"))
+```
+
+- **What is there stays.** An object has each name once, so a second `json_put` of one stops the program. To change a
+  value, make the object anew:
+
+  ```herbert
+      let old = json_read("settings.json")
+      let new = json_of("{}")
+      for name in json_names(old, ""):
+          if name == "volume": do json_put_whole(new, name, 7) else: do json_put(new, name, json_at(old, name)) end
+      end
+      do json_save("settings.json", new)
+  ```
+- **What went in is a copy.** Fill a list or an object before it goes into another: to put more into it afterwards stops
+  the program, because the other would not have it. Only a whole document can be put into, not a part of one.
+- **A name with a dot in it** needs nothing special: in `{"main.py": {"size": 2}}` the path is `main.py.size`. The
+  longest name that fits is taken, and no other tried: with `a.b` and `a` both in an object, `a.b.c` looks inside `a.b`
+  alone (`json_at(json_at(v, "a"), "b.c")` is the other way). When an object that was read has one name twice, a path
+  leads to the last, and `json_names` and `json_items` show both. A thing whose name is empty is reached from
+  `json_items`.
+- **Text** comes out as UTF-8, whatever escapes it was written with. A byte order mark in front of a file is passed over.
+  Half of a `\u` pair, which a feed that cuts an emoji in two leaves behind, comes out as � (U+FFFD). A file that is not
+  UTF-8 stops the program at the byte.
+- **Size.** 50 MB of stories take some 150 MB of the 3.5 GiB and half a second, a list of 25 million bare numbers 1 GB.
+  It may be nested as deep as it likes. Looking a name up goes through the names of its object, so to visit all of a large
+  object use `json_names` and `json_items`. When more has been put into a document, the next question reads all of it
+  again: ask first and put afterwards, not in turns by the thousand.
+
+Its internal steps are the names not in the table.
 
 ### sha256.herb
 
