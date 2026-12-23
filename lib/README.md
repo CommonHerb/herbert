@@ -19,7 +19,7 @@ say why.
 
 - `linux.herb`: fixed byte buffers and endian fields; bounded file/environment
   reading; startup command-line arguments and their count; printing all of a buffer, and ending the program with a
-  last line or an error message; unsigned decimal formatting; hostname; monotonic clock;
+  last line or an error message; numbers in decimal, below zero too; hostname; monotonic clock;
   polling one descriptor or several at once; complete socket transfers with
   partial-transfer, EINTR, EOF, broken-peer and deadline handling; and the system calls and flags the programs here
   use most, by name (`linux_open`, `linux_read`, `linux_statfs`, `linux_socket`, `linux_o_cloexec()`, ...). Files are
@@ -27,7 +27,7 @@ say why.
 - `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator,
   by words, or whole as a number or a time; trimmed, cut to its first letters, made capitals; columns filled by
   letters or with a number, and a clock or a length written; a span of a buffer read for a byte, a field or a number
-  with the 2^64 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
+  with the 2^63 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
   from the heap, the writers nothing while the buffer has room, and what makes a new string (`text_string`,
   `text_upper`, `text_clock`, `text_duration`) takes heap every call. And, for [the everyday
   library](#the-everyday-library), text looked for in a text, taken apart into arrays of pieces, lines or words, and
@@ -358,7 +358,9 @@ instead, the first line becomes:
   end
   do files_save("todo.txt", freeze(page))
   ```
-- **Numbers do not go below zero:** 500 - 620 is 18446744073709551496, commas or not. Compare before you take away.
+- **`int` has no sign yet:** in a `decimal` 500 - 620 is 18446744073709551496, and it is not `< 0`. Compare before you
+  take away. The library already takes such a number for one below zero: `text_commas(500 - 620)` is `-120`, and
+  `linux_negative(n)` asks.
 - **Memory.** Nothing is given back during a run (3.5 GiB in all). A file read as text takes twice its size, and its
   lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
   A program that runs for days keeps to the calls that are not marked *allocates*; [text.herb](#textherb) shows one.
@@ -372,7 +374,8 @@ Two programs written on it, to read or to start from: [election](../examples/ele
 ## Function tables
 
 Results in parentheses are tuples, read with `.0`, `.1`, .... "-errno" is Linux's raw error, which `linux_error`
-tells from a result; Herbert integers are unsigned, so never test it with `< 0`. A *span* is the buffer `b` from `at` up
+tells from a result; Herbert integers are unsigned, so never test it with `< 0`. A number is *below zero* when its top
+bit is set, as that of `0 - 1` is, whatever `<` says of it. A *span* is the buffer `b` from `at` up
 to `stop`, `stop` not included. A *path* is a NUL-terminated buffer (`linux_cstring(s)` makes one). Functions marked
 *allocates* make new storage each call: call them at startup or in output made once, never in a loop that runs for
 ever.
@@ -387,7 +390,9 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 
 | Function | Gives |
 | --- | --- |
-| `linux_error(r)` | true when `r` is a raw -errno (`r >= 0 - 4095`) |
+| `linux_error(r)` | true when `r` is a raw -errno (-4095 to -1) |
+| `linux_negative(n)` | true when `n` is below zero, as `0 - 1` is |
+| `linux_largest()` | 9223372036854775807, 2^63 - 1: the largest number that is not below zero |
 | `linux_die(message)` | writes `message` (a string; include the newline) to stderr and exits 1; never returns. The compiler does not know that: `return linux_die(m)` fits `main` and a function that gives an int; in one that gives anything else write `do linux_die(m)`, then a `return` of its own |
 | `linux_buffer(size)` | a buffer of `size` zero bytes; *allocates* |
 | `linux_range(b, offset, size)` | true when `size` bytes from `offset` lie inside `b` |
@@ -397,7 +402,8 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_copy(dst, offset, src, from, n)` | 0; moves `n` bytes, overlap-safe |
 | `linux_text(dst, offset, s)` | 0; the bytes of string `s` into `dst` at `offset` (`text_put` also gives the offset after) |
 | `linux_cstring(s)` | a path: `s` and a NUL; *allocates* |
-| `linux_decimal(b, offset, n)` | the offset after `n` written in decimal (the same as `text_put_whole`) |
+| `linux_decimal(b, offset, n)` | the offset after `n` written in decimal, a minus sign first when it is below zero (the same as `text_put_whole`) |
+| `linux_number(n)` | the same as a string, for a `concat`: what `decimal(n)` is there, but `-1` for `0 - 1`; *allocates* |
 | `linux_nul_end(b, from, limit)` | the first NUL at or after `from`, or `limit` |
 | `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno, or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. *Allocates* `cap` bytes, however small the file |
 | `linux_environment()` | the environment as a buffer, read once; *allocates* 1 MiB |
@@ -434,7 +440,8 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_set_option(fd, level, name, b, value)`, `linux_get_option(fd, level, name, b)` | setsockopt(2), getsockopt(2) of a 32-bit option through `b` (4, 8 bytes): 0 or -errno; the value read is `linux_u32(b, 0)` |
 | `linux_sleep(timespec)` | nanosleep(2) for the seconds and nanoseconds in `timespec` (16 bytes): 0 or -errno |
 
-`linux_transfer`, `linux_read_file_loop`, `linux_name_matches` and `linux_string_loop` are its internal steps.
+`linux_transfer`, `linux_read_file_loop`, `linux_name_matches`, `linux_string_loop` and `linux_digits` are its internal
+steps.
 
 Files are written by name with `files_save` and `files_add_to` ([files.herb](#filesherb)), which end the program when
 they cannot. One that must go on after a failure adds to a file by hand: `linux_open(linux_cstring(name), 1089, 420)`
@@ -462,7 +469,7 @@ or an array of them. What `linux_read` fills is a *buffer*, and a span is a part
 | `text_count(s, byte)` | how many times `byte` is in `s`, one less than its pieces |
 | `text_word(s, at)` | (word, next): the next word; words are parted by any run of spaces, tabs, newlines and carriage returns; `""` when none is left |
 | `text_trim(s)` | `s` without the spaces and tabs at either end |
-| `text_first(s, most)` | the first `most` letters of `s`, none of them split |
+| `text_first(s, most)` | the first `most` letters of `s`, none of them split; all of `s` when it has no more, and for a `most` below zero |
 | `text_letters(s)` | how many letters `s` has |
 | `text_begins(s, p)`, `text_ends(s, p)` | true when the string `s` begins, ends with the string `p` |
 | `text_number(s)` | (ok, value): all of `s` as a whole number, zeros in front allowed; (false, 0) for anything else, a blank included, so trim a typed field first |
@@ -490,10 +497,10 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_place(s, mark, at)` | where `mark` first comes in `s` from `at` on, or `length(s)` when it does not: `text_place(s, mark, 0) < length(s)` is true when it is in `s` at all |
 | `text_before(s, mark)`, `text_after(s, mark)` | what stands before, after the first mark; stops when it is not in `s` |
 | `text_trim_end(s)` | `s` without the spaces and tabs at its end |
-| `text_is_whole(s)` | true when all of `s` is a whole number below 2^64, as `text_number` reads it |
+| `text_is_whole(s)` | true when all of `s` is a whole number below 2^63, as `text_number` reads it |
 | `text_to_whole(s)` | that number; stops when it is not one, or too large. Commas are not read (`1,500`). Where a program can name the line, it asks `text_is_whole` first |
 | `text_lower(s)` | `s` in small letters, the letters `text_upper` knows |
-| `text_commas(n)` | `n` with its commas: `1,234,567` |
+| `text_commas(n)` | `n` with its commas: `1,234,567`, `-1,234` |
 | `text_repeat(s, n)` | `s` `n` times over; stops when that could never be held |
 | `text_left(s, width)`, `text_right(s, width)` | `s` with spaces after it (a name), before it (a figure), to `width` letters; a longer `s` is whole |
 
@@ -513,12 +520,12 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_until(b, at, stop, byte)` | the first `byte` from `at`, or `stop`: a line of a buffer ends at `text_until(b, at, stop, '\n')`, and a carriage return before that newline is still in it (`text_line` drops it, this does not) |
 | `text_skip(b, at, stop)` | the first byte from `at` that is not a blank, or `stop` |
 | `text_field(b, at, stop)` | (start, after): the next run of bytes that are not blanks; (stop, stop) when none is left. Only spaces and tabs part these, not a newline and not a separator: for `\|` it is `text_until` here, `text_piece` or `text_nth` for a string |
-| `text_whole(b, at, stop)` | (ok, value, next): the digits from `at`, zeros in front allowed; `next == stop` when the span is all number. ok false with no digit or past 2^64 - 1, `next` then being the digit that did not fit: look at ok before reading on |
+| `text_whole(b, at, stop)` | (ok, value, next): the digits from `at`, zeros in front allowed; `next == stop` when the span is all number. ok false with no digit or past 2^63 - 1, `next` then being the digit that did not fit: look at ok before reading on |
 | `text_whole_strict(b, at, stop)` | the same, refusing a zero in front of another digit (`07`) |
 | `text_starts(b, at, stop, s)` | true when the bytes of string `s` come at `at` |
 | `text_is(b, at, stop, s)` | true when the span is exactly `s` |
 | `text_digit(byte)`, `text_blank(byte)` | true for `0` to `9`; true for a space or a tab |
-| `text_fits(value, digit)` | true when `value * 10 + digit` is below 2^64 |
+| `text_fits(value, digit)` | true when `value * 10 + digit` is below 2^63 |
 
 **Writing at an offset**, into a buffer that already has the room (`linux_buffer(n)`; past its end, or in an empty
 `new_buffer()`, the program stops with `linux: byte-buffer range is outside its allocation`)
@@ -528,13 +535,14 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_put(b, at, s)` | the offset after string `s`, written at `at` |
 | `text_put_whole(b, at, n)` | the offset after `n` in decimal |
 | `text_put_padded(b, at, n, width)` | the offset after `n` with zeros in front to `width` digits (`07`) |
-| `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3` (`unit` 1 to 2^60) |
+| `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3` (`unit` 1 to 2^59) |
 
-`text_gap`, `text_continues`, `text_digits`, `text_marked` and `text_shown` are its internal steps.
+`text_gap`, `text_continues`, `text_digits`, `text_columns`, `text_spaces`, `text_minutes`, `text_thousands`,
+`text_marked` and `text_shown` are its internal steps.
 
 A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two) though a
-screen gives it two columns. A width that is worked out must not go below zero: `30 - 36` is a number near 2^64, and
-that many spaces end the program, out of memory.
+screen gives it two columns. A width that is worked out must not go below zero, as `30 - 36` does: that ends
+the program, out of memory.
 
 `text_place` looks for a text inside a text. Whether `p` stands at `at` itself is
 `text_begins(slice(s, at, length(s)), p)`.
@@ -801,7 +809,7 @@ at startup. Temperatures are in millidegrees Celsius, as Linux gives them.
 | `figures_statfs(disk)` | (asked, blocks, bfree, bavail, frsize) from statfs, f_bsize for an f_frsize of 0 |
 | `figures_disk_figures(disk, ok, blocks, bfree, bavail, frsize)` | 0; sets `disk.state` (1 shown, 2 not), `used` and `avail` (blocks), `percent`, `size` and `free` (KiB), as `df` works them out |
 | `figures_disk_read(disk)` | 0; the two above, again |
-| `figures_disk_percent(used, avail)` | in use over in use and free (their sum below 2^64), 100 with neither |
+| `figures_disk_percent(used, avail)` | in use over in use and free (their sum below 2^63), 100 with neither |
 | `figures_kib(n, f)` | (fits, KiB): `n` blocks of `f` bytes, rounded down, without forming `n * f` |
 | `figures_read_small(path, b)` | (readable, count): the start of a file into `b`, opened without blocking |
 | `figures_read_value(path, b)` | (plain, value): a file holding one whole number and at most one newline |
@@ -813,7 +821,7 @@ at startup. Temperatures are in millidegrees Celsius, as Linux gives them.
 | `figures_sensor_read(sensor, b)`, `figures_heat_read(heat)` | 0; a sensor's `temp1_input` again (state 1 and `reading`, or 2 for n/a); both of them |
 | `figures_degrees(milli)` | whole degrees, a half rounding up |
 | `figures_shade(state, reading, warning)` | a drive's colour: 0 green, 1 amber within 10 °C under `warning`, 2 red at or above it, 3 grey when `state` is not 1; `warning` 0 is none (green) |
-| `figures_reply_longest()` | 155: the longest version-2 line, its newline included |
+| `figures_reply_longest()` | 150: the longest version-2 line, its newline included |
 | `figures_reply_put(b, cpu, memory, disk, drive)` | the length of the version-2 line written into `b` from 0, for two readings as `figures_read_stat` and `figures_read_meminfo` give them, a `FiguresDisk` and the drive's `FiguresSensor` |
 | `figures_put_half(b, at, reading)`, `figures_put_drive(b, at, drive)` | its steps: a part, two numbers or `unavailable`; the drive's part |
 | `figures_reply_new()` | a `FiguresReply` to read replies into; *allocates* |

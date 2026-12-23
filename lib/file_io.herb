@@ -202,15 +202,15 @@ end
 func file_load(f, path, count):
     if count == 0 or count >= buffer_length(f.path) or count > 4095 or not linux_range(path, 0, count): return file_result(f, 0 - 22) end
     let slash = file_path_scan(path, count, 0, 0 - 1)
-    let leaf = 0
-    if slash < count: leaf = slash + 1 end
+    -- With no slash that is 0 - 1, and the leaf starts at 0.
+    let leaf = slash + 1
     if slash == 0 - 2 or leaf == count or file_dot_leaf(path, leaf, count): return file_result(f, 0 - 22) end
     if count - leaf > 255: return file_result(f, 0 - 36) end
     -- The parent's name is the path cut at its last slash ("/" for a leaf at
     -- the root), ended in the caller's own buffer for the open and put back at
     -- once, or "." written into the temp-name scratch. Nothing is allocated.
     let dirfd = 0
-    if slash < count:
+    if slash != 0 - 1:
         let cut = slash
         if slash == 0: cut = 1 end
         let kept = buffer_get(path, cut)
@@ -263,12 +263,13 @@ func file_prefixed(b, p, stop, prefix):
     return true
 end
 
--- Whether stat's modification time is later than the one in time. Seconds are
--- signed (before 1970 they are negative), so both are compared with the sign
--- bit flipped; equal seconds go to the nanoseconds.
+-- Whether stat's modification time is later than the one in time. Seconds
+-- before 1970 are below zero: when only one of the two is, it is the earlier
+-- (a line that can go once int has a sign). Equal seconds go to the nanoseconds.
 func file_later(stat, time):
-    let a = (linux_u64(stat, 88) ^ 9223372036854775808)
-    let b = (linux_u64(time, 0) ^ 9223372036854775808)
+    let a = linux_u64(stat, 88)
+    let b = linux_u64(time, 0)
+    if linux_negative(a) != linux_negative(b): return linux_negative(b) end
     if a != b: return a > b end
     return linux_u64(stat, 96) > linux_u64(time, 8)
 end
@@ -370,7 +371,7 @@ end
 
 -- A new File loaded from a path string. Its storage serves later file_load calls.
 func file_open(path, capacity):
-    let badcapacity = capacity > 16777216
+    let badcapacity = linux_negative(capacity) or capacity > 16777216
     if badcapacity: capacity = 0 end
     let f = file_new(capacity)
     if badcapacity or length(path) > 4095:

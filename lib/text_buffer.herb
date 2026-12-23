@@ -59,7 +59,7 @@ func text_buffer_history(capacity, history):
     -- Screen rows (text_wrap): enough for every 32nd row of a line the size of
     -- the capacity at 70 columns (see text_wrap).
     let limit = capacity / 288 + 2
-    let wrap = TextWrap(0 - 1, 32, 0 - 1, 0, 0, limit, linux_buffer(4 * (48 + 16 * limit)), 0, 0, 0, 0, 0)
+    let wrap = TextWrap(linux_largest(), 32, linux_largest(), 0, 0, limit, linux_buffer(4 * (48 + 16 * limit)), 0, 0, 0, 0, 0)
     let t = Text(TextState(0, 0, 0 - 1, 0, 0, 0, false, 0, 0, 0, 0, 0, wrap), linux_buffer(capacity), linux_buffer(14336), linux_buffer(capacity), linux_buffer(capacity + 1), linux_buffer(history), linux_buffer(4))
     do buffer_set(t.marks, 0, 1)
     return t
@@ -138,7 +138,7 @@ func text_refresh(t): return unicode_grapheme_mark(t.bytes, text_length(t), t.ma
 -- Rejection leaves text, style, cursor and history intact. New/empty or
 -- newline-free files default to LF. No trailing newline or BOM is invented.
 func text_load(t, bytes, count):
-    if count > buffer_length(t.bytes): return 0 - 27 end
+    if linux_negative(count) or count > buffer_length(t.bytes): return 0 - 27 end
     if not linux_range(bytes, 0, count): return 0 - 22 end
     let style = text_style(bytes, count, 0, 0)
     if linux_error(style): return style end
@@ -162,8 +162,14 @@ func text_load(t, bytes, count):
 end
 
 func text_boundary(t, pos):
-    if pos > text_length(t): return false end
+    if linux_negative(pos) or pos > text_length(t): return false end
     return buffer_get(t.marks, pos) != 0
+end
+
+-- pos, or the text's end for one past it or below zero.
+func text_clamp(t, pos):
+    if linux_negative(pos) or pos > text_length(t): return text_length(t) end
+    return pos
 end
 
 func text_floor(t, pos):
@@ -181,18 +187,18 @@ func text_ceil(t, pos):
 end
 
 func text_next(t, pos):
-    if pos >= text_length(t): return text_length(t) end
+    if linux_negative(pos) or pos >= text_length(t): return text_length(t) end
     return text_ceil(t, pos + 1)
 end
 
 func text_previous(t, pos):
-    if pos > text_length(t): pos = text_length(t) end
+    pos = text_clamp(t, pos)
     if pos == 0: return 0 end
     return text_floor(t, pos - 1)
 end
 
 func text_seek(t, pos):
-    if pos > text_length(t): pos = text_length(t) end
+    pos = text_clamp(t, pos)
     let st = t.state
     st.cursor = text_floor(t, pos)
     st.goal = 0 - 1
@@ -466,6 +472,7 @@ func text_line_start(t, p):
 end
 
 func text_line_end(t, p):
+    p = text_clamp(t, p)
     while p < text_length(t):
         if buffer_get(t.bytes, p) == 10: return p end
         p = p + 1
@@ -487,15 +494,14 @@ func text_column_loop(t, p, stop, column):
 end
 
 func text_column(t, p):
-    if p > text_length(t): p = text_length(t) end
-    p = text_floor(t, p)
+    p = text_floor(t, text_clamp(t, p))
     return text_column_loop(t, text_line_start(t, p), p, 0)
 end
 
 -- The row of position p, counted from the remembered line, which then moves to
 -- p's line.
 func text_row(t, p):
-    if p > text_length(t): p = text_length(t) end
+    p = text_clamp(t, p)
     let st = t.state
     let row = st.row
     if p >= st.row_pos:
@@ -540,7 +546,7 @@ end
 -- remembered line moves to that row, or to the last.
 func text_row_offset(t, row):
     let st = t.state
-    if row >= st.row: return text_rows_down(t, st.row_pos, st.row, row) end
+    if linux_negative(row) or row >= st.row: return text_rows_down(t, st.row_pos, st.row, row) end
     return text_rows_up(t, st.row_pos, st.row, row)
 end
 
@@ -614,9 +620,9 @@ func text_find_loop(t, query, count, pos, backward, candidates, remaining):
 end
 
 func text_find(t, query, count, start, backward):
-    if count == 0 or count > text_length(t) or count > buffer_length(query): return 0 - 1 end
+    if linux_negative(count) or count == 0 or count > text_length(t) or count > buffer_length(query): return 0 - 1 end
     let candidates = text_length(t) - count + 1
-    if start >= candidates:
+    if linux_negative(start) or start >= candidates:
         start = 0
         if backward: start = candidates - 1 end
     end
@@ -639,12 +645,12 @@ end
 --
 -- Rows found are remembered for four lines, in rows (one slot each; see
 -- text_wrap_slot for which is replaced): at a slot's base the line's start, its number,
--- its end (2^64 - 1 until seen), how many rows are remembered (0 for an empty
+-- its end (linux_largest() until seen), how many rows are remembered (0 for an empty
 -- slot) and when the slot was last used; from base + 48, 16 bytes a row, the
 -- start and the file column of rows 0, every, 2 * every, ... of the line, found
 -- as lookups go further, at most limit of them (later rows are walked to from
 -- the last one). touched is the lowest offset edited since the slots were last
--- brought up to date (2^64 - 1 for none); walked counts rows walked, so checks
+-- brought up to date (linux_largest() for none); walked counts rows walked, so checks
 -- can bound the work. A lookup leaves its row's line number, index in the line,
 -- the line's start and the file column at the row's start in the found fields.
 ref record TextWrap:
@@ -673,7 +679,7 @@ func text_wrap(t, width, every):
     let w = t.state.wrap
     w.width = width
     w.every = every
-    w.touched = 0 - 1
+    w.touched = linux_largest()
     let slot = 0
     while slot != 4:
         do linux_put64(w.rows, text_wrap_base(w, slot) + 24, 0)
@@ -696,7 +702,7 @@ func text_wrap_end(t, r, column):
 end
 
 -- col counts the row's columns and file the line's; cut is the place after the
--- last blank that fitted (2^64 - 1 for none) and cutfile the file column there.
+-- last blank that fitted (0 - 1 for none) and cutfile the file column there.
 func text_wrap_walk(bytes, marks, size, width, x, col, file, cut, cutfile):
     while true:
         if x >= size: return (x, true, file) end
@@ -749,8 +755,8 @@ end
 func text_wrap_settle(t):
     let w = t.state.wrap
     let m = w.touched
-    if m == 0 - 1: return 0 end
-    w.touched = 0 - 1
+    if m == linux_largest(): return 0 end
+    w.touched = linux_largest()
     let slot = 0
     while slot != 4:
         let base = text_wrap_base(w, slot)
@@ -762,7 +768,7 @@ func text_wrap_settle(t):
                 let keep = text_wrap_search(w, base, known, m)
                 if keep == 0: keep = 1 end
                 do linux_put64(w.rows, base + 24, keep)
-                do linux_put64(w.rows, base + 16, 0 - 1)
+                do linux_put64(w.rows, base + 16, linux_largest())
             end
         end
         slot = slot + 1
@@ -776,7 +782,7 @@ func text_wrap_holds(t, w, base, p):
     let known = linux_u64(w.rows, base + 24)
     if known == 0 or p < linux_u64(w.rows, base): return false end
     let finish = linux_u64(w.rows, base + 16)
-    if finish != 0 - 1: return p <= finish end
+    if finish != linux_largest(): return p <= finish end
     let x = linux_u64(w.rows, text_wrap_entry(base, known - 1))
     while x < p:
         if buffer_get(t.bytes, x) == 10:
@@ -796,7 +802,7 @@ end
 func text_wrap_slot(t, w, p):
     let slot = 0
     let best = 0
-    let oldest = 0 - 1
+    let oldest = linux_largest()
     while slot != 4:
         let base = text_wrap_base(w, slot)
         if text_wrap_holds(t, w, base, p): return base end
@@ -814,7 +820,7 @@ func text_wrap_slot(t, w, p):
     let start = text_line_start(t, p)
     do linux_put64(w.rows, base, start)
     do linux_put64(w.rows, base + 8, text_row(t, start))
-    do linux_put64(w.rows, base + 16, 0 - 1)
+    do linux_put64(w.rows, base + 16, linux_largest())
     do linux_put64(w.rows, base + 24, 1)
     do linux_put64(w.rows, text_wrap_entry(base, 0), start)
     do linux_put64(w.rows, text_wrap_entry(base, 0) + 8, 0)
@@ -824,8 +830,7 @@ end
 -- The start of the screen row holding p (see above), its details left in the
 -- found fields.
 func text_wrap_start(t, p):
-    if p > text_length(t): p = text_length(t) end
-    p = text_floor(t, p)
+    p = text_floor(t, text_clamp(t, p))
     do text_wrap_settle(t)
     let w = t.state.wrap
     let base = text_wrap_slot(t, w, p)
@@ -893,7 +898,7 @@ func text_wrap_back(t, r, n):
     r = text_wrap_start(t, r)
     while n != 0:
         let index = w.found_index
-        if n <= index: return text_wrap_index(t, w, index - n) end
+        if not linux_negative(n) and n <= index: return text_wrap_index(t, w, index - n) end
         if w.found_start == 0: return 0 end
         n = n - index - 1
         r = text_wrap_start(t, w.found_start - 1)
@@ -963,8 +968,7 @@ end
 -- The file's line and column of p (numbered from 0; columns counted from the
 -- line's start, tabs to its four-column stops), from the remembered rows.
 func text_wrap_file(t, p):
-    if p > text_length(t): p = text_length(t) end
-    p = text_floor(t, p)
+    p = text_floor(t, text_clamp(t, p))
     let r = text_wrap_start(t, p)
     let w = t.state.wrap
     return (w.found_line, text_column_loop(t, r, p, w.found_column))

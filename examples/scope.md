@@ -239,7 +239,7 @@ when Linux refused; the bar is in pixels; `drive-colour` is `green`, `amber`, `r
 
 `scope --disk-figures BLOCKS BFREE BAVAIL FRSIZE` puts those four numbers, as `statfs` would give them, through the
 steps the disk row takes and prints its three lines (`disk`, `disk-bar` and `disk-detail`, as above), then exits. Each
-must be 1 to 20 digits and below 2^64.
+must be 1 to 19 digits and below 2^63.
 
 `scope --replies FILE [FILE ...]` puts each file's bytes, in order, through the steps one computer's knock puts a
 helper's reply through (as much as a knock reads, 256 bytes, counted as the whole reply only when the file ends

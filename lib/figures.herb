@@ -77,7 +77,7 @@ func figures_scan_reset(s):
     return 0
 end
 
--- value * 10 + the digit b; false, leaving value alone, past 2^64 - 1 (the
+-- value * 10 + the digit b; false, leaving value alone, past 2^63 - 1 (the
 -- same rule, text_fits, as for a number in a reply).
 func figures_accumulate(s, b):
     let d = b - 48
@@ -96,7 +96,7 @@ end
 func figures_stat_field(s):
     s.fields = s.fields + 1
     if s.fields <= 8:
-        if s.total + s.value < s.total: s.bad = true end
+        if s.value > linux_largest() - s.total: s.bad = true end
         s.total = s.total + s.value
         do linux_put64(s.counts, (s.fields - 1) * 8, s.value)
     end
@@ -345,11 +345,11 @@ func figures_read_name(s, path):
 end
 
 -- part / whole as a whole percent, to the nearest, a half rounding up, exact
--- for any 64-bit numbers; whole is above zero and part not above it. 100 *
--- part is never formed: part is added up 100 times modulo whole, rest staying
--- below whole and the sum never passing 2^64, and the wraps counted are the
--- quotient. Then rest is the remainder, and rest >= whole - rest says it is at
--- least half of whole.
+-- for any numbers; whole is above zero, and part neither below zero nor above
+-- whole. 100 * part is never formed: part is added up 100 times modulo whole,
+-- rest staying below whole and the sum never passing 2^63, and the wraps
+-- counted are the quotient. Then rest is the remainder, and rest >= whole -
+-- rest says it is at least half of whole.
 func figures_percent(part, whole):
     let quotient = 0
     let rest = 0
@@ -390,22 +390,24 @@ func figures_disk_new(path):
     return FiguresDisk(linux_cstring(path), linux_buffer(120), 2, 0, 0, 0, 0, 0)
 end
 
--- n blocks of f bytes, in KiB, rounded down: (fits, kib). n * f is never
--- formed. With n = 1024 a + b and f = 1024 q + r it is n q + a r + b r / 1024,
--- rounded down; a r is below 2^54 * 2^10 and b r below 2^20, so only n q and
--- the sum can pass 2^64, and both are checked.
+-- n blocks of f bytes, in KiB, rounded down: (fits, kib), and neither n nor f
+-- may be below zero. n * f is never formed. With n = 1024 a + b and
+-- f = 1024 q + r it is n q + a r + b r / 1024, rounded down; a r is below
+-- 2^53 * 2^10 and b r below 2^20, so only n q and the sum can pass 2^63, and
+-- both are checked.
 func figures_kib(n, f):
+    if linux_negative(n) or linux_negative(f): return (false, 0) end
     let q = f / 1024
     let r = f % 1024
-    if q != 0 and n > (0 - 1) / q: return (false, 0) end
+    if q != 0 and n > linux_largest() / q: return (false, 0) end
     let whole = n * q
     let rest = (n / 1024) * r + ((n % 1024) * r) / 1024
-    if whole + rest < whole: return (false, 0) end
+    if rest > linux_largest() - whole: return (false, 0) end
     return (true, whole + rest)
 end
 
 -- The part of a disk in use, as a percent: used over used and avail (their
--- sum below 2^64), so the blocks Linux keeps back for the system count as
+-- sum below 2^63), so the blocks Linux keeps back for the system count as
 -- neither, as in df, and the block size cancels out; with nothing in use and
 -- nothing free (all kept back) the disk is full for the owner, 100.
 func figures_disk_percent(used, avail):
@@ -416,17 +418,19 @@ end
 -- statfs's figures as df works them out (through statvfs): blocks of frsize
 -- bytes, the disk's size blocks, in use blocks less bfree (none if more is
 -- free than there is), and free bavail, what an ordinary user may still
--- write. A disk of no blocks or blocks of no bytes, figures too large for 64
--- bits in KiB, or in use and free together past 2^64 - 1, cannot be shown.
+-- write. A disk of no blocks or blocks of no bytes, a figure below zero (2^63
+-- or more, as Linux counts), sizes past 2^63 - 1 in KiB, or in use and free
+-- together past it, cannot be shown.
 func figures_disk_figures(disk, ok, blocks, bfree, bavail, frsize):
     disk.state = 2
-    if not ok or blocks == 0 or frsize == 0: return 0 end
-    let used = 0
-    if bfree < blocks: used = blocks - bfree end
-    if bavail > (0 - 1) - used: return 0 end
+    if not ok or blocks == 0 or frsize == 0 or linux_negative(bfree): return 0 end
+    -- figures_kib refuses the other three when they are below zero.
     let size = figures_kib(blocks, frsize)
     let free = figures_kib(bavail, frsize)
     if not size.0 or not free.0: return 0 end
+    let used = 0
+    if bfree < blocks: used = blocks - bfree end
+    if bavail > linux_largest() - used: return 0 end
     disk.used = used
     disk.avail = bavail
     disk.size = size.1
@@ -482,7 +486,7 @@ func figures_read_small(path, b):
 end
 
 -- The file at path, read into b, as a whole number in plain decimal, as Linux
--- writes a sensor's file: digits only, at least one, below 2^64, and at most
+-- writes a sensor's file: digits only, at least one, below 2^63, and at most
 -- one newline after them; a sign, a space or anything else, an empty file, or
 -- a file that fills b (it may go on) is not plain. (plain, value).
 func figures_read_value(path, b):
@@ -657,19 +661,18 @@ end
 --          cannot be read or is 1000 °C (1000000) or more, which no drive
 --          means and the row has no room for, or "none" when the computer has
 --          no drive sensor.
--- Numbers are decimal, 1 to 20 digits, no zero in front of another digit,
--- below 2^64. Strictly, BUSY is not above TOTAL, MEMTOTAL is not zero, USED
--- and FREE together are below 2^64, READING is below 1000000 and LIMIT not
+-- Numbers are decimal, 1 to 19 digits, no zero in front of another digit,
+-- below 2^63. Strictly, BUSY is not above TOTAL, MEMTOTAL is not zero, USED
+-- and FREE together are below 2^63, READING is below 1000000 and LIMIT not
 -- above 200000: a helper never sends anything else. For example:
 --   herbert-scope 2 10000 1500 16384000 4096000 116826368 108331196 35850 83850\n
 --   herbert-scope 2 10000 1500 16384000 4096000 unavailable none\n
--- The longest is 155 bytes (figures_reply_longest): of USED and FREE, only one
--- can have 20 digits, since together they are below 2^64.
+-- The longest is 150 bytes (figures_reply_longest).
 -- Version 1, which helpers sent before, is the first two parts alone:
 --   herbert-scope 1 TOTAL BUSY MEMTOTAL MEMAVAILABLE\n
--- (each part a pair or "unavailable"), at most 100 bytes. Scope reads both.
+-- (each part a pair or "unavailable"), at most 96 bytes. Scope reads both.
 
-func figures_reply_longest(): return 155 end
+func figures_reply_longest(): return 150 end
 
 func figures_put_half(b, at, reading):
     if not reading.0: return text_put(b, at, "unavailable") end
@@ -726,8 +729,8 @@ end
 
 -- One part at at, before stop: (well-formed, given, first, second, next).
 -- "unavailable" is well-formed and not given; otherwise two numbers and one
--- space between, each 1 to 20 digits, no zero in front of another digit,
--- below 2^64 (text_whole_strict).
+-- space between, each 1 to 19 digits, no zero in front of another digit,
+-- below 2^63 (text_whole_strict).
 func figures_reply_half(b, at, stop):
     if text_starts(b, at, stop, "unavailable"): return (true, false, 0, 0, at + 11) end
     let first = text_whole_strict(b, at, stop)
@@ -749,7 +752,7 @@ end
 -- use). True if it is one; r is then filled. Anything else is false, and r is
 -- not to be used.
 func figures_reply_read(r, b, n):
-    if n == 0 or n > buffer_length(b) or buffer_get(b, n - 1) != 10: return false end
+    if linux_negative(n) or n == 0 or n > buffer_length(b) or buffer_get(b, n - 1) != 10: return false end
     let stop = n - 1
     let version = 0
     if text_starts(b, 0, stop, "herbert-scope 1 "): version = 1 end
@@ -777,7 +780,7 @@ func figures_reply_read(r, b, n):
     if drive.4 != stop: return false end
     if cpu.1 and cpu.3 > cpu.2: return false end
     if memory.1 and memory.2 == 0: return false end
-    if disk.1 and disk.2 + disk.3 < disk.2: return false end
+    if disk.1 and disk.3 > linux_largest() - disk.2: return false end
     if drive.1 and (drive.2 >= 1000000 or drive.3 > 200000): return false end
     r.version = version
     r.cpu = cpu.1

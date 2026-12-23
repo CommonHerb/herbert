@@ -7,9 +7,21 @@
 -- https://man7.org/linux/man-pages/man2/poll.2.html
 -- https://man7.org/linux/man-pages/man5/proc_pid_environ.5.html
 
+-- Whether r, a result from Linux, is an error: -4095 to -1.
 func linux_error(r):
-    return r >= 0 - 4095
+    return linux_negative(r) and r >= 0 - 4095
 end
+
+-- Whether n is below zero, as its top bit says. int has no sign yet, so today
+-- n < 0 is never true, and 0 - 1 is more than any number: where its answer hangs
+-- on that, this library asks here first and compares after (text_nth and
+-- text_first ask != 0 instead), and gives the same answer whether int has a sign
+-- or not. Once int has one, write n < 0.
+func linux_negative(n): return (n >> 63) == 1 end
+
+-- The largest number there is with a sign, 2^63 - 1: for "more than any" and
+-- for what a sum must not pass.
+func linux_largest(): return 9223372036854775807 end
 
 -- The caller includes any desired newline; messages must never contain secrets.
 -- It never comes back, which the compiler does not know: in a function that
@@ -31,8 +43,9 @@ func linux_buffer(size):
     return b
 end
 
+-- Whether size bytes from offset lie inside b. Neither may be below zero.
 func linux_range(b, offset, size):
-    if offset > buffer_length(b):
+    if linux_negative(offset) or linux_negative(size) or offset > buffer_length(b):
         return false
     end
     return size <= buffer_length(b) - offset
@@ -242,7 +255,7 @@ end
 -- Errors preserve count for diagnosis, but content is usable only on status 0.
 -- This bounds memory, not blocking duration; do not use it for sockets/FIFOs.
 func linux_read_file(path, cap):
-    if cap >= 0 - 4095:
+    if linux_negative(cap):
         return (0 - 22, new_buffer(), 0)
     end
     let pathname = linux_cstring(path)
@@ -343,13 +356,33 @@ func linux_argument(args, wanted):
     return ""
 end
 
--- Write unsigned decimal into caller-owned storage; return the next offset.
+-- Write n in decimal, a minus sign first when it is below zero, into
+-- caller-owned storage; return the next offset.
 func linux_decimal(b, offset, n):
+    if not linux_negative(n): return linux_digits(b, offset, n) end
+    do linux_require_range(b, offset, 1)
+    do buffer_set(b, offset, '-')
+    return linux_digits(b, offset + 1, 0 - n)
+end
+
+-- The digits of a size: a number not below zero, or 0 - n for one that is. That
+-- of the smallest number, 2^63, has its top bit set, so it is not divided by 10
+-- as it stands: half of it by 5 is the same.
+func linux_digits(b, offset, size):
+    let tenth = (size >> 1) / 5
     let at = offset
-    if n >= 10: at = linux_decimal(b, offset, n / 10) end
+    if tenth != 0: at = linux_digits(b, offset, tenth) end
     do linux_require_range(b, at, 1)
-    do buffer_set(b, at, 48 + n % 10)
+    do buffer_set(b, at, '0' + size - tenth * 10)
     return at + 1
+end
+
+-- n in decimal as a string (allocates): what decimal(n) is among the pieces of
+-- a concat, but with its minus sign when n is below zero, which decimal does
+-- not write yet. For a number that cannot be below zero, decimal(n).
+func linux_number(n):
+    let b = linux_buffer(20)
+    return linux_string_loop(b, 0, linux_decimal(b, 0, n), new_buffer())
 end
 
 -- How many arguments args (as linux_arguments gives it) holds, the program's

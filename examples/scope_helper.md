@@ -72,7 +72,7 @@ herbert-scope 2 CPU MEMORY DISK DRIVE
 - A part that cannot be read or used (Scope's own rules for its own files and disk) is the word `unavailable`
   instead, and shows as `n/a` in Scope; so is a drive reading of 1000 °C (1000000) or more, which no drive means and
   the row has no room for.
-- Numbers are plain decimal, from 0 up to 18446744073709551615, with no zero in front of another digit.
+- Numbers are plain decimal, from 0 up to 9223372036854775807, with no zero in front of another digit.
 
 For example:
 
@@ -83,19 +83,18 @@ herbert-scope 2 10000 1500 unavailable unavailable unavailable
 herbert-scope 2 10000 1500 16384000 4096000 124754138 108326237 none
 ```
 
-The longest line is 155 bytes with its newline: four numbers of 20 digits, then the disk, whose two numbers together
-are below 2^64, so only one can have 20 digits, then `999999 200000`. Scope reads up to 256 bytes; the helper's own
-buffer is made that size (155 bytes) when it starts.
+The longest line is 150 bytes with its newline: six numbers of 19 digits, then `999999 200000`. Scope reads up to 256
+bytes; the helper's own buffer is made that size (150 bytes) when it starts.
 
 Scope reads the line strictly. It uses a reply only when the helper closed the connection after it and the reply is
-exactly such a line, with BUSY not above TOTAL, MEMTOTAL not zero, USED and FREE together below 2^64, READING below
+exactly such a line, with BUSY not above TOTAL, MEMTOTAL not zero, USED and FREE together below 2^63, READING below
 1000000 and LIMIT not above 200000 (the helper never writes anything else). Anything else, whether nothing, a
 different line, a line without its newline, bytes after it, more than 256 bytes, or bytes that come too slowly to
 finish within the knock's 2 seconds, leaves the row showing `answers`, as for any computer that answers. A reply never
 makes a row look worse than that.
 
 Scope also still reads version 1, which helpers sent before this one: `herbert-scope 1 TOTAL BUSY MEMTOTAL
-MEMAVAILABLE`, the first two parts alone (each a pair or `unavailable`), at most 100 bytes. Its row shows the
+MEMAVAILABLE`, the first two parts alone (each a pair or `unavailable`), at most 96 bytes. Its row shows the
 processor and memory alone, `CPU 12%  MEM 41%`, as before. A line of any other version (`herbert-scope 3 ...`)
 shows `answers`.
 
