@@ -1,16 +1,16 @@
--- Herbert diagnostics fragment. This is the error fragment with source
--- locations threaded through lexing, parsing, AST construction, and static
--- checking. It reads a Herbert program from stdin, emits a located diagnostic
--- for malformed input, and otherwise compiles and runs the program through
--- the same lowerer/VM path as the error fragment.
+-- The front end. nc_check_source reads the source into tokens and has the checked
+-- parser (err_parse_program) refuse what is not built as a program is; then
+-- parse_program builds the tree, checking nothing, and once inference has typed
+-- it, lower_program_poly makes the bytecode.
 --
--- AST representation. Each node is a tuple (tag, atoms, kids, line) where:
+-- AST representation. Each node is a tuple (tag, atoms, kids, place) where:
 --   - tag    : string — the S-expression head (e.g. "program", "add",
 --                       "name", "if", "clause", "type-tuple", "dot")
 --   - atoms  : array(string) — verbatim atoms following the tag (names,
 --                       decimal integers for int/char/str payloads,
 --                       "true"/"false", type words)
 --   - kids   : array(int) — indices of child nodes in the shared pool
+--   - place  : int — the line and column of its token (place_of)
 -- The pool is an array((string, array(string), array(int), int)). Children
 -- are referenced by integer index into the pool — Herbert types are
 -- finite (no recursive type aliases), so a node cannot directly contain
@@ -36,7 +36,7 @@
 -- every other node emits atoms before kids.
 
 -- ====================================================================
--- LEXER FUNCTIONS (verbatim from stack/lexer_fragment.herb)
+-- CHARACTERS
 -- ====================================================================
 
 func is_digit(c):
@@ -1279,10 +1279,7 @@ end
 -- builds the tree checks nothing. Every route starts here.
 func nc_check_source(source):
     let tokens = lex_source(source)
-    let structure = err_parse_program(tokens)
-    if structure.0 == err_err_tag():
-        do say_structural(source, tokens, structure.1.0, structure.1.1)
-    end
+    do err_parse_program(source, tokens)
     return tokens
 end
 
@@ -2489,42 +2486,19 @@ end
 -- ERROR-HANDLING FRONT END
 -- ====================================================================
 
-func err_ok_tag():
-    return 0
+-- What the checked parser is given: the tokens, and the source for a refusal.
+-- Every routine takes the place it starts at and gives back the place after what
+-- it read; the first thing that is wrong ends the compiler there (err_refuse).
+ref record Check:
+    source: string
+    tokens: array((int, string, int))
+    records: array(string)               -- the records' names
+    loops: int                           -- how many loops are open
 end
 
-func err_err_tag():
-    return 1
-end
-
-func err_no_diag():
-    return (0, 0)
-end
-
-func err_parse_ok(pos):
-    return (err_ok_tag(), err_no_diag(), pos, 0)
-end
-
-func err_parse_ok_extra(pos, extra):
-    return (err_ok_tag(), err_no_diag(), pos, extra)
-end
-
--- The refusal of token at, count(tokens) for the end of the source, which
--- say_structural puts into words.
-func err_parse_fail_at(code, at):
-    return (err_err_tag(), (code, at), 0, 0)
-end
-
-func err_expr_other():
-    return 0
-end
-
-func err_expr_call():
-    return 1
-end
-
-func err_expr_new_array():
-    return 2
+-- The refusal of token at, count(tokens) for the end of the source.
+func err_refuse(cx, code, at):
+    return say_structural(cx.source, cx.tokens, code, at)
 end
 
 func err_is_valid_punct(c):
@@ -2757,401 +2731,254 @@ func err_name_seen(names, name):
     return err_name_seen_loop(names, 0, count(names), name)
 end
 
-func err_parse_type(tokens, pos, ctx):
-    if pos >= count(tokens):
-        return err_parse_fail_at(211, pos)
+func err_parse_type(cx, pos):
+    if pos >= count(cx.tokens):
+        return err_refuse(cx, 211, pos)
     end
-    let t = get(tokens, pos)
+    let t = get(cx.tokens, pos)
     if t.0 == 0:
         if equal(t.1, "int") or equal(t.1, "bool") or equal(t.1, "string") or equal(t.1, "buffer"):
-            return err_parse_ok(pos + 1)
+            return pos + 1
         end
-        if err_is_record_name(ctx, t.1):
-            return err_parse_ok(pos + 1)
+        if err_name_seen(cx.records, t.1):
+            return pos + 1
         end
         if equal(t.1, "array"):
-            if not tok_is_punct_text(tokens, pos + 1, "("):
-                return err_parse_fail_at(1211, pos + 1)
-            end
-            let r = err_parse_type(tokens, pos + 2, ctx)
-            if r.0 == err_err_tag():
-                return r
-            end
-            if not tok_is_punct_text(tokens, r.2, ")"):
-                return err_parse_fail_at(1211, r.2)
-            end
-            return err_parse_ok(r.2 + 1)
+            do err_want(cx, 1211, pos + 1, "(")
+            pos = err_parse_type(cx, pos + 2)
+            return err_want(cx, 1211, pos, ")")
         end
-        return err_parse_fail_at(211, pos)
+        return err_refuse(cx, 211, pos)
     end
-    if tok_is_punct_text(tokens, pos, "("):
-        let r = err_parse_type(tokens, pos + 1, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        return err_parse_type_tuple_tail(tokens, r.2, ctx, 1, pos)
+    if tok_is_punct_text(cx.tokens, pos, "("):
+        return err_parse_type_tuple_tail(cx, err_parse_type(cx, pos + 1), pos)
     end
-    return err_parse_fail_at(211, pos)
+    return err_refuse(cx, 211, pos)
 end
 
-func err_parse_type_tuple_tail(tokens, pos, ctx, n_items, tuple_at):
-    while tok_is_punct_text(tokens, pos, ","):
-        let r = err_parse_type(tokens, pos + 1, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        pos = r.2
+-- Token pos must be this punctuation: the place after it.
+func err_want(cx, code, pos, text):
+    if not tok_is_punct_text(cx.tokens, pos, text):
+        return err_refuse(cx, code, pos)
+    end
+    return pos + 1
+end
+
+func err_parse_type_tuple_tail(cx, pos, tuple_at):
+    let n_items = 1
+    while tok_is_punct_text(cx.tokens, pos, ","):
+        pos = err_parse_type(cx, pos + 1)
         n_items = n_items + 1
     end
-    if not tok_is_punct_text(tokens, pos, ")"):
-        return err_parse_fail_at(1211, pos)
-    end
+    pos = err_want(cx, 1211, pos, ")")
     if n_items < 2:
-        return err_parse_fail_at(211, tuple_at)
+        return err_refuse(cx, 211, tuple_at)
     end
-    return err_parse_ok(pos + 1)
+    return pos
 end
 
 -- This checked pass recognizes structure, not expression meaning. Share the
 -- AST parser's operator vocabulary; leave precedence and class-mixing ERR 442
 -- to that parser. A flat operand/operator chain avoids a second precedence
 -- ladder drifting behind the language. Groups/calls still recurse structurally.
--- The root kind records only whether the complete expression is a call, for do.
-func err_parse_expr(tokens, pos, ctx):
-    let r = err_parse_not(tokens, pos, ctx)
-    if r.0 == err_err_tag():
+-- Each gives back the place after it and whether the whole of it is a call, for do.
+func err_parse_expr(cx, pos):
+    let r = err_parse_not(cx, pos)
+    if bin_op_class(cx.tokens, r.0) == 0:
         return r
     end
-    return err_parse_expr_tail(tokens, r.2, ctx, r.3)
-end
-
-func err_parse_expr_tail(tokens, pos, ctx, root_kind):
-    while bin_op_class(tokens, pos) != 0:
-        let r = err_parse_not(tokens, pos + 1, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        pos = r.2
-        root_kind = err_expr_other()
+    pos = r.0
+    while bin_op_class(cx.tokens, pos) != 0:
+        pos = err_parse_not(cx, pos + 1).0
     end
-    return err_parse_ok_extra(pos, root_kind)
+    return (pos, false)
 end
 
-func err_parse_not(tokens, pos, ctx):
-    if tok_is_ident_text(tokens, pos, "not") or tok_is_op_text(tokens, pos, "~"):
-        let r = err_parse_not(tokens, pos + 1, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        return err_parse_ok_extra(r.2, err_expr_other())
+func err_parse_not(cx, pos):
+    if tok_is_ident_text(cx.tokens, pos, "not") or tok_is_op_text(cx.tokens, pos, "~"):
+        return (err_parse_not(cx, pos + 1).0, false)
     end
-    return err_parse_dot(tokens, pos, ctx)
-end
-
-func err_parse_dot(tokens, pos, ctx):
-    let r = err_parse_atom(tokens, pos, ctx)
-    if r.0 == err_err_tag():
+    let r = err_parse_atom(cx, pos)
+    if not tok_is_punct_text(cx.tokens, r.0, "."):
         return r
     end
-    return err_parse_dot_loop(tokens, r.2, ctx, r.3)
+    pos = r.0
+    while tok_is_punct_text(cx.tokens, pos, "."):
+        pos = pos + 1
+        if pos >= count(cx.tokens):
+            do err_refuse(cx, 206, pos)
+        end
+        if get(cx.tokens, pos).0 != 1 and not (err_has_records(cx) and err_is_valid_name_token(cx.tokens, pos)):
+            do err_refuse(cx, 206, pos)
+        end
+        pos = pos + 1
+    end
+    return (pos, false)
 end
 
-func err_parse_dot_loop(tokens, pos, ctx, root_kind):
-    while tok_is_punct_text(tokens, pos, "."):
-        if pos + 1 >= count(tokens):
-            return err_parse_fail_at(206, pos + 1)
+func err_parse_atom(cx, pos):
+    if pos >= count(cx.tokens):
+        return err_refuse(cx, 204, pos)
+    end
+    let t = get(cx.tokens, pos)
+    if t.0 == 0 and not (equal(t.1, "true") or equal(t.1, "false")):
+        if err_is_reserved_word(t.1):
+            return err_refuse(cx, 204, pos)
         end
-        let idx_tok = get(tokens, pos + 1)
-        if idx_tok.0 == 0 and err_has_records(ctx) and err_is_valid_name_token(tokens, pos + 1):
-            pos = pos + 2
-            root_kind = err_expr_other()
-        else:
-            if idx_tok.0 != 1:
-                return err_parse_fail_at(206, pos + 1)
-            end
-            pos = pos + 2
-            root_kind = err_expr_other()
+        if tok_is_punct_text(cx.tokens, pos + 1, "("):
+            return err_parse_call(cx, pos, t.1)
         end
     end
-    return err_parse_ok_extra(pos, root_kind)
+    if t.0 < 4:
+        return (pos + 1, false)
+    end
+    if equal(t.1, "("):
+        return err_parse_group_or_tuple(cx, pos + 1)
+    end
+    return err_refuse(cx, 204, pos)
 end
 
-func err_parse_atom(tokens, pos, ctx):
-    if pos >= count(tokens):
-        return err_parse_fail_at(204, pos)
-    end
-    let t = get(tokens, pos)
-    let k = t.0
-    let s = t.1
-    if k == 1 or k == 2 or k == 3:
-        return err_parse_ok_extra(pos + 1, err_expr_other())
-    end
-    if k == 0:
-        if equal(s, "true") or equal(s, "false"):
-            return err_parse_ok_extra(pos + 1, err_expr_other())
-        end
-        if err_is_reserved_word(s):
-            return err_parse_fail_at(204, pos)
-        end
-        if tok_is_punct_text(tokens, pos + 1, "("):
-            return err_parse_call(tokens, pos, ctx)
-        end
-        return err_parse_ok_extra(pos + 1, err_expr_other())
-    end
-    if tok_is_punct_text(tokens, pos, "("):
-        return err_parse_group_or_tuple(tokens, pos + 1, ctx)
-    end
-    return err_parse_fail_at(204, pos)
-end
-
-func err_parse_call(tokens, pos, ctx):
-    let name = get(tokens, pos).1
-    let at = pos
-    pos = pos + 2
+func err_parse_call(cx, at, name):
+    let pos = at + 2
     if equal(name, "new_array"):
-        if tok_is_punct_text(tokens, pos, ")"):
-            return err_parse_fail_at(208, at)
+        if tok_is_punct_text(cx.tokens, pos, ")"):
+            return err_refuse(cx, 208, at)
         end
-        let r = err_parse_type(tokens, pos, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        if not tok_is_punct_text(tokens, r.2, ")"):
-            return err_parse_fail_at(208, r.2)
-        end
-        return err_parse_ok_extra(r.2 + 1, err_expr_new_array())
+        return (err_want(cx, 208, err_parse_type(cx, pos), ")"), true)
     end
-    if tok_is_punct_text(tokens, pos, ")"):
-        return err_parse_ok_extra(pos + 1, err_expr_call())
+    if not tok_is_punct_text(cx.tokens, pos, ")"):
+        pos = err_parse_args_loop(cx, pos)
     end
-    let r = err_parse_args_loop(tokens, pos, ctx)
-    if r.0 == err_err_tag():
-        return r
-    end
-    if not tok_is_punct_text(tokens, r.2, ")"):
-        return err_parse_fail_at(207, r.2)
-    end
-    return err_parse_ok_extra(r.2 + 1, err_expr_call())
+    return (err_want(cx, 207, pos, ")"), true)
 end
 
-func err_parse_args_loop(tokens, pos, ctx):
-    while true:
-        let r = err_parse_expr(tokens, pos, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        if not tok_is_punct_text(tokens, r.2, ","):
-            return err_parse_ok(r.2)
-        end
-        pos = r.2 + 1
+func err_parse_args_loop(cx, pos):
+    pos = err_parse_expr(cx, pos).0
+    while tok_is_punct_text(cx.tokens, pos, ","):
+        pos = err_parse_expr(cx, pos + 1).0
     end
-    return err_parse_ok(pos)
+    return pos
 end
 
-func err_parse_group_or_tuple(tokens, pos, ctx):
-    let r = err_parse_expr(tokens, pos, ctx)
-    if r.0 == err_err_tag():
-        return r
+func err_parse_group_or_tuple(cx, pos):
+    let r = err_parse_expr(cx, pos)
+    if tok_is_punct_text(cx.tokens, r.0, ","):
+        return (err_want(cx, 207, err_parse_args_loop(cx, r.0 + 1), ")"), false)
     end
-    if tok_is_punct_text(tokens, r.2, ","):
-        let tr = err_parse_tuple_tail(tokens, r.2 + 1, ctx)
-        if tr.0 == err_err_tag():
-            return tr
-        end
-        if not tok_is_punct_text(tokens, tr.2, ")"):
-            return err_parse_fail_at(207, tr.2)
-        end
-        return err_parse_ok_extra(tr.2 + 1, err_expr_other())
-    end
-    if not tok_is_punct_text(tokens, r.2, ")"):
-        return err_parse_fail_at(207, r.2)
-    end
-    return err_parse_ok_extra(r.2 + 1, r.3)
+    return (err_want(cx, 207, r.0, ")"), r.1)
 end
 
-func err_parse_tuple_tail(tokens, pos, ctx):
-    while true:
-        let r = err_parse_expr(tokens, pos, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        if not tok_is_punct_text(tokens, r.2, ","):
-            return err_parse_ok(r.2)
-        end
-        pos = r.2 + 1
+-- The ':' at pos, a body of at least one statement (empty is the number for one
+-- that has none, at its opener) and the place it stops at: an end, elif or else.
+func err_parse_body(cx, pos, empty, at):
+    pos = err_want(cx, 215, pos, ":")
+    if is_body_terminator(cx.tokens, pos):
+        return err_refuse(cx, empty, at)
     end
-    return err_parse_ok(pos)
+    while not (is_body_terminator(cx.tokens, pos)):
+        pos = err_parse_stmt(cx, pos)
+    end
+    return pos
 end
 
-func err_parse_body(tokens, pos, ctx, seen_count):
-    while not (is_body_terminator(tokens, pos)):
-        let r = err_parse_stmt(tokens, pos, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        pos = r.2
-        seen_count = seen_count + 1
+func err_want_end(cx, pos):
+    if not tok_is_ident_text(cx.tokens, pos, "end"):
+        return err_refuse(cx, 203, pos)
     end
-    return err_parse_ok_extra(pos, seen_count)
+    return pos + 1
 end
 
-func err_parse_stmt(tokens, pos, ctx):
-    if pos >= count(tokens):
-        return err_parse_fail_at(205, pos)
-    end
-    let t = get(tokens, pos)
+func err_parse_stmt(cx, pos):
+    let t = get(cx.tokens, pos)
     if t.0 != 0:
-        return err_parse_fail_at(205, pos)
+        return err_refuse(cx, 205, pos)
     end
     let text = t.1
     if equal(text, "let"):
-        return err_parse_let(tokens, pos + 1, ctx)
+        return err_parse_let(cx, pos + 1)
     end
     if equal(text, "return"):
-        let r = err_parse_expr(tokens, pos + 1, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        return err_parse_ok(r.2)
+        return err_parse_expr(cx, pos + 1).0
     end
     if equal(text, "do"):
-        return err_parse_do(tokens, pos + 1, ctx, pos)
+        return err_parse_do(cx, pos)
     end
     if equal(text, "if"):
-        return err_parse_if(tokens, pos + 1, ctx, pos)
+        return err_parse_if(cx, pos)
     end
     if equal(text, "while"):
-        return err_parse_while(tokens, pos + 1, ctx, pos)
+        return err_parse_loop_body(cx, err_parse_expr(cx, pos + 1).0, pos)
     end
     if equal(text, "for"):
-        return err_parse_for(tokens, pos + 1, ctx, pos)
+        return err_parse_for(cx, pos)
     end
     if equal(text, "break") or equal(text, "continue"):
-        if not ctx.1:
-            return err_parse_fail_at(218, pos)
+        if cx.loops == 0:
+            return err_refuse(cx, 218, pos)
         end
-        return err_parse_ok(pos + 1)
+        return pos + 1
     end
     if err_is_reserved_word(text):
-        return err_parse_fail_at(205, pos)
+        return err_refuse(cx, 205, pos)
     end
-    return err_parse_assign(tokens, pos, ctx)
+    return err_parse_assign(cx, pos)
 end
 
-func err_parse_let(tokens, pos, ctx):
-    if not err_is_valid_name_token(tokens, pos):
-        return err_parse_fail_at(212, pos)
+func err_parse_let(cx, pos):
+    if not err_is_valid_name_token(cx.tokens, pos):
+        return err_refuse(cx, 212, pos)
     end
-    if not tok_is_op_text(tokens, pos + 1, "="):
-        return err_parse_fail_at(1212, pos + 1)
+    if not tok_is_op_text(cx.tokens, pos + 1, "="):
+        return err_refuse(cx, 1212, pos + 1)
     end
-    let r = err_parse_expr(tokens, pos + 2, ctx)
-    if r.0 == err_err_tag():
-        return r
-    end
-    return err_parse_ok(r.2)
+    return err_parse_expr(cx, pos + 2).0
 end
 
-func err_parse_assign(tokens, pos, ctx):
-    if not err_is_valid_name_token(tokens, pos):
-        return err_parse_fail_at(212, pos)
+-- NAME = e, or NAME.FIELD = e in a program with records.
+func err_parse_assign(cx, pos):
+    let is_at = pos + 1
+    if err_has_records(cx) and tok_is_punct_text(cx.tokens, pos + 1, ".") and err_is_valid_name_token(cx.tokens, pos + 2):
+        is_at = pos + 3
     end
-    if err_has_records(ctx) and tok_is_punct_text(tokens, pos + 1, ".") and err_is_valid_name_token(tokens, pos + 2) and tok_is_op_text(tokens, pos + 3, "="):
-        let fr = err_parse_expr(tokens, pos + 4, ctx)
-        if fr.0 == err_err_tag():
-            return fr
-        end
-        return err_parse_ok(fr.2)
+    if not tok_is_op_text(cx.tokens, is_at, "="):
+        return err_refuse(cx, 212, pos)
     end
-    if not tok_is_op_text(tokens, pos + 1, "="):
-        return err_parse_fail_at(212, pos)
-    end
-    let r = err_parse_expr(tokens, pos + 2, ctx)
-    if r.0 == err_err_tag():
-        return r
-    end
-    return err_parse_ok(r.2)
+    return err_parse_expr(cx, is_at + 1).0
 end
 
-func err_parse_do(tokens, pos, ctx, do_at):
-    let r = err_parse_expr(tokens, pos, ctx)
-    if r.0 == err_err_tag():
-        return r
-    end
-    -- new_array is call-shaped too. Whether a callee is permitted in a do
+func err_parse_do(cx, at):
+    let r = err_parse_expr(cx, at + 1)
+    -- new_array counts as a call too. Whether a callee is permitted in a do
     -- statement belongs to native semantic checking, not this structural pass.
-    if r.3 != err_expr_call() and r.3 != err_expr_new_array():
-        if tok_is_punct_text(tokens, r.2, "("):
-            return err_parse_fail_at(205, r.2)
+    if not r.1:
+        if tok_is_punct_text(cx.tokens, r.0, "("):
+            return err_refuse(cx, 205, r.0)
         end
-        return err_parse_fail_at(205, do_at)
+        return err_refuse(cx, 205, at)
     end
-    return err_parse_ok(r.2)
+    return r.0
 end
 
-func err_parse_if(tokens, pos, ctx, if_at):
-    let cr = err_parse_expr(tokens, pos, ctx)
-    if cr.0 == err_err_tag():
-        return cr
+func err_parse_if(cx, at):
+    let pos = err_parse_body(cx, err_parse_expr(cx, at + 1).0, 210, at)
+    while tok_is_ident_text(cx.tokens, pos, "elif"):
+        pos = err_parse_body(cx, err_parse_expr(cx, pos + 1).0, 210, pos)
     end
-    if not tok_is_punct_text(tokens, cr.2, ":"):
-        return err_parse_fail_at(215, cr.2)
-    end
-    let br = err_parse_body(tokens, cr.2 + 1, ctx, 0)
-    if br.0 == err_err_tag():
-        return br
-    end
-    if br.3 == 0:
-        return err_parse_fail_at(210, if_at)
-    end
-    let ar = err_parse_elifs(tokens, br.2, ctx)
-    if ar.0 == err_err_tag():
-        return ar
-    end
-    pos = ar.2
-    if tok_is_ident_text(tokens, pos, "else"):
-        let er = err_parse_else(tokens, pos + 1, ctx)
-        if er.0 == err_err_tag():
-            return er
-        end
-        pos = er.2
-        if tok_is_ident_text(tokens, pos, "elif") or tok_is_ident_text(tokens, pos, "else"):
-            return err_parse_fail_at(2203, pos)
+    if tok_is_ident_text(cx.tokens, pos, "else"):
+        pos = err_parse_body(cx, pos + 1, 210, pos)
+        if tok_is_ident_text(cx.tokens, pos, "elif") or tok_is_ident_text(cx.tokens, pos, "else"):
+            return err_refuse(cx, 2203, pos)
         end
     end
-    if not tok_is_ident_text(tokens, pos, "end"):
-        return err_parse_fail_at(203, pos)
-    end
-    return err_parse_ok(pos + 1)
+    return err_want_end(cx, pos)
 end
 
--- while EXPR ':' body 'end'. The same codes as an if arm, except that an
--- empty body is 214 so the message can name the loop.
-func err_parse_while(tokens, pos, ctx, at):
-    let cr = err_parse_expr(tokens, pos, ctx)
-    if cr.0 == err_err_tag():
-        return cr
-    end
-    if not tok_is_punct_text(tokens, cr.2, ":"):
-        return err_parse_fail_at(215, cr.2)
-    end
-    return err_parse_loop_body(tokens, cr.2 + 1, ctx, at)
-end
-
--- The body and the end of the loop whose word is token at. The three functions
--- take the same arguments, so these calls are tail calls.
-func err_parse_loop_body(tokens, pos, ctx, at):
-    let br = err_parse_body(tokens, pos, (ctx.0, true), 0)
-    if br.0 == err_err_tag():
-        return br
-    end
-    if br.3 == 0:
-        return err_parse_fail_at(214, at)
-    end
-    if not tok_is_ident_text(tokens, br.2, "end"):
-        return err_parse_fail_at(203, br.2)
-    end
-    return err_parse_ok(br.2 + 1)
+-- The ':' at pos, the body and the end of the loop whose word is token at.
+func err_parse_loop_body(cx, pos, at):
+    cx.loops = cx.loops + 1
+    pos = err_parse_body(cx, pos, 214, at)
+    cx.loops = cx.loops - 1
+    return err_want_end(cx, pos)
 end
 
 -- Whether a reserved word stands where one of a for's names belongs.
@@ -3180,163 +3007,69 @@ end
 -- for NAME in ITEMS ':', for PLACE, NAME in ITEMS ':' or for NAME in START
 -- until STOP ':', then the body and end. A header in any other form is 216, but
 -- for one that lacks a value (204) or only its ':' at the end of the line (215).
-func err_parse_for(tokens, pos, ctx, at):
-    let has_place = err_is_valid_name_token(tokens, pos) and tok_is_punct_text(tokens, pos + 1, ",")
+func err_parse_for(cx, at):
+    let pos = at + 1
+    let has_place = err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ",")
     if has_place:
         pos = pos + 2
     end
-    if not (err_is_valid_name_token(tokens, pos) and tok_is_ident_text(tokens, pos + 1, "in")):
-        if err_for_reserved_name(tokens, pos):
-            return err_parse_fail_at(1216, pos)
+    if not (err_is_valid_name_token(cx.tokens, pos) and tok_is_ident_text(cx.tokens, pos + 1, "in")):
+        if err_for_reserved_name(cx.tokens, pos):
+            return err_refuse(cx, 1216, pos)
         end
-        return err_parse_fail_at(216, at)
+        return err_refuse(cx, 216, at)
     end
-    let r = err_parse_expr(tokens, pos + 2, ctx)
-    if r.0 == err_err_tag():
-        return r
+    let start = pos + 2
+    pos = err_parse_expr(cx, start).0
+    if err_for_to(cx.tokens, pos) and not has_place:
+        return err_refuse(cx, 217, pos)
     end
-    if err_for_to(tokens, r.2) and not has_place:
-        return err_parse_fail_at(217, r.2)
-    end
-    if tok_is_ident_text(tokens, r.2, "until") and not has_place:
-        let until_at = r.2
-        r = err_parse_expr(tokens, until_at + 1, ctx)
-        if r.0 == err_err_tag():
-            return r
-        end
-        if err_for_counts_down(tokens, pos + 2, until_at, r.2):
-            return err_parse_fail_at(219, until_at)
+    if tok_is_ident_text(cx.tokens, pos, "until") and not has_place:
+        let until_at = pos
+        pos = err_parse_expr(cx, until_at + 1).0
+        if err_for_counts_down(cx.tokens, start, until_at, pos):
+            return err_refuse(cx, 219, until_at)
         end
     end
-    if not tok_is_punct_text(tokens, r.2, ":"):
-        if tok_is_punct_text(tokens, r.2, "("):
-            return err_parse_fail_at(205, r.2)
-        end
-        if not say_goes_on(tokens, r.2):
-            return err_parse_fail_at(215, r.2)
-        end
-        return err_parse_fail_at(216, at)
+    if tok_is_punct_text(cx.tokens, pos, "("):
+        return err_refuse(cx, 205, pos)
     end
-    return err_parse_loop_body(tokens, r.2 + 1, ctx, at)
+    if not tok_is_punct_text(cx.tokens, pos, ":") and say_goes_on(cx.tokens, pos):
+        return err_refuse(cx, 216, at)
+    end
+    return err_parse_loop_body(cx, pos, at)
 end
 
-func err_parse_elifs(tokens, pos, ctx):
-    while tok_is_ident_text(tokens, pos, "elif"):
-        let cr = err_parse_expr(tokens, pos + 1, ctx)
-        if cr.0 == err_err_tag():
-            return cr
-        end
-        if not tok_is_punct_text(tokens, cr.2, ":"):
-            return err_parse_fail_at(215, cr.2)
-        end
-        let br = err_parse_body(tokens, cr.2 + 1, ctx, 0)
-        if br.0 == err_err_tag():
-            return br
-        end
-        if br.3 == 0:
-            return err_parse_fail_at(210, pos)
-        end
-        pos = br.2
-    end
-    return err_parse_ok(pos)
-end
-
-func err_parse_else(tokens, pos, ctx):
-    if not tok_is_punct_text(tokens, pos, ":"):
-        return err_parse_fail_at(215, pos)
-    end
-    let br = err_parse_body(tokens, pos + 1, ctx, 0)
-    if br.0 == err_err_tag():
-        return br
-    end
-    if br.3 == 0:
-        return err_parse_fail_at(210, pos - 1)
-    end
-    return err_parse_ok(br.2)
-end
-
-func err_parse_param_loop(tokens, pos, ctx, params):
+-- The parameters from pos on, up to the ')'.
+func err_parse_params(cx, pos):
+    let params = new_array(string)
     while true:
-        if not err_is_valid_name_token(tokens, pos):
-            return err_parse_fail_at(202, pos)
+        if not err_is_valid_name_token(cx.tokens, pos):
+            return err_refuse(cx, 202, pos)
         end
-        let name = get(tokens, pos).1
+        let name = get(cx.tokens, pos).1
         if err_name_seen(params, name):
-            return err_parse_fail_at(311, pos)
+            return err_refuse(cx, 311, pos)
         end
         do add(params, name)
-        if not tok_is_punct_text(tokens, pos + 1, ","):
-            return err_parse_ok_extra(pos + 1, count(params))
+        if not tok_is_punct_text(cx.tokens, pos + 1, ","):
+            return pos + 1
         end
         pos = pos + 2
     end
-    return err_parse_ok_extra(pos, count(params))
+    return pos
 end
 
-func err_parse_param_list(tokens, pos, ctx):
-    let params = new_array(string)
-    if tok_is_punct_text(tokens, pos, ")"):
-        return err_parse_ok_extra(pos, 0)
+func err_parse_func(cx, at):
+    if not err_is_valid_name_token(cx.tokens, at + 1):
+        return err_refuse(cx, 202, at + 1)
     end
-    return err_parse_param_loop(tokens, pos, ctx, params)
-end
-
-func err_parse_func(tokens, pos, ctx):
-    if not err_is_valid_name_token(tokens, pos + 1):
-        return err_parse_fail_at(202, pos + 1)
+    let pos = err_want(cx, 2202, at + 2, "(")
+    if not tok_is_punct_text(cx.tokens, pos, ")"):
+        pos = err_parse_params(cx, pos)
     end
-    if not tok_is_punct_text(tokens, pos + 2, "("):
-        return err_parse_fail_at(2202, pos + 2)
-    end
-    let pr = err_parse_param_list(tokens, pos + 3, ctx)
-    if pr.0 == err_err_tag():
-        return pr
-    end
-    if not tok_is_punct_text(tokens, pr.2, ")"):
-        return err_parse_fail_at(3202, pr.2)
-    end
-    if not tok_is_punct_text(tokens, pr.2 + 1, ":"):
-        return err_parse_fail_at(215, pr.2 + 1)
-    end
-    let br = err_parse_body(tokens, pr.2 + 2, ctx, 0)
-    if br.0 == err_err_tag():
-        return br
-    end
-    if br.3 == 0:
-        return err_parse_fail_at(209, pos)
-    end
-    if not tok_is_ident_text(tokens, br.2, "end"):
-        return err_parse_fail_at(203, br.2)
-    end
-    return err_parse_ok(br.2 + 1)
-end
-
-func err_parse_program_loop(tokens, pos, ctx):
-    while pos < count(tokens):
-        if err_is_ref_record_head(tokens, pos):
-            let rf = err_parse_record(tokens, pos + 1, ctx)
-            if rf.0 == err_err_tag():
-                return rf
-            end
-            pos = rf.2
-        elif err_is_record_head(tokens, pos):
-            let rr = err_parse_record(tokens, pos, ctx)
-            if rr.0 == err_err_tag():
-                return rr
-            end
-            pos = rr.2
-        else:
-            if not tok_is_ident_text(tokens, pos, "func"):
-                return err_parse_fail_at(201, pos)
-            end
-            let r = err_parse_func(tokens, pos, ctx)
-            if r.0 == err_err_tag():
-                return r
-            end
-            pos = r.2
-        end
-    end
-    return err_parse_ok(pos)
+    pos = err_want(cx, 3202, pos, ")")
+    return err_want_end(cx, err_parse_body(cx, pos, 209, at))
 end
 
 func err_is_record_head(tokens, pos):
@@ -3369,51 +3102,50 @@ func err_record_names(tokens):
     return names
 end
 
-func err_is_record_name(ctx, name):
-    return err_name_seen(ctx.0, name)
-end
-
-func err_has_records(ctx):
-    return count(ctx.0) > 0
+func err_has_records(cx):
+    return count(cx.records) > 0
 end
 
 -- record NAME: FIELD: TYPE ... end, with at least two fields (ERR 213).
-func err_parse_record_fields(tokens, pos, ctx, n_fields, record_at):
-    while not (tok_is_ident_text(tokens, pos, "end")):
-        if pos >= count(tokens):
-            return err_parse_fail_at(203, pos)
+func err_parse_record(cx, at):
+    let name = get(cx.tokens, at + 1).1
+    if equal(name, "record") or equal(name, "ref"):
+        return err_refuse(cx, 213, at)
+    end
+    let pos = at + 3
+    let n_fields = 0
+    while not (tok_is_ident_text(cx.tokens, pos, "end")):
+        if pos >= count(cx.tokens):
+            return err_refuse(cx, 203, pos)
         end
-        if not err_is_valid_name_token(tokens, pos):
-            return err_parse_fail_at(213, pos)
+        if not err_is_valid_name_token(cx.tokens, pos):
+            return err_refuse(cx, 213, pos)
         end
-        if not tok_is_punct_text(tokens, pos + 1, ":"):
-            return err_parse_fail_at(2213, pos + 1)
-        end
-        let t = err_parse_type(tokens, pos + 2, ctx)
-        if t.0 == err_err_tag():
-            return t
-        end
-        pos = t.2
+        pos = err_parse_type(cx, err_want(cx, 2213, pos + 1, ":"))
         n_fields = n_fields + 1
     end
     if n_fields < 2:
-        return err_parse_fail_at(213, record_at)
+        return err_refuse(cx, 213, at)
     end
-    return err_parse_ok(pos + 1)
+    return pos + 1
 end
 
-func err_parse_record(tokens, pos, ctx):
-    let name = get(tokens, pos + 1).1
-    if equal(name, "record") or equal(name, "ref"):
-        return err_parse_fail_at(213, pos)
+-- Refuses a source that is not built as a program is.
+func err_parse_program(source, tokens):
+    let cx = Check(source, tokens, err_record_names(tokens), 0)
+    let pos = 0
+    while pos < count(tokens):
+        if err_is_ref_record_head(tokens, pos):
+            pos = err_parse_record(cx, pos + 1)
+        elif err_is_record_head(tokens, pos):
+            pos = err_parse_record(cx, pos)
+        elif tok_is_ident_text(tokens, pos, "func"):
+            pos = err_parse_func(cx, pos)
+        else:
+            do err_refuse(cx, 201, pos)
+        end
     end
-    return err_parse_record_fields(tokens, pos + 3, ctx, 0, pos)
-end
-
-func err_parse_program(tokens):
-    -- What every checked parse routine is given: the records' names, and whether
-    -- it is inside a loop.
-    return err_parse_program_loop(tokens, 0, (err_record_names(tokens), false))
+    return 0
 end
 
 func err_is_builtin_name(name):

@@ -92,7 +92,8 @@ To add a message:
    2,000 and so on; what is shown is always the last three digits. A new number of the parser needs a last row that fits
    whatever stands there, and joins the numbers that the case `messages, table` goes through.
 2. Put the row above every wider row that would also fit. For what the parser refuses, the texts are the tokens around
-   the place, so most messages about how a program is written are a row and no code. Elsewhere, call
+   the place, so most messages about how a program is written are a row and no code; for a new question, the parser stops
+   with `err_refuse(cx, code, at)`, `at` being the token it cannot go on with. Elsewhere, call
    `refuse_word(pool, code, place, word)`. For a value of a wrong type call `nc_misfit(cx, code, node, kid, got, want)`,
    which blames the caller, or the function when it is certain that this uses the parameter as it was given
    (`say_uses`); what to do about it is a row numbered 6, held against the value's type (or what `say_what` calls the
