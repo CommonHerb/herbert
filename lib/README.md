@@ -387,7 +387,8 @@ ever.
 **Below zero, in every unit:** a count or a width counts as 0, so `text_first(s, -1)` and `text_repeat(s, -1)` are
 empty, and in a column of width -1 a text stands as it is. A place or a piece is one that is not there, as one past the
 end is: `text_nth(s, -1, ',')` is empty, `text_line(s, -1)` is an empty last line, and a loop that reads on from there
-ends. But so many bytes of a buffer from a place must lie inside it: with either below zero they are refused (the program
+ends. But so many bytes of a buffer from a place must lie inside it, and so must an entry of a list kept in one
+(`linux_poll_entry`, `child_argument`): with a number below zero they are refused, as they are past the end (the program
 stops, or the answer is the function's error), and a new buffer of a size below zero ends the program out of memory. A
 time to wait is no count: to `linux_poll`, `linux_poll_many` and `child_run` one below zero is no limit, so where it is
 worked out, as `until - now` is, ask first whether it is still above 0. (A knock refuses a limit below 1.)
@@ -424,7 +425,7 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_argument_count(args)` | how many arguments there are, the program included (1 when none was given) |
 | `linux_clock_ms(clockbuf)`, `linux_clock_us(clockbuf)` | milliseconds, microseconds, on the monotonic clock (`clockbuf` at least 16 bytes), or -errno. It counts from no fixed moment: it is for lengths of time, never for the time of day |
 | `linux_poll(fd, pollbuf, events, timeout)` | the events ready on `fd`, 0 after `timeout` ms (below zero: it waits without end; past 2^31 - 1, nearly 25 days, it is that), or -errno (`pollbuf` 8 bytes) |
-| `linux_poll_entry(pollbuf, i, fd, events)`, `linux_poll_many(pollbuf, count, timeout)` | entry `i` written, `i + 1`; then how many of `count` entries are ready, 0 after `timeout` ms (as for `linux_poll`), or -errno |
+| `linux_poll_entry(pollbuf, i, fd, events)`, `linux_poll_many(pollbuf, count, timeout)` | entry `i` written, `i + 1`; then how many of `count` entries are ready, 0 after `timeout` ms (as for `linux_poll`), or -errno. An entry takes 8 bytes of `pollbuf`; an `i` or a `count` it has no room for stops the program |
 | `linux_send_all(fd, b, offset, count, pollbuf, clockbuf)`, `linux_read_exact(...)` | 0 once all `count` bytes moved on a connected socket within 5 s, or -errno |
 | `linux_o_nonblock()`, `linux_o_cloexec()` | open's flags (reading is 0, so a file opened to read needs only these, or-ed with `\|`) |
 | `linux_af_inet()`, `linux_sock_stream()`, `linux_sock_nonblock()`, `linux_sock_cloexec()`, `linux_ipproto_tcp()` | socket's numbers |
@@ -779,7 +780,7 @@ end
 | --- | --- |
 | `child_new()` | a `Child`: the room Linux answers in. `c.none` is the empty path, for a folder or a file not given; `c.peak` is the last program's peak memory in KiB as Linux reports it, which is for holding a program to a ceiling of tens of MiB or more: it is often 0 for a very small program; *allocates* |
 | `child_arguments(count)` | room for `count` arguments, the program's own name the first; *allocates* |
-| `child_argument(argv, i, value)` | 0; makes the path `value` argument `i` of `argv` (`value` must not be appended to afterwards) |
+| `child_argument(argv, i, value)` | 0; makes the path `value` argument `i` of `argv` (`value` must not be appended to afterwards); an `i` that `argv` has no room for stops the program |
 | `child_run(c, folder, path, argv, input, output, errors, seconds)` | (how, value) once the program at `path` has ended: (0, its exit status), (1, the signal that ended it; 14 is the time limit of `seconds`, 0 or below for none), (2, 0) when it could not be started, (3, 0) when its folder could not be entered or a file opened, (4, 0) when Linux made no new process. `folder`, `input`, `output` and `errors` are paths or `c.none`; `folder` is entered first, so the others are looked up from there. The caller's own standard input, output and error may be closed |
 
 `child_point` and `child_high` are its internal steps.

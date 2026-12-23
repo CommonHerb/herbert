@@ -2656,15 +2656,31 @@ func lex_depth(depth, word):
     return depth
 end
 
+-- Whether token i is an `in` or an `until`.
+func err_is_in_or_until(tokens, i):
+    return tok_is_ident_text(tokens, i, "in") or tok_is_ident_text(tokens, i, "until")
+end
+
+-- Whether token i stands between a `for` and the ':' that ends its header.
+func err_in_for_header(tokens, i):
+    while i > 0 and not tok_is_punct_text(tokens, i, ":"):
+        i = i - 1
+        if tok_is_ident_text(tokens, i, "for"): return true end
+    end
+    return false
+end
+
 -- Whether token i can end a value: a minus after it takes away, and after any
 -- other token it is a sign. `in` and `until` are names but for the one place in
 -- a for's header, and that is after a value, where no name can stand: there they
 -- end nothing, and what comes next is a value again.
 func err_ends_value(tokens, i):
     let taken = false
-    while i > 0 and (tok_is_ident_text(tokens, i, "in") or tok_is_ident_text(tokens, i, "until")):
-        taken = not taken
-        i = i - 1
+    if err_is_in_or_until(tokens, i) and err_in_for_header(tokens, i):
+        while err_is_in_or_until(tokens, i):
+            taken = not taken
+            i = i - 1
+        end
     end
     let t = get(tokens, i)
     let ends = t.0 != 5
@@ -10304,7 +10320,7 @@ func say_statement_rows():
         "205|212 . \"* -- an operator is missing before '{b}'; a quote inside text is written \\\"\n",
         "205|212 . -- an operator is missing before '{b}', or it belongs on a line of its own\n",
         "205|212 ^ _ P|N -- a line cannot start with '{b}'\n",
-        "4212 ^ _ _ +|-|*|/|% I|N|(|- -- this line works out a value and keeps it nowhere; give it to a name, as in {b} = {b} {c} ...\n",
+        "4212 ^ _ _ +|-|*|/|% I|N|(|- -- this line works out a value and keeps it nowhere; write {b} = {b} {c} ... to keep it, or return {b} {c} ... to give it back\n",
         "212 ^ _ _ +|-|*|/|%|&|^|| = -- write {b} = {b} {c} ...\n",
         "212 ^ _ _ + + -- write {b} = {b} + 1\n",
         "212 ^ _ _ == -- '==' compares; to give a name a value, write '='\n",
@@ -11195,8 +11211,37 @@ func say_value_left_out(tokens, at):
     return first > 0 and first < at and (get(tokens, first - 1).0 == 5 or say_fits(words, 0, length(words), get(tokens, first - 1).1))
 end
 
+-- What makes name a value where token at stands: "func" when it is a parameter of the
+-- function around it, "let" or "for" when one of those above makes it in a block that
+-- is still open; "" when nothing does.
+func say_made_by(tokens, at, name):
+    let closed = 0
+    let i = at
+    while i > 0:
+        i = i - 1
+        let word = get(tokens, i).1
+        if word == "end" or (closed == 0 and (word == "else" or word == "elif")):
+            closed = closed + 1
+        elif closed > 0 and say_opens(tokens, i):
+            closed = closed - 1
+        elif closed == 0 and (word == "let" or word == "for" or word == "func"):
+            -- The first name behind the word, a parameter behind the '(', and each behind a ','.
+            let k = i + 1
+            if word == "func": k = i + 3 end
+            while k < at:
+                if get(tokens, k).1 == name: return word end
+                k = k + 2
+                if not tok_is_punct_text(tokens, k - 1, ","): break end
+            end
+        end
+    end
+    return ""
+end
+
 -- The place of the comment behind token at - 1 when no blank follows its two dashes, as
--- in let n = --5, and the byte lost, unless that is 0, stands in it; 0 for none.
+-- in let n = --5; 0 for none. Only a comment that begins with a number, or with a name
+-- that has a value there, may be a value taken away; unless lost is 0, that byte must
+-- stand in it too.
 func say_dashes(source, tokens, at, lost):
     let place = say_place(tokens, at - 1)
     -- Past the 65,534th byte of a line no place is known.
@@ -11208,6 +11253,8 @@ func say_dashes(source, tokens, at, lost):
     end
     if i + 2 >= line.1 or slice(source, i, i + 2) != "--" or is_ws(index(source, i + 2)): return 0 end
     if lost != 0 and say_upto(source, i, lost) >= line.1: return 0 end
+    let word = slice(source, i + 2, end_of_ident(source, i + 2, line.1))
+    if not is_digit(index(source, i + 2)) and say_made_by(tokens, at, word) == "": return 0 end
     return place_after(place, i - line.2)
 end
 
@@ -11283,9 +11330,9 @@ func say_own_call(tokens, at):
     return false
 end
 
--- Whether token at, where a line starts, is a name that stands above too and goes on as
--- a value would, but takes none: n - 1, and no '=' on its line. Nor may a ':' stand
--- there, for n % 2 == 0: lacks its if or while.
+-- Whether token at, where a line starts, is a parameter or a let's name, which may be
+-- given another value, and goes on as a value would, but takes none: n - 1, and no '='
+-- on its line. Nor may a ':' stand there, for n % 2 == 0: lacks its if or while.
 func say_kept_nowhere(tokens, at):
     if say_goes_on(tokens, at): return false end
     let k = at + 1
@@ -11295,12 +11342,8 @@ func say_kept_nowhere(tokens, at):
         end
         k = k + 1
     end
-    for i in 0 until at:
-        if get(tokens, i).1 == get(tokens, at).1:
-            return true
-        end
-    end
-    return false
+    let maker = say_made_by(tokens, at, get(tokens, at).1)
+    return maker == "let" or maker == "func"
 end
 
 -- Whether token at is one word too many behind an end, the last on its line: end if,
@@ -11375,8 +11418,8 @@ func say_structural(source, tokens, code, at):
         code = 7202
     end
     -- A comment may have taken the value that is missing: it is told there. In a call and
-    -- in the header of a block, NAME = ... on the next line was read as that value, and
-    -- the comment holds the ')' or the ':' that is missed; else it is a harmless one.
+    -- in the header of a block, NAME = ... on the next line was read as that value; there
+    -- the comment must hold the ')' or the ':' that is missed, or it is a harmless one.
     let taken = 0
     if code == 204:
         taken = say_dashes(source, tokens, at, 0)
