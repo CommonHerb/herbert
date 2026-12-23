@@ -46,13 +46,16 @@
 -- A refused case names its source and the refusal and nothing else. It passes
 -- when the compiler ends with status 1, writes nothing to standard output,
 -- says exactly the words given and leaves nothing named a.out, not even a link
--- that leads nowhere. Any other case passes when the compiler ends with status
--- 0, prints its marker "0", says nothing on standard error and leaves a
--- program: a plain file named a.out (not a link) that starts as a Linux x86-64
--- program does. That program is then compared (builds), or run and held to the
--- error output, status and output the case names (stdout), or both. A case
--- needs refused, stdout or builds. Each compile gets 60 seconds and each
--- program its limit, then Linux stops it.
+-- that leads nowhere. Under each "line N: ..." the compiler shows line N of
+-- the source, set in by 4, and a line with a mark. The runner checks these two
+-- against the source itself and takes them out, so a case holds the words
+-- alone; a case that holds them too is compared whole. Any other case passes
+-- when the compiler ends with status 0, prints its marker "0", says nothing on
+-- standard error and leaves a program: a plain file named a.out (not a link)
+-- that starts as a Linux x86-64 program does. That program is then compared
+-- (builds), or run and held to the error output, status and output the case
+-- names (stdout), or both. A case needs refused, stdout or builds. Each compile
+-- gets 60 seconds and each program its limit, then Linux stops it.
 --
 -- With --same, a case that is not refused and whose program has passed every
 -- check above that comes before the run (builds included) is compiled again
@@ -155,8 +158,9 @@ func check_write(path, b, from, count):
 end
 
 -- The runner's own two comparisons of bytes: whatever it judges byte by byte
--- goes through one of them. They use nothing from lib/text.herb, whose cases it
--- runs, so that a mistake there cannot blind the runner meant to find it.
+-- goes through one of them, but for the lines of a refusal (check_begins,
+-- check_shown). They use nothing from lib/text.herb, whose cases it runs, so
+-- that a mistake there cannot blind the runner meant to find it.
 
 -- Whether the n bytes of a from at are the n bytes of b from from.
 func check_spans_same(a, at, b, from, n):
@@ -446,6 +450,134 @@ func check_same(c):
     return why
 end
 
+-- All of the file at path.
+func check_whole(c, path):
+    let out = new_buffer()
+    let fd = linux_open(path, 0, 0)
+    if linux_error(fd): do check_die("a result file in WORK cannot be opened") end
+    let more = true
+    while more:
+        let r = check_fill(fd, c.got, c.cap)
+        if not r.0: do check_die("a result file in WORK cannot be read") end
+        for i in 0 until r.1: do append(out, buffer_get(c.got, i)) end
+        more = r.1 == c.cap
+    end
+    do linux_close(fd)
+    return freeze(out)
+end
+
+-- The line of s that starts at at, without its newline; "" past the end.
+func check_text_line(s, at):
+    let stop = at
+    while stop < length(s) and index(s, stop) != '\n':
+        stop = stop + 1
+    end
+    if at >= stop: return "" end
+    return slice(s, at, stop)
+end
+
+-- Line n of the source, without its newline and a carriage return before it.
+func check_source_line(source, n):
+    let at = 0
+    while n > 1 and at < length(source):
+        at = at + length(check_text_line(source, at)) + 1
+        n = n - 1
+    end
+    let line = check_text_line(source, at)
+    let stop = length(line)
+    if stop > 0 and index(line, stop - 1) == '\r': return slice(line, 0, stop - 1) end
+    return line
+end
+
+func check_begins(s, p):
+    let i = 0
+    while i < length(p) and i < length(s) and index(s, i) == index(p, i): i = i + 1 end
+    return i == length(p)
+end
+
+-- The number N of a line "line N: ...", or 0.
+func check_located(said):
+    if not check_begins(said, "line "): return 0 end
+    let n = 0
+    let i = 5
+    while i < length(said) and index(said, i) >= '0' and index(said, i) <= '9':
+        n = n * 10 + index(said, i) - '0'
+        i = i + 1
+    end
+    if i >= length(said) or index(said, i) != ':': return 0 end
+    return n
+end
+
+-- Whether byte at of s is one, and that of no plain character.
+func check_odd(s, at): return at < length(s) and (index(s, at) < 32 or index(s, at) > 126) end
+
+-- Whether shown is the line, or a part of 100 bytes and more of it, set in by 4.
+-- A byte that is no plain character may stand as '?', and with it such bytes after
+-- it, up to one that is shown.
+func check_shown(line, shown):
+    let n = length(shown)
+    if n < 5 or not check_begins(shown, "    "): return false end
+    let from = 0
+    while from < length(line) and (from == 0 or n >= 104):
+        let i = 4
+        let at = from
+        while i < n and at < length(line) and (index(shown, i) == index(line, at) or (index(shown, i) == '?' and check_odd(line, at))):
+            let odd = index(shown, i) != index(line, at)
+            i = i + 1
+            at = at + 1
+            while odd and check_odd(line, at) and (i == n or (index(shown, i) != '?' and index(shown, i) != index(line, at))): at = at + 1 end
+        end
+        if i == n and ((from == 0 and at == length(line)) or n >= 104): return true end
+        from = from + 1
+    end
+    return false
+end
+
+-- Whether mark is blanks and then one ^ or more, the last at most one past the
+-- end of shown.
+func check_mark(shown, mark):
+    let i = 0
+    while i < length(mark) and (index(mark, i) == ' ' or index(mark, i) == '\t'):
+        i = i + 1
+    end
+    if i < 4 or i == length(mark) or length(mark) > length(shown) + 1: return false end
+    while i < length(mark):
+        if index(mark, i) != '^': return false end
+        i = i + 1
+    end
+    return true
+end
+
+-- Whether the compiler refused the source as the case says: "", or what is
+-- wrong. Line N of the source and a mark stand under every "line N: ...", and the
+-- words, without these or with them, are the case's.
+func check_refusal(c, from, count):
+    let whole = check_file_same(c, c.p_cerr, from, count)
+    let said = check_whole(c, c.p_cerr)
+    let source = check_whole(c, c.p_source)
+    let words = new_buffer()
+    let at = 0
+    while at < length(said):
+        let line = check_text_line(said, at)
+        at = at + length(line) + 1
+        do extend(words, line, "\n")
+        let n = check_located(line)
+        if n != 0:
+            let shown = check_text_line(said, at)
+            at = at + length(shown) + 1
+            let mark = check_text_line(said, at)
+            at = at + length(mark) + 1
+            if not (check_shown(check_source_line(source, n), shown) and check_mark(shown, mark)):
+                c.show = true
+                return "the refusal does not show the line it names with a mark under it"
+            end
+        end
+    end
+    if not whole and not check_is(c.data, from, from + count, freeze(words)): return "the compiler did not refuse it in the words expected" end
+    c.show = false
+    return ""
+end
+
 -- Run one case. "" when it gave its answer, or what the runner found wrong.
 func check_judge(c, libs, file, from, count, input, refused, out, err, status, builds, capped, ceiling, seconds):
     c.show = false
@@ -457,7 +589,8 @@ func check_judge(c, libs, file, from, count, input, refused, out, err, status, b
     if built.0 == 1 and built.1 == 14: return "the compiler ran past its time limit" end
     if built.0 != 0: return "the compiler was stopped by a signal" end
     if refused.0:
-        if not check_file_same(c, c.p_cerr, refused.1, refused.2): return "the compiler did not refuse it in the words expected" end
+        let words = check_refusal(c, refused.1, refused.2)
+        if length(words) != 0: return words end
         if built.1 != 1: return "the compiler did not end with status 1" end
         if not check_file_text(c, c.p_cout, ""): return "the compiler wrote to standard output while refusing" end
         if check_named(c, c.p_aout): return "the compiler refused it and still wrote a program" end

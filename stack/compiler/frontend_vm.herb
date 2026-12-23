@@ -112,16 +112,6 @@ func end_of_ident(src, i, n):
     end
 end
 
-func end_of_int(src, i, n):
-    if i >= n:
-        return i
-    elif is_digit(index(src, i)):
-        return end_of_int(src, i + 1, n)
-    else:
-        return i
-    end
-end
-
 func end_of_line(src, i, n):
     if i >= n:
         return i
@@ -130,90 +120,6 @@ func end_of_line(src, i, n):
     else:
         return end_of_line(src, i + 1, n)
     end
-end
-
--- A \xNN escape needs no arm of its own here: its two hex digits are never a
--- quote or a backslash, so they pass as ordinary bytes.
-func end_of_string(src, i, n):
-    let c = index(src, i)
-    if c == '"':
-        return i + 1
-    elif c == '\\':
-        return end_of_string(src, i + 2, n)
-    else:
-        return end_of_string(src, i + 1, n)
-    end
-end
-
-func end_of_char(src, i, n):
-    if index(src, i) == '\\':
-        if index(src, i + 1) == 'x':
-            return i + 5
-        end
-        return i + 3
-    else:
-        return i + 2
-    end
-end
-
-func pour(src, from, to, b):
-    if from >= to:
-        return b
-    else:
-        do append(b, index(src, from))
-        return pour(src, from + 1, to, b)
-    end
-end
-
-func slice_text(src, from, to):
-    return freeze(pour(src, from, to, new_buffer()))
-end
-
-func scan(src, i, n, line, out):
-    if i >= n:
-        return out
-    end
-    let c = index(src, i)
-    if is_ws(c):
-        if c == '\n':
-            return scan(src, i + 1, n, line + 1, out)
-        end
-        return scan(src, i + 1, n, line, out)
-    elif c == '-' and i + 1 < n and index(src, i + 1) == '-':
-        return scan(src, end_of_line(src, i + 2, n), n, line, out)
-    elif is_ident_start(c):
-        let j = end_of_ident(src, i + 1, n)
-        do add(out, (0, slice_text(src, i, j), line))
-        return scan(src, j, n, line, out)
-    elif is_digit(c):
-        let j = end_of_int(src, i + 1, n)
-        do add(out, (1, slice_text(src, i, j), line))
-        return scan(src, j, n, line, out)
-    elif c == '"':
-        let j = end_of_string(src, i + 1, n)
-        do add(out, (2, slice_text(src, i, j), line))
-        return scan(src, j, n, line, out)
-    elif c == '\'':
-        let j = end_of_char(src, i + 1, n)
-        do add(out, (3, slice_text(src, i, j), line))
-        return scan(src, j, n, line, out)
-    elif is_two_byte_op_start(c) and i + 1 < n and index(src, i + 1) == '=':
-        do add(out, (5, slice_text(src, i, i + 2), line))
-        return scan(src, i + 2, n, line, out)
-    elif is_shift_op_start(c) and i + 1 < n and index(src, i + 1) == c:
-        do add(out, (5, slice_text(src, i, i + 2), line))
-        return scan(src, i + 2, n, line, out)
-    elif is_one_byte_op(c):
-        do add(out, (5, slice_text(src, i, i + 1), line))
-        return scan(src, i + 1, n, line, out)
-    else:
-        do add(out, (4, slice_text(src, i, i + 1), line))
-        return scan(src, i + 1, n, line, out)
-    end
-end
-
-func lex_source(src):
-    return scan(src, 0, length(src), 1, new_array((int, string, int)))
 end
 
 -- ====================================================================
@@ -278,6 +184,8 @@ func pool_new():
     return new_array((string, array(string), array(int), int))
 end
 
+-- line is a place (place_of), here and wherever a node or an instruction is made:
+-- resolve_instr_lines_loop makes lines of the instructions' places at the end.
 func add_node(pool, tag, atoms, kids, line):
     do add(pool, (tag, atoms, kids, line))
     return count(pool) - 1
@@ -1199,9 +1107,9 @@ func retag_record_calls(nodes, prog_idx):
 end
 
 -- A statement call: `do CALL(...)` whose callee is not a void builtin means
--- `let NAME = CALL(...)` with a NAME no source can spell, so the result is
--- discarded and every later stage sees an ordinary let. Runs after
--- retag_record_calls, so a record construction stays "record-new" (ERR 448).
+-- `let NAME = CALL(...)` with a NAME no source can spell, a blank and a number,
+-- so the result is discarded and every later stage sees an ordinary let. Runs
+-- after retag_record_calls, so a record construction stays "record-new" (448).
 func do_call_needs_let(nodes, node):
     if not equal(node.0, "do"):
         return false
@@ -1224,8 +1132,7 @@ func retag_do_calls_loop(nodes, i):
     while i < count(nodes):
         let node = get(nodes, i)
         if do_call_needs_let(nodes, node):
-            let name = freeze(emit_decimal(append_str(new_buffer(), "do "), i))
-            do set(nodes, i, ("let", atoms1(name), node.2, node.3))
+            do set(nodes, i, ("let", atoms1(concat(" ", int_to_str(i))), node.2, node.3))
         end
         i = i + 1
     end
@@ -1380,31 +1287,19 @@ func emit_kids_dump(buf, pool, kids, i, n):
     return buf
 end
 
--- Validate `source` with the checked lexer and parser before the ast-dump
--- route builds its tree with the unchecked ones (the hosted path in
--- routes.herb does the same before parse_program). On failure, report the
--- located diagnostic the hosted path reports and exit 1.
+-- The source's tokens, once the checked parser has read them: the parser that
+-- builds the tree checks nothing. Every route starts here.
 func nc_check_source(source):
-    let lexed = err_lex_source(source)
-    if lexed.0 == err_err_tag():
-        do stderr_write(serialize_diagnostic(lexed.1))
-        do stderr_write("\n")
-        do process_exit(1)
-        return 0
-    end
-    let structure = err_parse_program(lexed.2, lexed.3)
+    let tokens = lex_source(source)
+    let structure = err_parse_program(tokens)
     if structure.0 == err_err_tag():
-        do stderr_write(serialize_diagnostic(structure.1))
-        do stderr_write("\n")
-        do process_exit(1)
-        return 0
+        do say_structural(source, tokens, structure.1.0, structure.1.1)
     end
-    return 0
+    return tokens
 end
 
 func nc_emit_ast_dump_program(source):
-    do nc_check_source(source)
-    let tokens = lex_source(source)
+    let tokens = nc_check_source(source)
     let parsed_nodes = pool_new()
     let parsed = parse_program(tokens, 0, parsed_nodes)
     let nodes = retag_record_calls(parsed_nodes, parsed.0)
@@ -1863,7 +1758,7 @@ func resolve_instr_lines_loop(ir, i, n, out):
     while i < n:
         let item = get(ir, i)
         if item.0 != 1:
-            do add(out, item.6)
+            do add(out, place_line(item.6))
         end
         i = i + 1
     end
@@ -2615,202 +2510,7 @@ func err_err_tag():
 end
 
 func err_no_diag():
-    return (0, 0, "")
-end
-
-func err_diag(code, line, payload):
-    return (code, line, payload)
-end
-
-func diagnostic_with_payload(prefix, payload, suffix):
-    let buf = new_buffer()
-    buf = append_str(buf, prefix)
-    buf = append_str(buf, payload)
-    buf = append_str(buf, suffix)
-    return freeze(buf)
-end
-
-func diagnostic_message(code, payload):
-    if code == 101:
-        return "unexpected character"
-    end
-    if code == 102:
-        return "expected digit"
-    end
-    if code == 103:
-        return "integer literal does not fit in 64 bits"
-    end
-    if code == 104:
-        -- The payload is the byte after the backslash; it is named when printable.
-        if length(payload) == 1 and index(payload, 0) > 32 and index(payload, 0) < 127:
-            return diagnostic_with_payload("unknown escape sequence '\\", payload, "'")
-        end
-        return "unknown escape sequence"
-    end
-    if code == 105:
-        return "unterminated escape"
-    end
-    if code == 106:
-        return "newline in string literal"
-    end
-    if code == 107:
-        return "unterminated string literal"
-    end
-    if code == 108:
-        return "empty character literal"
-    end
-    if code == 109:
-        return "character literal not closed"
-    end
-    if code == 110:
-        return "newline in character literal"
-    end
-    if code == 111:
-        return "\\x needs two hex digits"
-    end
-    if code == 201:
-        return "expected 'func' at top level"
-    end
-    if code == 202:
-        return "invalid function header"
-    end
-    if code == 203:
-        return "expected end"
-    end
-    if code == 204:
-        return "expected expression"
-    end
-    if code == 205:
-        return "'do' must be followed by a call"
-    end
-    if code == 206:
-        return "expected integer after '.'"
-    end
-    if code == 207:
-        return "expected ')'"
-    end
-    if code == 208:
-        return "new_array requires a type argument"
-    end
-    if code == 209:
-        return "function body must contain at least one statement"
-    end
-    if code == 210:
-        return "if/elif/else arm must contain at least one statement"
-    end
-    if code == 211:
-        return "invalid type expression"
-    end
-    if code == 212:
-        return "invalid assignment or name"
-    end
-    if code == 213:
-        return "invalid record declaration"
-    end
-    if code == 214:
-        return diagnostic_with_payload("", payload, " body must contain at least one statement")
-    end
-    if code == 216:
-        -- The payload is the reserved word that stands where a name belongs.
-        if length(payload) > 0:
-            return diagnostic_with_payload("'", payload, "' is a word of the language and cannot be a name")
-        end
-        return "a for loop is written 'for NAME in ITEMS:', 'for PLACE, NAME in ITEMS:' or 'for NAME in START until STOP:'"
-    end
-    if code == 217:
-        return "a range is written START until STOP, and STOP itself is left out: '1 until 11' counts from 1 to 10"
-    end
-    if code == 218:
-        return diagnostic_with_payload("'", payload, "' belongs inside a while or for loop")
-    end
-    if code == 219:
-        return "until counts up, so this loop would never run; to count down write 'for i in 0 until 3:' and use 3 - i"
-    end
-    if code == 301:
-        return diagnostic_with_payload("duplicate let '", payload, "' in this scope")
-    end
-    if code == 302:
-        return diagnostic_with_payload("undefined name '", payload, "'")
-    end
-    if code == 303:
-        return diagnostic_with_payload("assignment to undefined name '", payload, "'")
-    end
-    if code == 304:
-        return diagnostic_with_payload("unknown function '", payload, "'")
-    end
-    if code == 305:
-        return diagnostic_with_payload("wrong number of arguments to '", payload, "'")
-    end
-    if code == 306:
-        return diagnostic_with_payload("wrong number of arguments to '", payload, "'")
-    end
-    if code == 307:
-        return diagnostic_with_payload("wrong number of arguments to '", payload, "'")
-    end
-    if code == 308:
-        return diagnostic_with_payload("builtin '", payload, "' has no value")
-    end
-    if code == 310:
-        return diagnostic_with_payload("'do' requires a value-less call, got '", payload, "'")
-    end
-    if code == 311:
-        return diagnostic_with_payload("duplicate parameter '", payload, "'")
-    end
-    if code == 312:
-        return diagnostic_with_payload("duplicate function '", payload, "'")
-    end
-    if code == 313:
-        return diagnostic_with_payload("function reuses built-in name '", payload, "'")
-    end
-    if code == 314:
-        return "no main function defined"
-    end
-    if code == 315:
-        return diagnostic_with_payload("function '", payload, "' must take zero parameters")
-    end
-    if code == 316:
-        return diagnostic_with_payload("function '", payload, "' may complete without returning")
-    end
-    return "unknown error"
-end
-
-func serialize_diagnostic(diag):
-    let code = diag.0
-    let line = diag.1
-    let payload = diag.2
-    let buf = new_buffer()
-    if line > 0:
-        buf = append_str(buf, "line ")
-        buf = append_str(buf, int_to_str(line))
-        buf = append_str(buf, ": ")
-    else:
-        buf = append_str(buf, "program: ")
-    end
-    buf = append_str(buf, diagnostic_message(code, payload))
-    buf = append_str(buf, " (ERR ")
-    buf = append_str(buf, int_to_str(code))
-    buf = append_str(buf, ")")
-    return freeze(buf)
-end
-
-func err_empty_tokens():
-    return new_array((int, string, int))
-end
-
-func err_lex_ok(tokens, eof_line):
-    return (err_ok_tag(), err_no_diag(), tokens, eof_line)
-end
-
-func err_lex_fail(diag):
-    return (err_err_tag(), diag, err_empty_tokens(), 0)
-end
-
-func err_pos_ok(pos):
-    return (err_ok_tag(), err_no_diag(), pos)
-end
-
-func err_pos_fail(diag):
-    return (err_err_tag(), diag, 0)
+    return (0, 0)
 end
 
 func err_parse_ok(pos):
@@ -2821,28 +2521,10 @@ func err_parse_ok_extra(pos, extra):
     return (err_ok_tag(), err_no_diag(), pos, extra)
 end
 
-func err_parse_fail(diag):
-    return (err_err_tag(), diag, 0, 0)
-end
-
-func err_parse_fail_at(code, line):
-    return err_parse_fail(err_diag(code, line, ""))
-end
-
-func err_parse_fail_payload(code, line, payload):
-    return err_parse_fail(err_diag(code, line, payload))
-end
-
-func err_token_line(tokens, pos, ctx):
-    if pos >= count(tokens):
-        return ctx.0
-    end
-    let t = get(tokens, pos)
-    return t.2
-end
-
-func err_parse_fail_current(code, tokens, pos, ctx):
-    return err_parse_fail_at(code, err_token_line(tokens, pos, ctx))
+-- The refusal of token at, count(tokens) for the end of the source, which
+-- say_structural puts into words.
+func err_parse_fail_at(code, at):
+    return (err_err_tag(), (code, at), 0, 0)
 end
 
 func err_expr_other():
@@ -2861,164 +2543,186 @@ func err_is_valid_punct(c):
     return c == '(' or c == ')' or c == ',' or c == '.' or c == ':'
 end
 
-func err_end_of_int(src, i, n, line, acc):
-    if i >= n:
-        return err_pos_ok(i)
+-- ====================================================================
+-- LEXER
+-- ====================================================================
+-- A token is (kind, text, place): kind 0 a name or a word of the language, 1 a
+-- number, 2 a string, 3 a char, 4 punctuation, 5 an operator. Its place is its
+-- line times 65,536 plus its column, both from 1 (a column past 65,535 is held
+-- there). Every node takes its place from a token, so a refusal can show the
+-- spot; the bytecode keeps lines alone (resolve_instr_lines_loop).
+
+func place_of(line, column):
+    if column > 65535:
+        column = 65535
     end
-    let c = index(src, i)
-    if not is_digit(c):
-        return err_pos_ok(i)
-    end
-    let d = c - '0'
-    if acc > 1844674407370955161:
-        return err_pos_fail(err_diag(103, line, ""))
-    end
-    if acc == 1844674407370955161 and d > 5:
-        return err_pos_fail(err_diag(103, line, ""))
-    end
-    return err_end_of_int(src, i + 1, n, line, times10(acc) + d)
+    return (line << 16) | column
 end
 
-func err_string_escape_ok(c):
-    return c == 'n' or c == '\\' or c == '"' or c == 't' or c == 'r' or c == '0'
+func place_line(place):
+    return place >> 16
 end
 
-func err_char_escape_ok(c):
-    return c == 'n' or c == '\\' or c == '\'' or c == 't' or c == 'r' or c == '0'
+func place_column(place):
+    return place & 65535
 end
 
--- i is at the x of a \x escape: the two bytes after it must be hex digits
--- (ERR 111 otherwise, the end of the source included).
-func err_hex_escape_ok(src, i, n):
-    return i + 2 < n and is_hex_digit(index(src, i + 1)) and is_hex_digit(index(src, i + 2))
+-- The place n bytes further on the same line.
+func place_after(place, n):
+    return place_of(place_line(place), place_column(place) + n)
 end
 
-func err_end_of_string(src, i, n, line):
-    if i >= n:
-        return err_pos_fail(err_diag(107, line, ""))
-    end
-    let c = index(src, i)
-    if c == '"':
-        return err_pos_ok(i + 1)
-    end
-    if c == '\n':
-        return err_pos_fail(err_diag(106, line, ""))
-    end
-    if c == '\\':
-        if i + 1 >= n:
-            return err_pos_fail(err_diag(105, line, ""))
+func lex_number_end(source, i, place):
+    let value = 0
+    while i < length(source) and is_digit(index(source, i)):
+        let d = index(source, i) - '0'
+        if value > 1844674407370955161 or (value == 1844674407370955161 and d > 5):
+            return refuse(source, 103, place, atoms0())
         end
-        if index(src, i + 1) == 'x':
-            if not err_hex_escape_ok(src, i + 1, n):
-                return err_pos_fail(err_diag(111, line, ""))
-            end
-            return err_end_of_string(src, i + 4, n, line)
-        end
-        if not err_string_escape_ok(index(src, i + 1)):
-            return err_pos_fail(err_diag(104, line, slice_text(src, i + 1, i + 2)))
-        end
-        return err_end_of_string(src, i + 2, n, line)
+        value = times10(value) + d
+        i = i + 1
     end
-    return err_end_of_string(src, i + 1, n, line)
+    return i
 end
 
-func err_check_char_close(src, pos, n, line):
-    if pos >= n:
-        return err_pos_fail(err_diag(109, line, ""))
+-- The end of the escape whose backslash is at i, in a text closed by quote. \x
+-- takes two hex digits.
+func lex_escape_end(source, i, quote, place):
+    if i + 1 >= length(source):
+        return refuse(source, 105, place, atoms0())
     end
-    if index(src, pos) == '\n':
-        return err_pos_fail(err_diag(110, line, ""))
+    let c = index(source, i + 1)
+    if c == 'x':
+        if i + 3 < length(source) and is_hex_digit(index(source, i + 2)) and is_hex_digit(index(source, i + 3)):
+            return i + 4
+        end
+        return refuse(source, 111, place, atoms0())
     end
-    if index(src, pos) != '\'':
-        return err_pos_fail(err_diag(109, line, ""))
+    if c == quote or c == 'n' or c == '\\' or c == 't' or c == 'r' or c == '0':
+        return i + 2
     end
-    return err_pos_ok(pos + 1)
+    let code = 104
+    if quote == '\'':
+        code = 1104
+    end
+    return refuse(source, code, place, atoms1(slice(source, i + 1, i + 1 + say_step(source, i + 1, length(source)))))
 end
 
-func err_end_of_char(src, i, n, line):
-    if i >= n:
-        return err_pos_fail(err_diag(109, line, ""))
+-- Just past the quote that closes the string opened at from.
+func lex_string_end(source, from, place):
+    let i = from + 1
+    while i < length(source):
+        let c = index(source, i)
+        if c == '"':
+            return i + 1
+        elif c == '\n':
+            return refuse(source, 106, place, atoms0())
+        elif c == '\\':
+            i = lex_escape_end(source, i, '"', place_after(place, i - from))
+        else:
+            i = i + 1
+        end
     end
-    let c = index(src, i)
-    if c == '\n':
-        return err_pos_fail(err_diag(110, line, ""))
+    return refuse(source, 107, place, atoms0())
+end
+
+-- The byte at i of a char literal, which must be on its line (109, 110).
+func lex_char_byte(source, i, place):
+    if i >= length(source):
+        return refuse(source, 109, place, atoms0())
     end
+    if index(source, i) == '\n':
+        return refuse(source, 110, place, atoms0())
+    end
+    return index(source, i)
+end
+
+func lex_char_end(source, from, place):
+    let i = from + 2
+    let c = lex_char_byte(source, from + 1, place)
     if c == '\'':
-        return err_pos_fail(err_diag(108, line, ""))
+        return refuse(source, 108, place, atoms0())
     end
     if c == '\\':
-        if i + 1 >= n:
-            return err_pos_fail(err_diag(105, line, ""))
-        end
-        if index(src, i + 1) == 'x':
-            if not err_hex_escape_ok(src, i + 1, n):
-                return err_pos_fail(err_diag(111, line, ""))
-            end
-            return err_check_char_close(src, i + 4, n, line)
-        end
-        if not err_char_escape_ok(index(src, i + 1)):
-            return err_pos_fail(err_diag(104, line, slice_text(src, i + 1, i + 2)))
-        end
-        return err_check_char_close(src, i + 2, n, line)
+        i = lex_escape_end(source, from + 1, '\'', place_after(place, 1))
     end
-    return err_check_char_close(src, i + 1, n, line)
+    if lex_char_byte(source, i, place) != '\'':
+        return refuse(source, 109, place, atoms0())
+    end
+    return i + 1
 end
 
-func err_scan(src, i, n, line, out):
-    if i >= n:
-        return err_lex_ok(out, line)
+-- How many brackets and blocks may be open at one place (ERR 405): both parsers
+-- call themselves for each, and need up to 2.1 KB of stack for one (a call after
+-- an operator of every tier), so the 8 MiB would end near 3,900. The limit that
+-- people meet is nc_depth_limit: every bracket but a type's or one for grouping
+-- alone counts there too.
+func lex_depth_limit():
+    return 3000
+end
+
+-- One step of the count of brackets and blocks that are open.
+func lex_depth(depth, word):
+    if word == "(" or word == "if" or word == "while" or word == "for":
+        return depth + 1
     end
-    let c = index(src, i)
-    if is_ws(c):
+    if depth > 0 and (word == ")" or word == "end"):
+        return depth - 1
+    end
+    return depth
+end
+
+func lex_source(source):
+    let out = new_array((int, string, int))
+    let depth = 0
+    let n = length(source)
+    let line = 1
+    let line_start = 0
+    let i = 0
+    while i < n:
+        let c = index(source, i)
+        let j = i + 1
+        let next = 0
+        if j < n:
+            next = index(source, j)
+        end
         if c == '\n':
-            return err_scan(src, i + 1, n, line + 1, out)
+            line = line + 1
+            line_start = j
+        elif c == '-' and next == '-':
+            j = end_of_line(source, j, n)
+        elif not is_ws(c):
+            let place = place_of(line, j - line_start)
+            let kind = 5
+            if is_ident_start(c):
+                kind = 0
+                j = end_of_ident(source, j, n)
+            elif is_digit(c):
+                kind = 1
+                j = lex_number_end(source, i, place)
+            elif c == '"':
+                kind = 2
+                j = lex_string_end(source, i, place)
+            elif c == '\'':
+                kind = 3
+                j = lex_char_end(source, i, place)
+            elif (is_two_byte_op_start(c) and next == '=') or (is_shift_op_start(c) and next == c):
+                j = i + 2
+            elif err_is_valid_punct(c):
+                kind = 4
+            elif not is_one_byte_op(c):
+                do refuse(source, 101, place, say_character(source, i))
+            end
+            let word = slice(source, i, j)
+            do add(out, (kind, word, place))
+            depth = lex_depth(depth, word)
+            if depth > lex_depth_limit():
+                do refuse(source, 405, place, atoms1(int_to_str(lex_depth_limit())))
+            end
         end
-        return err_scan(src, i + 1, n, line, out)
-    elif c == '-' and i + 1 < n and index(src, i + 1) == '-':
-        return err_scan(src, end_of_line(src, i + 2, n), n, line, out)
-    elif is_ident_start(c):
-        let j = end_of_ident(src, i + 1, n)
-        do add(out, (0, slice_text(src, i, j), line))
-        return err_scan(src, j, n, line, out)
-    elif is_digit(c):
-        let r = err_end_of_int(src, i, n, line, 0)
-        if r.0 == err_err_tag():
-            return err_lex_fail(r.1)
-        end
-        do add(out, (1, slice_text(src, i, r.2), line))
-        return err_scan(src, r.2, n, line, out)
-    elif c == '"':
-        let r = err_end_of_string(src, i + 1, n, line)
-        if r.0 == err_err_tag():
-            return err_lex_fail(r.1)
-        end
-        do add(out, (2, slice_text(src, i, r.2), line))
-        return err_scan(src, r.2, n, line, out)
-    elif c == '\'':
-        let r = err_end_of_char(src, i + 1, n, line)
-        if r.0 == err_err_tag():
-            return err_lex_fail(r.1)
-        end
-        do add(out, (3, slice_text(src, i, r.2), line))
-        return err_scan(src, r.2, n, line, out)
-    elif is_two_byte_op_start(c) and i + 1 < n and index(src, i + 1) == '=':
-        do add(out, (5, slice_text(src, i, i + 2), line))
-        return err_scan(src, i + 2, n, line, out)
-    elif is_shift_op_start(c) and i + 1 < n and index(src, i + 1) == c:
-        do add(out, (5, slice_text(src, i, i + 2), line))
-        return err_scan(src, i + 2, n, line, out)
-    elif is_one_byte_op(c):
-        do add(out, (5, slice_text(src, i, i + 1), line))
-        return err_scan(src, i + 1, n, line, out)
-    elif err_is_valid_punct(c):
-        do add(out, (4, slice_text(src, i, i + 1), line))
-        return err_scan(src, i + 1, n, line, out)
+        i = j
     end
-    return err_lex_fail(err_diag(101, line, slice_text(src, i, i + 1)))
-end
-
-func err_lex_source(src):
-    return err_scan(src, 0, length(src), 1, new_array((int, string, int)))
+    return out
 end
 
 func err_is_reserved_word(s):
@@ -3066,9 +2770,8 @@ func err_name_seen(names, name):
 end
 
 func err_parse_type(tokens, pos, ctx):
-    let line = err_token_line(tokens, pos, ctx)
     if pos >= count(tokens):
-        return err_parse_fail_at(211, line)
+        return err_parse_fail_at(211, pos)
     end
     let t = get(tokens, pos)
     if t.0 == 0:
@@ -3080,30 +2783,30 @@ func err_parse_type(tokens, pos, ctx):
         end
         if equal(t.1, "array"):
             if not tok_is_punct_text(tokens, pos + 1, "("):
-                return err_parse_fail_current(211, tokens, pos + 1, ctx)
+                return err_parse_fail_at(1211, pos + 1)
             end
             let r = err_parse_type(tokens, pos + 2, ctx)
             if r.0 == err_err_tag():
                 return r
             end
             if not tok_is_punct_text(tokens, r.2, ")"):
-                return err_parse_fail_current(211, tokens, r.2, ctx)
+                return err_parse_fail_at(1211, r.2)
             end
             return err_parse_ok(r.2 + 1)
         end
-        return err_parse_fail_at(211, line)
+        return err_parse_fail_at(211, pos)
     end
     if tok_is_punct_text(tokens, pos, "("):
         let r = err_parse_type(tokens, pos + 1, ctx)
         if r.0 == err_err_tag():
             return r
         end
-        return err_parse_type_tuple_tail(tokens, r.2, ctx, 1, line)
+        return err_parse_type_tuple_tail(tokens, r.2, ctx, 1, pos)
     end
-    return err_parse_fail_at(211, line)
+    return err_parse_fail_at(211, pos)
 end
 
-func err_parse_type_tuple_tail(tokens, pos, ctx, n_items, tuple_line):
+func err_parse_type_tuple_tail(tokens, pos, ctx, n_items, tuple_at):
     while tok_is_punct_text(tokens, pos, ","):
         let r = err_parse_type(tokens, pos + 1, ctx)
         if r.0 == err_err_tag():
@@ -3113,10 +2816,10 @@ func err_parse_type_tuple_tail(tokens, pos, ctx, n_items, tuple_line):
         n_items = n_items + 1
     end
     if not tok_is_punct_text(tokens, pos, ")"):
-        return err_parse_fail_current(211, tokens, pos, ctx)
+        return err_parse_fail_at(1211, pos)
     end
     if n_items < 2:
-        return err_parse_fail_at(211, tuple_line)
+        return err_parse_fail_at(211, tuple_at)
     end
     return err_parse_ok(pos + 1)
 end
@@ -3168,7 +2871,7 @@ end
 func err_parse_dot_loop(tokens, pos, ctx, root_kind):
     while tok_is_punct_text(tokens, pos, "."):
         if pos + 1 >= count(tokens):
-            return err_parse_fail_current(206, tokens, pos + 1, ctx)
+            return err_parse_fail_at(206, pos + 1)
         end
         let idx_tok = get(tokens, pos + 1)
         if idx_tok.0 == 0 and err_has_records(ctx) and err_is_valid_name_token(tokens, pos + 1):
@@ -3176,7 +2879,7 @@ func err_parse_dot_loop(tokens, pos, ctx, root_kind):
             root_kind = err_expr_other()
         else:
             if idx_tok.0 != 1:
-                return err_parse_fail_at(206, idx_tok.2)
+                return err_parse_fail_at(206, pos + 1)
             end
             pos = pos + 2
             root_kind = err_expr_other()
@@ -3186,9 +2889,8 @@ func err_parse_dot_loop(tokens, pos, ctx, root_kind):
 end
 
 func err_parse_atom(tokens, pos, ctx):
-    let line = err_token_line(tokens, pos, ctx)
     if pos >= count(tokens):
-        return err_parse_fail_at(204, line)
+        return err_parse_fail_at(204, pos)
     end
     let t = get(tokens, pos)
     let k = t.0
@@ -3201,7 +2903,7 @@ func err_parse_atom(tokens, pos, ctx):
             return err_parse_ok_extra(pos + 1, err_expr_other())
         end
         if err_is_reserved_word(s):
-            return err_parse_fail_at(204, line)
+            return err_parse_fail_at(204, pos)
         end
         if tok_is_punct_text(tokens, pos + 1, "("):
             return err_parse_call(tokens, pos, ctx)
@@ -3211,24 +2913,23 @@ func err_parse_atom(tokens, pos, ctx):
     if tok_is_punct_text(tokens, pos, "("):
         return err_parse_group_or_tuple(tokens, pos + 1, ctx)
     end
-    return err_parse_fail_at(204, line)
+    return err_parse_fail_at(204, pos)
 end
 
 func err_parse_call(tokens, pos, ctx):
-    let name_tok = get(tokens, pos)
-    let name = name_tok.1
-    let line = name_tok.2
+    let name = get(tokens, pos).1
+    let at = pos
     pos = pos + 2
     if equal(name, "new_array"):
         if tok_is_punct_text(tokens, pos, ")"):
-            return err_parse_fail_at(208, line)
+            return err_parse_fail_at(208, at)
         end
         let r = err_parse_type(tokens, pos, ctx)
         if r.0 == err_err_tag():
             return r
         end
         if not tok_is_punct_text(tokens, r.2, ")"):
-            return err_parse_fail_current(208, tokens, r.2, ctx)
+            return err_parse_fail_at(208, r.2)
         end
         return err_parse_ok_extra(r.2 + 1, err_expr_new_array())
     end
@@ -3240,7 +2941,7 @@ func err_parse_call(tokens, pos, ctx):
         return r
     end
     if not tok_is_punct_text(tokens, r.2, ")"):
-        return err_parse_fail_current(207, tokens, r.2, ctx)
+        return err_parse_fail_at(207, r.2)
     end
     return err_parse_ok_extra(r.2 + 1, err_expr_call())
 end
@@ -3270,12 +2971,12 @@ func err_parse_group_or_tuple(tokens, pos, ctx):
             return tr
         end
         if not tok_is_punct_text(tokens, tr.2, ")"):
-            return err_parse_fail_current(207, tokens, tr.2, ctx)
+            return err_parse_fail_at(207, tr.2)
         end
         return err_parse_ok_extra(tr.2 + 1, err_expr_other())
     end
     if not tok_is_punct_text(tokens, r.2, ")"):
-        return err_parse_fail_current(207, tokens, r.2, ctx)
+        return err_parse_fail_at(207, r.2)
     end
     return err_parse_ok_extra(r.2 + 1, r.3)
 end
@@ -3307,13 +3008,12 @@ func err_parse_body(tokens, pos, ctx, seen_count):
 end
 
 func err_parse_stmt(tokens, pos, ctx):
-    let line = err_token_line(tokens, pos, ctx)
     if pos >= count(tokens):
-        return err_parse_fail_at(205, line)
+        return err_parse_fail_at(205, pos)
     end
     let t = get(tokens, pos)
     if t.0 != 0:
-        return err_parse_fail_at(205, line)
+        return err_parse_fail_at(205, pos)
     end
     let text = t.1
     if equal(text, "let"):
@@ -3327,35 +3027,35 @@ func err_parse_stmt(tokens, pos, ctx):
         return err_parse_ok(r.2)
     end
     if equal(text, "do"):
-        return err_parse_do(tokens, pos + 1, ctx, line)
+        return err_parse_do(tokens, pos + 1, ctx, pos)
     end
     if equal(text, "if"):
-        return err_parse_if(tokens, pos + 1, ctx, line)
+        return err_parse_if(tokens, pos + 1, ctx, pos)
     end
     if equal(text, "while"):
-        return err_parse_while(tokens, pos + 1, ctx, text, line)
+        return err_parse_while(tokens, pos + 1, ctx, pos)
     end
     if equal(text, "for"):
-        return err_parse_for(tokens, pos + 1, ctx, text, line)
+        return err_parse_for(tokens, pos + 1, ctx, pos)
     end
     if equal(text, "break") or equal(text, "continue"):
-        if not ctx.2:
-            return err_parse_fail_payload(218, line, text)
+        if not ctx.1:
+            return err_parse_fail_at(218, pos)
         end
         return err_parse_ok(pos + 1)
     end
     if err_is_reserved_word(text):
-        return err_parse_fail_at(205, line)
+        return err_parse_fail_at(205, pos)
     end
     return err_parse_assign(tokens, pos, ctx)
 end
 
 func err_parse_let(tokens, pos, ctx):
     if not err_is_valid_name_token(tokens, pos):
-        return err_parse_fail_current(212, tokens, pos, ctx)
+        return err_parse_fail_at(212, pos)
     end
     if not tok_is_op_text(tokens, pos + 1, "="):
-        return err_parse_fail_current(212, tokens, pos + 1, ctx)
+        return err_parse_fail_at(1212, pos + 1)
     end
     let r = err_parse_expr(tokens, pos + 2, ctx)
     if r.0 == err_err_tag():
@@ -3366,7 +3066,7 @@ end
 
 func err_parse_assign(tokens, pos, ctx):
     if not err_is_valid_name_token(tokens, pos):
-        return err_parse_fail_current(212, tokens, pos, ctx)
+        return err_parse_fail_at(212, pos)
     end
     if err_has_records(ctx) and tok_is_punct_text(tokens, pos + 1, ".") and err_is_valid_name_token(tokens, pos + 2) and tok_is_op_text(tokens, pos + 3, "="):
         let fr = err_parse_expr(tokens, pos + 4, ctx)
@@ -3376,7 +3076,7 @@ func err_parse_assign(tokens, pos, ctx):
         return err_parse_ok(fr.2)
     end
     if not tok_is_op_text(tokens, pos + 1, "="):
-        return err_parse_fail_current(212, tokens, pos, ctx)
+        return err_parse_fail_at(212, pos)
     end
     let r = err_parse_expr(tokens, pos + 2, ctx)
     if r.0 == err_err_tag():
@@ -3385,7 +3085,7 @@ func err_parse_assign(tokens, pos, ctx):
     return err_parse_ok(r.2)
 end
 
-func err_parse_do(tokens, pos, ctx, do_line):
+func err_parse_do(tokens, pos, ctx, do_at):
     let r = err_parse_expr(tokens, pos, ctx)
     if r.0 == err_err_tag():
         return r
@@ -3393,86 +3093,89 @@ func err_parse_do(tokens, pos, ctx, do_line):
     -- new_array is call-shaped too. Whether a callee is permitted in a do
     -- statement belongs to native semantic checking, not this structural pass.
     if r.3 != err_expr_call() and r.3 != err_expr_new_array():
-        return err_parse_fail_at(205, do_line)
+        if tok_is_punct_text(tokens, r.2, "("):
+            return err_parse_fail_at(205, r.2)
+        end
+        return err_parse_fail_at(205, do_at)
     end
     return err_parse_ok(r.2)
 end
 
-func err_parse_if(tokens, pos, ctx, if_line):
+func err_parse_if(tokens, pos, ctx, if_at):
     let cr = err_parse_expr(tokens, pos, ctx)
     if cr.0 == err_err_tag():
         return cr
     end
     if not tok_is_punct_text(tokens, cr.2, ":"):
-        return err_parse_fail_current(204, tokens, cr.2, ctx)
+        return err_parse_fail_at(215, cr.2)
     end
     let br = err_parse_body(tokens, cr.2 + 1, ctx, 0)
     if br.0 == err_err_tag():
         return br
     end
     if br.3 == 0:
-        return err_parse_fail_at(210, if_line)
+        return err_parse_fail_at(210, if_at)
     end
-    let ar = err_parse_elifs(tokens, br.2, ctx, if_line)
+    let ar = err_parse_elifs(tokens, br.2, ctx)
     if ar.0 == err_err_tag():
         return ar
     end
     pos = ar.2
     if tok_is_ident_text(tokens, pos, "else"):
-        let er = err_parse_else(tokens, pos + 1, ctx, if_line)
+        let er = err_parse_else(tokens, pos + 1, ctx)
         if er.0 == err_err_tag():
             return er
         end
         pos = er.2
+        if tok_is_ident_text(tokens, pos, "elif") or tok_is_ident_text(tokens, pos, "else"):
+            return err_parse_fail_at(2203, pos)
+        end
     end
     if not tok_is_ident_text(tokens, pos, "end"):
-        return err_parse_fail_current(203, tokens, pos, ctx)
+        return err_parse_fail_at(203, pos)
     end
     return err_parse_ok(pos + 1)
 end
 
 -- while EXPR ':' body 'end'. The same codes as an if arm, except that an
 -- empty body is 214 so the message can name the loop.
-func err_parse_while(tokens, pos, ctx, word, line):
+func err_parse_while(tokens, pos, ctx, at):
     let cr = err_parse_expr(tokens, pos, ctx)
     if cr.0 == err_err_tag():
         return cr
     end
     if not tok_is_punct_text(tokens, cr.2, ":"):
-        return err_parse_fail_current(204, tokens, cr.2, ctx)
+        return err_parse_fail_at(215, cr.2)
     end
-    return err_parse_loop_body(tokens, cr.2 + 1, ctx, word, line)
+    return err_parse_loop_body(tokens, cr.2 + 1, ctx, at)
 end
 
--- The body and the end of a loop. word is `while` or `for`, for ERR 214; the
--- three functions take the same arguments, so these calls are tail calls.
-func err_parse_loop_body(tokens, pos, ctx, word, line):
-    let br = err_parse_body(tokens, pos, (ctx.0, ctx.1, true), 0)
+-- The body and the end of the loop whose word is token at. The three functions
+-- take the same arguments, so these calls are tail calls.
+func err_parse_loop_body(tokens, pos, ctx, at):
+    let br = err_parse_body(tokens, pos, (ctx.0, true), 0)
     if br.0 == err_err_tag():
         return br
     end
     if br.3 == 0:
-        return err_parse_fail_payload(214, line, word)
+        return err_parse_fail_at(214, at)
     end
     if not tok_is_ident_text(tokens, br.2, "end"):
-        return err_parse_fail_current(203, tokens, br.2, ctx)
+        return err_parse_fail_at(203, br.2)
     end
     return err_parse_ok(br.2 + 1)
 end
 
--- The reserved word that stands where one of a for's names belongs, or "".
+-- Whether a reserved word stands where one of a for's names belongs.
 func err_for_reserved_name(tokens, pos):
     let named = tok_is_ident_text(tokens, pos + 1, "in") or tok_is_punct_text(tokens, pos + 1, ",")
-    if named and err_is_reserved_word(get(tokens, pos).1):
-        return get(tokens, pos).1
-    end
-    return ""
+    return named and err_is_reserved_word(get(tokens, pos).1)
 end
 
 -- Whether the `to` at pos ends a range's START: `for i in 1 to 10:`. One that
 -- begins the next line is a local's name, and the header lacks its colon.
 func err_for_to(tokens, pos):
-    return tok_is_ident_text(tokens, pos, "to") and get(tokens, pos).2 == get(tokens, pos - 1).2
+    return tok_is_ident_text(tokens, pos, "to") and say_goes_on(tokens, pos)
 end
 
 -- Whether START, from start up to the `until` at at, and STOP, from there up to
@@ -3487,70 +3190,79 @@ func err_for_counts_down(tokens, start, at, stop_end):
 end
 
 -- for NAME in ITEMS ':', for PLACE, NAME in ITEMS ':' or for NAME in START
--- until STOP ':', then the body and end. A header in any other form is 216, or
--- 204 where an expression is missing.
-func err_parse_for(tokens, pos, ctx, word, line):
+-- until STOP ':', then the body and end. A header in any other form is 216, but
+-- for one that lacks a value (204) or only its ':' at the end of the line (215).
+func err_parse_for(tokens, pos, ctx, at):
     let has_place = err_is_valid_name_token(tokens, pos) and tok_is_punct_text(tokens, pos + 1, ",")
     if has_place:
         pos = pos + 2
     end
     if not (err_is_valid_name_token(tokens, pos) and tok_is_ident_text(tokens, pos + 1, "in")):
-        return err_parse_fail_payload(216, line, err_for_reserved_name(tokens, pos))
+        if err_for_reserved_name(tokens, pos):
+            return err_parse_fail_at(1216, pos)
+        end
+        return err_parse_fail_at(216, at)
     end
     let r = err_parse_expr(tokens, pos + 2, ctx)
     if r.0 == err_err_tag():
         return r
     end
     if err_for_to(tokens, r.2) and not has_place:
-        return err_parse_fail_at(217, line)
+        return err_parse_fail_at(217, r.2)
     end
     if tok_is_ident_text(tokens, r.2, "until") and not has_place:
-        let at = r.2
-        r = err_parse_expr(tokens, at + 1, ctx)
+        let until_at = r.2
+        r = err_parse_expr(tokens, until_at + 1, ctx)
         if r.0 == err_err_tag():
             return r
         end
-        if err_for_counts_down(tokens, pos + 2, at, r.2):
-            return err_parse_fail_at(219, line)
+        if err_for_counts_down(tokens, pos + 2, until_at, r.2):
+            return err_parse_fail_at(219, until_at)
         end
     end
     if not tok_is_punct_text(tokens, r.2, ":"):
-        return err_parse_fail_at(216, line)
+        if tok_is_punct_text(tokens, r.2, "("):
+            return err_parse_fail_at(205, r.2)
+        end
+        if not say_goes_on(tokens, r.2):
+            return err_parse_fail_at(215, r.2)
+        end
+        return err_parse_fail_at(216, at)
     end
-    return err_parse_loop_body(tokens, r.2 + 1, ctx, word, line)
+    return err_parse_loop_body(tokens, r.2 + 1, ctx, at)
 end
 
-func err_parse_elifs(tokens, pos, ctx, if_line):
+func err_parse_elifs(tokens, pos, ctx):
     while tok_is_ident_text(tokens, pos, "elif"):
         let cr = err_parse_expr(tokens, pos + 1, ctx)
         if cr.0 == err_err_tag():
             return cr
         end
         if not tok_is_punct_text(tokens, cr.2, ":"):
-            return err_parse_fail_current(204, tokens, cr.2, ctx)
+            return err_parse_fail_at(215, cr.2)
         end
         let br = err_parse_body(tokens, cr.2 + 1, ctx, 0)
         if br.0 == err_err_tag():
             return br
         end
         if br.3 == 0:
-            return err_parse_fail_at(210, if_line)
+            return err_parse_fail_at(210, pos)
         end
         pos = br.2
     end
     return err_parse_ok(pos)
 end
 
-func err_parse_else(tokens, pos, ctx, if_line):
+func err_parse_else(tokens, pos, ctx):
     if not tok_is_punct_text(tokens, pos, ":"):
-        return err_parse_fail_current(203, tokens, pos, ctx)
+        return err_parse_fail_at(215, pos)
     end
     let br = err_parse_body(tokens, pos + 1, ctx, 0)
     if br.0 == err_err_tag():
         return br
     end
     if br.3 == 0:
-        return err_parse_fail_at(210, if_line)
+        return err_parse_fail_at(210, pos - 1)
     end
     return err_parse_ok(br.2)
 end
@@ -3558,12 +3270,11 @@ end
 func err_parse_param_loop(tokens, pos, ctx, params):
     while true:
         if not err_is_valid_name_token(tokens, pos):
-            return err_parse_fail_current(202, tokens, pos, ctx)
+            return err_parse_fail_at(202, pos)
         end
-        let param_tok = get(tokens, pos)
-        let name = param_tok.1
+        let name = get(tokens, pos).1
         if err_name_seen(params, name):
-            return err_parse_fail_payload(311, param_tok.2, name)
+            return err_parse_fail_at(311, pos)
         end
         do add(params, name)
         if not tok_is_punct_text(tokens, pos + 1, ","):
@@ -3583,32 +3294,31 @@ func err_parse_param_list(tokens, pos, ctx):
 end
 
 func err_parse_func(tokens, pos, ctx):
-    let line = err_token_line(tokens, pos, ctx)
     if not err_is_valid_name_token(tokens, pos + 1):
-        return err_parse_fail_current(202, tokens, pos + 1, ctx)
+        return err_parse_fail_at(202, pos + 1)
     end
     if not tok_is_punct_text(tokens, pos + 2, "("):
-        return err_parse_fail_current(202, tokens, pos + 2, ctx)
+        return err_parse_fail_at(2202, pos + 2)
     end
     let pr = err_parse_param_list(tokens, pos + 3, ctx)
     if pr.0 == err_err_tag():
         return pr
     end
     if not tok_is_punct_text(tokens, pr.2, ")"):
-        return err_parse_fail_current(202, tokens, pr.2, ctx)
+        return err_parse_fail_at(3202, pr.2)
     end
     if not tok_is_punct_text(tokens, pr.2 + 1, ":"):
-        return err_parse_fail_current(202, tokens, pr.2 + 1, ctx)
+        return err_parse_fail_at(215, pr.2 + 1)
     end
     let br = err_parse_body(tokens, pr.2 + 2, ctx, 0)
     if br.0 == err_err_tag():
         return br
     end
     if br.3 == 0:
-        return err_parse_fail_at(209, line)
+        return err_parse_fail_at(209, pos)
     end
     if not tok_is_ident_text(tokens, br.2, "end"):
-        return err_parse_fail_current(203, tokens, br.2, ctx)
+        return err_parse_fail_at(203, br.2)
     end
     return err_parse_ok(br.2 + 1)
 end
@@ -3629,7 +3339,7 @@ func err_parse_program_loop(tokens, pos, ctx):
             pos = rr.2
         else:
             if not tok_is_ident_text(tokens, pos, "func"):
-                return err_parse_fail_current(201, tokens, pos, ctx)
+                return err_parse_fail_at(201, pos)
             end
             let r = err_parse_func(tokens, pos, ctx)
             if r.0 == err_err_tag():
@@ -3641,10 +3351,6 @@ func err_parse_program_loop(tokens, pos, ctx):
     return err_parse_ok(pos)
 end
 
--- A program that declares records may use their names as types and may use
--- field syntax (e.FIELD, x.FIELD = e). The names come from a token scan for a
--- top-level `record NAME :`; without one, field syntax and named types stay
--- structural errors (206, 211, 212).
 func err_is_record_head(tokens, pos):
     if not tok_is_ident_text(tokens, pos, "record"):
         return false
@@ -3659,61 +3365,41 @@ func err_is_ref_record_head(tokens, pos):
     return tok_is_ident_text(tokens, pos, "ref") and err_is_record_head(tokens, pos + 1)
 end
 
--- Where a header stops: at its colon, or at an `end` when it has none before
--- that. A word on the way opens no block, since it stands where none may:
--- `for while in "ab":` (ERR 216) and an `if` left unfinished above a `while`
--- (ERR 204) are one block each, and a bare `if end` is closed by its `end`.
--- With a block too many the scan below would miss a record further down, and
--- the program be refused where it names that record, a line that is right.
-func err_header_stop(tokens, pos):
-    while pos < count(tokens) and not (tok_is_punct_text(tokens, pos, ":") or tok_is_ident_text(tokens, pos, "end")):
-        pos = pos + 1
-    end
-    return pos
-end
-
--- Only a declaration at the top level counts: the scan tracks block depth
--- (func, if, while, for and a record head open a block, end closes one), so the
--- same tokens inside a function body leave the program record-free.
-func err_record_names_scan(tokens, pos, names, depth):
-    while pos < count(tokens):
-        if depth == 0 and err_is_ref_record_head(tokens, pos):
-            do add(names, get(tokens, pos + 2).1)
-            pos = pos + 4
-            depth = 1
-        elif depth == 0 and err_is_record_head(tokens, pos):
+-- The names of the records, read before the parse: a program that declares one
+-- may use its name as a type and may use field syntax (e.FIELD, x.FIELD = e);
+-- in any other these are structural errors (206, 211, 212). Every `record NAME :`
+-- counts, however many blocks are open above it: in a right program these three
+-- stand together only at the top level, and when a block above a record has no
+-- end, the mistake is that block's and not the lines' that use the record.
+func err_record_names(tokens):
+    let names = new_array(string)
+    for pos in 0 until count(tokens):
+        if err_is_record_head(tokens, pos):
             do add(names, get(tokens, pos + 1).1)
-            pos = pos + 3
-            depth = 1
-        elif tok_is_ident_text(tokens, pos, "func") or tok_is_ident_text(tokens, pos, "if") or tok_is_ident_text(tokens, pos, "while") or tok_is_ident_text(tokens, pos, "for"):
-            pos = err_header_stop(tokens, pos + 1)
-            depth = depth + 1
-        elif depth > 0 and tok_is_ident_text(tokens, pos, "end"):
-            pos = pos + 1
-            depth = depth - 1
-        else:
-            pos = pos + 1
         end
     end
     return names
 end
 
 func err_is_record_name(ctx, name):
-    return err_name_seen(ctx.1, name)
+    return err_name_seen(ctx.0, name)
 end
 
 func err_has_records(ctx):
-    return count(ctx.1) > 0
+    return count(ctx.0) > 0
 end
 
 -- record NAME: FIELD: TYPE ... end, with at least two fields (ERR 213).
-func err_parse_record_fields(tokens, pos, ctx, n_fields, record_line):
+func err_parse_record_fields(tokens, pos, ctx, n_fields, record_at):
     while not (tok_is_ident_text(tokens, pos, "end")):
+        if pos >= count(tokens):
+            return err_parse_fail_at(203, pos)
+        end
         if not err_is_valid_name_token(tokens, pos):
-            return err_parse_fail_at(213, err_token_line(tokens, pos, ctx))
+            return err_parse_fail_at(213, pos)
         end
         if not tok_is_punct_text(tokens, pos + 1, ":"):
-            return err_parse_fail_at(213, err_token_line(tokens, pos + 1, ctx))
+            return err_parse_fail_at(2213, pos + 1)
         end
         let t = err_parse_type(tokens, pos + 2, ctx)
         if t.0 == err_err_tag():
@@ -3723,25 +3409,23 @@ func err_parse_record_fields(tokens, pos, ctx, n_fields, record_line):
         n_fields = n_fields + 1
     end
     if n_fields < 2:
-        return err_parse_fail_at(213, record_line)
+        return err_parse_fail_at(213, record_at)
     end
     return err_parse_ok(pos + 1)
 end
 
 func err_parse_record(tokens, pos, ctx):
-    let line = err_token_line(tokens, pos, ctx)
     let name = get(tokens, pos + 1).1
     if equal(name, "record") or equal(name, "ref"):
-        return err_parse_fail_at(213, line)
+        return err_parse_fail_at(213, pos)
     end
-    return err_parse_record_fields(tokens, pos + 3, ctx, 0, line)
+    return err_parse_record_fields(tokens, pos + 3, ctx, 0, pos)
 end
 
-func err_parse_program(tokens, eof_line):
-    -- What every checked parse routine is given: the line the source ends on, the
-    -- records' names, and whether it is inside a loop.
-    let names = err_record_names_scan(tokens, 0, new_array(string), 0)
-    return err_parse_program_loop(tokens, 0, (eof_line, names, false))
+func err_parse_program(tokens):
+    -- What every checked parse routine is given: the records' names, and whether
+    -- it is inside a loop.
+    return err_parse_program_loop(tokens, 0, (err_record_names(tokens), false))
 end
 
 func err_is_builtin_name(name):

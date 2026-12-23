@@ -28,7 +28,7 @@ check: $(SCANNER) $(BUILD)/scans compiler-source-check
 # every case that is not refused, and its program must be the first's byte for
 # byte (run --same); with SAME unset, build/same is a copy of the seed that is
 # never run. VERIFYING.md says what a case is.
-ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/libraries.cases checks/fragments.cases checks/planted.cases
+ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/messages.cases checks/libraries.cases checks/fragments.cases checks/planted.cases
 .PHONY: answers
 answers:
 	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/herbert-answers.XXXXXX") && mkdir "$$work/build" "$$work/run" && \
@@ -275,6 +275,7 @@ COMPILER_SOURCES := stack/compiler/frontend_vm.herb \
                     stack/compiler/metadata.herb \
                     stack/compiler/hosted_emitter.herb \
                     stack/compiler/routes.herb \
+                    stack/compiler/explain.herb \
                     stack/compiler/driver.herb
 .PHONY: compiler-source compiler-source-check compiler-source-membership
 compiler-source-membership:

@@ -8,11 +8,12 @@ source composition, not a module system or a new bootstrap path.
 
 | Source unit | Responsibility |
 | --- | --- |
-| `frontend_vm.herb` | Shared lexer/parser, diagnostic support, VM and AST/bytecode machinery |
-| `types_and_inference.herb` | Native diagnostics, types, signatures and inference |
+| `frontend_vm.herb` | Lexer, checked parser, AST and bytecode machinery |
+| `types_and_inference.herb` | Types, signatures and inference |
 | `metadata.herb` | Bytecode validation, typed stack analysis and per-instruction metadata |
 | `hosted_emitter.herb` | Hosted instruction layout, native runtime and ELF emission |
 | `routes.herb` | Top-level dispatch (`nc_drive`): the `ast-dump` route, the refusal of any other `-- emit:` route by name (ERR 443), and the hosted compile |
+| `explain.herb` | What the compiler says when it refuses a program: the table of words, the line and its mark, blocks and their ends, near names |
 | `driver.herb` | `main`: reads stdin and calls `nc_drive` |
 
 The order is declared once by `COMPILER_SOURCES` in the Makefile. Concatenation
@@ -67,6 +68,42 @@ in the work folder. Use one writer. This does not replace `make verify-local` or
 establish independent seed provenance. `make seeds` checks the seed maker itself
 ([VERIFYING.md](../VERIFYING.md)). The steps are set out at the top of
 `tools/reseed.herb`.
+
+## What a refusal says, and how to add one
+
+Every word said to the person whose program is refused is a row of one table, `say_catalogue` in `explain.herb`: the
+numbers it serves, a sign for where the mark goes, a pattern, and the words.
+
+```
+"204 + & & -- write 'and' in place of '&&'\n",
+"404 -- there is no '{a}' here; did you mean '{b}'?\n",
+```
+
+What a sign and a pattern may be is said above the table, whose rows stand in groups of 64 at most (the most one
+`concat` takes: a full one is split). `refuse(source, code, place, texts)` prints the first row
+whose pattern fits the texts, the source line and its mark, and ends the compiler. It never comes back, so `return
+refuse(...)` fits a function of any type. A place is a line times 65,536 plus a column; every token and node carries
+one, and the bytecode keeps lines alone. The later stages refuse only what the compiler itself did wrong (`nc_fail`):
+they have no source to show.
+
+To add a message:
+
+1. Take the rule's number, or the next free one for a new rule. Another way to word a rule is that number plus 1,000,
+   2,000 and so on; what is shown is always the last three digits. A new number of the parser needs a last row that fits
+   whatever stands there, and joins the numbers that the case `messages, table` goes through.
+2. Put the row above every wider row that would also fit. For what the parser refuses, the texts are the tokens around
+   the place, so most messages about how a program is written are a row and no code. Elsewhere, call
+   `refuse_word(pool, code, place, word)`.
+3. Take out or mend every row your change makes false: search the table for the words you replace. A new builtin goes
+   into `say_builtins` too, written as it is called: near names and the refusals of a wrong call are read from there.
+4. Show it by a case in `checks/messages.cases`, and read what comes out as someone who has never programmed.
+
+A good message says what is wrong, then what to do, and gives the text to write when it can. It uses the guide's words
+(a name, text, a number, `end`, a block), never ours (token, operand, expression, invalid). It marks the place to
+change, not the place where the compiler noticed; a second place is shown only when it explains the first. It is true in
+every program the row fits: a hint that is wrong costs more than none, so where a row cannot be sure it says only what
+is wrong. It fits on two lines of a screen 80 letters wide, `line 123: ` and the number included, a long name or
+type aside.
 
 ## How types are found
 
@@ -161,7 +198,7 @@ states are saved on branch edges. This is a forward join pass, not a fixed-point
 algorithm for backward branches, and does not eliminate the existing copying
 cost when a local-type array is updated.
 
-The live `nc_fail` emits a diagnostic and exits the process with status 1.
+`nc_fail` says that the compiler broke a rule of its own and exits with status 1.
 Nominal nonzero-status paths must likewise stop before appending or consuming
 failed metadata; partial arrays have no successful-layout contract. Do not
 backfill them or emit an image after an error. Changes to tuple,
