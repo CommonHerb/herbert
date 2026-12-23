@@ -214,7 +214,8 @@ func csv_look(t, name):
     let place = -1
     let wanted = text_lower(text_trim(name))
     for i, other in t.names:
-        if text_lower(text_trim(other)) == wanted:
+        -- Only a name as long as the one wanted is worth a copy in small letters.
+        if length(text_trim(other)) == length(wanted) and text_lower(text_trim(other)) == wanted:
             if place >= 0: do linux_fail(concat(csv_called(t), " has two columns named ", text_shown(name), "; give one of them another name")) end
             place = i
         end
@@ -223,18 +224,25 @@ func csv_look(t, name):
 end
 
 -- The number in the cell at place in row i, as text_to_whole and text_rounded read
--- it, blanks round it aside. When there is none the stop names the file, the row
--- and the column, which those two cannot know.
+-- it, blanks round it aside. When there is none, or one too large, the stop names
+-- the file, the row and the column, which those two cannot know.
 func csv_whole(t, i, place):
     let cell = csv_figure(t, i, place)
-    if not text_is_whole(cell): do csv_unfit(t, i, place, cell, "a whole number from 0 up is wanted there") end
-    return text_to_whole(cell)
+    if not text_grouped(cell): do csv_unfit(t, i, place, cell, "a whole number from 0 up is wanted there") end
+    return csv_rounded(t, i, place, 0)
 end
 
 func csv_rounded(t, i, place, places):
+    if places < 0 or places > 18: do linux_fail(concat("csv_rounded takes 0 to 18 places after the point, not ", decimal(places))) end
     let cell = csv_figure(t, i, place)
-    if text_read(cell, places).0 != 1: do csv_unfit(t, i, place, cell, "a number is wanted there") end
-    return text_rounded(cell, places)
+    let n = text_read(cell, places)
+    if n.0 == 0: do csv_unfit(t, i, place, cell, "a number is wanted there") end
+    if n.0 == 2:
+        let why = "that is too large"
+        if places > 0: why = concat(why, " to give with ", decimal(places), " places after its point") end
+        do csv_unfit(t, i, place, cell, why)
+    end
+    return n.1
 end
 
 -- That cell. Where semicolons part the cells, as they do where people write 3,5
@@ -263,8 +271,10 @@ end
 -- the cells. It begins with the byte order mark when it has any letter past ASCII,
 -- for without it Excel shows é as Ã©. A row with fewer cells than there are names
 -- gets empty ones at its end; one with more ends the program, since nothing would
--- say what they are. So does a cell that is not in UTF-8, for no csv_read would
--- take the file, and a name that two columns have, for csv_column would find neither.
+-- say what they are. So does anything else that csv_read would not take, or would
+-- read as another table: a name or a cell that is not in UTF-8, no name at all, and a
+-- mark that is not one of the three. And so does a name that two columns have, for
+-- csv_column would find neither.
 func csv_written(t): return csv_made(t, "cannot write the table") end
 
 -- The same as the whole of the file at path, new or in place of what was there, as
@@ -272,10 +282,20 @@ func csv_written(t): return csv_made(t, "cannot write the table") end
 func csv_save(path, t): return files_save(path, csv_made(t, concat("cannot save ", path))) end
 
 func csv_made(t, doing):
-    let out = new_buffer()
-    for name in t.names:
-        if text_trim(name) != "": do csv_look(t, name) end
+    if t.mark != "," and t.mark != ";" and t.mark != "\t": do linux_fail(concat(doing, ": its mark is ", text_shown(t.mark), ", and only a comma, a semicolon or a tab can stand between the cells")) end
+    -- The names as csv_look compares them, made once.
+    let names = new_array(string)
+    for i, name in t.names:
+        if not text_is_utf8(name): do linux_fail(concat(doing, ": the name of column ", decimal(i + 1), " is not in UTF-8")) end
+        let plain = text_lower(text_trim(name))
+        if plain == "": continue end
+        for other in names:
+            if other == plain: do csv_look(t, plain) end
+        end
+        do add(names, plain)
     end
+    if count(names) == 0: do linux_fail(concat(doing, ": none of its columns has a name; give at least one of them a name")) end
+    let out = new_buffer()
     do csv_put(out, t.names, t.mark, count(t.names))
     for i, cells in t.rows:
         if count(cells) > count(t.names): do linux_fail(concat(doing, ": row ", decimal(i + 2), " has ", decimal(count(cells)), " cells, and there are names for ", decimal(count(t.names)))) end
@@ -297,7 +317,7 @@ func csv_put(out, cells, mark, width):
         let cell = ""
         if i < count(cells): cell = get(cells, i) end
         if i > 0: do extend(out, mark) end
-        if csv_plain(cell, mark) and (width > 1 or cell != ""):
+        if csv_plain(cell) and (width > 1 or cell != ""):
             do extend(out, cell)
         else:
             do extend(out, "\"")
@@ -314,9 +334,9 @@ end
 -- Whether a cell can stand without quote marks. Any of the three marks asks for
 -- them, whichever is in use, so that no reader takes it for the one between the
 -- cells.
-func csv_plain(cell, mark):
+func csv_plain(cell):
     for c in cell:
         if c == '"' or c == ',' or c == ';' or c == '\t' or c == '\n' or c == '\r': return false end
     end
-    return text_place(cell, mark, 0) == length(cell)
+    return true
 end

@@ -264,9 +264,10 @@ func clock_read_moment(s):
     let time = clock_read_time(slice(s, 11, stop))
     if not time.0 or not text_digit(index(s, stop - 1)): return (0, 0) end
     if clock_there(s, stop, '.'):
-        let part = text_string_whole(s, stop + 1, length(s))
-        if not part.0: return (0, 0) end
-        stop = part.2
+        let point = stop
+        stop = stop + 1
+        while stop < length(s) and text_digit(index(s, stop)): stop = stop + 1 end
+        if stop == point + 1: return (0, 0) end
     end
     if stop == length(s): return (1, 0) end
     let zone = clock_read_zone(slice(s, stop, length(s)))
@@ -466,12 +467,12 @@ end
 -- The first change may be the later one of a year, as it is in the south. The
 -- readers below give what they read and the place after it.
 func clock_rule(rule, seconds):
-    let usual = clock_hours(rule, clock_past_name(rule, 0))
+    let usual = clock_hours(rule, clock_past_name(rule, 0), 24)
     let ahead = -usual.0
     if usual.1 == length(rule): return ahead end
     let summer = (ahead + 3600, clock_past_name(rule, usual.1))
     if summer.1 < length(rule) and not clock_there(rule, summer.1, ','):
-        let own = clock_hours(rule, summer.1)
+        let own = clock_hours(rule, summer.1, 24)
         summer = (-own.0, own.1)
     end
     -- Without its dates, EST5EDT, it changes as the United States do.
@@ -495,12 +496,19 @@ func clock_past(rule, at, byte):
     return at + 1
 end
 
--- Past a name: letters, or anything between < and >.
+-- Past a name: three letters or more, digits, + and - among them when it stands
+-- between < and >.
 func clock_past_name(rule, at):
-    if clock_there(rule, at, '<'): return text_piece(rule, at, '>').1 end
+    let quoted = clock_there(rule, at, '<')
+    let others = ""
+    if quoted:
+        others = "+-0123456789"
+        at = at + 1
+    end
     let from = at
-    while at < length(rule) and ((index(rule, at) | 32) >= 'a' and (index(rule, at) | 32) <= 'z'): at = at + 1 end
-    if at == from: do clock_no_zone(rule) end
+    while at < length(rule) and (((index(rule, at) | 32) >= 'a' and (index(rule, at) | 32) <= 'z') or text_count(others, index(rule, at)) > 0): at = at + 1 end
+    if at - from < 3: do clock_no_zone(rule) end
+    if quoted: return clock_past(rule, at, '>') end
     return at
 end
 
@@ -511,12 +519,14 @@ func clock_digits(rule, at, most):
     return (n.1, n.2)
 end
 
--- Hours, or hours:minutes, or hours:minutes:seconds, with a sign or without.
-func clock_hours(rule, at):
+-- Hours up to most, or hours:minutes, or hours:minutes:seconds, with a sign or
+-- without. A zone is at most 24 from Greenwich, but the time of a change may be 167
+-- hours from its day's midnight, a week less one: some zone files have 50.
+func clock_hours(rule, at, most):
     let sign = 1
     if clock_there(rule, at, '-'): sign = -1 end
     if sign < 0 or clock_there(rule, at, '+'): at = at + 1 end
-    let n = clock_digits(rule, at, 167)
+    let n = clock_digits(rule, at, most)
     let total = n.0 * 3600
     if clock_there(rule, n.1, ':'):
         n = clock_digits(rule, n.1 + 1, 59)
@@ -546,6 +556,7 @@ func clock_change(rule, at, year):
         if date > last: date = date - 7 end
     elif clock_there(rule, at, 'J'):
         n = clock_digits(rule, at + 1, 365)
+        if n.0 == 0: do clock_no_zone(rule) end
         date = date + n.0 - 1
         if n.0 >= 60: date = date + clock_days_in(year, 2) - 28 end
     else:
@@ -553,6 +564,6 @@ func clock_change(rule, at, year):
         date = date + n.0
     end
     let time = (7200, n.1)
-    if clock_there(rule, n.1, '/'): time = clock_hours(rule, n.1 + 1) end
+    if clock_there(rule, n.1, '/'): time = clock_hours(rule, n.1 + 1, 167) end
     return ((date - 719163) * 86400 + time.0, time.1)
 end

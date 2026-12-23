@@ -798,7 +798,7 @@ With `1.204` for a county's votes it prints the rows before that one and stops: 
 | `csv_whole(t, i, place)` | the whole number in row `i` of `t.rows`, as [`text_to_whole`](#textherb) reads it, blanks round it aside; its stop names the file, the row and the column, and it stops for a row or a column that is not there |
 | `csv_rounded(t, i, place, places)` | any number there, as `text_rounded` reads it: `csv_rounded(t, i, paid, 2)` is an amount in cents |
 | `csv_where(t, i)` | where row `i` of `t.rows` was read, for a stop of your own: `results.csv, row 7`, the number a spreadsheet shows beside it, and `results.csv, new row 1` for one added since. It goes by the place, so ask before rows are taken out or put in another order; *allocates* |
-| `csv_save(path, t)` | 0; the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops at a row with more cells than there are names, at one that is not in UTF-8, and at two columns of one name; *allocates* |
+| `csv_save(path, t)` | 0; the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops, and leaves the old file as it is, at a row with more cells than there are names, at a name or a row that is not in UTF-8, at two columns of one name, when no column has a name, and at a `t.mark` that is none of the three; *allocates* |
 | `csv_written(t)` | the same as a text, to print or to send on; *allocates* |
 
 Names and rows are arrays like any others, so a column is added by a name and a cell for every row, and a row by its
@@ -843,6 +843,9 @@ a file that is there, read it, add to `t.rows` and save it:
 - **What it saves** has the mark it was read with (`t.mark`: `","`, `";"` or `"\t"`; set it to change it), quote marks
   only where they are needed, and the byte order mark when there is a letter past ASCII, without which Excel shows `é` as
   `Ã©`. What a spreadsheet makes of a cell is its own doing: it shows `001` as 1, and works out what begins with `=`.
+- **Read again,** what was saved is the same table, whatever its cells hold, but for three things a file cannot say. A
+  row with nothing in it but blanks is left out, a row shorter than the names has empty cells, and one column alone
+  shows no mark, so its `t.mark` is `","` again and `3,500` in it a whole number.
 
 A row of five cells takes some 310 bytes besides the text, which is held twice: 135,000 rows, a file of 5 MB, take 52 MB.
 `csv_parse`, `csv_line_ends`, `csv_next`, `csv_nothing_to`, `csv_cell`, `csv_single`, `csv_mark`, `csv_mark_name`,
@@ -1008,12 +1011,12 @@ end
 | --- | --- |
 | `terminal_open()` | takes the window over and gives a `Terminal`, whose fields `wide` and `high` say how many letters and lines it has now. Stops when there is no terminal, and when it is taken over already; *allocates* |
 | `terminal_draw(screen, page)` | 0; `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit, but for letters that take two columns. Drawn over the old page in one piece, so nothing flickers |
-| `terminal_key(screen)` | the next key, as text, however long it takes: the letter itself (`"a"`, `"é"`, `" "`), or its name: `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"home"`, `"end"`, `"page up"`, `"page down"`. Also `"resize"` when the window has another size |
+| `terminal_key(screen)` | the next key, as text, however long it takes: the letter itself (`"a"`, `"é"`, `" "`), or its name: `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"home"`, `"end"`, `"page up"`, `"page down"`. Also `"resize"` when the window has another size, or the program was halted and goes on |
 | `terminal_key_until(screen, moment)` | the same, but `""` once it is that moment, as [`clock_milliseconds()`](#clockherb) counts: 1000 of them are a second |
-| `terminal_ask(screen, prompt)` | (more, line), as `program_ask` gives it: the line typed at the bottom of the window, up to Enter, which may be empty; (false, "") when Escape is pressed. Backspace takes back a letter |
+| `terminal_ask(screen, prompt)` | (more, line), as `program_ask` gives it: the line typed at the bottom of the window, up to Enter, which may be empty; (false, "") when Escape is pressed. Backspace takes back a letter. A long text that is pasted shows when all of it has come |
 | `terminal_menu(screen, title, choices)` | the place in the array `choices`, from 0, of the one taken with the arrows and Enter; -1 when Escape is pressed. It starts at the first one, every time it is called, so it is for taking one thing and not for marking many. Longer than the window, it moves along. Stops when there is nothing to choose from |
 | `terminal_close(screen)` | 0; the window as it was, and then what the program printed meanwhile. For a program that goes on after it: one that only ends need not call it |
-| `terminal_paint(s, style)` | `s` in a style of plain words: `"red"`, `"bold green"`, `"white on red"`. The colours are black, red, green, yellow, blue, purple, cyan, white and grey. It needs no `terminal_open`, and then gives plain `s` when standard output is no terminal; *allocates* |
+| `terminal_paint(s, style)` | `s` in a style of plain words: `"red"`, `"bold green"`, `"white on red"`. The colours are black, red, green, yellow, blue, purple, cyan, white and grey. Any other style stops the program: `""`, `"red on"`, two colours for one thing. It needs no `terminal_open`, and then gives plain `s` when standard output is no terminal; *allocates* |
 
 A list to pick from, `ls | pick`, which prints the name taken and so works as `rm "$(ls | pick)"`:
 
@@ -1034,9 +1037,12 @@ end
   a `kill -9` of that one leaves the window as it is; type `reset` then.
 - **Ctrl-C is no key.** It ends the program, also one stuck in a loop, so save what must be saved before you ask for a key.
   Ctrl-Z does nothing.
+- **Halted from outside** (`kill -TSTP`), the program gives the window back the next time it waits for a key, and halts.
+  `fg` lets it go on: it takes the window over again, and the next key is `"resize"`, for the page is gone. `kill -STOP`,
+  which no program sees coming, leaves the window as it is; type `reset` then too.
 - **What is printed meanwhile,** by a stop too, comes out when the window has been given back. There is room for 1 MiB of
-  it: `flogger` past that ends the program with status 1, and a line says so. Output that goes to a file or another
-  program goes there at once.
+  it and a little more: a `flogger` that does not fit ends the program with status 1, and a line says so. Output that
+  goes to a file or another program goes there at once.
 - **Files and pipes.** Keys and page go by the terminal itself, so standard input and output are free for lists and
   results. Read what is piped in before `terminal_open`, or after it; but `program_ask` and `program_lines` stop when they
   would wait for the keyboard of a window that is taken over. `terminal_paint` gives plain `s` when standard output is not
@@ -1053,9 +1059,10 @@ end
   changes nothing.
 
 A page drawn again takes nothing from the heap; `terminal_paint` takes its result every time, so a program that runs for
-weeks paints what it can once, before its loop. `terminal_is`, `terminal_control`, `terminal_place`, `terminal_split`,
-`terminal_give_back`, `terminal_least`, `terminal_measure`, `terminal_send`, `terminal_byte`, `terminal_name`,
-`terminal_escape`, `terminal_fill`, `terminal_lay`, `terminal_one_line` and `terminal_colour` are its internal steps.
+weeks paints what it can once, before its loop. `terminal_take`, `terminal_is`, `terminal_control`,
+`terminal_place`, `terminal_split`, `terminal_give_back`, `terminal_least`, `terminal_measure`, `terminal_send`,
+`terminal_byte`, `terminal_name`, `terminal_escape`, `terminal_fill`, `terminal_lay`, `terminal_one_line`,
+`terminal_no_style` and `terminal_colour` are its internal steps.
 
 ### json.herb
 
@@ -1150,9 +1157,9 @@ have no name, so theirs is `""`. This keeps every score of a game, and begins th
   Half of a `\u` pair, which a feed that cuts an emoji in two leaves behind, comes out as � (U+FFFD). A file that is not
   UTF-8 stops the program at the byte.
 - **Size.** 50 MB of stories take some 150 MB of the 3.5 GiB and half a second, a list of 25 million bare numbers 1 GB.
-  It may be nested as deep as it likes. Looking a name up goes through the names of its object, so to visit all of a large
-  object use `json_names` and `json_items`. When more has been put into a document, the next question reads all of it
-  again: ask first and put afterwards, not in turns by the thousand.
+  It may be nested as deep as it likes. Looking a name up, or putting one in, goes through the names of its object: to
+  visit all of a large object use `json_names` and `json_items`. When more has been put into a document, the next question
+  reads all of it again: ask first and put afterwards, not in turns by the thousand.
 
 Its internal steps are the names not in the table.
 
