@@ -139,12 +139,13 @@ say why.
   for new text as one undo step; a budget of twice the capacity holds any
   whole-text replace. All editing storage is allocated at construction and reused. Loading marks every
   boundary once; an edit re-marks only the lines it touched, and `text_row` and `text_row_offset` count rows
-  from one remembered line instead of the start. With a width set (`text_wrap(t, width, every)`), lines wider than it
-  go on over further screen rows, breaking after the last blank that fits (`text_wrap_start`, `_end`, `_back`,
-  `_ahead`, `_last`, `_position`, `_vertical`, `_file`). Rows of four lines are remembered, every `every`th row, in
-  storage allocated with the rest; a long line keeps its rows while short lines come and go, and an edit keeps those
-  before it. They reach the end of a line the size of the capacity when `every` times (width + 1) / 4, rounded up, is
-  576 or more (Notes: 32 × 18); past the last one remembered, lookups walk on from it each time. The
+  from one remembered line instead of the start. With a width set (`text_wrap(t, width, every)`, either one below 1
+  counting as 1), lines wider than it go on over further screen rows, breaking after the last blank that fits
+  (`text_wrap_start`, `_end`, `_back`, `_ahead`, `_last`, `_position`, `_vertical`, `_file`). Rows of four lines are
+  remembered, every `every`th row, in storage allocated with the rest; a long line keeps its rows while short lines come
+  and go, and an edit keeps those before it. They reach the end of a line the size of the capacity when `every` times
+  (width + 1) / 4, rounded up, is 576 or more (Notes: 32 × 18); past the last one remembered, lookups walk on from it
+  each time. The
   state is the reference record `TextState` inside the value
   record `Text`, which names its buffers (`t.bytes` is the logical text). Uniform LF/CRLF loads retain
   their style; internal logical bytes use LF. Save with `text_file_bytes(t)` and
@@ -360,6 +361,11 @@ instead, the first line becomes:
   ```
 - **Below zero.** 500 - 620 is -120: `< 0` asks, and `text_commas`, `text_duration`, `text_add_number` and the rest
   write it with its minus sign. The readers of a number (`text_number`, `text_to_whole`) take digits alone, no sign.
+  Where a minus sign may stand, a function of your own takes it off first:
+  `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, length(s))) end`. A width or a count worked out below zero
+  does no harm in this library ([the rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy` stop
+  the program. A place below zero is not the beginning: for the last 80 bytes of a text write `let at = length(s) - 80`
+  and then `if at < 0: at = 0 end`.
 - **Memory.** Nothing is given back during a run (3.5 GiB in all). A file read as text takes twice its size, and its
   lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
   A program that runs for days keeps to the calls that are not marked *allocates*; [text.herb](#textherb) shows one.
@@ -378,6 +384,14 @@ to `stop`, `stop` not included. A *path* is a NUL-terminated buffer (`linux_cstr
 *allocates* make new storage each call: call them at startup or in output made once, never in a loop that runs for
 ever.
 
+**Below zero, in every unit:** a count or a width counts as 0, so `text_first(s, -1)` and `text_repeat(s, -1)` are
+empty, and in a column of width -1 a text stands as it is. A place or a piece is one that is not there, as one past the
+end is: `text_nth(s, -1, ',')` is empty, `text_line(s, -1)` is an empty last line, and a loop that reads on from there
+ends. But so many bytes of a buffer from a place must lie inside it: with either below zero they are refused (the program
+stops, or the answer is the function's error), and a new buffer of a size below zero ends the program out of memory. A
+time to wait is no count: to `linux_poll`, `linux_poll_many` and `child_run` one below zero is no limit, so where it is
+worked out, as `until - now` is, ask first whether it is still above 0. (A knock refuses a limit below 1.)
+
 **When a call of yours gives a library function the wrong kind of value,** the compiler marks the value in your file and
 shows below it where the library uses it. For some functions it is the other way round, as when `"|"` is given
 to `text_count` for the byte `'|'`: a line of `lib/text.herb` first, and under it your call, `'text_count' was called
@@ -389,7 +403,6 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | Function | Gives |
 | --- | --- |
 | `linux_error(r)` | true when `r` is a raw -errno (-4095 to -1) |
-| `linux_negative(n)` | true when `n` is below zero: the same as `n < 0` |
 | `linux_largest()` | 9223372036854775807, 2^63 - 1: the largest number there is |
 | `linux_die(message)` | writes `message` (a string; include the newline) to stderr and exits 1; never returns. The compiler does not know that: `return linux_die(m)` fits `main` and a function that gives an int; in one that gives anything else write `do linux_die(m)`, then a `return` of its own |
 | `linux_buffer(size)` | a buffer of `size` zero bytes; *allocates* |
@@ -401,7 +414,6 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_text(dst, offset, s)` | 0; the bytes of string `s` into `dst` at `offset` (`text_put` also gives the offset after) |
 | `linux_cstring(s)` | a path: `s` and a NUL; *allocates* |
 | `linux_decimal(b, offset, n)` | the offset after `n` written in decimal, a minus sign first when it is below zero (the same as `text_put_whole`) |
-| `linux_number(n)` | the same as a string, for a `concat`: what `decimal(n)` is there; *allocates* |
 | `linux_nul_end(b, from, limit)` | the first NUL at or after `from`, or `limit` |
 | `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno, or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. *Allocates* `cap` bytes, however small the file |
 | `linux_environment()` | the environment as a buffer, read once; *allocates* 1 MiB |
@@ -411,8 +423,8 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_argument(args, k)` | argument `k` (0 is the program) as a string, `""` when missing or empty; *allocates* |
 | `linux_argument_count(args)` | how many arguments there are, the program included (1 when none was given) |
 | `linux_clock_ms(clockbuf)`, `linux_clock_us(clockbuf)` | milliseconds, microseconds, on the monotonic clock (`clockbuf` at least 16 bytes), or -errno. It counts from no fixed moment: it is for lengths of time, never for the time of day |
-| `linux_poll(fd, pollbuf, events, timeout)` | the events ready on `fd`, 0 after `timeout` ms, or -errno (`pollbuf` 8 bytes) |
-| `linux_poll_entry(pollbuf, i, fd, events)`, `linux_poll_many(pollbuf, count, timeout)` | entry `i` written, `i + 1`; then how many of `count` entries are ready, 0, or -errno |
+| `linux_poll(fd, pollbuf, events, timeout)` | the events ready on `fd`, 0 after `timeout` ms (below zero: it waits without end; past 2^31 - 1, nearly 25 days, it is that), or -errno (`pollbuf` 8 bytes) |
+| `linux_poll_entry(pollbuf, i, fd, events)`, `linux_poll_many(pollbuf, count, timeout)` | entry `i` written, `i + 1`; then how many of `count` entries are ready, 0 after `timeout` ms (as for `linux_poll`), or -errno |
 | `linux_send_all(fd, b, offset, count, pollbuf, clockbuf)`, `linux_read_exact(...)` | 0 once all `count` bytes moved on a connected socket within 5 s, or -errno |
 | `linux_o_nonblock()`, `linux_o_cloexec()` | open's flags (reading is 0, so a file opened to read needs only these, or-ed with `\|`) |
 | `linux_af_inet()`, `linux_sock_stream()`, `linux_sock_nonblock()`, `linux_sock_cloexec()`, `linux_ipproto_tcp()` | socket's numbers |
@@ -438,8 +450,8 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_set_option(fd, level, name, b, value)`, `linux_get_option(fd, level, name, b)` | setsockopt(2), getsockopt(2) of a 32-bit option through `b` (4, 8 bytes): 0 or -errno; the value read is `linux_u32(b, 0)` |
 | `linux_sleep(timespec)` | nanosleep(2) for the seconds and nanoseconds in `timespec` (16 bytes): 0 or -errno |
 
-`linux_transfer`, `linux_read_file_loop`, `linux_name_matches`, `linux_string_loop` and `linux_digits` are its internal
-steps.
+`linux_timeout`, `linux_transfer`, `linux_read_file_loop`, `linux_name_matches`, `linux_string_loop` and `linux_digits`
+are its internal steps.
 
 Files are written by name with `files_save` and `files_add_to` ([files.herb](#filesherb)), which end the program when
 they cannot. One that must go on after a failure adds to a file by hand: `linux_open(linux_cstring(name), 1089, 420)`
@@ -467,10 +479,10 @@ or an array of them. What `linux_read` fills is a *buffer*, and a span is a part
 | `text_count(s, byte)` | how many times `byte` is in `s`, one less than its pieces |
 | `text_word(s, at)` | (word, next): the next word; words are parted by any run of spaces, tabs, newlines and carriage returns; `""` when none is left |
 | `text_trim(s)` | `s` without the spaces and tabs at either end |
-| `text_first(s, most)` | the first `most` letters of `s`, none of them split; all of `s` when it has no more, and for a `most` below zero |
+| `text_first(s, most)` | the first `most` letters of `s`, none of them split; all of `s` when it has no more |
 | `text_letters(s)` | how many letters `s` has |
 | `text_begins(s, p)`, `text_ends(s, p)` | true when the string `s` begins, ends with the string `p` |
-| `text_number(s)` | (ok, value): all of `s` as a whole number, zeros in front allowed; (false, 0) for anything else, a blank included, so trim a typed field first |
+| `text_number(s)` | (ok, value): all of `s` as a whole number, zeros in front allowed; (false, 0) for anything else, a blank and a minus sign included, so trim a typed field first |
 | `text_time(s)` | reads a time: (ok, seconds, parts), parts 2 for `:ss` and `m:ss`, 3 for `h:mm:ss`; (false, 0, 0) for anything else. `18:00` is 18 minutes: a time of day has 3 parts and is under 86400 |
 | `text_string_whole(s, at, stop)`, `text_string_whole_strict(s, at, stop)` | `text_whole` and `text_whole_strict` (below) for part of a string |
 
@@ -533,14 +545,13 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_put(b, at, s)` | the offset after string `s`, written at `at` |
 | `text_put_whole(b, at, n)` | the offset after `n` in decimal |
 | `text_put_padded(b, at, n, width)` | the offset after `n` with zeros in front to `width` digits (`07`) |
-| `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3` (`unit` 1 to 2^59) |
+| `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3`, `-0.1` and never `-0.0` (`unit` 1 to 2^59; any other stops the program) |
 
 `text_gap`, `text_continues`, `text_digits`, `text_columns`, `text_spaces`, `text_minutes`, `text_thousands`,
 `text_marked` and `text_shown` are its internal steps.
 
 A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two) though a
-screen gives it two columns. A width that is worked out must not go below zero, as `30 - 36` does: that ends
-the program, out of memory.
+screen gives it two columns.
 
 `text_place` looks for a text inside a text. Whether `p` stands at `at` itself is
 `text_begins(slice(s, at, length(s)), p)`.
@@ -628,12 +639,15 @@ span: here the name goes last on its row, where it needs no column. A name that 
 `buffer_fill(out, width - letters, ' ')` when it has fewer letters than `width`, its letters being its bytes less those
 from 128 to 191.
 
-**Tenths in a column**: work them out as a whole number first. `votes` of `total`, in percent:
+**Tenths in a column**: `votes` of `total`, in percent, right for a swing below zero too (`/ 10` and `% 10` by hand would
+make -6.8 of -5.2, for `/` rounds down). `b` is made once, `let b = linux_buffer(24)` before the loop, and a row then
+takes nothing from the heap:
 
 ```
-    let tenths = (votes * 1000 + total / 2) / total
-    do text_add_number(out, tenths / 10, 4)
-    do extend(out, ".", decimal(tenths % 10), "%\n")
+    let stop = text_put_tenths(b, 0, votes * 100, total)
+    if stop < 6: do buffer_fill(out, 6 - stop, ' ') end
+    do text_add_span(out, b, 0, stop)
+    do extend(out, "%\n")
 ```
 
 A line made of strings and whole numbers is shorter with the language's own `extend` and `concat`
@@ -714,7 +728,7 @@ Standard input that cannot be read stops the program with the reason. All alloca
 | --- | --- |
 | `random_new()` | a `Random` with a seed from Linux, another each time, kept in its field `seed`; *allocates* |
 | `random_seeded(seed)` | a `Random` whose every number the seed settles: the same seed, the same run; *allocates* |
-| `random_below(r, n)` | a number from 0 up to `n`, `n` left out, each as likely as any other; stops when `n` is 0 or past 2^62 |
+| `random_below(r, n)` | a number from 0 up to `n`, `n` left out, each as likely as any other; stops when `n` is below 1 or past 2^62 |
 | `random_pick(r, a)` | one of the things in the array `a`; stops when it is empty |
 | `random_shuffle(r, a)` | 0; `a` itself put in another order, each as likely as any other |
 
@@ -766,7 +780,7 @@ end
 | `child_new()` | a `Child`: the room Linux answers in. `c.none` is the empty path, for a folder or a file not given; `c.peak` is the last program's peak memory in KiB as Linux reports it, which is for holding a program to a ceiling of tens of MiB or more: it is often 0 for a very small program; *allocates* |
 | `child_arguments(count)` | room for `count` arguments, the program's own name the first; *allocates* |
 | `child_argument(argv, i, value)` | 0; makes the path `value` argument `i` of `argv` (`value` must not be appended to afterwards) |
-| `child_run(c, folder, path, argv, input, output, errors, seconds)` | (how, value) once the program at `path` has ended: (0, its exit status), (1, the signal that ended it; 14 is the time limit of `seconds`, 0 for none), (2, 0) when it could not be started, (3, 0) when its folder could not be entered or a file opened, (4, 0) when Linux made no new process. `folder`, `input`, `output` and `errors` are paths or `c.none`; `folder` is entered first, so the others are looked up from there. The caller's own standard input, output and error may be closed |
+| `child_run(c, folder, path, argv, input, output, errors, seconds)` | (how, value) once the program at `path` has ended: (0, its exit status), (1, the signal that ended it; 14 is the time limit of `seconds`, 0 or below for none), (2, 0) when it could not be started, (3, 0) when its folder could not be entered or a file opened, (4, 0) when Linux made no new process. `folder`, `input`, `output` and `errors` are paths or `c.none`; `folder` is entered first, so the others are looked up from there. The caller's own standard input, output and error may be closed |
 
 `child_point` and `child_high` are its internal steps.
 
@@ -802,7 +816,7 @@ at startup. Temperatures are in millidegrees Celsius, as Linux gives them.
 | `figures_read_stat(scan, path)` | (readable, total, busy) from a `/proc/stat` file: the first eight counters' sum, and it less idle and iowait; the eight counters stay in `scan.counts` |
 | `figures_read_meminfo(scan, path)` | (usable, MemTotal, MemAvailable) in KiB from a `/proc/meminfo` file; a total of zero is unusable |
 | `figures_read_name(scan, path)` | the length of the name file's first line, cut at 64 bytes, into `scan.name`; 0 when unreadable |
-| `figures_percent(part, whole)` | `part / whole` as a whole percent, a half rounding up, exact for any 64-bit numbers (`whole` above 0, `part` not above it) |
+| `figures_percent(part, whole)` | `part / whole` as a whole percent, a half rounding up, exact however large they are (`whole` above 0, `part` from 0 to `whole`) |
 | `figures_disk_new(path)` | a `FiguresDisk` for the disk holding `path` (`""` for none: statfs refuses it); *allocates* |
 | `figures_statfs(disk)` | (asked, blocks, bfree, bavail, frsize) from statfs, f_bsize for an f_frsize of 0 |
 | `figures_disk_figures(disk, ok, blocks, bfree, bavail, frsize)` | 0; sets `disk.state` (1 shown, 2 not), `used` and `avail` (blocks), `percent`, `size` and `free` (KiB), as `df` works them out |

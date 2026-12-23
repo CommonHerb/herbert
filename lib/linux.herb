@@ -1,6 +1,6 @@
 -- Herbert-owned Linux/x86-64 helpers, using the kernel syscall ABI directly.
 -- This file has no main and is concatenated before its consumer. No libc.
--- Integer syscall results retain Linux's raw two's-complement -errno values.
+-- A system call that fails gives a number below zero, -errno.
 -- Constants/layouts: Linux x86-64 UAPI; pollfd=8, timespec=16, utsname=390.
 -- https://man7.org/linux/man-pages/man2/send.2.html
 -- https://man7.org/linux/man-pages/man2/recv.2.html
@@ -9,18 +9,11 @@
 
 -- Whether r, a result from Linux, is an error: -4095 to -1.
 func linux_error(r):
-    return linux_negative(r) and r >= 0 - 4095
+    return r < 0 and r >= 0 - 4095
 end
 
--- Whether n is below zero, as its top bit says. int has no sign yet, so today
--- n < 0 is never true, and 0 - 1 is more than any number: where its answer hangs
--- on that, this library asks here first and compares after (text_nth and
--- text_first ask != 0 instead), and gives the same answer whether int has a sign
--- or not. Once int has one, write n < 0.
-func linux_negative(n): return (n >> 63) == 1 end
-
--- The largest number there is with a sign, 2^63 - 1: for "more than any" and
--- for what a sum must not pass.
+-- The largest number there is, 2^63 - 1: for "more than any" and for what a sum
+-- must not pass.
 func linux_largest(): return 9223372036854775807 end
 
 -- The caller includes any desired newline; messages must never contain secrets.
@@ -45,10 +38,7 @@ end
 
 -- Whether size bytes from offset lie inside b. Neither may be below zero.
 func linux_range(b, offset, size):
-    if linux_negative(offset) or linux_negative(size) or offset > buffer_length(b):
-        return false
-    end
-    return size <= buffer_length(b) - offset
+    return offset >= 0 and size >= 0 and size <= buffer_length(b) - offset
 end
 
 func linux_require_range(b, offset, size):
@@ -131,14 +121,23 @@ func linux_clock_ms(clockbuf):
     return linux_u64(clockbuf, 0) * 1000 + linux_u64(clockbuf, 8) / 1000000
 end
 
--- Scratch buffer must have at least 8 bytes. Returns revents, zero on timeout,
--- or raw -errno. EINTR is returned to the caller, which owns its deadline.
+-- n, a time to wait, as it is given to Linux, which reads 32 bits of it and no
+-- more: any number below zero is -1, no limit, and one past 2^31 - 1 is that.
+func linux_timeout(n):
+    if n < 0: return 0 - 1 end
+    if n > 2147483647: return 2147483647 end
+    return n
+end
+
+-- Scratch buffer must have at least 8 bytes. Returns revents, zero on timeout
+-- (below zero: it waits without end), or raw -errno. EINTR is returned to the
+-- caller, which owns its deadline.
 func linux_poll(fd, pollbuf, events, timeout):
     do linux_require_range(pollbuf, 0, 8)
     do linux_put32(pollbuf, 0, fd)
     do linux_put16(pollbuf, 4, events)
     do linux_put16(pollbuf, 6, 0)
-    let result = linux_syscall6(7, buffer_address(pollbuf), 1, timeout, 0, 0, 0)
+    let result = linux_syscall6(7, buffer_address(pollbuf), 1, linux_timeout(timeout), 0, 0, 0)
     if linux_error(result):
         return result
     elif result == 0:
@@ -150,8 +149,9 @@ end
 -- Waiting on several descriptors at once. linux_poll_entry writes pollfd entry
 -- i of pollbuf (fd, events, revents cleared) and returns i + 1, the count so
 -- far; linux_poll_many waits on the first count entries for at most timeout
--- ms and returns how many are ready, zero on timeout, or raw -errno. EINTR is
--- returned to the caller, which owns its deadline. No allocation.
+-- ms (below zero: without end) and returns how many are ready, zero on timeout,
+-- or raw -errno. EINTR is returned to the caller, which owns its deadline. No
+-- allocation.
 func linux_poll_entry(pollbuf, i, fd, events):
     do linux_require_range(pollbuf, i * 8, 8)
     do linux_put32(pollbuf, i * 8, fd)
@@ -161,8 +161,9 @@ func linux_poll_entry(pollbuf, i, fd, events):
 end
 
 func linux_poll_many(pollbuf, count, timeout):
+    if count < 0: count = 0 end
     do linux_require_range(pollbuf, 0, count * 8)
-    return linux_syscall6(7, buffer_address(pollbuf), count, timeout, 0, 0, 0)
+    return linux_syscall6(7, buffer_address(pollbuf), count, linux_timeout(timeout), 0, 0, 0)
 end
 
 -- Shared exact socket transfer: every retry, including partial progress and
@@ -255,7 +256,7 @@ end
 -- Errors preserve count for diagnosis, but content is usable only on status 0.
 -- This bounds memory, not blocking duration; do not use it for sockets/FIFOs.
 func linux_read_file(path, cap):
-    if linux_negative(cap):
+    if cap < 0:
         return (0 - 22, new_buffer(), 0)
     end
     let pathname = linux_cstring(path)
@@ -286,6 +287,7 @@ func linux_environment():
 end
 
 func linux_nul_end(b, from, limit):
+    if from < 0: return limit end
     while from < limit:
         if buffer_get(b, from) == 0: return from end
         from = from + 1
@@ -359,15 +361,15 @@ end
 -- Write n in decimal, a minus sign first when it is below zero, into
 -- caller-owned storage; return the next offset.
 func linux_decimal(b, offset, n):
-    if not linux_negative(n): return linux_digits(b, offset, n) end
+    if n >= 0: return linux_digits(b, offset, n) end
     do linux_require_range(b, offset, 1)
     do buffer_set(b, offset, '-')
     return linux_digits(b, offset + 1, 0 - n)
 end
 
 -- The digits of a size: a number not below zero, or 0 - n for one that is. That
--- of the smallest number, 2^63, has its top bit set, so it is not divided by 10
--- as it stands: half of it by 5 is the same.
+-- of the smallest number, 2^63, is below zero as an int, so it is not divided by
+-- 10 as it stands: half of it by 5 is the same.
 func linux_digits(b, offset, size):
     let tenth = (size >> 1) / 5
     let at = offset
@@ -375,14 +377,6 @@ func linux_digits(b, offset, size):
     do linux_require_range(b, at, 1)
     do buffer_set(b, at, '0' + size - tenth * 10)
     return at + 1
-end
-
--- n in decimal as a string (allocates): what decimal(n) is among the pieces of
--- a concat, but with its minus sign when n is below zero, which decimal does
--- not write yet. For a number that cannot be below zero, decimal(n).
-func linux_number(n):
-    let b = linux_buffer(20)
-    return linux_string_loop(b, 0, linux_decimal(b, 0, n), new_buffer())
 end
 
 -- How many arguments args (as linux_arguments gives it) holds, the program's
