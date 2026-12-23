@@ -92,6 +92,12 @@ that are visited once more, to check what they made of it. **Once known, a type 
 disagree are a mistake in the program, refused where they meet, and the work ends: only a result that has become known
 brings a visit.
 
+A path ends at a `return`, `break` or `continue`, and at a call that waits, for its result or for an argument's type
+(`cx.ended`, and `cx.dead` for the path that led to an arm or a loop's body). A later visit may find it going on, with a
+type nobody knew of. So after an `if` that no path is known to come out of, nothing is said of any local
+(`nc_infer_join`), and a `return`, `break` or call that no path is known to come to counts for nothing
+(`nc_infer_reached`).
+
 What is still unknown at the end waits for a call that never comes back (or reads an array that is always empty,
 `nc_func_traps`): the value is never made, and `drop_dead_code` takes out the code that would use it. Which instruction
 `==` is, the metadata scan decides from the types on its own stack, which the code itself makes.
@@ -132,9 +138,9 @@ At each instruction, merge only reachable predecessors. A local is definitely
 initialized only if every reaching predecessor initializes it. Unconditional
 BR and RET have no fallthrough; a returning arm cannot contaminate the types of
 the continuing arm. The shared `stmt_ends_return` predicate recognizes `return`,
-`break`, `continue` and exhaustive nested conditionals of them for both lowering
-and inference. A conditional without an else cannot establish a definite return,
-and a loop never does.
+`break`, `continue` and exhaustive nested conditionals of them: neither inference
+nor lowering looks at what follows one in its body. What follows a call that never
+comes back both do look at, and `drop_dead_code` takes it out before the scan.
 
 Branch snapshots are separate from frame layout. Each local slot records its
 stored types for layout even when its path returns before the final instruction;

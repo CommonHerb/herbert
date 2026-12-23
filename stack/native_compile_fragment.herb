@@ -4842,6 +4842,18 @@ func nc_class_env_add(env, name, klass):
     return (n + 1, nc_pput_str(env.1, n, name), nc_pput_int(env.2, n, klass))
 end
 
+-- The names of env, with nothing known of what they hold: in an array of its own,
+-- since giving each name its type in turn would copy a part of env's for each.
+func nc_class_env_unknown(env):
+    let classes = new_array(array(int))
+    let i = 0
+    while i < env.0:
+        classes = nc_pput_int(classes, i, nc_type_unknown())
+        i = i + 1
+    end
+    return (env.0, env.1, classes)
+end
+
 func nc_class_env_lookup_info_loop(env, name, n):
     while n != 0:
         let k = n - 1
@@ -5196,7 +5208,8 @@ end
 --     mistake in the program and are refused where they meet; and the work ends,
 --     since a copy is visited again only when a result it waited for is known.
 --   * A value whose type is unknown at the end is never made: it waits for a call
---     that never comes back. The code after that call is dropped (drop_dead_code).
+--     that never comes back. Its path ends at that call, as at a return, and the
+--     code after it is dropped (drop_dead_code).
 
 -- One copy of a function: the function for one list of parameter types.
 ref record Copy:
@@ -5222,6 +5235,8 @@ ref record Infer:
     copy_at: array(int)                  -- by type: the copy that is entered as it, or -1
     at: int                              -- the copy being visited, by its place in copies
     blocks: int                          -- how many blocks are open, in it and in those that wait for it
+    ended: bool                          -- the path being typed has ended, as far as is known
+    dead: bool                           -- so had the one that leads to this arm or loop body
     exits: array((int, array(array(string)), array(array(int))))  -- see nc_infer_loop_body
     parts: array(int)                    -- the types of the parts being typed (nc_infer_parts)
     used: int                            -- how many of those are in use
@@ -5352,11 +5367,22 @@ func nc_infer_equality(cx, env, idx):
     return nc_type_bool()
 end
 
-func nc_infer_two(cx, env, idx, want, result):
+-- An operator on two ints.
+func nc_infer_two(cx, env, idx, result):
     let kids = get(cx.nodes, idx).2
-    do nc_infer_want(cx, env, get(kids, 0), want)
-    do nc_infer_want(cx, env, get(kids, 1), want)
+    do nc_infer_want(cx, env, get(kids, 0), nc_type_int())
+    do nc_infer_want(cx, env, get(kids, 1), nc_type_int())
     return result
+end
+
+-- The left side may decide, so a path does not end at a call on the right.
+func nc_infer_and_or(cx, env, idx):
+    let kids = get(cx.nodes, idx).2
+    do nc_infer_want(cx, env, get(kids, 0), nc_type_bool())
+    let ended = cx.ended
+    do nc_infer_want(cx, env, get(kids, 1), nc_type_bool())
+    cx.ended = ended
+    return nc_type_bool()
 end
 
 func nc_infer_expr(cx, env, idx):
@@ -5391,13 +5417,13 @@ func nc_infer_expr(cx, env, idx):
         return nc_infer_equality(cx, env, idx)
     end
     if equal(tag, "lt") or equal(tag, "le") or equal(tag, "gt") or equal(tag, "ge"):
-        return nc_infer_two(cx, env, idx, nc_type_int(), nc_type_bool())
+        return nc_infer_two(cx, env, idx, nc_type_bool())
     end
     if equal(tag, "and") or equal(tag, "or"):
-        return nc_infer_two(cx, env, idx, nc_type_bool(), nc_type_bool())
+        return nc_infer_and_or(cx, env, idx)
     end
     if equal(tag, "add") or equal(tag, "sub") or equal(tag, "mul") or equal(tag, "div") or equal(tag, "mod") or equal(tag, "band") or equal(tag, "bor") or equal(tag, "bxor") or equal(tag, "shl") or equal(tag, "shr"):
-        return nc_infer_two(cx, env, idx, nc_type_int(), nc_type_int())
+        return nc_infer_two(cx, env, idx, nc_type_int())
     end
     if equal(tag, "not"):
         do nc_infer_want(cx, env, get(node.2, 0), nc_type_bool())
@@ -5621,23 +5647,36 @@ func nc_infer_user_call(cx, env, idx):
     let fn = nc_infer_callee(cx, idx)
     let kids = get(cx.nodes, idx).2
     if not nc_infer_parts(cx, env, kids):
+        -- Which copy this calls is not known yet, so neither is that it comes back.
+        cx.ended = true
         return nc_type_unknown()
     end
     return nc_infer_call_to(cx, idx, fn, count(kids))
 end
 
+-- Whether a path is known to come to where the typing stands. Where one is, the
+-- type of every value is known: an unknown one waits for a call, which ends it.
+func nc_infer_reached(cx):
+    return not (cx.ended or cx.dead)
+end
+
 -- What the call idx of function fn gives back, the types of its n arguments being
 -- known (nc_infer_parts).
--- While that is unknown, the copy being visited waits for it.
+-- While that is unknown, the copy being visited waits for it, and the path it
+-- stands on ends here. A call that no path comes to is not compiled, so the copy
+-- it calls is typed and no more.
 func nc_infer_call_to(cx, idx, fn, n):
     let to = nc_infer_copy_of(cx, fn, n, nc_infer_line(cx, idx))
-    do add(get(cx.copies, cx.at).calls, (idx, to))
+    if nc_infer_reached(cx):
+        do add(get(cx.copies, cx.at).calls, (idx, to))
+    end
     let callee = get(cx.copies, to)
     if callee.returns == nc_type_unknown():
         let last = count(callee.waiting)
         if last == 0 or get(callee.waiting, last - 1) != cx.at:
             do add(callee.waiting, cx.at)
         end
+        cx.ended = true
     end
     return callee.returns
 end
@@ -5671,7 +5710,7 @@ func nc_infer_add_copy(cx, fn, params):
     do nc_check_input_scope(cx.nodes, node)
     let traps = nc_func_traps(cx.nodes, node)
     let at = count(cx.copies)
-    do add(cx.copies, Copy(fn, params, nc_type_unknown(), new_array(int), true, true, new_array((int, int)), new_array((int, int, int, int)), traps, traps, 0 - 1))
+    do add(cx.copies, Copy(fn, params, nc_type_unknown(), new_array(int), true, true, new_array((int, int)), new_array((int, int, int, int)), traps, false, 0 - 1))
     return at
 end
 
@@ -5713,13 +5752,18 @@ func nc_infer_field_assign(cx, env, idx):
     return env
 end
 
--- The first return with a known type says what the copy gives back, and the
--- copies that wait for it are due again; every other return must agree.
+-- The first return that a path comes to says what the copy gives back, and the
+-- copies that wait for it are due again; every other must agree. One that no path
+-- comes to gives nothing back, and says nothing; nor does a trap, which ends the
+-- program instead.
 func nc_infer_return(cx, env, idx):
     let node = get(cx.nodes, idx)
     let t = nc_infer_expr(cx, env, get(node.2, 0))
     let copy = get(cx.copies, cx.at)
-    if t == nc_type_unknown() or copy.traps:
+    let reached = nc_infer_reached(cx)
+    cx.ended = true
+    copy.stops = copy.stops or (reached and copy.traps)
+    if copy.traps or not reached:
         return env
     end
     if copy.returns != nc_type_unknown():
@@ -5755,7 +5799,7 @@ func nc_infer_do(cx, env, idx):
         return env
     end
     do nc_infer_args(cx, env, call.2, nc_builtin_types(cx.pool, name).0, call.3)
-    if equal(name, "process_exit"):
+    if equal(name, "process_exit") and nc_infer_reached(cx):
         let copy = get(cx.copies, cx.at)
         copy.stops = true
     end
@@ -5791,11 +5835,15 @@ end
 
 -- The environment where paths meet: the names that entry has, each of the one
 -- type that all the paths in ends bring (ERR 430 at line when they differ). When
--- no path comes here, nothing after this point is typed.
+-- none comes here, or none that is known to yet, nothing is known of any name: a
+-- path that turns out to come here may bring another type than entry's.
 func nc_infer_join(entry, ends, line):
+    if count(ends) == 0:
+        return nc_class_env_unknown(entry)
+    end
     let env = entry
     let i = 0
-    while i < entry.0 and count(ends) > 0:
+    while i < entry.0:
         let t = nc_type_unknown()
         let j = 0
         while j < count(ends):
@@ -5810,47 +5858,65 @@ func nc_infer_join(entry, ends, line):
     return env
 end
 
--- An arm that ends in a return, a break or a continue does not come to the end;
--- an if without an else also goes past its arms, with what it came in with.
+-- The first condition stands on the same path as the if, and is worked out
+-- whatever happens; the rest hang on it. An arm that has ended does not come to
+-- the end of the if, and neither does what stands after an elif's condition that
+-- never comes out; an if without an else also goes past its arms, with what it
+-- came in with. When none of these comes to its end, the path has ended.
 func nc_infer_if(cx, env, idx):
     let node = get(cx.nodes, idx)
+    do nc_infer_want(cx, env, get(get(cx.nodes, get(node.2, 0)).2, 0), nc_type_bool())
+    let before = cx.ended
+    let dead = cx.dead
     let ends = nc_exits_new()
     let has_else = false
+    cx.dead = dead or before
+    cx.ended = false
     let i = 0
     while i < count(node.2):
         let arm = get(cx.nodes, get(node.2, i))
-        let body = get(arm.2, count(arm.2) - 1)
         if equal(arm.0, "else"):
             has_else = true
-        else:
+        elif i > 0:
             do nc_infer_want(cx, env, get(arm.2, 0), nc_type_bool())
         end
-        let out = nc_infer_body(cx, env, body, 1)
-        if not body_ends_return(body, cx.nodes):
+        let stuck = cx.ended
+        cx.dead = cx.dead or stuck
+        let out = nc_infer_body(cx, env, get(arm.2, count(arm.2) - 1), 1)
+        if not (stuck or cx.ended):
             do add(ends, out)
         end
+        cx.ended = stuck
         i = i + 1
     end
-    if not has_else:
+    if not (has_else or cx.ended):
         do add(ends, env)
     end
+    cx.dead = dead
+    cx.ended = before or count(ends) == 0
     return nc_infer_join(env, ends, node.3)
 end
 
--- The body and the end of every loop. The end is reached with no pass at all,
--- from the body's end, and from each break and continue, which add where they
--- are to cx.exits. So a local has its entry type again wherever a pass ends, and
--- typing the body once is enough.
+-- The body and the end of every loop. The end is reached with no pass at all, and
+-- from the body's end and each break and continue that a path comes to; those two
+-- add where they are to cx.exits. So a local has its entry type again
+-- wherever a pass ends, and typing the body once is enough. A loop ends no path
+-- but at its header.
 func nc_infer_loop_body(cx, env, body_env, body, line):
     let outer = cx.exits
+    let before = cx.ended
+    let dead = cx.dead
     let ends = nc_exits_new()
     cx.exits = ends
+    cx.dead = dead or before
     let out = nc_infer_body(cx, body_env, body, 1)
-    cx.exits = outer
-    if not body_ends_return(body, cx.nodes):
+    if nc_infer_reached(cx):
         do add(ends, out)
     end
     do add(ends, env)
+    cx.exits = outer
+    cx.dead = dead
+    cx.ended = before
     return nc_infer_join(env, ends, line)
 end
 
@@ -5954,7 +6020,10 @@ func nc_infer_stmt(cx, env, idx):
         return nc_infer_for(cx, env, idx)
     end
     if equal(tag, "break") or equal(tag, "continue"):
-        do add(cx.exits, env)
+        if nc_infer_reached(cx):
+            do add(cx.exits, env)
+        end
+        cx.ended = true
         return env
     end
     do nc_fail(404, node.3, tag)
@@ -5970,6 +6039,8 @@ end
 -- the stack, so where many are open a block leaves it to the one around it.
 func nc_infer_own_stmt(cx, env, idx):
     let at = cx.at
+    let ended = cx.ended
+    let dead = cx.dead
     let met = count(cx.copies)
     let out = nc_infer_stmt(cx, env, idx)
     let past = count(cx.copies)
@@ -5985,6 +6056,8 @@ func nc_infer_own_stmt(cx, env, idx):
         met = count(cx.copies)
         if visited:
             cx.at = at
+            cx.ended = ended
+            cx.dead = dead
             out = nc_infer_stmt(cx, env, idx)
         end
         past = count(cx.copies)
@@ -5992,11 +6065,13 @@ func nc_infer_own_stmt(cx, env, idx):
     return out
 end
 
--- Types a body from its start. What follows a return, a break or a continue is not
--- typed, nor lowered. block is 1 for a block in a function's body and 0 for the
--- body itself.
+-- Types a body from its start, and leaves in cx.ended whether it ends before its
+-- last statement is done. What follows a return, a break or a continue is not
+-- typed, nor lowered; what follows a call that may not come back is typed. block is
+-- 1 for a block in a function's body and 0 for the body itself.
 func nc_infer_body(cx, env, body_idx, block):
     let stmts = get(cx.nodes, body_idx).2
+    cx.ended = false
     cx.blocks = cx.blocks + block
     let visits = block == 0 or cx.blocks <= nc_infer_blocks_limit()
     let ends = false
@@ -6025,12 +6100,8 @@ end
 func nc_infer_visit(cx, at):
     let copy = get(cx.copies, at)
     let fn = nc_infer_fn_node(cx, copy.fn)
-    let body = get(fn.2, 1)
-    -- A body that no return or exhaustive returning if ends falls off its end.
-    if not body_ends_return(body, cx.nodes):
-        do nc_fail(406, fn.3, get(fn.1, 0))
-    end
     cx.at = at
+    cx.dead = false
     copy.fresh = false
     copy.due = false
     copy.calls = new_array((int, int))
@@ -6042,7 +6113,11 @@ func nc_infer_visit(cx, at):
         env = nc_class_env_add(env, get(names, i), get(copy.params, i))
         i = i + 1
     end
-    do nc_infer_body(cx, env, body, 0)
+    do nc_infer_body(cx, env, get(fn.2, 1), 0)
+    -- A path that has not ended by now falls off the end with nothing to give.
+    if not cx.ended:
+        do nc_fail(406, fn.3, get(fn.1, 0))
+    end
     return 0
 end
 
@@ -6051,7 +6126,7 @@ func nc_infer_new(pool, nodes, prog_idx):
     while count(callees) < count(nodes):
         do add(callees, 0)
     end
-    return Infer(pool, nodes, prog_idx, callees, new_array(Copy), new_array(int), 0 - 1, 0, nc_exits_new(), new_array(int), 0, new_array(int))
+    return Infer(pool, nodes, prog_idx, callees, new_array(Copy), new_array(int), 0 - 1, 0, false, false, nc_exits_new(), new_array(int), 0, new_array(int))
 end
 
 -- Visits the copies that are due, from the last met back, until none is: at first
@@ -6101,8 +6176,8 @@ func nc_infer_finish(cx):
     return 0
 end
 
--- A copy may end the program when it holds a process_exit, when it traps, or when
--- it calls a copy that may.
+-- A copy may end the program when a path in it comes to a process_exit, to a
+-- return that traps, or to a call of a copy that may.
 func nc_infer_stops(cx):
     let again = true
     while again:
