@@ -7,9 +7,44 @@ assembler, linker, C library or foreign runtime. It is built to make programs th
 then its own operating system. The first operating-system experiments, from 2026, are not in this tree; all of them
 are kept at git tag `os-experiments-2026-11-09`.
 
-## Build and run
+## A first program
 
-On Linux/x86-64, from this checkout:
+On Linux/x86-64, put this in `hello.herb`:
+
+```herbert
+func main():
+    let days = ["Monday": 8, "Tuesday": 6]
+    do set(days, "Wednesday", 9)
+    for day, hours in days: do print(day, ": ", hours, " hours") end
+    do print("longest first: ", falling(values(days)))
+end
+```
+
+Type `make install` in this checkout, once (it says so when the folder it puts the command in is not in your `PATH`), and
+from then on, in the folder where the file is:
+
+```sh
+herbert run hello.herb
+```
+
+It prints:
+
+```text
+Monday: 8 hours
+Tuesday: 6 hours
+Wednesday: 9 hours
+longest first: [9, 8, 6]
+```
+
+`herbert build hello.herb` makes a program of it that stays, `hello`, and `herbert check hello.herb` only looks for
+mistakes. `make install` puts the command in `~/.local/bin`; without it, `make herbert` makes `./build/herbert`, which does
+the same. [docs/BUILDING.md](docs/BUILDING.md) has the rest of it, and [the language guide](docs/LANGUAGE.md) starts with
+programs like this one. A program may be made of several files, and use those in `lib/`
+([lib/README.md](lib/README.md)): for a small tool of your own start with
+[the everyday library](lib/README.md#the-everyday-library): files, arguments, text, spreadsheets, dates and times, JSON,
+the terminal's window and chance.
+
+## The programs here
 
 ```sh
 make notes && ./build/notes ~/my-notes.txt
@@ -39,38 +74,8 @@ make scope && ./build/scope
 - [Knock](examples/knock.md) asks whether a computer answers at an IPv4 address and port (`./build/knock 127.0.0.1 22`).
 - [The rundown sheet](examples/rundown_sheet.herb) times a show, story by story; its first comment says how to run it.
 
-To build your own program, put this in `hello.herb`:
-
-```herbert
-func main():
-    let days = ["Monday": 8, "Tuesday": 6]
-    do set(days, "Wednesday", 9)
-    for day, hours in days: do print(day, ": ", hours, " hours") end
-    do print("longest first: ", falling(values(days)))
-end
-```
-
-```sh
-make program SOURCE=hello.herb
-./build/program
-```
-
-It prints:
-
-```text
-Monday: 8 hours
-Tuesday: 6 hours
-Wednesday: 9 hours
-longest first: [9, 8, 6]
-```
-
-[The language guide](docs/LANGUAGE.md) starts with programs like this one. With `SUPPORT=everyday` behind it,
-`make program` builds a program with [the everyday library](lib/README.md#the-everyday-library): files, arguments,
-text, spreadsheets, dates and times, JSON, the terminal's window and chance. What a program does not call adds nothing
-to it. [docs/BUILDING.md](docs/BUILDING.md) covers other support libraries, output names and source-file diagnostics,
-and [lib/README.md](lib/README.md) the reusable Herbert code the programs share. The windowed programs need an X11 or
-XWayland desktop: Herbert speaks the X11 protocol itself, and no graphics library or foreign runtime is linked in. Linux
-and the desktop's display server and drivers are the host services Herbert relies on.
+The windowed programs need an X11 or XWayland desktop: Herbert speaks the X11 protocol itself, and no graphics library or
+foreign runtime is linked in. Linux and the desktop's display server and drivers are the host services Herbert relies on.
 
 ## What it cannot do yet
 
@@ -85,7 +90,7 @@ people hit first. The editor's own limits are in [the Notes guide](examples/note
 
 - [docs/LANGUAGE.md](docs/LANGUAGE.md): the language, its builtins, input and output, errors, limits and examples;
   enough to write correct Herbert from.
-- [docs/BUILDING.md](docs/BUILDING.md): building a program with `make program`.
+- [docs/BUILDING.md](docs/BUILDING.md): the `herbert` command, and building a program without it.
 - [docs/COMPILER.md](docs/COMPILER.md): the compiler's source stages and how to change it.
 - [docs/UNICODE.md](docs/UNICODE.md): UTF-8 text, grapheme boundaries and the bitmap font.
 - [lib/README.md](lib/README.md): the support libraries (the everyday one, Linux, X11, text).
@@ -100,8 +105,8 @@ people hit first. The editor's own limits are in [the Notes guide](examples/note
 - `lib/` and `examples/`: the support libraries and the programs.
 - `bootstrap/seed/`: the committed compiler and its checksum.
 - `checks/`: the checks, written in Herbert, and their cases: programs with their right answers.
-- `tools/`: `scan.herb`, the allowlist scanner, `reseed.herb`, the seed maker, and `core_text.herb`, which makes a part
-  of the compiler's source of another. No C, Python or shell source is left.
+- `tools/`: `herbert.herb`, the command, `scan.herb`, the allowlist scanner, `reseed.herb`, the seed maker, and
+  `core_text.herb`, which makes a part of the compiler's source of another. No C, Python or shell source is left.
 - `BOOTSTRAP-ALLOWLIST`: every tracked file that is not `.herb`, checked by `make check`.
 
 A claim about Herbert counts when a check shows it; start with

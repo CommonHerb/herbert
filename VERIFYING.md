@@ -10,7 +10,8 @@ none of them would notice.
 | --- | --- | --- |
 | `make check` | every tracked file that is not `.herb` is in `BOOTSTRAP-ALLOWLIST`, and the reverse; the assembled compiler source is exactly its stage files | `checks/scans.herb`, the Makefile |
 | `make answers` | the compiler rebuilds the seed byte for byte; every case, a program with its right answer or its exact refusal | `checks/run.herb` |
-| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves; that `make program` builds the everyday library's first program, and tells which line of your own file a stop means | `checks/cli.herb` |
+| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves; that `make program` builds the everyday library's first program, which names your own file and its line when it stops | `checks/cli.herb` |
+| `make command` | the `herbert` command: what it gives a program, what it says of each thing that is wrong, that it writes over nothing but a program and leaves nothing behind; that every example builds by its name alone, and that the compiler knows the files of the library; `make install` and `make uninstall` | `checks/herbert.herb` |
 | `make hands` | Notes, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
@@ -19,12 +20,14 @@ none of them would notice.
 ## Which to run
 
 - **A program or a library:** `make answers`, and the checks whose programs are built from it (the `_SOURCES` lines of
-  the Makefile). `lib/linux.herb` and `lib/text.herb` are in nearly all: run `make verify-local`.
+  the Makefile, each of which names every file that a `use` line leads to: the compiler refuses one that does not). `lib/linux.herb` and `lib/text.herb` are in nearly all: run `make verify-local`.
 - **The language or the compiler:** the cases first, then the change ([docs/COMPILER.md](docs/COMPILER.md)), then
   `make reseed` and `make verify-local`. To try a compiler before that: `make answers COMPILER=/absolute/path`, and
   `make cli` the same way. Once the compiler's source has changed, the rebuild case fails until the reseed.
 - **A compiler change that should leave other programs alone:** also `SAME`, below.
 - **A file that is not `.herb`, added, renamed or removed:** its allowlist row in the same commit, and `make check`.
+- **A file of `lib/` added, renamed or removed:** its name in `say_library` (`stack/compiler/explain.herb`), from which the
+  compiler says what to `use`, with a reseed; `make command` holds that list to the folder.
 
 ## SAME: two compilers, the same bytes
 
@@ -32,9 +35,9 @@ none of them would notice.
 one whose programs are not the same bytes, or that the second does not build. The committed seed may be named as the
 old. **The last line counts the programs compared and those that differed; a run without that line did not compare.**
 `make reseed` cannot show this: it sees only the machine code the compiler's own program uses. Not compared: refusals,
-and the second's marker, words and memory. A compiler from before programs were made of files takes a case with `libs`
-for one text, and its programs differ in every line they name. A second compiler that copies the first's program, which lies in the same
-folder, passes: this finds mistakes, not malice.
+and the second's marker, words and memory. A compiler from before programs were made of files refuses most cases with
+`libs`, for the `use` lines in `lib/`: compare such a one on the cases of a commit before them. A second compiler that copies the
+first's program, which lies in the same folder, passes: this finds mistakes, not malice.
 
 ## A new case
 
@@ -66,7 +69,8 @@ There each case of `make answers` has written over the last one's source and out
 
 ## What the checks need
 
-- Linux on x86-64, make, git, coreutils, `cmp` and `find`; `make hands` also `/usr/bin/Xvfb`. Emulated x86-64 may be
+- Linux on x86-64, make, git, coreutils (`make command` starts `/usr/bin/env`), `cmp` and `find`; `make hands` also
+  `/usr/bin/Xvfb`. Emulated x86-64 may be
   too slow for the time limits.
 - A user who is not the administrator: some files must refuse. Umask 022, 002 or 077.
 - `$TMPDIR`, if set, absolute and without a line break, on a file system that keeps ACLs and allows a position past 8
@@ -129,8 +133,11 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
 - **`lib/fault.herb`** fails every call it names alike, never only the second, and cannot make an answer slow or
   short: that an interrupted call or a short read or write then ends with the right bytes is not held, nor that the
   filter stops a program that calls Linux the 32-bit way.
-- `folder_remove` stopping at a mount; the word counter's message for input it cannot read; what `make program` refuses,
-  and how it names the line of a mistake the compiler finds ([docs/BUILDING.md](docs/BUILDING.md)); `make reseed` on the real checkout.
+- `folder_remove` stopping at a mount; the word counter's message for input it cannot read; what `make program` refuses
+  ([docs/BUILDING.md](docs/BUILDING.md)); `make reseed` on the real checkout.
+- **The `herbert` command:** what it leaves when it is itself stopped half way; a disk that is really full (a compiler that
+  cannot write is played by a program); the name that Linux shows for a program it started; a folder in `$TMPDIR` where
+  programs may not be started.
 - Any program for longer than a check runs, and the compiler on arbitrary programs.
 - The seed's origin: reproducing it shows consistency, not independence ([the seed guide](bootstrap/seed/README.md)).
 

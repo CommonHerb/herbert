@@ -22,7 +22,7 @@ end
 ```
 **stdout:** `hello\n`
 
-A program starts at `func main():`. A line that ends in `:` opens a block and `end` closes it; `do` calls a function for what it does. Put this in `hello.herb`, make a program of it with `make program SOURCE=hello.herb`, and start it with `./build/program` (section 5).
+A program starts at `func main():`. A line that ends in `:` opens a block and `end` closes it; `do` calls a function for what it does. Put this in `hello.herb` and type `herbert run hello.herb` (section 5 says how to get the command).
 
 The next one counts votes, and uses most of what a small tool needs: `let` makes a name, `=` gives it a new value, and `for` goes through things.
 
@@ -53,7 +53,7 @@ end
 
 **Arrays.** `[3, 1, 2]` is an array: items in a row, each at its place, counted from 0. All are of the first one's type (`ERR 436`). They may stand on lines of their own, with no comma after the last. One with no items is made by their type, `new_array(int)` (`[]` is `ERR 224`).
 
-**Maps.** A map keeps values under keys: `["Ada": 5, "Bo": 9]`, or `new_map(string, int)` with nothing in it. The keys are numbers or texts (`ERR 471`), all of one kind (`ERR 436`), and the values anything, all of one type. A map keeps its keys in the order they came: a key that gets another value stays where it is, one taken out and put back goes to the end. The same key twice between the brackets stops the program: `herbert: line N: map: key "Ada" is there twice`. An array or a map that is written out in a function is made anew at each call, which takes memory that is not given back during a run (section 3, What takes heap): make a table once, in `main`, and hand it on.
+**Maps.** A map keeps values under keys: `["Ada": 5, "Bo": 9]`, or `new_map(string, int)` with nothing in it. The keys are numbers or texts (`ERR 471`), all of one kind (`ERR 436`), and the values anything, all of one type. A map keeps its keys in the order they came: a key that gets another value stays where it is, one taken out and put back goes to the end. The same key twice between the brackets stops the program: `herbert: tally.herb line N: map: key "Ada" is there twice`, with the program's file and the line in it. (From here on this guide leaves the file out, as the compiler by itself does when it is given one plain text.) An array or a map that is written out in a function is made anew at each call, which takes memory that is not given back during a run (section 3, What takes heap): make a table once, in `main`, and hand it on.
 
 | The word | with an array | with a map | with a text |
 |---|---|---|---|
@@ -97,7 +97,7 @@ end
 **stdout:** `a line of 72 letters, and half of one is 36\n`
 
 - It is a number, `true` or `false`, or text, made of those, of other constants in whatever order they stand, of the signs of section 3 and of `concat`. It is worked out while the program is built, and comes to what the running program would come to: `-7 / 2` is -4, and past the largest number comes the smallest. In the program it costs what the value written out would cost, and it may stand wherever that may. (One check looks only at numbers that are written out, `ERR 219`: with `constant n = 3`, `for i in n until 0:` is built, and never runs, as with any other name.)
-- A call of anything but `concat`, an array and a tuple are no constants (`ERR 482`); nor are a division by 0, a `concat` that makes more than 1,000,000 bytes, or two that need each other. Both sides of `and` and of `or` are worked out here, so a division by 0 is refused there too.
+- A call of anything but `concat`, an array, a map and a tuple are no constants (`ERR 482`); nor are a division by 0, a `concat` that makes more than 1,000,000 bytes, or two that need each other. Both sides of `and` and of `or` are worked out here, so a division by 0 is refused there too.
 - Everywhere in its file the name is the constant's: no `let`, `for` or parameter may take it (`ERR 452`), and nothing gives it another value (`ERR 481`).
 
 **More than one file.** A program may be made of several. Put this in `deck.herb`:
@@ -115,7 +115,7 @@ func name(card):
 end
 ```
 
-and a program beside it can use what is made there:
+and this in `show.herb`, beside it, which uses what is made there:
 
 ```
 use deck
@@ -127,6 +127,8 @@ end
 ```
 **stdout:** `7 of spades, one of 52\n`
 
+`herbert run show.herb` finds `deck.herb` by itself: beside the file that names it, or in the library.
+
 - `use deck, text` comes first in a file, above everything else (`ERR 222`), and names the files it uses. `deck.name(card)` is then what `deck.herb` calls `name`, `deck.size` its constant, `deck.Card(...)` makes its record, and `array(deck.Card)` is a type.
 - `use name, Card from deck` lets those two stand alone in this file, `name(card)`, and `deck.size` with its file.
 - A file sees the functions, records and constants of the files that it names itself, and not of those that they name. Two may use each other. A `main` in a file that another uses is not the program's and is never called.
@@ -135,7 +137,7 @@ end
 - A local may have a file's name, as `text` often does, as long as its function reads and calls nothing with `text.` in front (`ERR 481`); a type, `array(text.Line)`, does no harm. What a file makes itself, but for `func main`, may not be called as a file that it uses (`ERR 481`).
 - A refusal names the file, `deck.herb line 9: ...`, and so does a program that stops: `herbert: deck.herb line 9: division by zero`. A file of which a program needs nothing leaves nothing in it.
 
-How the compiler is given the files stands in section 8.
+How the files are given to the compiler stands in section 8.
 
 **Older names,** which still stand in much of our own source, and mean what is beside them:
 
@@ -186,7 +188,7 @@ line 8: 'func' comes while it is still open
     ^^^^
 ```
 
-The first line says what is wrong, what to do about it and the number of the rule. In a program made of files it starts with the file: `deck.herb line 9: ...`. Under it stand line N of the source, set in by 4, and a mark under the place. When another place explains the first, one or two more such blocks follow, without a number. A mistake that is no line's starts `program: `. One mistake is told a run: the first that the compiler meets, which need not be the first in the source.
+The first line says what is wrong, what to do about it and the number of the rule. In a program made of files, as every one is that the `herbert` command builds, it starts with the file: `deck.herb line 9: ...`. Under it stand line N of the source, set in by 4, and a mark under the place. When another place explains the first, one or two more such blocks follow, without a number. A mistake that is no line's starts `program: `. One mistake is told a run: the first that the compiler meets, which need not be the first in the source.
 
 - A name, a function, a field or a word that is not there is answered with the nearest that is, when at most three of its letters, and at most a third of them, differ; one that is read and that the function which makes the call has is said to be that function's own. Words and signs of other languages (`println`, `split`, `else if`, `+=`, `&&`, `a[i]`) are answered with Herbert's or the library's, unless a function of the program is near the word.
 - A value of a wrong type is named with its own type and the one that belongs there. When it came in as a parameter, the call that gave it is what is marked, up through the calls to where the value comes from, and the line that uses it comes last. When the function called there only hands the value on, the line that does so stands between the two.
@@ -536,21 +538,19 @@ func main():
 end
 ```
 
-**Files and the command line.** The language itself reads only standard input. The rest comes from the units in `lib/`, files that a program is built with ([BUILDING.md](BUILDING.md)). For a program that runs once and ends, take **the everyday library**, whole: `make program SOURCE=tally.herb OUTPUT=build/tally SUPPORT=everyday` makes `./build/tally`. Then `program_arguments()` is an array of what was typed after the program's name, `files_lines(path)` and `program_lines()` are arrays of the lines of a file and of standard input, `files_save(path, text)` writes a file whole or not at all, `csv_read(path)` is a spreadsheet's table and `json_read(path)` a feed, `clock_today()` is the date and `terminal_open()` takes the window over, and `text_split`, `text_to_whole`, `text_left` and `random_below` do what they say; a call that cannot do its work ends the program with a line that names the file or the text. [lib/README.md](../lib/README.md#the-everyday-library) has a whole program and every function, and Example 9 is another. Below it, `lib/linux.herb` has the environment and Linux's other services, which give their errors back instead, and `lib/text.herb` reads lines, fields, words and numbers out of a string without taking heap (Example 8), and out of a buffer for a program that must go on for weeks ([lib/README.md](../lib/README.md#textherb) has one).
+**Files and the command line.** The language itself reads only standard input. The rest comes from the library, the files in `lib/`. For a program that runs once and ends, take **the everyday library**: with `use files, program, random, text` at the top of the file, `program_arguments()` is an array of what was typed after the program's name, `files_lines(path)` and `program_lines()` are arrays of the lines of a file and of standard input, `files_save(path, text)` writes a file whole or not at all, and `text_split`, `text_to_whole`, `text_left` and `random_below` do what they say; with `use clock, csv, json, terminal` as well, `csv_read(path)` is a spreadsheet's table and `json_read(path)` a feed, `clock_today()` is the date and `terminal_open()` takes the window over. A call that cannot do its work ends the program with a line that names the file or the text. [lib/README.md](../lib/README.md#the-everyday-library) has a whole program and every function, and Example 9 is another. Below it, `lib/linux.herb` has the environment and Linux's other services, which give their errors back instead, and `lib/text.herb` reads lines, fields, words and numbers out of a string without taking heap (Example 8), and out of a buffer for a program that must go on for weeks ([lib/README.md](../lib/README.md#textherb) has one).
 
 ## 5. THE COMPILE + RUN COMMAND
 
-For everyday development from the product checkout:
-
 ```sh
-make program SOURCE=my-program.herb
-./build/program
+herbert run show.herb one two      # builds the program and starts it, with these words
+herbert build show.herb            # makes a program that stays, show; or: herbert build show.herb to NAME
+herbert check show.herb            # only looks for mistakes
 ```
 
-It needs a git checkout: in a copy without its `.git` it stops with git's `not a git repository`.
-The [build guide](BUILDING.md) covers library composition, output paths and
-source-file diagnostics. This target invokes the committed native seed and
-preserves prior output on failure. The direct compiler interface follows.
+`make install` in the checkout puts the command in `~/.local/bin`, and `make herbert` makes `./build/herbert`, which does the
+same from there. `herbert` alone says its three uses. The [build guide](BUILDING.md) has the rest: where files are looked
+for, what is written over, and `make program`, which builds without the command. The direct compiler interface follows.
 
 The seed reads all of its source on **stdin** before parsing or choosing an emit route (a filename argument is IGNORED — passing a filename with empty stdin gives ERR 429), writes the ELF to **`./a.out` in the cwd** exactly as `fwriter` publishes (§4(e)), and on success prints just `0` and a newline to stdout and exits 0. It writes that marker after publication, with SIGPIPE blocked (G9 says what happens when the marker cannot be written). **`a.out` is created with mode 0644 subject to umask (for example 0600 under umask 077), without execute permission; use `chmod +x` before running it.** Never modify the committed seed; always work on a copy.
 
@@ -709,8 +709,10 @@ end
 **stdout:** `01 cold open\n02 weather\n03 sports\n3 stories in 24 bytes\n`  *(the loop follows the loop rule: each line is written into the one buffer made before the loop and goes out by its address and length, with no copy, and a write that fails or stops short ends the program with status 1, as `print` would)*
 
 ### Example 8 — a news tool: how long each story reads
-Built with `make program SOURCE=readtime.herb SUPPORT="linux text clock"`. A line of the input is `slug|copy`, read at three words a second, rounded up.
+A line of the input is `slug|copy`, read at three words a second, rounded up.
 ```herbert
+use clock, linux, text
+
 func read_time(copy):
     let words = 0
     let word = text_word(copy, 0)
@@ -751,8 +753,10 @@ TOTAL          0:07
 *(a program that runs once: each line, field and word is a cut of the one input, and only the capitals, the times and the page take heap. Every library function is tabled in [lib/README.md](../lib/README.md).)*
 
 ### Example 9 — the same tool on the everyday library
-Built with `make program SOURCE=readtime.herb OUTPUT=build/readtime SUPPORT=everyday`. For a program that runs once this is the way to write it; Example 8 shows the pieces underneath.
+For a program that runs once this is the way to write it; Example 8 shows the pieces underneath.
 ```herbert
+use clock, program, text
+
 func main():
     let total = 0
     for line in program_lines():
@@ -764,13 +768,13 @@ func main():
     do print(text_left("TOTAL", 14), text_right(clock_duration_text(total), 5))
 end
 ```
-It prints what Example 8 prints. A line with no `|` stops it in words: `readtime: there is no "|" in "council vote"`.
+It prints what Example 8 prints. In `readtime.herb`, `herbert run readtime.herb < stories.txt`, a line with no `|` stops it in words: `readtime: there is no "|" in "council vote"`.
 
 ## 8. The first lines that are no comment
 
-**`-- part: PATH`.** The compiler opens no file: a program made of several is given to it as one text, each file behind a
+**`-- part: PATH`.** The compiler opens no file. The `herbert` command goes after the `use` lines, and gives it a program as one text, each file behind a
 line that starts `-- part: ` and goes on with its path, the program's own file last. The order of the others makes no
-difference.
+difference. Whoever starts the compiler by itself writes the same:
 
 ```
 -- part: deck.herb

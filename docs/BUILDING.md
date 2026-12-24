@@ -1,6 +1,43 @@
 # Building a Herbert program
 
-On Linux/x86-64, from a Git checkout (it uses Make, Bash, coreutils, `cmp`, awk and Git):
+## The herbert command
+
+```sh
+herbert run show.herb one two     # builds the program in show.herb and starts it with the words one and two
+herbert build show.herb           # makes a program that stays, show, in the folder you are in
+herbert build show.herb to bin/s  # the same, bin/s
+herbert check show.herb           # only looks for mistakes
+```
+
+`make herbert` in this checkout makes it: `./build/herbert`. `make install` puts it under your home, with what it needs: the
+command in `~/.local/lib/herbert`, beside the compiler and a copy of `lib/`, and a link to it in `~/.local/bin`.
+`make install PREFIX=/somewhere` puts it there instead, and `make uninstall`, with the same `PREFIX`, takes away again what
+it put there, by the list it keeps in `lib/herbert/installed`. Your own files in `lib/herbert` stay, and it says so; the
+folders `bin` and `lib` stay too, empty or not. Neither touches a `herbert` that is somebody else's.
+
+- **The files of a program.** The command reads `show.herb` and every file that `use` lines lead to
+  ([the language guide](LANGUAGE.md), section 1, More than one file). `use deck` is `deck.herb` in the folder of the file that says so,
+  or else in the library. One that is in both is refused, so that a file of yours never hides one of the library's
+  without a word, and one that is in neither, with the two places that were looked in.
+- **The library** is the folder `lib` beside the command, or, when there is none, the folder that `HERBERT_LIB` names.
+- **run** starts the program in its own place: what it reads and writes, its folder, its environment, its status and the
+  signals sent to it are the program's, which is called `show`. It works in `$TMPDIR`, or `/tmp`, and leaves nothing behind.
+- **build** puts the program in place in one step, and only over nothing or over an older program: a file that is no
+  program, a folder or a link is refused, and a source with a mistake leaves the older program as it was. The program may
+  be started by whoever your new files are for (your `umask`).
+- **check** says what the other two would refuse, and makes nothing. A function that `main` does not come to is only looked
+  at for how it is built; so a mistake in what it works out is not found before something calls it. A file with no `main`,
+  which others use, is checked with the program that uses it.
+- **Stopped half way,** in the moment that the compiler takes, the command leaves a folder `.herbert-` and a number where it
+  works: for build, beside the program. You may delete it.
+- **Status.** What the compiler refuses is shown in its words, with status 1. Status 2 is the command's own: a file that is
+  not there, words it does not understand, a full disk, or standard output that cannot be written to; then the program that
+  build made is there all the same, and it says so.
+
+## Without the command
+
+`make program` builds one file and units of the library from a Git checkout, with the committed seed and nothing that was
+built before (it uses Make, Bash, coreutils, `cmp`, awk and Git):
 
 ```sh
 make program SOURCE=my.herb SUPPORT=everyday          # writes build/program, with the everyday library
@@ -11,8 +48,8 @@ make program SOURCE=my.herb SUPPORT='linux text'      # with lib/linux.herb and 
 
 `SUPPORT` names [library units](../lib/README.md), which the compiler is given with the source, in any order. `everyday`
 stands for all of [the everyday library](../lib/README.md#the-everyday-library), and others may be named beside it.
-Nothing works out what a unit needs: list that too. A `use` line in your program, `use linux, text`, may name the units
-listed. Notes, the longest list:
+Nothing works out what a unit needs: list that too, or the compiler says which file is missing (`ERR 483`).
+Notes, the longest list:
 
 ```sh
 make program SOURCE=examples/notes.herb OUTPUT=build/my-notes \

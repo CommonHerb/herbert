@@ -1,9 +1,9 @@
 # Herbert application support
 
-These are Herbert files with no `main`, for programs to use. A program is built with the ones it
-needs, by the Makefile's own targets or by [`make program`](../docs/BUILDING.md), and what it does not
+These are Herbert files with no `main`, for programs to use: `use text, files` at the top of a file, and the
+[`herbert` command](../docs/BUILDING.md) finds them, and what they need themselves. What a program does not
 call adds nothing to it. The functions of each start with its name, `text_split`, or with a short form of
-it, from when all files of a program shared one set of names; a program calls them as they stand. A
+it, and a program calls them as they stand. A
 refusal, and a program that stops, name the file and the line in it, a unit's or your own.
 
 For a program that runs once and ends (a report, a sorter, a small game) start with [the everyday
@@ -25,8 +25,8 @@ chance, in calls that stop by themselves and say why.
   `text_upper`) takes heap every call. And, for [the everyday
   library](#the-everyday-library), text looked for in a text, taken apart into arrays of pieces, lines or words, parted
   into lines that fit a width, and made in columns, small letters or with commas; and numbers with a point, held without
-  it. Requires `linux.herb`. Used by the everyday programs, knock, Scope and Scope's helper, by the seed maker, the
-  allowlist scanner and the checks, and by `net.herb`, `figures.herb` and the everyday units, which need it.
+  it. Requires `linux.herb`. Used by the everyday programs, knock, Scope and Scope's helper, by the `herbert` command, the
+  seed maker, the allowlist scanner and the checks, and by `net.herb`, `figures.herb` and the everyday units, which need it.
 - `files.herb`: files by name, whole: read as text or as lines, saved whole or not at all, added to, looked for,
   listed, and checksummed, [tabled below](#filesherb). A file it cannot read or write ends the program with a line that
   names the file and the reason. Requires `linux.herb`, `text.herb` and `sha256.herb`.
@@ -57,13 +57,15 @@ chance, in calls that stop by themselves and say why.
   it made it in. `folder_remove` removes one name inside an open folder with everything under it and reaches nothing
   outside: it takes one name, never a path, works through the folders' own descriptors and never follows a link, so
   a link found on the way is removed as the link it is, and it does not enter a folder where something is mounted
-  (a disk, a share, or another folder shown there a second time). Requires `linux.herb`. Used by the seed maker and
-  the checks `checks/seeds.herb`, `checks/scans.herb` and `checks/cli.herb`.
+  (a disk, a share, or another folder shown there a second time). Requires `linux.herb`. Used by the
+  `herbert` command, the seed maker and the checks `checks/herbert.herb`, `checks/seeds.herb`, `checks/scans.herb` and
+  `checks/cli.herb`.
 - `child.herb`: running another program to its end, [tabled below](#childherb): in a folder, with arguments, its
   input from a file, its output and error output to files or to this program's own, a time limit, no environment
   and a core limit of one byte (no core file, and no crash reporter). It answers how the program ended (an exit
   status, a signal, the time limit, or that it could not be started) and its peak memory. Requires `linux.herb`. Used
-  by the seed maker and the checks `checks/seeds.herb` and `checks/scans.herb`; the check runner and the other checks
+  by the `herbert` command, the seed maker and the checks `checks/herbert.herb`, `checks/seeds.herb` and
+  `checks/scans.herb`; the check runner and the other checks
   carry their own forms of it.
 - `fault.herb`: making chosen system calls fail on purpose, for checks, [tabled below](#faultherb). Requires
   `linux.herb`. Used only by checks: cases and `checks/helper.herb`.
@@ -283,18 +285,14 @@ while typing. Drawing requests flush bounded batches into the retained pixmap;
 
 ## The everyday library
 
-For a program that runs once and ends: `files`, `program`, `text`, `random`, `csv`, `clock`, `terminal` and `json`, and
-the two they stand on, `linux` and `sha256`. `SUPPORT=everyday` builds a program with them all; what it does not call adds
-nothing to it. `OUTPUT` is the program to make, and the name its stops go by:
-
-```sh
-make program SOURCE=raffle.herb OUTPUT=build/raffle SUPPORT=everyday
-./build/raffle < tickets.txt
-```
-
-This one reads a line for each person, `name: tickets`, prints the tickets in columns and draws a winner:
+For a program that runs once and ends: `files`, `program`, `text`, `random`, `csv`, `clock`, `terminal` and `json`. A
+program names those that it calls, in a `use` line at its top: what they need themselves is found, and what is not called
+adds nothing. This one, `raffle.herb`, reads a line for each person, `name: tickets`, prints the tickets in columns and
+draws a winner. It is started with `herbert run raffle.herb < tickets.txt`:
 
 ```herbert
+use program, random, text
+
 func main():
     let hat = new_array(string)
     for line in program_lines():
@@ -319,7 +317,7 @@ Bo Lee wins
 ```
 
 `random_new()` in place of `random_seeded(2026)` draws afresh each time. To read a file named on the command line
-instead:
+instead, with `use files` as well:
 
 ```herbert
     let given = program_arguments()
@@ -572,6 +570,8 @@ line; fields with `<=`, or an empty last one is lost. This one prints each field
 letters it has:
 
 ```herbert
+use linux, text
+
 func main():
     let s = "A1|cold open| Dvořák at the museum |"
     let out = new_buffer()
@@ -600,6 +600,8 @@ bytes, so some 20 million lines use the heap up. This one reads lines `name|numb
 they come and takes nothing from the heap after it has started:
 
 ```herbert
+use linux, text
+
 -- One line of input, from at up to stop: name|number.
 func row(out, input, at, stop):
     if stop > at and buffer_get(input, stop - 1) == '\r': stop = stop - 1 end
@@ -667,6 +669,8 @@ for tenths, and for a padding width the program works out. A line is built by pa
 printed without allocating:
 
 ```herbert
+use linux, text
+
 func main():
     let line = linux_buffer(64)
     let at = text_put(line, 0, "up ")
@@ -678,7 +682,7 @@ func main():
 end
 ```
 
-prints `up 2 days, 6:05` (built with `SUPPORT="linux text"`).
+prints `up 2 days, 6:05`.
 
 ### files.herb
 
@@ -755,6 +759,8 @@ Tables as spreadsheets save them. The first row names the columns. This program 
 `County` and a column `Votes` and whatever else, prints the votes of each row and adds them up:
 
 ```herbert
+use csv, text
+
 func main():
     let t = csv_read("results.csv")
     let county = csv_column(t, "county")
@@ -844,6 +850,8 @@ Dates, times of day and lengths of time, and the clock on the wall. This one tim
 each story, its length and its name, and says when each must start so that the show ends when it is told to:
 
 ```herbert
+use clock, program, text
+
 func main():
     let given = program_arguments()
     if count(given) != 1: do program_usage("END < STORIES") end
@@ -859,7 +867,7 @@ end
 ```
 
 Given `:20 COLD OPEN`, `2:10 MINE FIRE LATEST`, `3:15 WEATHER` and `:40 GOODNIGHT`, a line each,
-`./build/backtime 6:58:30PM < show.txt` prints:
+`herbert run backtime.herb 6:58:30PM < show.txt` prints:
 
 ```
 6:52:05 PM  COLD OPEN
@@ -934,7 +942,7 @@ end
 - **The nights the clocks change.** What the clock shows is right on the second. But a day is always counted as 86,400
   seconds, so times worked out across the change are an hour off. `clock_wait_until` is right on those nights too; a time
   that is skipped (2:30 in March) comes an hour later.
-- **Where "here" is:** what the variable `TZ` says (`TZ=Europe/London ./build/rundown`), or else the computer's own zone.
+- **Where "here" is:** what the variable `TZ` says (`TZ=Europe/London herbert run rundown.herb`), or else the computer's own zone.
   A `TZ` that names no zone ends the program.
 - **Memory.** `clock_now`, `clock_today`, `clock_stamp` and `clock_at` take 410 to 800 bytes each time, so asked once a
   second they take 35 to 70 MB a day.
@@ -948,6 +956,8 @@ words in colour, in any program. Whatever way the program ends, the window is gi
 It draws a page, waits for a key, changes something and draws again, as every such program does:
 
 ```herbert
+use terminal, text
+
 func main():
     let screen = terminal_open()
     let x = screen.wide / 2
@@ -975,6 +985,8 @@ A game or a clock also goes on when no key is pressed. It says until when it wai
 a key pressed before then does not put it off:
 
 ```herbert
+use clock, terminal, text
+
 func main():
     let screen = terminal_open()
     let x = 0
@@ -1005,6 +1017,8 @@ end
 A list to pick from, `ls | pick`, which prints the name taken and so works as `rm "$(ls | pick)"`:
 
 ```herbert
+use program, terminal
+
 func main():
     let lines = program_lines()
     let screen = terminal_open()
@@ -1053,6 +1067,8 @@ weeks paints what it can once, before its loop. `terminal_take`, `terminal_is`, 
 JSON, the format that feeds and web services speak. This prints the stories of a saved feed and how long each one runs:
 
 ```herbert
+use clock, json
+
 func main():
     let feed = json_read("feed.json")
     do print(json_as_text(feed, "title"))
@@ -1159,9 +1175,11 @@ Its internal steps are the names not in the table.
 
 `sha256_four`, `sha256_turn` and `sha256_block` are its internal steps, and `sha256_start` and `sha256_finish` the two
 ends of a checksum taken in steps, as `files_checksum` takes it. The checksum of a file read with
-`linux_read_file` (built with `SUPPORT="linux sha256"`):
+`linux_read_file`:
 
 ```herbert
+use linux, sha256
+
 func main():
     let file = linux_read_file("bootstrap/seed/gen1.seed", 16777216)
     if file.0 != 0: do linux_die("cannot read the file\n") end
