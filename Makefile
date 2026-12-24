@@ -13,10 +13,13 @@ core-text_SOURCES := tools/core_text.herb
 # scanner on lists it makes, in a folder of its own under the one given here.
 scans_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb lib/child.herb checks/scans.herb
 
+# The source of a program made of these files, for the compiler's standard input: each
+# behind a line that names it, the program's own last (docs/LANGUAGE.md, section 8).
+parted = for file in $(1); do printf '%s\n' "-- part: $$file"; cat "$$file"; done
+
 .PHONY: all check reseed verify-local clean
 
-# The everyday library (lib/README.md), its units in the order they need one
-# another, and the examples written on it.
+# The everyday library (lib/README.md), and the examples written on it.
 EVERYDAY := linux text sha256 files program random csv clock terminal json
 EVERYDAY_APPS := election snake countdown prompter overdue feedsheet weather
 
@@ -42,7 +45,7 @@ answers:
 	  (cd bootstrap/seed && sha256sum -c --quiet gen1.seed.sha256) && \
 	  cp bootstrap/seed/gen1.seed "$$work/build/seed" && chmod u+x "$$work/build/seed" && \
 	  cp "$${SAME:-$$work/build/seed}" "$$work/build/same" && chmod u+x "$$work/build/same" && \
-	  cat lib/linux.herb lib/text.herb checks/run.herb > "$$work/build/run.herb" && \
+	  { $(call parted,$(run_SOURCES)); } > "$$work/build/run.herb" && \
 	  (cd "$$work/build" && ./seed < run.herb > marker 2> errors) && chmod u+x "$$work/build/a.out" && \
 	  "$$work/build/a.out" $${SAME:+--same "$$work/build/same"} "$${COMPILER:-$$work/build/seed}" "$$work/run" "$(CURDIR)" $(addprefix $(CURDIR)/,$(ANSWERS)) && \
 	  rm -rf "$${work:?}" || { echo "answers: FAILED; what it left is in $$work" >&2; exit 1; }
@@ -106,8 +109,8 @@ cli: $(BUILD)/cli $(BUILD)/run
 	@cp bootstrap/seed/gen1.seed $(BUILD)/cli-seed && chmod u+x $(BUILD)/cli-seed
 	@$(BUILD)/cli "$${COMPILER:-$(CURDIR)/$(BUILD)/cli-seed}" "$(CURDIR)/$(BUILD)/run" "$(CURDIR)" "$${TMPDIR:-/tmp}" "$$(command -v $(MAKE_COMMAND))"
 
-# Developer builds use the same committed compiler; support units are ordered
-# source concatenation, not an external linker. Values travel via environment
+# Developer builds use the same committed compiler, which is given the support units and
+# the program as one source made of files. Values travel via environment
 # variables so source/output paths with spaces never become shell syntax.
 .PHONY: program
 program: SHELL := /bin/bash
@@ -168,37 +171,17 @@ program:
 	  [[ "$$got" == "$$want" ]] || die 'committed seed checksum mismatch'; \
 	  printf '%s\n' "$$got" > "$$work/compiler.sha256"; \
 	  chmod u+x "$$work/compiler"; \
-	  : > "$$work/source.herb"; : > "$$work/source-map.tsv"; first=1; index=0; \
+	  : > "$$work/source.herb"; \
 	  for unit in "$${units[@]}"; do \
-	    before=$$((first - 1)); \
-	    cp -- "$$unit" "$$work/input.$$index.herb"; \
-	    lines=$$(wc -l < "$$work/input.$$index.herb"); eof=$$((lines + 1)); \
-	    cat -- "$$work/input.$$index.herb" >> "$$work/source.herb"; \
-	    if [[ "$$(tail -c1 "$$work/input.$$index.herb" | od -An -tx1 | tr -d ' \n')" != 0a ]]; then \
-	      printf '\n' >> "$$work/source.herb"; lines=$$((lines + 1)); \
-	    fi; \
-	    last=$$((first + lines - 1)); \
-	    printf '%s\t%s\t1\t%s\n' "$$first" "$$last" "$$unit" >> "$$work/source-map.tsv"; \
-	    first=$$((last + 1)); index=$$((index + 1)); \
+	    printf '%s\n' "-- part: $$unit" >> "$$work/source.herb"; \
+	    cat -- "$$unit" >> "$$work/source.herb"; \
+	    [[ "$$(tail -c1 "$$work/source.herb" | od -An -tx1 | tr -d ' \n')" == 0a ]] || printf '\n' >> "$$work/source.herb"; \
 	  done; \
-	  printf '%s\t%s\t%s\t%s\n' "$$first" "$$first" "$$eof" "$$source" >> "$$work/source-map.tsv"; \
 	  if (cd "$$work" && ./compiler < source.herb > compiler.stdout 2> compiler.stderr); then status=0; else status=$$?; fi; \
 	  printf '%s\n' "$$status" > "$$work/compiler.status"; \
 	  if [[ "$$status" -ne 0 ]]; then \
-	    pattern='^line ([0-9]+):(.*)$$'; \
-	    while IFS= read -r diagnostic || [[ -n "$$diagnostic" ]]; do \
-	      mapped=0; \
-	      if [[ "$$diagnostic" =~ $$pattern ]]; then \
-	        number=$$((10#$${BASH_REMATCH[1]})); message=$${BASH_REMATCH[2]}; \
-	        while IFS=$$'\t' read -r first last original_first unit; do \
-	          if (( number >= first && number <= last )); then \
-	            printf '%s:%s:%s\n' "$$unit" "$$((number - first + original_first))" "$$message" >&2; mapped=1; break; \
-	          fi; \
-	        done < "$$work/source-map.tsv"; \
-	      fi; \
-	      [[ "$$mapped" -eq 1 ]] || printf '%s\n' "$$diagnostic" >&2; \
-	    done < "$$work/compiler.stderr"; \
-	    (( before > 0 )) || printf 'No library was put in front. If this program uses one, add SUPPORT=everyday.\n' >&2; \
+	    cat "$$work/compiler.stderr" >&2; \
+	    (( $${#units[@]} > 1 )) || printf 'No library was given with it. If this program uses one, add SUPPORT=everyday.\n' >&2; \
 	    die "compiler exited with status $$status"; \
 	  fi; \
 	  printf '0\n' > "$$work/expected.stdout"; \
@@ -207,11 +190,10 @@ program:
 	  sha256sum "$$work/a.out" > "$$work/image.sha256"; \
 	  cp -- "$$work/a.out" "$$work/publish"; chmod u+x "$$work/publish"; \
 	  mv -T -- "$$work/publish" "$$output"; \
-	  printf 'Built %s\n' "$$output"; \
-	  if (( before > 0 )); then printf 'If it stops at a line N above %s, that is line N - %s of %s; a smaller N is in the library.\n' "$$before" "$$before" "$$source"; fi
+	  printf 'Built %s\n' "$$output"
 
-# Native Linux desktop checkpoint. These .herb library units are concatenated
-# as source, then compiled ONLY by the committed Herbert seed. No host compiler,
+# Native Linux desktop checkpoint. These .herb library units and the program are given
+# as one source to the committed Herbert seed, and to nothing else. No host compiler,
 # graphics library, runtime, or launcher is linked into the resulting executable.
 DESKTOP_LIBS := lib/linux.herb lib/x11.herb lib/pixel_text.herb
 first-steps_SOURCES := $(DESKTOP_LIBS) examples/first_steps.herb
@@ -265,7 +247,7 @@ $(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-
 	@cd bootstrap/seed && sha256sum -c gen1.seed.sha256
 	@set -eu; \
 	  mkdir -p $@-work; \
-	  cat $($(notdir $@)_SOURCES) > $@-work/source.herb; \
+	  $(call parted,$($(notdir $@)_SOURCES)) > $@-work/source.herb; \
 	  cp bootstrap/seed/gen1.seed $@-work/compiler; \
 	  chmod u+x $@-work/compiler; \
 	  (cd $@-work && ./compiler < source.herb > compiler.stdout 2> compiler.stderr) || { cat $@-work/compiler.stderr >&2; exit 1; }; \

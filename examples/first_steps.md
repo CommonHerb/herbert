@@ -78,6 +78,5 @@ button; and on a second display stopped under it, First steps must end by
 itself within 3 seconds with status 1. Nothing drawn is read back: what it
 shows can be seen. Xvfb belongs to the check, not to the executable.
 
-Build diagnostics refer to the combined source retained at
-`build/first-steps-work/source.herb`. Source ownership and the low-level interfaces
+What the compiler refuses names the file and its line. Source ownership and the low-level interfaces
 are described in [`lib/README.md`](../lib/README.md).

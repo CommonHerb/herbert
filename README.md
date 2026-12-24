@@ -65,7 +65,7 @@ longest first: [9, 8, 6]
 ```
 
 [The language guide](docs/LANGUAGE.md) starts with programs like this one. With `SUPPORT=everyday` behind it,
-`make program` puts [the everyday library](lib/README.md#the-everyday-library) in front of a program: files, arguments,
+`make program` builds a program with [the everyday library](lib/README.md#the-everyday-library): files, arguments,
 text, spreadsheets, dates and times, JSON, the terminal's window and chance. What a program does not call adds nothing
 to it. [docs/BUILDING.md](docs/BUILDING.md) covers other support libraries, output names and source-file diagnostics,
 and [lib/README.md](lib/README.md) the reusable Herbert code the programs share. The windowed programs need an X11 or

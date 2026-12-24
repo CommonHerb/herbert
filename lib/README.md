@@ -1,18 +1,10 @@
 # Herbert application support
 
-These are Herbert source units, with no `main`. The Makefile concatenates the
-selected units before their application, then the Herbert seed compiles the
-result. This is explicit source composition, not a new import/module system or
-another language. Names use prefixes because the current function namespace is
-flat. The fixed targets (`make first-steps`, `make maze`, `make notes`, `make scope`, `make scope-helper`, `make knock`,
-`make election` and the other everyday programs) report locations in the combined source kept in their build
-directories.
-The developer [`make program` workflow](../docs/BUILDING.md) maps checked compiler rejections
-back to original files and lines. A fault while the program runs still names a line
-of the units and the program joined, and `make program` says how many lines stand in front of your
-own: with 940 of them, `herbert: line 945` is your line 5. For a line inside a unit, look in the
-evidence folder it names last: `source-map.tsv` has a row for each file, its first and last joined
-line and its path.
+These are Herbert files with no `main`, for programs to use. A program is built with the ones it
+needs, by the Makefile's own targets or by [`make program`](../docs/BUILDING.md), and what it does not
+call adds nothing to it. The functions of each start with its name, `text_split`, or with a short form of
+it, from when all files of a program shared one set of names; a program calls them as they stand. A
+refusal, and a program that stops, name the file and the line in it, a unit's or your own.
 
 For a program that runs once and ends (a report, a sorter, a small game) start with [the everyday
 library](#the-everyday-library): its arguments, files, text, tables, dates and times, JSON, the terminal's window and
@@ -37,7 +29,7 @@ chance, in calls that stop by themselves and say why.
   allowlist scanner and the checks, and by `net.herb`, `figures.herb` and the everyday units, which need it.
 - `files.herb`: files by name, whole: read as text or as lines, saved whole or not at all, added to, looked for,
   listed, and checksummed, [tabled below](#filesherb). A file it cannot read or write ends the program with a line that
-  names the file and the reason. Requires `linux.herb` and `text.herb`, and `sha256.herb` for `files_checksum` alone.
+  names the file and the reason. Requires `linux.herb`, `text.herb` and `sha256.herb`.
 - `program.herb`: what a program is given, its arguments and what is typed or piped into it,
   [tabled below](#programherb). Requires `linux.herb`, `text.herb` and `files.herb`.
 - `random.herb`: chance: a fair number below another, one thing picked, an array shuffled, and the same run again from
@@ -292,7 +284,7 @@ while typing. Drawing requests flush bounded batches into the retained pixmap;
 ## The everyday library
 
 For a program that runs once and ends: `files`, `program`, `text`, `random`, `csv`, `clock`, `terminal` and `json`, and
-the two they stand on, `linux` and `sha256`. `SUPPORT=everyday` puts them all in front; what a program does not call adds
+the two they stand on, `linux` and `sha256`. `SUPPORT=everyday` builds a program with them all; what it does not call adds
 nothing to it. `OUTPUT` is the program to make, and the name its stops go by:
 
 ```sh
@@ -357,8 +349,8 @@ instead:
   `text_count`, `text_piece` and `text_nth`.
 - **When the compiler asks `did you mean`,** the name it gives may be an internal step of the library. The functions to
   call are the ones in the tables below.
-- **When it stops at a line.** `herbert: line N: division by zero` counts the library's lines in front of yours too.
-  `make program` says how many to take off.
+- **When it stops at a line,** `herbert: raffle.herb line 6: division by zero`, the file is named: it is yours, or one of the
+  library's that was given something it cannot work with.
 - **What a program prints** goes out with `print`, a line at a time; a long page goes out faster when it is built in a
   buffer with `extend`, `text_add_left`, `text_add_right` and `text_add_number` and printed once with `linux_print`.
 - **A text that grows** in a loop goes into a buffer. `concat` makes the whole text again each time round, which for
@@ -703,7 +695,7 @@ the name of a new file.
 | `files_there(path)` | true when a file or folder is there, false when nothing is; stops when Linux will not say |
 | `files_names(path)` | an array of the names in the folder, in no order (`rising` puts them in one): files, and folders and links too, which `files_read` or `files_save` may stop at. To work through files, take `files_under` |
 | `files_under(path)` | an array of `FilesFound` (`path`, `size` in bytes), one for each plain file in the folder and the folders inside it, in no order; links, and what goes away or becomes a link meanwhile, are left out, and only `path` itself may lead through a link. A folder it may not read stops it, and so does one too deep: each folder on the way down stays open, and Linux as a rule lets a program have 1,024 files open. A path of more than 4,095 bytes is given too, but nothing here opens a file by it |
-| `files_checksum(path)` | the file's SHA-256 checksum, 64 hex digits; needs `sha256.herb`; read in steps, so a file of any size (about 15 MB a second) |
+| `files_checksum(path)` | the file's SHA-256 checksum, 64 hex digits; read in steps, so a file of any size (about 15 MB a second) |
 
 **What a save keeps.** An old file's owner, group and permissions, those given to people by name (an ACL) too; a second
 name (a hard link) keeps the old bytes. Not kept: other marks a program may have hung on the file (extended attributes).

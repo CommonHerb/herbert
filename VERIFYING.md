@@ -32,7 +32,8 @@ none of them would notice.
 one whose programs are not the same bytes, or that the second does not build. The committed seed may be named as the
 old. **The last line counts the programs compared and those that differed; a run without that line did not compare.**
 `make reseed` cannot show this: it sees only the machine code the compiler's own program uses. Not compared: refusals,
-and the second's marker, words and memory. A second compiler that copies the first's program, which lies in the same
+and the second's marker, words and memory. A compiler from before programs were made of files takes a case with `libs`
+for one text, and its programs differ in every line they name. A second compiler that copies the first's program, which lies in the same
 folder, passes: this finds mistakes, not malice.
 
 ## A new case
