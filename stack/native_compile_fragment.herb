@@ -1,7 +1,7 @@
--- The front end. nc_check_source reads the source into tokens and has the checked
--- parser (err_parse_program) refuse what is not built as a program is; then
--- parse_program builds the tree, checking nothing, and once inference has typed
--- it, lower_program_poly makes the bytecode.
+-- The front end. files_read (names.herb) reads the source into tokens and has the
+-- checked parser (err_parse_program) refuse what is not built as a program is; then
+-- files_parse builds the tree with parse_funcs, checking nothing, and once inference has
+-- typed it, lower_program_poly makes the bytecode.
 --
 -- AST representation. Each node is a tuple (tag, atoms, kids, place) where:
 --   - tag    : string — the S-expression head (e.g. "program", "add",
@@ -10,7 +10,7 @@
 --                       decimal integers for int/char/str payloads,
 --                       "true"/"false", type words)
 --   - kids   : array(int) — indices of child nodes in the shared pool
---   - place  : int — the line and column of its token (place_of)
+--   - place  : int — the file, line and column of its token (place_of)
 -- The pool is an array((string, array(string), array(int), int)). Children
 -- are referenced by integer index into the pool — Herbert types are
 -- finite (no recursive type aliases), so a node cannot directly contain
@@ -322,6 +322,16 @@ func collect_str_atoms_cached(atoms, bytes, i, n, cache):
     return atoms
 end
 
+-- The atoms of a text: how many bytes it has, and each of them.
+func text_atoms(text):
+    let n = length(text)
+    let atoms = atoms1(int_to_str(n))
+    if n < 1024:
+        return collect_str_atoms(atoms, text, 0, n)
+    end
+    return collect_str_atoms_cached(atoms, text, 0, n, byte_decimal_strings_loop(new_array(string), 0))
+end
+
 -- ====================================================================
 -- TOKEN INSPECTION
 -- ====================================================================
@@ -370,6 +380,11 @@ func parse_type(tokens, pos, pool):
             let key = parse_type(tokens, pos + 2, pool)
             let value = parse_type(tokens, key.1 + 1, pool)
             return (add_node(pool, "type-map", atoms0(), kids2(key.0, value.0), ln), value.1 + 1)
+        end
+        if tok_is_punct_text(tokens, pos + 1, "."):
+            -- PART.NAME, a record of another file
+            let name = get(tokens, pos + 2)
+            return (add_node(pool, "type", atoms1(concat(t.1, ".", name.1)), kids0(), name.2), pos + 3)
         end
         return (add_node(pool, "type", atoms1(t.1), kids0(), ln), pos + 1)
     end
@@ -741,16 +756,7 @@ func parse_atom(tokens, pos, pool):
         return (add_node(pool, "char", atoms1(int_to_str(decode_char(s))), kids0(), ln), pos + 1)
     end
     if k == 2:
-        let frozen = decode_string(s)
-        let n = length(frozen)
-        let atoms = atoms1(int_to_str(n))
-        if n >= 1024:
-            let cache = byte_decimal_strings_loop(new_array(string), 0)
-            atoms = collect_str_atoms_cached(atoms, frozen, 0, n, cache)
-        else:
-            atoms = collect_str_atoms(atoms, frozen, 0, n)
-        end
-        return (add_node(pool, "str", atoms, kids0(), ln), pos + 1)
+        return (add_node(pool, "str", text_atoms(decode_string(s)), kids0(), ln), pos + 1)
     end
     if k == 0:
         if equal(s, "true"):
@@ -761,6 +767,9 @@ func parse_atom(tokens, pos, pool):
         end
         if tok_is_punct_text(tokens, pos + 1, "("):
             return parse_call(tokens, pos, pool)
+        end
+        if tok_is_punct_text(tokens, pos + 1, ".") and tok_is_punct_text(tokens, pos + 3, "("):
+            return parse_part_call(tokens, pos, pool)
         end
         return (add_node(pool, "name", atoms1(s), kids0(), ln), pos + 1)
     end
@@ -813,6 +822,15 @@ func parse_call(tokens, pos, pool):
     pos = parse_args_loop(tokens, pos, pool, kids)
     pos = pos + 1
     return (add_node(pool, "call", atoms1(name), kids, ln), pos)
+end
+
+-- PART.NAME(...), the one thing with a bracket behind a dot: a call of a function or a
+-- record of another file, named as it is written here (names_call).
+func parse_part_call(tokens, pos, pool):
+    let r = parse_call(tokens, pos + 2, pool)
+    let atoms = get(pool, r.0).1
+    do set(atoms, 0, concat(get(tokens, pos).1, ".", get(atoms, 0)))
+    return r
 end
 
 -- new_map(KEY, VALUE) is a call of new_map with two arrays, new_array(KEY) and
@@ -1074,24 +1092,20 @@ end
 -- ====================================================================
 
 -- The program node's kids are its functions; its atoms are the pool indices of
--- its record declarations, in decimal (none in a program without records).
-func parse_program(tokens, pos, pool):
-    let kids = new_array(int)
-    let recs = new_array(string)
-    pos = parse_funcs(tokens, pos, pool, kids, recs)
-    let line = 0
-    if count(tokens) > 0:
-        line = get(tokens, 0).2
-    end
-    return (add_node(pool, "program", recs, kids, line), pos)
-end
-
+-- its record declarations, in decimal (none in a program without records). A constant,
+-- ("constant", [NAME], [expr]), and a use line stand in the pool alone.
 func parse_funcs(tokens, pos, pool, kids, recs):
     while pos < count(tokens):
         if err_is_record_head(tokens, pos):
             let rr = parse_recorddef(tokens, pos, pool)
             do add(recs, int_to_str(rr.0))
             pos = rr.1
+        elif tok_is_ident_text(tokens, pos, "constant"):
+            let value = parse_expr(tokens, pos + 3, pool)
+            do add_node(pool, "constant", atoms1(get(tokens, pos + 1).1), kids1(value.0), get(tokens, pos).2)
+            pos = value.1
+        elif tok_is_ident_text(tokens, pos, "use"):
+            pos = parse_use(tokens, pos, pool)
         else:
             let r = parse_funcdef(tokens, pos, pool)
             do add(kids, r.0)
@@ -1099,6 +1113,26 @@ func parse_funcs(tokens, pos, pool, kids, recs):
         end
     end
     return pos
+end
+
+-- use PART, PART -> ("use", [PART...]); use NAME, NAME from PART -> ("use-from", [PART,
+-- NAME...]).
+func parse_use(tokens, pos, pool):
+    let line = get(tokens, pos).2
+    let names = atoms1(get(tokens, pos + 1).1)
+    pos = pos + 2
+    while tok_is_punct_text(tokens, pos, ","):
+        do add(names, get(tokens, pos + 1).1)
+        pos = pos + 2
+    end
+    if not tok_is_ident_text(tokens, pos, "from"):
+        do add_node(pool, "use", names, kids0(), line)
+        return pos
+    end
+    let from = atoms1(get(tokens, pos + 1).1)
+    for name in names: do add(from, name) end
+    do add_node(pool, "use-from", from, kids0(), line)
+    return pos + 2
 end
 
 -- record NAME: FIELD: TYPE ... end -> ("record", [NAME, FIELD...], [type...]).
@@ -1251,7 +1285,7 @@ end
 --
 -- When the source's first line is the directive `-- emit: ast-dump`, the
 -- backend lexes and parses with the SAME production front end it compiles
--- with (lex_source + parse_program), then serializes the raw parse tree
+-- with (files_read + files_parse), then serializes the raw parse tree
 -- with `ser_dump` and writes it to stdout. No verify, no lower,
 -- no emit -- this is the parser's own tree, observable for the first time.
 -- It exists so an independent C AST-dumper (built from bootstrap/parse.c
@@ -1309,6 +1343,7 @@ func ser_dump(buf, pool, idx):
         buf = emit_kids_dump(buf, pool, kids, 0, count(kids))
         buf = emit_atoms(buf, atoms, 0, count(atoms))
     elif equal(tag, "program"):
+        buf = emit_other_dumps(buf, pool)
         buf = emit_record_dumps(buf, pool, atoms, 0)
         buf = emit_kids_dump(buf, pool, kids, 0, count(kids))
     else:
@@ -1316,6 +1351,17 @@ func ser_dump(buf, pool, idx):
         buf = emit_kids_dump(buf, pool, kids, 0, count(kids))
     end
     do append(buf, ')')
+    return buf
+end
+
+-- The use lines and the constants, which the program node does not hold.
+func emit_other_dumps(buf, pool):
+    for i, node in pool:
+        if node.0 == "use" or node.0 == "use-from" or node.0 == "constant":
+            do append(buf, ' ')
+            buf = ser_dump(buf, pool, i)
+        end
+    end
     return buf
 end
 
@@ -1338,21 +1384,11 @@ func emit_kids_dump(buf, pool, kids, i, n):
     return buf
 end
 
--- The source's tokens, once the checked parser has read them: the parser that
--- builds the tree checks nothing. Every route starts here.
-func nc_check_source(source):
-    let tokens = lex_source(source)
-    do err_parse_program(source, tokens)
-    return tokens
-end
-
 func nc_emit_ast_dump_program(source):
-    let tokens = nc_check_source(source)
-    let parsed_nodes = pool_new()
-    let parsed = parse_program(tokens, 0, parsed_nodes)
-    let nodes = retag_record_calls(parsed_nodes, parsed.0)
+    let nodes = pool_new()
+    let program = files_parse(files_read(source), nodes)
     let buf = new_buffer()
-    buf = ser_dump(buf, nodes, parsed.0)
+    buf = ser_dump(buf, retag_record_calls(nodes, program), program)
     do flogger(freeze(buf))
     do flogger("\n")
 end
@@ -1380,7 +1416,11 @@ func parse_decimal_loop(s, i, n, acc):
     return acc
 end
 
+-- A constant's value may have a minus sign (const_work_out); no number of a source has one.
 func parse_decimal(s):
+    if index(s, 0) == '-':
+        return 0 - parse_decimal_loop(s, 1, length(s), 0)
+    end
     return parse_decimal_loop(s, 0, length(s), 0)
 end
 
@@ -2029,7 +2069,7 @@ func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, cal
         else:
             ir = emit_expr(get(kids, i), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
             if ((kinds.1 >> i) & 1) == 1:
-                ir = emit_user_call(nc_piece_key(get(kids, i)), 1, line, ir, get(poly, caller_inst_idx), poly)
+                ir = emit_user_call(nc_piece_key(get(kids, i)), 1, line, ir, type_pool, get(poly, caller_inst_idx), poly)
             end
         end
         k = k + 1
@@ -2073,12 +2113,15 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
         -- Its value is asked for its type alone.
         return emit_new_array(idx, type_pool, caller_inst_idx, poly, node.3, ir)
     end
+    if equal(name, ".files"):
+        return emit_instr_line(ir, op_push_str(), 0, 0, node.3)
+    end
     if equal(name, ".show"):
         return emit_said(idx, "", env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     if equal(name, ".stop"):
         ir = emit_said(idx, "", env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_user_call(idx, 1, node.3, ir, get(poly, caller_inst_idx), poly)
+        return emit_user_call(idx, 1, node.3, ir, type_pool, get(poly, caller_inst_idx), poly)
     end
     let width = nc_zeros_width(nodes, node)
     if width > 0:
@@ -2087,7 +2130,7 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
         return emit_instr_line(ir, op_concat(), 1, 1, node.3)
     end
     ir = emit_exprs(node.2, 0, count(node.2), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-    return emit_user_call(idx, count(node.2), node.3, ir, get(poly, caller_inst_idx), poly)
+    return emit_user_call(idx, count(node.2), node.3, ir, type_pool, get(poly, caller_inst_idx), poly)
 end
 
 -- A new array of the type noted for node idx.
@@ -2127,7 +2170,7 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
     end
     ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if emits_core_call(call_node_idx, nodes, get(poly, caller_inst_idx)):
-        return emit_user_call(call_node_idx, count(kids), call_line, ir, get(poly, caller_inst_idx), poly)
+        return emit_user_call(call_node_idx, count(kids), call_line, ir, type_pool, get(poly, caller_inst_idx), poly)
     end
     if equal(name, "linux_syscall6"):
         return emit_instr_line(ir, op_linux_syscall6(), 0, 0, call_line)
@@ -2189,7 +2232,7 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
     if equal(name, "append") or equal(name, "add") or equal(name, "set") or equal(name, "flogger") or equal(name, "process_exit"):
         return fault("void builtin in expression")
     end
-    return emit_user_call(call_node_idx, count(kids), call_line, ir, get(poly, caller_inst_idx), poly)
+    return emit_user_call(call_node_idx, count(kids), call_line, ir, type_pool, get(poly, caller_inst_idx), poly)
 end
 
 -- Whether the core answers this call of get, count, slice or set, or compares by parts, in
@@ -2204,14 +2247,14 @@ end
 -- here, one more than there are, is refused by the scan if it ever stayed (426).
 -- A copy with one parameter more than the call has values is the core's, and takes the
 -- line of the call last (nc_core_call).
-func emit_user_call(node_idx, argc, line, ir, caller, copies):
+func emit_user_call(node_idx, argc, line, ir, type_pool, caller, copies):
     let i = nc_note_find(caller.calls, node_idx)
     if i == 0 - 1:
         return emit_instr_line(ir, op_call(), count(copies), argc, line)
     end
     let target = get(caller.calls, i).1
     if count(get(copies, target).params) > argc:
-        ir = emit_instr_line(ir, op_push_int(), place_line(line), 0, line)
+        ir = emit_instr_line(ir, op_push_int(), run_line(type_pool, place_line(line)), 0, line)
         argc = argc + 1
     end
     ir = emit_instr_line(ir, op_call(), target, argc, line)
@@ -2286,7 +2329,7 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         ir = emit_expr(get(kids, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         if emits_core_call(node_idx, nodes, get(poly, caller_inst_idx)):
-            return emit_same(node_idx, tag, line, ir, get(poly, caller_inst_idx), poly)
+            return emit_same(node_idx, tag, line, ir, type_pool, get(poly, caller_inst_idx), poly)
         end
         return emit_instr_line(ir, opcode_for_binop(tag), 0, 0, line)
     end
@@ -2319,8 +2362,8 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
 end
 
 -- == or != of two tuples or records, both on the stack.
-func emit_same(node_idx, tag, line, ir, caller, copies):
-    ir = emit_user_call(node_idx, 2, line, ir, caller, copies)
+func emit_same(node_idx, tag, line, ir, type_pool, caller, copies):
+    ir = emit_user_call(node_idx, 2, line, ir, type_pool, caller, copies)
     if equal(tag, "ne"):
         ir = emit_instr_line(ir, op_not(), 0, 0, line)
     end
@@ -2476,7 +2519,7 @@ end
 -- set(m, key, v) of a map is a call, and the 0 it gives goes into a slot that nobody reads.
 func emit_set_key(idx, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     ir = emit_exprs(get(nodes, idx).2, 0, 3, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-    ir = emit_user_call(idx, 3, get(nodes, idx).3, ir, get(poly, caller_inst_idx), poly)
+    ir = emit_user_call(idx, 3, get(nodes, idx).3, ir, type_pool, get(poly, caller_inst_idx), poly)
     ir = emit_store(ir, env.2, line)
     return env_hidden(env)
 end
@@ -2587,7 +2630,7 @@ func emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool,
     if not is_range:
         items_type = lowered_note(poly, caller_inst_idx, stmt_idx).1
         if nc_core_is_map(type_pool, items_type):
-            ir = emit_user_call(stmt_idx, 1, line, ir, get(poly, caller_inst_idx), poly)
+            ir = emit_user_call(stmt_idx, 1, line, ir, type_pool, get(poly, caller_inst_idx), poly)
         end
         ir = emit_store(ir, items, line)
         env = env_hidden(env)
@@ -2814,9 +2857,13 @@ func lower_program_poly_loop(i, entry_pc, funcs, strings, nodes, prog_idx, type_
 end
 
 -- poly is the program's copies in call order (nc_verify_ast), and caller_inst_idx
--- everywhere above is the number of the one being lowered.
+-- everywhere above is the number of the one being lowered. In a program made of files
+-- the first text is their names, for what it says when it stops.
 func lower_program_poly(nodes, prog_idx, type_pool, poly):
     let strings = new_array(string)
+    if names_has_files(type_pool):
+        do add(strings, names_carried(type_pool, nodes, poly))
+    end
     let funcs = new_array((string, int, int, int, array((int, int, int)), array(int), array(int)))
     funcs = lower_program_poly_loop(0, 0, funcs, strings, nodes, prog_idx, type_pool, poly)
     return (funcs, strings, 0)
@@ -2832,13 +2879,15 @@ end
 record Check:
     source: string
     tokens: array((int, string, int))
-    records: array(string)               -- the records' names
+    records: array(string)               -- the records' names, those of every file
+    parts: array(string)                 -- the files that this one's use lines name
+    taken: array(string)                 -- and the names that they give it from one
     loops: int                           -- how many loops are open
 end
 
 -- The refusal of token at, count(tokens) for the end of the source.
 func err_refuse(cx, code, at):
-    return say_structural(cx.source, cx.tokens, code, at)
+    return say_structural(cx, code, at)
 end
 
 func err_is_valid_punct(c):
@@ -2851,8 +2900,11 @@ end
 -- A token is (kind, text, place): kind 0 a name or a word of the language, 1 a
 -- number, 2 a string, 3 a char, 4 punctuation, 5 an operator. Its place is its
 -- line times 65,536 plus its column, both from 1 (a column past 65,535 is held
--- there). Every node takes its place from a token, so a refusal can show the
--- spot; the bytecode keeps lines alone (resolve_instr_lines_loop).
+-- there). In a source made of several files (names.herb) the file's number, from 1,
+-- stands above the line, times 2^32 in a line and 2^48 in a place: so lines of two
+-- files are never the same line, and only what is shown takes the two apart. Every
+-- node takes its place from a token, so a refusal can show the spot; the bytecode
+-- keeps lines alone (resolve_instr_lines_loop).
 
 func place_of(line, column):
     if column > 65535:
@@ -2867,6 +2919,15 @@ end
 
 func place_column(place):
     return place & 65535
+end
+
+-- The file that a line is in, 0 where the source is one text, and its number there.
+func line_file(line):
+    return line >> 32
+end
+
+func line_number(line):
+    return line & 4294967295
 end
 
 -- The place n bytes further on the same line.
@@ -3036,12 +3097,15 @@ func lex_comment_glued(source, i, line, tokens):
 end
 
 func lex_source(source):
+    return lex_file(source, 0, length(source), 1)
+end
+
+-- The tokens of source from i up to n, a file or all of it, whose first line is line.
+-- Every file but the last ends with its last line, so that no token runs on into the next.
+func lex_file(source, i, n, line):
     let out = new_array((int, string, int))
     let depth = 0
-    let n = length(source)
-    let line = 1
-    let line_start = 0
-    let i = 0
+    let line_start = i
     while i < n:
         let c = index(source, i)
         let j = i + 1
@@ -3144,7 +3208,14 @@ func err_parse_type(cx, pos):
         if equal(t.1, "int") or equal(t.1, "bool") or equal(t.1, "string") or equal(t.1, "buffer"):
             return pos + 1
         end
-        if err_name_seen(cx.records, t.1):
+        -- A record that some file calls map has no bracket behind it in a type.
+        if equal(t.1, "map") and tok_is_punct_text(cx.tokens, pos + 1, "("):
+            return err_parse_map_types(cx, pos + 2, 2227)
+        end
+        if err_is_part_name(cx, pos):
+            return pos + 3
+        end
+        if err_name_seen(cx.records, t.1) or err_name_seen(cx.taken, t.1):
             return pos + 1
         end
         if equal(t.1, "array"):
@@ -3152,15 +3223,17 @@ func err_parse_type(cx, pos):
             pos = err_parse_type(cx, pos + 2)
             return err_want(cx, 1211, pos, ")")
         end
-        if equal(t.1, "map") and tok_is_punct_text(cx.tokens, pos + 1, "("):
-            return err_parse_map_types(cx, pos + 2, 2227)
-        end
         return err_refuse(cx, 211, pos)
     end
     if tok_is_punct_text(cx.tokens, pos, "("):
         return err_parse_type_tuple_tail(cx, err_parse_type(cx, pos + 1), pos)
     end
     return err_refuse(cx, 211, pos)
+end
+
+-- Whether PART.NAME stands at pos, PART being a file that this one uses.
+func err_is_part_name(cx, pos):
+    return tok_is_punct_text(cx.tokens, pos + 1, ".") and err_is_valid_name_token(cx.tokens, pos + 2) and err_name_seen(cx.parts, get(cx.tokens, pos).1)
 end
 
 -- KEY , VALUE ) of a map's type and of new_map, and the number for one that lacks a type.
@@ -3246,6 +3319,9 @@ func err_parse_atom(cx, pos):
         end
         if tok_is_punct_text(cx.tokens, pos + 1, "("):
             return err_parse_call(cx, pos, t.1)
+        end
+        if tok_is_punct_text(cx.tokens, pos + 3, "(") and err_is_part_name(cx, pos):
+            return err_parse_call(cx, pos + 2, get(cx.tokens, pos + 2).1)
         end
     end
     if t.0 < 4:
@@ -3561,24 +3637,22 @@ func err_is_ref_record_head(tokens, pos):
     return tok_is_ident_text(tokens, pos, "ref") and err_is_record_head(tokens, pos + 1)
 end
 
--- The names of the records, read before the parse: a program that declares one
--- may use its name as a type and may use field syntax (e.FIELD, x.FIELD = e);
--- in any other these are structural errors (206, 211, 212). Every `record NAME :`
+-- Adds the names of the records, read before the parse: a program that declares one
+-- may use its name as a type and may use field syntax (e.FIELD, x.FIELD = e), and so
+-- may a file that uses another; in any other these are structural errors (206, 211, 212). Every `record NAME :`
 -- counts, however many blocks are open above it: in a right program these three
 -- stand together only at the top level, and when a block above a record has no
 -- end, the mistake is that block's and not the lines' that use the record.
-func err_record_names(tokens):
-    let names = new_array(string)
+func err_record_names(tokens, names):
     for pos in 0 until count(tokens):
         if err_is_record_head(tokens, pos):
             do add(names, get(tokens, pos + 1).1)
         end
     end
-    return names
 end
 
 func err_has_records(cx):
-    return count(cx.records) > 0
+    return count(cx.records) + count(cx.parts) > 0
 end
 
 -- record NAME: FIELD: TYPE ... end, with at least two fields (ERR 213).
@@ -3609,10 +3683,60 @@ func err_parse_record(cx, at):
     return pos + 1
 end
 
--- Refuses a source that is not built as a program is.
-func err_parse_program(source, tokens):
-    let cx = Check(source, tokens, err_record_names(tokens), 0)
+-- use PART, PART or use NAME, NAME from PART, a line of its own.
+func err_parse_use(cx, pos):
+    let names = new_array(string)
+    let more = true
+    while more:
+        if not err_is_valid_name_token(cx.tokens, pos + 1):
+            return err_refuse(cx, 222, pos + 1)
+        end
+        do add(names, get(cx.tokens, pos + 1).1)
+        pos = pos + 2
+        more = tok_is_punct_text(cx.tokens, pos, ",")
+    end
+    if tok_is_ident_text(cx.tokens, pos, "from"):
+        if not err_is_valid_name_token(cx.tokens, pos + 1):
+            return err_refuse(cx, 222, pos + 1)
+        end
+        for name in names: do add(cx.taken, name) end
+        names = atoms1(get(cx.tokens, pos + 1).1)
+        pos = pos + 2
+    end
+    for name in names: do add(cx.parts, name) end
+    if say_goes_on(cx.tokens, pos):
+        return err_refuse(cx, 1222, pos)
+    end
+    return pos
+end
+
+-- constant NAME = VALUE. What a value may be is asked later (const_known). Where the value
+-- is left out, the word constant or record of the next line was read as it, a name.
+func err_parse_constant(cx, at):
+    if not err_is_valid_name_token(cx.tokens, at + 1):
+        return err_refuse(cx, 221, at + 1)
+    end
+    if not tok_is_op_text(cx.tokens, at + 2, "="):
+        return err_refuse(cx, 1221, at + 2)
+    end
+    let pos = err_parse_expr(cx, at + 3).0
+    if say_goes_on(cx.tokens, pos) and not say_starts_unit(cx.tokens, pos):
+        if say_starts_unit(cx.tokens, pos - 1):
+            return err_refuse(cx, 204, pos - 1)
+        end
+        return err_refuse(cx, 2221, pos)
+    end
+    return pos
+end
+
+-- Refuses a file that is not built as a program is. records are the names of the records of
+-- every file.
+func err_parse_program(source, tokens, records):
+    let cx = Check(source, tokens, records, new_array(string), new_array(string), 0)
     let pos = 0
+    while tok_is_ident_text(tokens, pos, "use"):
+        pos = err_parse_use(cx, pos)
+    end
     while pos < count(tokens):
         if err_is_ref_record_head(tokens, pos):
             do err_refuse(cx, 213, pos)
@@ -3620,6 +3744,10 @@ func err_parse_program(source, tokens):
             pos = err_parse_record(cx, pos)
         elif tok_is_ident_text(tokens, pos, "func"):
             pos = err_parse_func(cx, pos)
+        elif tok_is_ident_text(tokens, pos, "constant"):
+            pos = err_parse_constant(cx, pos)
+        elif tok_is_ident_text(tokens, pos, "use"):
+            do err_refuse(cx, 3222, pos)
         else:
             do err_refuse(cx, 201, pos)
         end
@@ -3738,6 +3866,1079 @@ func err_void_builtin_arity(name):
     end
     return 2
 end
+-- ====================================================================
+-- FILES, CONSTANTS, AND WHAT A NAME MEANS
+-- ====================================================================
+-- A source is one text, or several files one after another, each behind a line
+-- "-- part: PATH" that starts at its first byte. The last file is the program, and those
+-- before it are its parts. Only an input whose first line is such a line is read so.
+-- The compiler opens no file: whoever starts it puts the files together.
+--
+-- All of this is done on the tree, before a type is worked out. What a part makes is
+-- called PART, a byte 1 and NAME from here on, which no source can spell; the names of
+-- the program's own file stay as they are. Where a constant is used, its value stands. So
+-- every later stage sees one ordinary program, and only the lines say which file.
+--
+-- A plain name means, in this order: what its own file makes, what a line
+-- `use NAME from PART` gives that file, a word of the language; and never what another
+-- file makes. (names_old_way is the exception, for as long as the library's functions have
+-- names like text_split.)
+
+-- One file of the source.
+record File:
+    path: string                         -- as its part line says it; "" for a source that is one text
+    name: string                         -- what other files call it
+    tokens: array((int, string, int))
+    uses: array(int)                     -- the files that its use lines name
+    taken: array((string, int))          -- a name that a use line gives it, and the thing
+    first: int                           -- its nodes: the first of them,
+    stop: int                            -- and the one behind the last
+    number: int                          -- its place among the files that the program names when it stops, or 0
+end
+
+-- What the files make at their top level is a thing: (its file, its name, the tag of its
+-- node: func, record or constant, that node, the first of the nodes that belong to it, and
+-- its name in the tree).
+record Names:
+    files: array(File)
+    things: array((int, string, string, int, int, string))
+    heads: array(int)                    -- by names_slot: the last thing entered there, counted from 1, or 0
+    before: array(int)                   -- by thing: the one entered there before it
+    values: array((string, int, string)) -- by thing, for a constant: its value, or "" (const_node)
+    looked: array(int)                   -- by thing, while a constant is worked out: the next node to look at, or -1
+end
+
+-- --------------------------------------------------------------------
+-- The files of a source
+-- --------------------------------------------------------------------
+
+func file_marker():
+    return "-- part: "
+end
+
+func file_starts(source, at):
+    return slice(source, at, say_least(at + length(file_marker()), length(source))) == file_marker()
+end
+
+-- Where the line behind the one with byte at starts, or the end of the source.
+func file_line_behind(source, at):
+    return say_least(end_of_line(source, at, length(source)) + 1, length(source))
+end
+
+-- The first part line at or behind at, where a line starts, or the end of the source.
+func file_next(source, at):
+    while at < length(source) and not file_starts(source, at):
+        at = file_line_behind(source, at)
+    end
+    return at
+end
+
+-- The path that the part line at at gives.
+func file_path(source, at):
+    return slice(source, at + length(file_marker()), end_of_line(source, at, length(source)))
+end
+
+-- The path of file number k of the source, and where its text starts: ("", 0) in a
+-- source that is one text, whose lines have file 0.
+func file_of(source, k):
+    if k == 0 or not file_starts(source, 0):
+        return ("", 0)
+    end
+    let at = 0
+    while k > 1:
+        at = file_next(source, file_line_behind(source, at))
+        k = k - 1
+    end
+    return (file_path(source, at), file_line_behind(source, at))
+end
+
+-- Whether a file of the source is called name.
+func file_is_there(source, name):
+    let at = 0
+    while file_starts(source, at):
+        if file_called(file_path(source, at)) == name: return true end
+        at = file_next(source, file_line_behind(source, at))
+    end
+    return false
+end
+
+-- A path without its folders.
+func file_leaf(path):
+    let from = 0
+    for i, c in path:
+        if c == '/':
+            from = i + 1
+        end
+    end
+    return slice(path, from, length(path))
+end
+
+-- What other files call the file at path: its name without ".herb".
+func file_called(path):
+    let leaf = file_leaf(path)
+    let n = length(leaf) - 5
+    if n > 0 and slice(leaf, n, length(leaf)) == ".herb":
+        return slice(leaf, 0, n)
+    end
+    return leaf
+end
+
+-- The running program says a line as its file's number among those that it names times 2^21
+-- plus the line's own, in 31 bits (run_line): so many files, and so many lines in one.
+func file_limit():
+    return 1023
+end
+
+func file_line_limit():
+    return 2097151
+end
+
+func file_new(path, tokens):
+    return File(path, file_called(path), tokens, new_array(int), new_array((string, int)), 0, 0, 0)
+end
+
+-- The files of the source with their tokens.
+func files_lexed(source):
+    let files = new_array(File)
+    if not file_starts(source, 0):
+        do add(files, file_new("", lex_source(source)))
+    end
+    let at = 0
+    while file_starts(source, at):
+        let from = file_line_behind(source, at)
+        let next = file_next(source, from)
+        let line = ((count(files) + 1) << 32) | 1
+        do add(files, file_new(file_path(source, at), new_array((int, string, int))))
+        do file_name_check(source, files, next == length(source))
+        let file = get(files, count(files) - 1)
+        file.tokens = lex_file(source, from, next, line)
+        at = next
+    end
+    return files
+end
+
+-- The same, each checked: what is no token first, in all of them, and then what is not built
+-- as a program is. Each is taken by itself, so a missing end is refused in the file that
+-- lacks it.
+func files_read(source):
+    let files = files_lexed(source)
+    let records = new_array(string)
+    for file in files: do err_record_names(file.tokens, records) end
+    for file in files: do err_parse_program(source, file.tokens, records) end
+    return files
+end
+
+-- The last of files so far: a part is called by its file's name, so that is a name as any
+-- other, and no two files have the same.
+func file_name_check(source, files, is_last):
+    let n = count(files) - 1
+    let file = get(files, n)
+    if n == file_limit():
+        do refuse(source, 4483, 0, atoms1(int_to_str(n)))
+    end
+    if length(file.path) == 0 or not (is_last or file_can_be_part(file.name)):
+        do refuse(source, 2483, 0, say_three(file.path, file.name, ""))
+    end
+    for i in 0 until n:
+        if get(files, i).name == file.name:
+            do refuse(source, 3483, 0, say_three(file.name, get(files, i).path, file.path))
+        end
+    end
+end
+
+func file_can_be_part(name):
+    return length(name) > 0 and is_ident_start(index(name, 0)) and end_of_ident(name, 0, length(name)) == length(name) and not err_is_reserved_word(name)
+end
+
+-- The tree of all the files, in one pool: the place of the program's node.
+func files_parse(files, nodes):
+    let kids = new_array(int)
+    let recs = new_array(string)
+    for file in files:
+        file.first = count(nodes)
+        do parse_funcs(file.tokens, 0, nodes, kids, recs)
+        file.stop = count(nodes)
+    end
+    return add_node(nodes, "program", recs, kids, 0)
+end
+
+-- --------------------------------------------------------------------
+-- What the files make
+-- --------------------------------------------------------------------
+
+func names_new(files):
+    let heads = new_array(int)
+    while count(heads) < 4096:
+        do add(heads, 0)
+    end
+    return Names(files, new_array((int, string, string, int, int, string)), heads, new_array(int), new_array((string, int, string)), new_array(int))
+end
+
+func names_slot(names, file, name):
+    let sum = file
+    for c in name: sum = sum * 31 + c end
+    return sum & (count(names.heads) - 1)
+end
+
+-- The thing of this name that the file makes, or -1.
+func names_find(names, file, name):
+    let at = get(names.heads, names_slot(names, file, name))
+    while at != 0:
+        let thing = get(names.things, at - 1)
+        if thing.0 == file and thing.1 == name:
+            return at - 1
+        end
+        at = get(names.before, at - 1)
+    end
+    return 0 - 1
+end
+
+-- A name that this file makes, as the tree has it. The last file is the program's own.
+func name_in_file(names, file, name):
+    if file == count(names.files) - 1:
+        return name
+    end
+    return concat(get(names.files, file).name, "\x01", name)
+end
+
+-- The name of the record that decl makes, for a refusal: with its file in front, the
+-- program's own too, so that a line of any other file shows whose it is (say_spoken). That
+-- file's name need not be one word, so a byte 2 says where it starts.
+func name_with_file(names, decl):
+    let name = get(decl.1, 0)
+    if line_file(place_line(decl.3)) != count(names.files):
+        return name
+    end
+    return concat("\x02", get(names.files, count(names.files) - 1).name, "\x01", name)
+end
+
+-- A name of the tree as its own file has it.
+func name_plain(name):
+    return slice(name, name_part_end(name), length(name))
+end
+
+-- Just past the byte 1 in a name of the tree, 0 when it has none.
+func name_part_end(name):
+    let at = say_upto(name, 0, '\x01')
+    if at == length(name):
+        return 0
+    end
+    return at + 1
+end
+
+func names_collect(names, nodes, p):
+    let file = get(names.files, p)
+    let first = file.first
+    for i in file.first until file.stop:
+        let node = get(nodes, i)
+        if node.0 == "func" or node.0 == "record" or node.0 == "constant":
+            let name = get(node.1, 0)
+            let slot = names_slot(names, p, name)
+            do add(names.things, (p, name, node.0, i, first, name_in_file(names, p, name)))
+            do add(names.before, get(names.heads, slot))
+            do set(names.heads, slot, count(names.things))
+            do add(names.values, ("", 0, ""))
+            do add(names.looked, 0 - 1)
+        end
+        if node.0 == "func" or node.0 == "record" or node.0 == "constant" or node.0 == "use" or node.0 == "use-from":
+            first = i + 1
+        end
+    end
+end
+
+-- The file that this one calls name in a use line, or -1.
+func names_used(names, p, name):
+    for q in get(names.files, p).uses:
+        if get(names.files, q).name == name:
+            return q
+        end
+    end
+    return 0 - 1
+end
+
+-- What a plain name is in this file: what it makes, or what a use line gives it; or -1.
+func names_thing(names, p, name):
+    let own = names_find(names, p, name)
+    if own != 0 - 1:
+        return own
+    end
+    for taken in get(names.files, p).taken:
+        if taken.0 == name:
+            return taken.1
+        end
+    end
+    return 0 - 1
+end
+
+func names_is_constant(names, thing):
+    return thing != 0 - 1 and get(names.things, thing).2 == "constant"
+end
+
+-- The names in this file's use lines are files of this source.
+func names_use(pool, nodes, p):
+    let file = get(pool.names.files, p)
+    for i in file.first until file.stop:
+        let node = get(nodes, i)
+        if node.0 == "use":
+            for name in node.1: do names_use_file(pool, p, node.3, name) end
+        elif node.0 == "use-from":
+            do names_use_file(pool, p, node.3, get(node.1, 0))
+        end
+    end
+end
+
+func names_use_file(pool, p, place, name):
+    let files = pool.names.files
+    for q, file in files:
+        if file.name == name and q != p:
+            if names_used(pool.names, p, name) == 0 - 1:
+                do add(get(files, p).uses, q)
+            end
+            return
+        end
+    end
+    let code = 483
+    if get(files, p).name == name:
+        code = 1483
+    end
+    do refuse_word(pool, code, say_name_place(pool.source, place, name), name)
+end
+
+-- What the lines `use NAME from PART` give this file.
+func names_take(pool, nodes, p):
+    let names = pool.names
+    let file = get(names.files, p)
+    for i in file.first until file.stop:
+        let node = get(nodes, i)
+        if node.0 == "use-from":
+            for k in 1 until count(node.1):
+                let name = get(node.1, k)
+                let part = get(node.1, 0)
+                let thing = names_find(names, names_used(names, p, part), name)
+                if thing == 0 - 1:
+                    do names_reach(pool, names_used(names, p, part), name, say_name_place(pool.source, node.3, name))
+                elif names_thing(names, p, name) != 0 - 1 or names_used(names, p, name) != 0 - 1:
+                    do refuse(pool.source, 3481, say_name_place(pool.source, node.3, name), say_three(name, part, ""))
+                end
+                do add(file.taken, (name, thing))
+            end
+        end
+    end
+end
+
+-- PART.NAME at a place: the thing. Only what that file makes itself counts, and not what
+-- its own use lines give it.
+func names_reach(pool, q, name, place):
+    let names = pool.names
+    let found = names_find(names, q, name)
+    if found != 0 - 1:
+        return found
+    end
+    let part = get(names.files, q).name
+    let near = concat(part, "_", name)
+    if names_find(names, q, near) == 0 - 1:
+        let all = names_list(names, q, "")
+        near = say_near(name, all, 0, length(all), '|')
+    end
+    return refuse(pool.source, 484, place, say_three(name, part, near))
+end
+
+-- The names of all the things of this tag that the file makes, "" for any, | between them.
+func names_list(names, q, tag):
+    let list = new_array(string)
+    for thing in names.things:
+        if thing.0 == q and (length(tag) == 0 or thing.2 == tag):
+            do add(list, thing.1)
+        end
+    end
+    return say_names(list, 0, "|")
+end
+
+-- The plain names of functions, or of records, that this file can call.
+func names_callable(names, p, tag):
+    let out = new_array(string)
+    for thing in names.things:
+        if thing.2 == tag and thing.1 != "main" and (thing.0 == p or names_by_old_way(names, p, thing.0, thing.1)):
+            do add(out, thing.1)
+        end
+    end
+    for taken in get(names.files, p).taken:
+        if get(names.things, taken.1).2 == tag:
+            do add(out, taken.0)
+        end
+    end
+    return out
+end
+
+-- The nearest to a plain name among own, those that stand alone in this file, and the things of
+-- this tag of the files that it uses, which are given as PART.NAME; "" for none. Of two that
+-- are as near the first is taken, and own come first.
+func names_near(names, p, name, own, tag):
+    let all = say_names(own, 0, "|")
+    for q in get(names.files, p).uses: all = concat(all, "|", names_list(names, q, tag)) end
+    let near = say_near(name, all, 0, length(all), '|')
+    if err_name_seen(own, near): return near end
+    for q in get(names.files, p).uses:
+        let thing = names_find(names, q, near)
+        if thing != 0 - 1 and get(names.things, thing).2 == tag:
+            return concat(get(names.files, q).name, ".", near)
+        end
+    end
+    return ""
+end
+
+-- The files that this one uses, as it calls them.
+func names_of_used(names, p):
+    let out = new_array(string)
+    for q in get(names.files, p).uses: do add(out, get(names.files, q).name) end
+    return out
+end
+
+-- Refuses a plain name that a file in use has for a constant: it stands behind its file's.
+func names_beside(pool, p, name, place):
+    for q in get(pool.names.files, p).uses:
+        if names_is_constant(pool.names, names_find(pool.names, q, name)):
+            do refuse(pool.source, 8484, place, say_three(name, get(pool.names.files, q).name, ""))
+        end
+    end
+end
+
+-- The constants that a plain name can mean in this file.
+func names_constants(names, p):
+    let list = new_array(string)
+    for thing in names.things:
+        if thing.0 == p and thing.2 == "constant": do add(list, thing.1) end
+    end
+    for taken in get(names.files, p).taken:
+        if names_is_constant(names, taken.1):
+            do add(list, taken.0)
+        end
+    end
+    return list
+end
+
+-- WHILE THE LIBRARY'S FUNCTIONS HAVE NAMES LIKE text_split: a plain name that means nothing in
+-- this file is looked for in the files that it uses, or, when it uses none (as all of the
+-- library did), in every file but the program's own. The change that takes these names away
+-- deletes this function, its two calls and its row (7484), names_by_old_way with its calls,
+-- and the end of the condition in say_spoken.
+func names_old_way(pool, p, name, place):
+    let names = pool.names
+    let found = 0 - 1
+    for q in 0 until count(names.files):
+        if q != p and ((count(get(names.files, p).uses) == 0 and q != count(names.files) - 1) or names_used(names, p, get(names.files, q).name) == q):
+            let thing = names_find(names, q, name)
+            if thing != 0 - 1 and not names_is_constant(names, thing):
+                if found != 0 - 1:
+                    let first = get(names.things, found)
+                    do refuse(pool.source, 7484, place, say_three(name, get(names.files, first.0).name, get(names.files, q).name))
+                end
+                found = thing
+            end
+        end
+    end
+    return found
+end
+
+-- Whether a function of file q is one to call by its plain name from file p, as
+-- text_split is: its name says its file.
+func names_by_old_way(names, p, q, name):
+    let part = get(names.files, q).name
+    return nc_marker_match(name, concat(part, "_")) and (count(get(names.files, p).uses) == 0 or names_used(names, p, part) == q)
+end
+
+-- What the file has or can call by this plain name, as the tree has it, or "".
+func names_known(names, p, name):
+    let thing = names_thing(names, p, name)
+    for q in 0 until count(names.files):
+        if thing == 0 - 1 and names_by_old_way(names, p, q, name):
+            thing = names_find(names, q, name)
+        end
+    end
+    if thing == 0 - 1:
+        return ""
+    end
+    return get(names.things, thing).5
+end
+
+-- Each thing of this file is alone with its name, where one of the two is a constant (two
+-- functions or records are refused in words of their own, 1429, 1447 and 3447), and no thing
+-- has the name of a file that this one uses, but for a func main, which nothing calls.
+func names_alone(pool, nodes):
+    let names = pool.names
+    for i, thing in names.things:
+        let place = get(nodes, thing.3).3
+        let is_constant = thing.2 == "constant"
+        if is_constant and err_is_builtin_name(thing.1):
+            do refuse_word(pool, 4481, say_name_place(pool.source, place, thing.1), thing.1)
+        end
+        if names_used(names, thing.0, thing.1) != 0 - 1 and (thing.1 != "main" or thing.2 != "func"):
+            do refuse_word(pool, 2481, say_name_place(pool.source, place, thing.1), thing.1)
+        end
+        let last = names_find(names, thing.0, thing.1)
+        if last != i and (is_constant or names_is_constant(names, last)):
+            do names_clash(pool, nodes, 6481, get(nodes, get(names.things, last).3).3, i)
+        end
+    end
+end
+
+-- Refuses the name of a thing where it is made or given a value again, and shows where the
+-- thing is made. place is that of the line, in which the name is looked for.
+func names_clash(pool, nodes, code, place, thing):
+    let made = get(pool.names.things, thing)
+    let texts = atoms1(made.1)
+    let out = new_buffer()
+    do say(out, pool.source, code, say_name_place(pool.source, place, made.1), texts)
+    do say(out, pool.source, 3, say_name_place(pool.source, get(nodes, made.3).3, made.1), texts)
+    return say_end(out)
+end
+
+-- --------------------------------------------------------------------
+-- Giving every name its meaning
+-- --------------------------------------------------------------------
+
+func names_settle(pool, nodes):
+    let names = pool.names
+    let n = count(names.files)
+    for p in 0 until n: do names_collect(names, nodes, p) end
+    for p in 0 until n: do names_use(pool, nodes, p) end
+    do names_alone(pool, nodes)
+    for p in 0 until n: do names_take(pool, nodes, p) end
+    for thing in 0 until count(names.things):
+        if names_is_constant(names, thing):
+            do const_settle(pool, nodes, thing)
+        end
+    end
+    for p in 0 until n: do names_retag(pool, nodes, p) end
+end
+
+func names_retag(pool, nodes, p):
+    let file = get(pool.names.files, p)
+    let hiders = names_hiders(pool, nodes, p, file.first)
+    for i in file.first until file.stop:
+        let node = get(nodes, i)
+        let tag = node.0
+        if tag == "call":
+            do names_call(pool, nodes, p, hiders, i)
+        elif tag == "name" or tag == "dot":
+            let thing = names_constant(pool, nodes, p, hiders, i)
+            if thing != 0 - 1:
+                do const_put(pool.names, nodes, i, thing)
+            end
+        elif tag == "type":
+            do names_type(pool, nodes, p, i)
+        elif tag == "let" or tag == "params" or tag == "for" or tag == "for-range":
+            for name in node.1: do names_not_taken(pool, nodes, p, 5452, i, name) end
+        elif tag == "assign" or tag == "field-assign":
+            do names_not_taken(pool, nodes, p, 481, i, get(node.1, 0))
+            if tag == "field-assign" and names_used(pool.names, p, get(node.1, 0)) != 0 - 1:
+                do names_not_hidden(pool, hiders, get(node.1, 0), node.3)
+                do refuse_word(pool, 5481, node.3, get(node.1, 0))
+            end
+        elif tag == "func" or tag == "record":
+            do set(node.1, 0, name_in_file(pool.names, p, get(node.1, 0)))
+            if tag == "func":
+                hiders = names_hiders(pool, nodes, p, i + 1)
+            end
+        end
+    end
+end
+
+-- The name that node i makes or gives a value is no constant's.
+func names_not_taken(pool, nodes, p, code, i, name):
+    let thing = names_thing(pool.names, p, name)
+    if names_is_constant(pool.names, thing):
+        let at = i
+        if get(nodes, i).0 == "field-assign":
+            -- Its place is the last dot, and the name stands before the first.
+            at = get(get(nodes, i).2, 1)
+            while get(nodes, at).0 == "dot": at = get(get(nodes, at).2, 0) end
+        end
+        do names_clash(pool, nodes, code, get(nodes, at).3, thing)
+    end
+end
+
+-- What a call names. One that names nothing is this file's own that is not there: it is
+-- refused where a program comes to it (nc_no_function).
+func names_call(pool, nodes, p, hiders, i):
+    let names = pool.names
+    let node = get(nodes, i)
+    let name = get(node.1, 0)
+    let dot = say_upto(name, 0, '.')
+    let thing = 0 - 1
+    if dot == 0:
+        return
+    elif dot < length(name):
+        let part = slice(name, 0, dot)
+        do names_not_hidden(pool, hiders, part, node.3)
+        name = slice(name, dot + 1, length(name))
+        thing = names_reach(pool, names_used(names, p, part), name, node.3)
+    else:
+        thing = names_thing(names, p, name)
+    end
+    if thing == 0 - 1:
+        if err_is_builtin_name(name):
+            return
+        elif nc_core_takes(name).1 >= 0:
+            do set(node.1, 0, concat(".", name))
+            return
+        end
+        thing = names_old_way(pool, p, name, node.3)
+    end
+    if names_is_constant(names, thing):
+        do names_clash(pool, nodes, 2484, node.3, thing)
+    elif thing == 0 - 1:
+        do set(node.1, 0, name_in_file(names, p, name))
+    else:
+        do set(node.1, 0, get(names.things, thing).5)
+    end
+end
+
+-- The constant that node i, a name or a dot, stands for, or -1.
+func names_constant(pool, nodes, p, hiders, i):
+    let names = pool.names
+    let node = get(nodes, i)
+    if node.0 == "name":
+        let thing = names_thing(names, p, get(node.1, 0))
+        if names_is_constant(names, thing):
+            return thing
+        end
+        return 0 - 1
+    end
+    let whole = get(nodes, get(node.2, 0))
+    if whole.0 != "name":
+        return 0 - 1
+    end
+    let part = get(whole.1, 0)
+    if names_used(names, p, part) == 0 - 1:
+        return 0 - 1
+    end
+    do names_not_hidden(pool, hiders, part, node.3)
+    let thing = names_reach(pool, names_used(names, p, part), get(node.1, 0), node.3)
+    if not names_is_constant(names, thing):
+        do refuse(pool.source, 3484, node.3, say_three(get(node.1, 0), part, get(names.things, thing).2))
+    end
+    return thing
+end
+
+-- The name of a type in node i: a record's, and its name in the tree is put there.
+func names_type(pool, nodes, p, i):
+    let names = pool.names
+    let node = get(nodes, i)
+    let name = get(node.1, 0)
+    if err_is_reserved_word(name):
+        return
+    end
+    let dot = say_upto(name, 0, '.')
+    let thing = 0 - 1
+    if dot < length(name):
+        let part = slice(name, 0, dot)
+        name = slice(name, dot + 1, length(name))
+        thing = names_reach(pool, names_used(names, p, part), name, node.3)
+    else:
+        thing = names_thing(names, p, name)
+        if thing == 0 - 1:
+            thing = names_old_way(pool, p, name, node.3)
+        end
+    end
+    if thing == 0 - 1:
+        -- The checked parser lets no name stand here but one that some file has for a record.
+        do names_elsewhere(pool, name, "record", node.3)
+        return
+    elif get(names.things, thing).2 != "record":
+        do refuse(pool.source, 4484, node.3, say_three(name, get(names.things, thing).2, ""))
+    end
+    do set(node.1, 0, get(names.things, thing).5)
+end
+
+-- Refuses a name that another file of the program makes, which this one does not use.
+func names_elsewhere(pool, name, tag, place):
+    for q, file in pool.names.files:
+        let thing = names_find(pool.names, q, name)
+        if thing != 0 - 1 and get(pool.names.things, thing).2 == tag and name != "main":
+            let code = 6484
+            if not file_can_be_part(file.name):
+                code = 9484
+            end
+            do refuse(pool.source, code, place, say_three(name, file.name, ""))
+        end
+    end
+end
+
+-- The names that the function whose nodes start at from makes and that are parts this file
+-- uses too: (the name, the place of the line that makes it). That is no trouble until the
+-- function also writes the name with a dot behind it.
+func names_hiders(pool, nodes, p, from):
+    let out = new_array((string, int))
+    if count(get(pool.names.files, p).uses) == 0:
+        return out
+    end
+    for i in from until get(pool.names.files, p).stop:
+        let node = get(nodes, i)
+        if node.0 == "func":
+            return out
+        elif node.0 == "let" or node.0 == "params" or node.0 == "for" or node.0 == "for-range":
+            for name in node.1:
+                if names_used(pool.names, p, name) != 0 - 1:
+                    do add(out, (name, node.3))
+                end
+            end
+        end
+    end
+    return out
+end
+
+func names_not_hidden(pool, hiders, part, place):
+    for hider in hiders:
+        if hider.0 == part:
+            let out = new_buffer()
+            do say(out, pool.source, 1481, say_name_place(pool.source, hider.1, part), atoms1(part))
+            do say(out, pool.source, 12, place, atoms1(part))
+            do say_end(out)
+        end
+    end
+end
+
+-- --------------------------------------------------------------------
+-- Constants
+-- --------------------------------------------------------------------
+-- A value is (its type: int, char for a letter in single quotes, bool or string; its
+-- number, 1 for true; its text), and ("", 0, "") for what has none yet, or never will.
+
+-- Works out the constant first, and before it each one that it needs, in the order they
+-- need each other. waiting holds those begun and not done, each needed by the one before it:
+-- a row of any length takes no stack of the compiler's.
+func const_settle(pool, nodes, first):
+    let names = pool.names
+    let waiting = kids1(first)
+    while count(waiting) > 0:
+        let thing = get(waiting, count(waiting) - 1)
+        let next = const_next(pool, nodes, thing)
+        if next == 0 - 1:
+            do const_work_out(pool, nodes, thing)
+            do shorten(waiting, count(waiting) - 1)
+        elif get(names.looked, next) != 0 - 1:
+            do const_ring(pool, nodes, thing, next)
+        else:
+            do add(waiting, next)
+        end
+    end
+end
+
+-- A constant that this one names and that has no value yet, or -1. The look goes on from
+-- there the next time.
+func const_next(pool, nodes, thing):
+    let names = pool.names
+    let made = get(names.things, thing)
+    if length(get(names.values, thing).0) > 0:
+        return 0 - 1
+    end
+    if get(names.looked, thing) == 0 - 1:
+        do set(names.looked, thing, made.4)
+    end
+    for i in get(names.looked, thing) until made.3:
+        do set(names.looked, thing, i)
+        if get(nodes, i).0 == "name" or get(nodes, i).0 == "dot":
+            let needs = names_constant(pool, nodes, made.0, new_array((string, int)), i)
+            if needs != 0 - 1 and length(get(names.values, needs).0) == 0:
+                return needs
+            end
+        end
+    end
+    return 0 - 1
+end
+
+func const_ring(pool, nodes, thing, needs):
+    let things = pool.names.things
+    let texts = say_three(get(things, thing).5, get(things, needs).5, "")
+    let code = 1482
+    if thing == needs:
+        code = 2482
+    end
+    let out = new_buffer()
+    do say(out, pool.source, code, get(nodes, get(pool.names.looked, thing)).3, texts)
+    if thing != needs:
+        do say(out, pool.source, 3, say_name_place(pool.source, get(nodes, get(things, needs).3).3, get(things, needs).1), texts)
+    end
+    return say_end(out)
+end
+
+-- The nodes of a constant stand in one run, each behind those it is made of, so one pass
+-- gives every node its value. All of them become the last one's, so that nothing of the
+-- way there is left to be read as a part of the program.
+func const_work_out(pool, nodes, thing):
+    let names = pool.names
+    let made = get(names.things, thing)
+    if length(get(names.values, thing).0) > 0:
+        return
+    end
+    let values = new_array((string, int, string))
+    for i in made.4 until made.3:
+        do add(values, const_node(pool, nodes, made.0, made.4, values, i))
+    end
+    let value = const_known(pool, nodes, made.0, made.4, values, made.3 - 1)
+    do set(names.values, thing, value)
+    let atoms = atoms1(concat(value.1))
+    if value.0 == "string":
+        atoms = text_atoms(value.2)
+    elif value.0 == "bool":
+        atoms = atoms1("false")
+        if value.1 == 1:
+            atoms = atoms1("true")
+        end
+    else:
+        -- A refusal can say which constant the number is.
+        do add(atoms, made.5)
+    end
+    let tag = value.0
+    if tag == "string":
+        tag = "str"
+    end
+    for i in made.4 until made.3:
+        do set(nodes, i, (tag, atoms, kids0(), get(nodes, i).3))
+    end
+end
+
+-- The value of the constant in place of node i.
+func const_put(names, nodes, i, thing):
+    let value = get(nodes, get(names.things, thing).4)
+    do set(nodes, i, (value.0, value.1, value.2, get(nodes, i).3))
+end
+
+func const_node(pool, nodes, p, first, values, i):
+    let node = get(nodes, i)
+    let tag = node.0
+    if tag == "int" or tag == "char":
+        return (tag, parse_decimal(get(node.1, 0)), "")
+    elif tag == "bool":
+        return const_bool(get(node.1, 0) == "true")
+    elif tag == "str":
+        return ("string", 0, string_from_atoms(node.1))
+    elif tag == "name" or tag == "dot":
+        let thing = names_constant(pool, nodes, p, new_array((string, int)), i)
+        if thing != 0 - 1:
+            return get(pool.names.values, thing)
+        end
+    elif tag == "not":
+        return const_bool(const_kid(pool, nodes, p, first, values, i, 0, "bool") == 0)
+    elif tag == "neg" or tag == "bnot":
+        let n = const_kid(pool, nodes, p, first, values, i, 0, "int")
+        if tag == "neg":
+            return ("int", 0 - n, "")
+        end
+        return ("int", ~n, "")
+    elif tag == "and" or tag == "or":
+        let a = const_kid(pool, nodes, p, first, values, i, 0, "bool")
+        let b = const_kid(pool, nodes, p, first, values, i, 1, "bool")
+        if tag == "and":
+            return const_bool(a + b == 2)
+        end
+        return const_bool(a + b > 0)
+    elif tag == "eq" or tag == "ne":
+        return const_equality(pool, nodes, p, first, values, i)
+    elif tag == "call" and get(node.1, 0) == "concat":
+        return const_concat(pool, nodes, p, first, values, i)
+    elif count(node.2) == 2 and nc_depth_node_cost(tag) == 1 and tag != "tuple" and tag != "array" and tag != "call":
+        let a = const_kid(pool, nodes, p, first, values, i, 0, "int")
+        return const_operator(pool, node, a, const_kid(pool, nodes, p, first, values, i, 1, "int"))
+    end
+    return ("", 0, "")
+end
+
+func const_bool(b):
+    if b:
+        return ("bool", 1, "")
+    end
+    return ("bool", 0, "")
+end
+
+-- The value of node i, which must have one.
+func const_known(pool, nodes, p, first, values, i):
+    let value = get(values, i - first)
+    if length(value.0) > 0:
+        return value
+    end
+    let node = get(nodes, i)
+    if node.0 == "call" and get(node.1, 0) == ".written":
+        return refuse_word(pool, 482, node.3, "array")
+    elif node.0 == "call" and get(node.1, 0) == "decimal":
+        return refuse_word(pool, 449, node.3, "")
+    elif node.0 == "dot":
+        return const_no_part(pool, nodes, p, node)
+    elif node.0 != "name":
+        return refuse_word(pool, 482, node.3, node.0)
+    end
+    let name = get(node.1, 0)
+    if names_thing(pool.names, p, name) != 0 - 1:
+        return refuse_word(pool, 482, node.3, "call")
+    end
+    do names_beside(pool, p, name, node.3)
+    do names_elsewhere(pool, name, "constant", node.3)
+    let own = names_constants(pool.names, p)
+    do add(own, "true")
+    do add(own, "false")
+    return refuse(pool.source, 3482, node.3, say_three(name, names_near(pool.names, p, name, own, "constant"), ""))
+end
+
+-- Refuses a dot that stands for no constant: a number with a point, NAME.WHAT of a file
+-- that no use line names, or a part of something else.
+func const_no_part(pool, nodes, p, node):
+    let front = get(nodes, get(node.2, 0))
+    if front.0 == "int":
+        return refuse_word(pool, 1431, node.3, "")
+    elif front.0 == "name" and not is_digit(index(get(node.1, 0), 0)) and names_thing(pool.names, p, get(front.1, 0)) == 0 - 1:
+        return say_no_front(pool.source, 4206, new_array(string), names_of_used(pool.names, p), get(front.1, 0), get(node.1, 0), front.3)
+    end
+    return refuse_word(pool, 482, node.3, "dot")
+end
+
+-- The number of kid k of node i, of type want: an int, or a bool.
+func const_kid(pool, nodes, p, first, values, i, k, want):
+    let node = get(nodes, i)
+    let kid = get(node.2, k)
+    let value = const_known(pool, nodes, p, first, values, kid)
+    let got = const_type(value)
+    if got != want:
+        let word = say_word_at(pool.source, node.3)
+        let texts = say_three(say_with_article(got), word, say_with_article(want))
+        do say_add(texts, "")
+        do say_add(texts, say_find(6, say_three(got, word, want), 0).1)
+        do refuse(pool.source, 430, get(nodes, kid).3, texts)
+    end
+    return value.1
+end
+
+func const_type(value):
+    if value.0 == "char":
+        return "int"
+    end
+    return value.0
+end
+
+func const_equality(pool, nodes, p, first, values, i):
+    let node = get(nodes, i)
+    let a = const_known(pool, nodes, p, first, values, get(node.2, 0))
+    let b = const_known(pool, nodes, p, first, values, get(node.2, 1))
+    if const_type(a) != const_type(b):
+        do refuse(pool.source, 1430, node.3, say_three(const_type(a), const_type(b), ""))
+    end
+    return const_bool((a.1 == b.1 and a.2 == b.2) == (node.0 == "eq"))
+end
+
+-- The most bytes that a concat may make for a constant: the compiler takes 30 to 50 of memory for each.
+func const_text_limit():
+    return 1000000
+end
+
+-- The pieces of a concat as print writes them.
+func const_concat(pool, nodes, p, first, values, i):
+    let node = get(nodes, i)
+    if not err_value_builtin_arity_ok("concat", count(node.2)):
+        do refuse(pool.source, 420, node.3, say_three(int_to_str(count(node.2)), say_builtin("concat"), ""))
+    end
+    let out = new_buffer()
+    for kid in node.2:
+        let value = const_known(pool, nodes, p, first, values, kid)
+        if value.0 == "string":
+            do extend(out, value.2)
+        elif value.0 == "int":
+            do extend(out, value.1)
+        elif value.0 == "char":
+            do refuse(pool.source, 473, get(nodes, kid).3, say_three("", "char", ""))
+        elif value.1 == 1:
+            do extend(out, "true")
+        else:
+            do extend(out, "false")
+        end
+    end
+    if buffer_length(out) > const_text_limit():
+        do refuse_word(pool, 5482, node.3, int_to_str(const_text_limit()))
+    end
+    return ("string", 0, freeze(out))
+end
+
+-- What the running program would work out: the compiler's own int is the language's.
+func const_operator(pool, node, a, b):
+    let tag = node.0
+    let n = 0
+    if tag == "lt":
+        return const_bool(a < b)
+    elif tag == "le":
+        return const_bool(a <= b)
+    elif tag == "gt":
+        return const_bool(a > b)
+    elif tag == "ge":
+        return const_bool(a >= b)
+    elif tag == "add":
+        n = a + b
+    elif tag == "sub":
+        n = a - b
+    elif tag == "mul":
+        n = a * b
+    elif tag == "band":
+        n = (a & b)
+    elif tag == "bor":
+        n = (a | b)
+    elif tag == "bxor":
+        n = (a ^ b)
+    elif tag == "shl":
+        n = (a << b)
+    elif tag == "shr":
+        n = (a >> b)
+    elif b == 0:
+        do refuse_word(pool, 4482, node.3, "")
+    elif tag == "div":
+        n = a / b
+    else:
+        n = a % b
+    end
+    return ("int", n, "")
+end
+
+-- --------------------------------------------------------------------
+-- What a running program says of a line
+-- --------------------------------------------------------------------
+
+-- Whether the source is made of files, so that a program that stops names one.
+func names_has_files(pool):
+    return length(get(pool.names.files, 0).path) > 0
+end
+
+-- Numbers the files that the program can stop in, those with a function that is compiled, in
+-- the order it calls them, and gives back their names, each with a newline after it. So
+-- a part that a program does not need leaves nothing in it, not even its name.
+func names_carried(pool, nodes, copies):
+    let out = new_buffer()
+    let n = 0
+    for copy in copies:
+        let k = line_file(place_line(get(nodes, get(get(nodes, pool.program).2, copy.fn)).3))
+        if k != 0 and get(pool.names.files, k - 1).number == 0:
+            let file = get(pool.names.files, k - 1)
+            n = n + 1
+            file.number = n
+            do extend(out, file_leaf(file.path), "\n")
+        end
+    end
+    return freeze(out)
+end
+
+-- A line as the running program has it, in 31 bits: in a program made of files its file's
+-- number times 2^21 and its own (nc_emit_place_helper and core_stop_in_file take it apart).
+func run_line(pool, line):
+    if line_file(line) == 0:
+        return line
+    end
+    if line_number(line) > file_line_limit():
+        do refuse_word(pool, 3405, place_of(line, 0), int_to_str(file_line_limit()))
+    end
+    return (get(pool.names.files, line_file(line) - 1).number << 21) | line_number(line)
+end
+
+func run_lines(pool, funcs):
+    for fn in funcs:
+        for i, line in fn.6: do set(fn.6, i, run_line(pool, line)) end
+    end
+end
 
 -- ====================================================================
 -- NATIVE CODEGEN LINK 4 BACK END
@@ -3809,6 +5010,7 @@ record Pool:
     index: array(int)                -- what a type is found by (nc_type_intern)
     can: array(int)                  -- by entry: what a value may be used for (nc_type_can)
     source: string
+    names: Names                     -- its files, and what they make (names.herb)
     program: int                     -- the program's node
     core_nodes: int                  -- where the core's own nodes begin (nc_core_open),
     core_funcs: int                  -- its functions among the program's,
@@ -3817,12 +5019,12 @@ end
 
 -- Each type that has parts is entered once, so two types are the same exactly
 -- when their numbers are.
-func nc_type_pool_new():
+func nc_type_pool_new(source, files, program):
     let index = new_array(int)
     while count(index) < nc_type_index_size():
         do add(index, 0)
     end
-    return Pool(new_array((int, array(int))), new_array((int, int)), new_array(int), index, new_array(int), "", 0, 0, 0, 0)
+    return Pool(new_array((int, array(int))), new_array((int, int)), new_array(int), index, new_array(int), source, names_new(files), program, 0, 0, 0)
 end
 
 func nc_type_index_size():
@@ -4217,7 +5419,7 @@ func nc_type_name_on(out, pool, nodes, t):
     elif t < 0:
         name = nc_core_want_name(t)
     elif nc_type_is_record(pool, t) and not nc_core_is_map(pool, t):
-        name = get(get(nodes, nc_type_record_decl(pool, t)).1, 0)
+        name = name_with_file(pool.names, get(nodes, nc_type_record_decl(pool, t)))
     end
     if length(name) > 0:
         do append_str(out, name)
@@ -4695,8 +5897,8 @@ func nc_table_check_loop(pool, func_kids, i, n, seen, nodes, main_count, main_pa
     while i < n:
         let fn = get(nodes, get(func_kids, i))
         let name = get(fn.1, 0)
-        if err_is_builtin_name(name):
-            do refuse_word(pool, 429, fn.3, name)
+        if err_is_builtin_name(name_plain(name)):
+            do refuse_word(pool, 429, fn.3, name_plain(name))
         end
         if err_name_seen(seen, name):
             do refuse_word(pool, 1429, fn.3, name)
@@ -4711,7 +5913,7 @@ func nc_table_check_loop(pool, func_kids, i, n, seen, nodes, main_count, main_pa
         i = i + 1
     end
     if main_count != 1:
-        do refuse_word(pool, 3429, 0, "")
+        do refuse_word(pool, 3429, 0, get(pool.names.files, count(pool.names.files) - 1).path)
     end
     if main_params != 0:
         do refuse_word(pool, 2429, main_line, "")
@@ -5103,7 +6305,7 @@ func nc_infer_dot(cx, env, idx):
     if nc_type_is_record(cx.pool, t) and not nc_core_is_map(cx.pool, t):
         do refuse_word(cx.pool, 445, node.3, "")
     end
-    if get(cx.nodes, get(node.2, 0)).0 == "int":
+    if get(cx.nodes, get(node.2, 0)).0 == "int" and not say_is_constant(get(cx.nodes, get(node.2, 0))):
         do nc_no_part(cx, 1431, idx, "", t)
     end
     if not nc_type_is_tuple(cx.pool, t):
@@ -5468,7 +6670,7 @@ func nc_infer_callee(cx, idx):
     if callee.0 == 0:
         do nc_no_function(cx, idx, name)
     end
-    if equal(name, "main"):
+    if equal(name_plain(name), "main"):
         do refuse_word(cx.pool, 421, node.3, "")
     end
     if callee.2 != count(node.2):
@@ -6391,8 +7593,8 @@ func nc_records_check(pool, nodes, prog_idx, recs, i):
         if nc_func_lookup(nodes, prog_idx, name).0 != 0:
             return refuse_word(pool, 1447, decl.3, name)
         end
-        if err_is_builtin_name(name):
-            return refuse_word(pool, 2447, decl.3, name)
+        if err_is_builtin_name(name_plain(name)):
+            return refuse_word(pool, 2447, decl.3, name_plain(name))
         end
         if nc_record_names_dup_loop(nodes, recs, name, 0, 0) > 1:
             return refuse_word(pool, 3447, decl.3, name)
@@ -6482,18 +7684,22 @@ func nc_depth_check(pool, nodes):
     do nc_depth_check_loop(pool, nodes, 0, count(nodes), new_array(int), nc_depth_limit())
 end
 
--- Checks the whole program and types it. Gives back its copies in call order, for
--- lowering, and their signatures, for the scan of the code that lowering makes.
-func nc_verify_ast(nodes, prog_idx, pool):
-    -- Class-mix first, before the function-table check: it makes the parser stop
-    -- cleanly at end-of-input (plant_class_mix), which can drop a trailing main, and
-    -- "no main function" would then hide the real mistake. It is syntax, so it is
-    -- refused in a function nothing calls too.
+-- What the tree itself must be, before any name in it is given its meaning.
+func nc_check_tree(pool, nodes):
+    -- Class-mix first, before the names and the function-table check: it makes the parser
+    -- stop cleanly at the end of its file (plant_class_mix), which can drop a trailing
+    -- main, and "no main function" would then hide the real mistake. It is syntax, so it
+    -- is refused in a function nothing calls too.
     let mix = nc_class_mix_place(nodes)
     if mix > 0:
         do refuse_word(pool, 442, mix, "")
     end
     do nc_depth_check(pool, nodes)
+end
+
+-- Checks the whole program and types it. Gives back its copies in call order, for
+-- lowering, and their signatures, for the scan of the code that lowering makes.
+func nc_verify_ast(nodes, prog_idx, pool):
     do nc_table_check(pool, nodes, prog_idx)
     let prog = get(nodes, prog_idx)
     do nc_records_check(pool, nodes, prog_idx, prog.1, 0)
@@ -6511,8 +7717,8 @@ end
 -- called are compiled.
 --
 -- Its names start with a full stop, which no source can spell: core_sort is .sort in
--- the tree. So is a word: these are not reserved, a program may have a find of its own,
--- and find is .find where it has none (nc_core_retag). A word is no function. What it
+-- the tree. So is a word: these are not reserved, a file may have a find of its own,
+-- and find is .find where it has none (names_call). A word is no function. What it
 -- calls is chosen by the types it is given (nc_core_pick), in each copy anew. The older
 -- words get, count, slice, set and shorten keep their names; a call of one of the first four
 -- that the core answers in some copy is marked (nc_core_mark), so that lowering asks what it is in
@@ -6548,7 +7754,7 @@ end
 
 -- Words of the core's own text, and .written, which the parser makes of [key: value].
 func nc_core_own_word(name):
-    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".text") or equal(name, ".like") or equal(name, ".written")
+    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".text") or equal(name, ".like") or equal(name, ".files") or equal(name, ".written")
 end
 
 func nc_core_is_word(name):
@@ -6580,20 +7786,6 @@ func nc_core_only_answers(name):
     return equal(name, "buffer_length") or equal(name, "buffer_get") or equal(name, "buffer_address")
 end
 
--- Every call of a word that the program has no function for becomes a call of .word.
-func nc_core_retag(nodes, prog_idx):
-    for i in 0 until count(nodes):
-        let node = get(nodes, i)
-        if equal(node.0, "call"):
-            let word = get(node.1, 0)
-            if nc_core_takes(word).1 >= 0 and nc_func_lookup(nodes, prog_idx, word).0 == 0:
-                do set(node.1, 0, concat(".", word))
-            end
-        end
-    end
-    return nodes
-end
-
 -- --------------------------------------------------------------------
 -- Opening it
 -- --------------------------------------------------------------------
@@ -6612,7 +7804,8 @@ func nc_core_open(pool, nodes):
     end
 end
 
--- Parses functions given as text into the program, core_x becoming .x.
+-- Parses functions given as text into the program, core_x becoming .x. In a program made
+-- of files what stops it names one (core_stop_in_file).
 func nc_core_parse(pool, nodes, text):
     let prog = get(nodes, pool.program)
     let from = count(nodes)
@@ -6621,6 +7814,9 @@ func nc_core_parse(pool, nodes, text):
         let node = get(nodes, i)
         if (equal(node.0, "func") or equal(node.0, "call") or equal(node.0, "record")) and nc_marker_match(get(node.1, 0), "core_"):
             let name = slice(get(node.1, 0), 4, length(get(node.1, 0)))
+            if equal(name, "_stop_head") and equal(node.0, "call") and names_has_files(pool):
+                name = "_stop_in_file"
+            end
             do set(node.1, 0, concat(".", slice(name, 1, length(name))))
             if equal(name, "_map") and equal(node.0, "call"):
                 do set(nodes, i, ("record-new", node.1, node.2, node.3))
@@ -6736,7 +7932,7 @@ func nc_core_shape(cx, word, t):
     let before = "("
     if nc_type_is_record(cx.pool, t):
         fields = get(cx.nodes, nc_type_record_decl(cx.pool, t)).1
-        before = concat(get(fields, 0), "(")
+        before = concat(name_plain(get(fields, 0)), "(")
     end
     let b = new_buffer()
     do extend(b, "func core_", name, "(a, b):\n")
@@ -7051,6 +8247,9 @@ func nc_infer_word(cx, env, idx):
         do nc_note(cx, idx, nc_core_arg(cx, 0), 0)
         return nc_core_arg(cx, 0)
     end
+    if equal(name, ".files"):
+        return nc_type_string()
+    end
     if equal(name, ".insert") or equal(name, ".reverse") or equal(name, ".remove"):
         do nc_core_kept(cx, idx)
     end
@@ -7114,7 +8313,7 @@ func nc_infer_piece(cx, env, idx, i):
     let kid = nc_infer_kid(cx, idx, i)
     let t = nc_infer_expr(cx, env, kid)
     if t == nc_type_int() and nc_infer_is_byte(cx, env, kid) and cx.asks < 0:
-        do nc_byte_piece(cx, kid)
+        do nc_byte_piece(cx.pool, cx.nodes, kid)
     end
     if t == nc_type_int() or t == nc_type_string() or t == nc_type_unknown():
         return t
@@ -7779,6 +8978,21 @@ func nc_core_text():
         "end\n",
         "end\n",
         "do append(b, ']')\n",
+        "end\n")
+    do extend(b,
+        "func core_stop_in_file(b, line, word, what):\n",
+        "let names = core_files()\n",
+        "let at = 0\n",
+        "for i in 1 until line / 2097152:\n",
+        "while get(names, at) != '\\n': at = at + 1 end\n",
+        "at = at + 1\n",
+        "end\n",
+        "do extend(b, \"herbert: \")\n",
+        "while get(names, at) != '\\n':\n",
+        "do append(b, get(names, at))\n",
+        "at = at + 1\n",
+        "end\n",
+        "do extend(b, \" line \", line % 2097152, \": \", word, \": \", what)\n",
         "end\n")
     return freeze(b)
 end
@@ -9202,9 +10416,10 @@ func nc_fault_rodata_len():
 end
 
 -- A program that stores with set (has_faultable 2) also has ": set: position "
--- (16 bytes) after those 284 (nc_append_set_fault_rodata).
+-- (16 bytes) after those 284 (nc_append_set_fault_rodata), and so has every program made
+-- of files (3).
 func nc_set_fault_rodata_len(has_faultable):
-    if has_faultable == 2:
+    if has_faultable >= 2:
         return 16
     end
     return 0
@@ -9215,9 +10430,14 @@ end
 -- (50), diag_oom 357 (22), diag_reserve 379 (22), diag_write 401 (60), write_fd2
 -- 461 (46), dec_fd2 507 (75), exit1 582 (12). 594 bytes.
 -- A program that stores with set (has_faultable 2) also carries diag_set at
--- 594 (106), after everything else: 700 bytes.
+-- 594 (106), after everything else: 700 bytes. One made of files (3) carries it
+-- always, and at 700 the place helper (94), which says the file of a line: 794 bytes.
 func nc_fault_helper_len():
     return 594
+end
+
+func nc_fault_place_len():
+    return 94
 end
 
 func nc_fault_diag_set_len():
@@ -9271,8 +10491,11 @@ func nc_entry_layout(has_heap, has_faultable, main_ret, rplan):
     if has_faultable != 0:
         fault_len = nc_fault_helper_len()
     end
-    if has_faultable == 2:
+    if has_faultable >= 2:
         fault_len = fault_len + nc_fault_diag_set_len()
+    end
+    if has_faultable == 3:
+        fault_len = fault_len + nc_fault_place_len()
     end
     let fault_start = heap_len + head_len
     let render_start = fault_start + fault_len
@@ -9314,6 +10537,10 @@ end
 
 func nc_fault_diag_set_rel():
     return nc_fault_helper_len()
+end
+
+func nc_fault_place_rel():
+    return nc_fault_helper_len() + nc_fault_diag_set_len()
 end
 
 func nc_fault_write_fd2_rel():
@@ -10254,10 +11481,42 @@ func nc_emit_diag_dec_r14(buf, dec_off):
     return nc_emit_call_abs(buf, dec_off)
 end
 
-func nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off):
+-- "herbert: line N", N in r14: 25 bytes. In a program made of files a call of the place
+-- helper at place_off (0 where there is none), and a jump over the rest of the 25.
+func nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off):
+    if place_off == 0:
+        buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
+        return nc_emit_diag_dec_r14(buf, dec_off)
+    end
+    buf = nc_emit_call_abs(buf, place_off)
+    do append_str(buf, "\xeb\x12\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc")
+    return buf
+end
+
+-- "herbert: FILE line N", r14 holding 2^21 times the number of the file and N (run_line).
+-- names_off is the program's first text, a line for each file. "herbert: "; mov rcx,r14;
+-- shr rcx,21; lea rsi,[names]; xor edx,edx; then the line of names that rcx counts to, rsi
+-- its start and rdx its length: next: cmp byte [rsi+rdx],10; je +5; inc rdx; jmp next; dec
+-- rcx; jz +9; lea rsi,[rsi+rdx+1]; xor edx,edx; jmp next; it goes out; " line "; mov
+-- rax,r14; and eax,0x1fffff; the decimal; ret. 94 bytes.
+func nc_emit_place_helper(buf, ro_base, names_off, write_off, dec_off):
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 9, write_off)
+    do append_str(buf, "\x4c\x89\xf1\x48\xc1\xe9\x15")
+    let at = buffer_length(buf)
+    do append_str(buf, "\x48\x8d\x35")
+    buf = nc_append_rel32(buf, names_off, at + 7)
+    do append_str(buf, "\x31\xd2\x80\x3c\x16\x0a\x74\x05\x48\xff\xc2\xeb\xf5\x48\xff\xc9\x74\x09\x48\x8d\x74\x16\x01\x31\xd2\xeb\xe7")
+    buf = nc_emit_call_abs(buf, write_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off() + 8, 6, write_off)
+    do append_str(buf, "\x4c\x89\xf0\x25\xff\xff\x1f\x00")
+    buf = nc_emit_call_abs(buf, dec_off)
+    do append(buf, 195)
+    return buf
+end
+
+func nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off, place_off):
     do append_str(buf, "\x49\x89\xcc\x49\x89\xd5\x4d\x89\xd6")
-    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
-    buf = nc_emit_diag_dec_r14(buf, dec_off)
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_sep_index_off(), 18, write_off)
     buf = nc_emit_diag_dec_r12(buf, dec_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_mid_len_off(), 22, write_off)
@@ -10266,22 +11525,21 @@ func nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off):
     return nc_emit_jmp_abs(buf, exit_off)
 end
 
-func nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off):
-    return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_get_off(), write_off, dec_off, exit_off)
+func nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off, place_off):
+    return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_get_off(), write_off, dec_off, exit_off, place_off)
 end
 
 -- set's bounds fault: get's helper with ": set: position " (106 bytes).
-func nc_emit_diag_set(buf, ro_base, write_off, dec_off, exit_off):
-    return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_set_off(), write_off, dec_off, exit_off)
+func nc_emit_diag_set(buf, ro_base, write_off, dec_off, exit_off, place_off):
+    return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_set_off(), write_off, dec_off, exit_off, place_off)
 end
 
 -- rcx = the position, r9 = the count, r10 = the line: "herbert: line N" +
 -- the 16-byte separator at sep_off + "P out of range (count C)" and a
 -- newline. 106 bytes.
-func nc_emit_diag_position_count(buf, ro_base, sep_off, write_off, dec_off, exit_off):
+func nc_emit_diag_position_count(buf, ro_base, sep_off, write_off, dec_off, exit_off, place_off):
     do append_str(buf, "\x49\x89\xcc\x4d\x89\xcd\x4d\x89\xd6")
-    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
-    buf = nc_emit_diag_dec_r14(buf, dec_off)
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
     buf = nc_emit_fault_fragment(buf, ro_base, sep_off, 16, write_off)
     buf = nc_emit_diag_dec_r12(buf, dec_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_mid_cnt_off(), 21, write_off)
@@ -10290,10 +11548,9 @@ func nc_emit_diag_position_count(buf, ro_base, sep_off, write_off, dec_off, exit
     return nc_emit_jmp_abs(buf, exit_off)
 end
 
-func nc_emit_diag_append(buf, ro_base, write_off, dec_off, exit_off):
+func nc_emit_diag_append(buf, ro_base, write_off, dec_off, exit_off, place_off):
     do append_str(buf, "\x49\x89\xcc\x4d\x89\xd6")
-    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
-    buf = nc_emit_diag_dec_r14(buf, dec_off)
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_sep_append_off(), 21, write_off)
     buf = nc_emit_diag_dec_r12(buf, dec_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_mid_byte_off(), 20, write_off)
@@ -10304,10 +11561,9 @@ end
 -- Division or modulo by zero: the site loaded r10 with the operator's line.
 -- mov r14,r10 (3) + "herbert: line " (17) + decimal r14 (8) + ": division by
 -- zero\n" (17) + jmp exit1 (5) = 50 bytes.
-func nc_emit_diag_div(buf, ro_base, write_off, dec_off, exit_off):
+func nc_emit_diag_div(buf, ro_base, write_off, dec_off, exit_off, place_off):
     do append_str(buf, "\x4d\x89\xd6")
-    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
-    buf = nc_emit_diag_dec_r14(buf, dec_off)
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_sep_div_off(), 19, write_off)
     return nc_emit_jmp_abs(buf, exit_off)
 end
@@ -10724,14 +11980,23 @@ func nc_emit_fault_exit1(buf):
     return buf
 end
 
-func nc_emit_fault_helpers(buf, ro_base, helper_start):
+-- Where the place helper is, 0 in a program that is one text.
+func nc_fault_place_off(helper_start, has_faultable):
+    if has_faultable == 3:
+        return helper_start + nc_fault_place_rel()
+    end
+    return 0
+end
+
+func nc_emit_fault_helpers(buf, ro_base, helper_start, has_faultable):
     let write_off = helper_start + nc_fault_write_fd2_rel()
     let dec_off = helper_start + nc_fault_dec_fd2_rel()
     let exit_off = helper_start + nc_fault_exit1_rel()
-    buf = nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off)
-    buf = nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off)
-    buf = nc_emit_diag_append(buf, ro_base, write_off, dec_off, exit_off)
-    buf = nc_emit_diag_div(buf, ro_base, write_off, dec_off, exit_off)
+    let place_off = nc_fault_place_off(helper_start, has_faultable)
+    buf = nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off, place_off)
+    buf = nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off, place_off)
+    buf = nc_emit_diag_append(buf, ro_base, write_off, dec_off, exit_off, place_off)
+    buf = nc_emit_diag_div(buf, ro_base, write_off, dec_off, exit_off, place_off)
     buf = nc_emit_diag_oom(buf, ro_base, write_off, exit_off)
     buf = nc_emit_diag_reserve(buf, ro_base, write_off, exit_off)
     buf = nc_emit_diag_write(buf, ro_base, write_off, dec_off, exit_off)
@@ -10741,12 +12006,19 @@ func nc_emit_fault_helpers(buf, ro_base, helper_start):
 end
 
 -- diag_set, right after the block above, only in a program that stores with
--- set (has_faultable 2); it uses the block's write, decimal and exit helpers.
-func nc_emit_set_fault_helper(buf, ro_base, helper_start, has_faultable):
-    if has_faultable != 2:
+-- set (has_faultable 2) or is made of files (3), and then the place helper; they use the
+-- block's write, decimal and exit helpers. The files' names are the program's first text.
+func nc_emit_more_fault_helpers(buf, ro_base, helper_start, has_faultable, names_off):
+    if has_faultable < 2:
         return buf
     end
-    return nc_emit_diag_set(buf, ro_base, helper_start + nc_fault_write_fd2_rel(), helper_start + nc_fault_dec_fd2_rel(), helper_start + nc_fault_exit1_rel())
+    let write_off = helper_start + nc_fault_write_fd2_rel()
+    let dec_off = helper_start + nc_fault_dec_fd2_rel()
+    buf = nc_emit_diag_set(buf, ro_base, write_off, dec_off, helper_start + nc_fault_exit1_rel(), nc_fault_place_off(helper_start, has_faultable))
+    if has_faultable == 3:
+        buf = nc_emit_place_helper(buf, ro_base, names_off, write_off, dec_off)
+    end
+    return buf
 end
 
 func nc_emit_rdi_store_rax(buf, mag):
@@ -11753,8 +13025,8 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
         end
         if has_faultable != 0:
             let ro_base = code_len + nc_rodata_len(strings) - nc_fault_rodata_len() - nc_set_fault_rodata_len(has_faultable)
-            buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan))
-            buf = nc_emit_set_fault_helper(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+            buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+            buf = nc_emit_more_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable, code_len)
         end
         ck = nc_emit_entry_check(start_len, buf, layout.5, "entry-fault")
         if ck != 0:
@@ -11781,8 +13053,8 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
     end
     if has_faultable != 0:
         let ro_base = code_len + nc_rodata_len(strings) - nc_fault_rodata_len() - nc_set_fault_rodata_len(has_faultable)
-        buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan))
-        buf = nc_emit_set_fault_helper(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+        buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+        buf = nc_emit_more_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable, code_len)
     end
     ck = nc_emit_entry_check(start_len, buf, layout.5, "entry-fault")
     if ck != 0:
@@ -12013,7 +13285,7 @@ func nc_append_fault_rodata(strings):
 end
 
 -- set's separator, after the fault rodata, for a program that stores with set
--- (nc_drive appends it when has_faultable is 2): nc_fault_sep_set_off.
+-- (nc_drive appends it when has_faultable is 2 or 3): nc_fault_sep_set_off.
 func nc_append_set_fault_rodata(strings):
     do add(strings, ": set: position ")
     return strings
@@ -12063,26 +13335,30 @@ func nc_drive(source):
     -- Diagnostic priority is lexical, then structural, then native AST/type
     -- checks; this does not promise the globally earliest source-position error.
     -- This is an interim two-pass front end, not checked AST construction.
-    let tokens = nc_check_source(source)
-    let parsed_nodes = pool_new()
-    let parsed = parse_program(tokens, 0, parsed_nodes)
-    let nodes = retag_do_calls(nc_core_retag(retag_record_calls(parsed_nodes, parsed.0), parsed.0))
-    let type_pool = nc_type_pool_new()
-    type_pool.source = source
-    type_pool.program = parsed.0
-    let typed = nc_verify_ast(nodes, parsed.0, type_pool)
-    let prog = lower_program_poly(nodes, parsed.0, type_pool, typed.0)
+    let files = files_read(source)
+    let nodes = pool_new()
+    let program = files_parse(files, nodes)
+    let type_pool = nc_type_pool_new(source, files, program)
+    do nc_check_tree(type_pool, nodes)
+    do names_settle(type_pool, nodes)
+    nodes = retag_do_calls(retag_record_calls(nodes, program))
+    let typed = nc_verify_ast(nodes, program, type_pool)
+    let prog = lower_program_poly(nodes, program, type_pool, typed.0)
     let has_faultable = nc_prog_has_faultable(prog)
+    if names_has_files(type_pool):
+        has_faultable = 3
+    end
     if has_faultable != 0:
         do nc_append_fault_rodata(prog.1)
     end
-    if has_faultable == 2:
+    if has_faultable >= 2:
         do nc_append_set_fault_rodata(prog.1)
     end
     let analyzed = nc_analyze_program(type_pool, prog, typed.1)
     if analyzed.0 != 0:
         do nc_fail(analyzed.0, 0, "")
     end
+    do run_lines(type_pool, prog.0)
     let metas = analyzed.1
     let main_ret = get(metas, prog.2).ret
     -- link11/link12: if main returns a renderable AGGREGATE (int/bool/string/tuple,
@@ -12138,6 +13414,7 @@ end
 --   line N: what is wrong, and what to do (ERR NNN)
 --       the source line
 --             ^^^^
+-- with the file's path before the line when the source is made of several files,
 -- and, when another place explains the first, one or two more such blocks without a
 -- number. All the words are in one catalogue (say_catalogue): a new message is a
 -- row there and a call of refuse with its number, its place (place_of) and the
@@ -12172,7 +13449,7 @@ end
 -- refused (a . and a > together do), and a way to word it that has none comes to that.
 -- The rows stand in functions of 64 at most, which is what one concat takes.
 func say_catalogue():
-    return concat(say_lexical_rows(), say_line_rows(), say_value_rows(), say_form_rows(), say_statement_rows(), say_word_rows(), say_advice_rows(), say_name_rows(), say_type_rows(), say_core_rows(), "_ -- the program goes wrong here\n")
+    return concat(say_lexical_rows(), say_line_rows(), say_value_rows(), say_form_rows(), say_statement_rows(), say_word_rows(), say_advice_rows(), say_name_rows(), say_type_rows(), say_core_rows(), say_file_rows(), "_ -- the program goes wrong here\n")
 end
 
 func say_lexical_rows():
@@ -12231,8 +13508,8 @@ func say_line_rows():
         "215 . else if -- another test in an 'if' is 'elif', one word, with no 'end' of its own\n",
         "215 . else -- a ':' is missing after 'else'\n",
         "215 . _ else -- an 'if' is a statement and gives no value: make the name with let before it, then give it its value inside\n",
-        "205|207|212|215|225 + f|r|b|u|F \"* -- text has no letter in front of its quotes; a value goes beside it, as in print(\"n is \", n)\n",
-        "205|207|212|215 + 0 x*|b*|o* -- a number is written in decimal digits only\n",
+        "205|207|212|215|225|2221 + f|r|b|u|F \"* -- text has no letter in front of its quotes; a value goes beside it, as in print(\"n is \", n)\n",
+        "205|207|212|215|2221 + 0 x*|b*|o* -- a number is written in decimal digits only\n",
         "205|207|212|215 . _ in -- there is no 'in' here: has(x, y) asks whether y is in x, an array, a map or a text\n",
         "215 . _ is -- two values are compared with == and !=\n",
         "205|207|212|215 . _ = > -- '=>' means nothing here; 'greater or equal' is written '>='\n",
@@ -12242,8 +13519,9 @@ func say_line_rows():
         "205|207|212|215 . _ not in -- there is no 'in' here: not has(x, y) asks whether y is missing from x, an array, a map or a text\n",
         "205|207|212|215 . _ not -- 'not' stands in front of what it turns round: a != b, or not (a == b)\n",
         "205|207|212|215 , new I ( -- a record is made without 'new': {b}(...)\n",
-        "205|207|212|215 . N x|X N|I|( -- write '*' to multiply\n",
-        "205|207|212|215 . N _* -- a number has no '_' in it; write its digits alone\n",
+        "205|207|212|215 , new I . I ( -- a record is made without 'new': {b}.{d}(...)\n",
+        "205|207|212|215|2221 . N x|X N|I|( -- write '*' to multiply\n",
+        "205|207|212|215|2221 . N _* -- a number has no '_' in it; write its digits alone\n",
         "207 . _ = -- a call takes values alone, without names for them; to compare, write '=='\n",
         "212 . let|, = -- a name belongs after '{a}', before the '='\n",
         "205|212|215 . _ = -- '=' gives a name its value; to compare, write '=='\n")
@@ -12258,9 +13536,10 @@ func say_value_rows():
         "205|207|212|215 . print|write|stop|show|count|get|has|find|slice|join|concat|zeros|letter|rising|falling|keys|values|remove|insert|reverse|freeze|new_array|new_map|length|index|equal -- something is missing before '{b}'; if '{a}' is a call, its brackets: {a}(...)\n",
         "215 . -- an operator or a ':' is missing before '{b}'\n",
         "215 > -- this line needs a ':' at its end\n",
-        "1212|6212 ^ _ : = -- a value is given with '=' alone: write '=' in place of ':='\n",
+        "1212|1221|6212 ^ _ : = -- a value is given with '=' alone: write '=' in place of ':='\n",
         "202 ^ (|, : -- a ')' is missing before the ':'\n",
-        "1212 ^ _ : -- types are worked out, not written: a name stands alone\n",
+        "1212|1221 ^ _ : N|\"*|'*|true|false|- -- a value is given with '=': write '=' in place of ':'\n",
+        "1212|1221 ^ _ : -- types are worked out, not written: a name stands alone\n",
         "3202 ^ _ : int|bool|string|buffer|array|(|I -- types are worked out, not written: a name stands alone\n",
         "3202|7202 ^ _ : -- a ')' is missing before the ':'\n",
         "2202|2213|3202 ^ _ - I -- a name is one word, with no '-' in it: {a}_{c}\n",
@@ -12269,7 +13548,8 @@ func say_value_rows():
         "202|3202 ^ _ = -- a parameter is only its name; it has no value of its own\n",
         "202 > ,|( -- a parameter's name, or a ')', is missing after '{a}'\n",
         "202 > -- a function starts with func NAME(a, b):\n",
-        "202 ^ _ W -- '{b}' is a word of the language and cannot be a name\n",
+        "221 > constant -- a constant is written constant NAME = VALUE\n",
+        "202|221 ^ _ W -- '{b}' is a word of the language and cannot be a name\n",
         "202 -- a function starts with func NAME(a, b):\n",
         "2202 < -- brackets belong after '{a}', even with nothing in them: func {a}():\n",
         "3202 . -- a ',' or a ')' is missing before '{b}'\n",
@@ -12303,7 +13583,7 @@ func say_value_rows():
         "3206 ^ I|\"* -- a call names its function first: {b}({a}, ...)\n",
         "3206 -- a call names its function first: {b}(...)\n",
         "206 > -- a position in a tuple, or a field's name, is missing after this '.'\n",
-        "206 -- after a '.' comes a position in a tuple, as in t.0; names after a '.' need a record\n")
+        "206 -- after a '.' comes a position in a tuple, as in t.0; a name there belongs to a record, or to a file that a use line names\n")
 end
 
 -- A type, a record, a body with nothing in it, the header of a loop.
@@ -12348,20 +13628,23 @@ end
 -- A line that is no statement.
 func say_statement_rows():
     return concat(
-        "1212|6212 ^ _ == -- '==' compares; to give a value, write '='\n",
+        "1212|1221|6212 ^ _ == -- '==' compares; to give a value, write '='\n",
         "1212 ^ mut|var|const|auto _ = -- a name is made with 'let' alone: let {b} = ...\n",
         "1212 ^ _ . I = -- a field takes a value without 'let': {a}.{c} = ...\n",
         "1212 ^ _ . _ . I -- a field takes a value without 'let'; take that word out\n",
         "1212 ^ _ . N -- a part of a tuple takes no value; make the tuple again whole: {a} = (...)\n",
         "1212 ^ _ +|-|*|/|% = -- write {a} = {a} {b} ..., without 'let'\n",
-        "1212 ^ _ - N = -- a name is one word, with no '-' in it: {a}_{c}\n",
+        "1212|1221 ^ _ - N = -- a name is one word, with no '-' in it: {a}_{c}\n",
         "1212 ^ _ - N -- an '=' is missing after '{a}': let {a} = {c}, or let {a} = -{c}\n",
-        "1212 ^ _ - I|W -- a name is one word, with no '-' in it: {a}_{c}\n",
+        "1212|1221 ^ _ - I|W -- a name is one word, with no '-' in it: {a}_{c}\n",
+        "2221 ^ N , N -- a number has no ',' in it, as in 1200\n",
+        "1221|2221 ^ _ , -- a constant is one name and its value; write a line for each\n",
         "1212 . _ I = -- a name is one word, with no blank in it: {a}_{b}; two names have a ',' between them\n",
-        "1212 . _ I I = -- a name is one word, with no blank in it: {a}_{b}_{c}\n",
+        "1221 . _ I = -- a name is one word, with no blank in it: {a}_{b}\n",
+        "1212|1221 . _ I I = -- a name is one word, with no blank in it: {a}_{b}_{c}\n",
         "1212 . _ [ -- an item is replaced without 'let': do set({a}, i, v)\n",
-        "1212 . -- an '=' is missing before '{b}'\n",
-        "1212 > -- an '=' is missing after '{a}'\n",
+        "1212|1221 . -- an '=' is missing before '{b}'\n",
+        "1212|1221 > -- an '=' is missing after '{a}'\n",
         "212 > let|, -- a name belongs after '{a}'\n",
         "212 ^ let|, W -- '{b}' is a word of the language and cannot be a name\n",
         "212 . let|, N -- a name starts with a letter, not with '{b}'\n",
@@ -12375,7 +13658,7 @@ func say_statement_rows():
         "205|212 ^ N , N -- a number has no ',' in it, as in 1200; two values go together in brackets, as in return (1, 2)\n",
         "205|212 ^ _ , -- several values go together in brackets, as in return (a, b)\n",
         "205|212 . \"* -- an operator is missing before '{b}'; a quote inside text is written \\\"\n",
-        "205|212 . -- an operator is missing before '{b}', or it belongs on a line of its own\n",
+        "205|212|2221 . -- an operator is missing before '{b}', or it belongs on a line of its own\n",
         "205|212 ^ _ P|N -- a line cannot start with '{b}'\n",
         "4212 ^ _ _ +|-|*|/|% I|N|(|- -- this line works out a value and keeps it nowhere; write {b} = {b} {c} ... to keep it, or return {b} {c} ... to give it back\n",
         "212 ^ _ _ +|-|*|/|%|&|^|| = -- write {b} = {b} {c} ...\n",
@@ -12397,6 +13680,8 @@ func say_statement_rows():
         "6212 < _ +|-|*|/|% -- write ... .{a} = ... .{a} {b} ... to change the field, or return ... .{a} {b} ... to give the value back\n",
         "6212 . _ I|N|\"*|'* -- an '=' is missing before '{b}'\n",
         "6212 < -- this line works out a value and keeps it nowhere; a field takes one with '=', and return gives it back\n",
+        "9212 -- name what the call gives first: let p = {b}.{d}(...), and then p.x = ...\n",
+        "8212 -- a call on a line of its own starts with 'do': do {b}.{d}(...)\n",
         "3212 -- a call on a line of its own starts with 'do': do {b}(...)\n")
 end
 
@@ -12428,7 +13713,13 @@ func say_word_rows():
         "204|419 ^ _ list|List|Array|vector|array -- an array is written [1, 2], and an empty one is new_array(int)\n",
         "419 ^ _ reversed -- do reverse(a) turns an array round\n",
         "212|419 ^ _ range|enumerate|foreach|until|loop|repeat -- a loop counts with for i in 0 until 10: and goes through items with for x in items:\n",
-        "201|205|212 ^ _ var|const|auto|val|mut|int|string|bool|dim|my|local -- a new name is made with 'let': let n = 5\n",
+        "3201 ^ _ I = -- '{b}' changes, so it is made inside a function: let {b} = ... in main; another function is given it, and gives the new value back with return\n",
+        "3201 -- '{c}' changes, so it is made inside a function: let {c} = ... in main; another function is given it, and gives the new value back with return\n",
+        "4201 -- outside a function a name keeps one value, a number, true or false, or text; make this in main, with let, and hand it to the functions that need it\n",
+        "201 ^ _ let|var|const|auto|val|final|define|int|string|bool I = -- outside a function a name is made with constant, and keeps its value: constant {c} = ...\n",
+        "201 ^ _ I = -- outside a function a name is made with constant, and keeps its value: constant {b} = ...\n",
+        "201 ^ _ let|var|const|auto|val|final|define|int|string|bool -- outside a function a name is made with constant, and keeps its value: constant NAME = VALUE\n",
+        "205|212 ^ _ var|const|auto|val|mut|int|string|bool|dim|my|local -- a new name is made with 'let': let n = 5\n",
         "201|205|212 ^ _ endif|endwhile|endfor|endfunc|endfunction|fi|done|wend -- a block closes with 'end', and nothing more\n",
         "205|212 ^ _ next -- a block closes with 'end'; to go on with the next item of a loop write continue\n",
         "205|212 ^ _ elseif|elsif|elsf|elf -- another test in an 'if' starts with 'elif'\n",
@@ -12436,7 +13727,7 @@ func say_word_rows():
         "201|205|212 ^ _ def|function|fn|fun|proc|sub -- a function starts with 'func' and stands outside every other one\n",
         "201|205|212 ^ _ class|struct|type|enum|interface -- a record is written outside every func: record NAME: ... end\n",
         "205|212 ^ _ try|catch|except|raise|throw|with|finally -- there are no exceptions: a function gives back a value that says it failed\n",
-        "201|205|212 ^ _ import|include|use|using|require|from|package|module -- libraries go in front of a program when it is built: make program SOURCE=... SUPPORT=everyday\n",
+        "201|205|212 ^ _ import|include|using|require|from|package|module -- a file says first which others it uses: use files, text\n",
         "205|212 ^ _ pass -- a body needs one line that does something\n",
         "2212 -- only a name takes a value with '='; an item of an array is replaced with do set(a, i, v), and a map's with do set(m, key, v)\n",
         "7212 ^ _ get -- name the item first: let p = get(a, i), and then p.x = ...\n",
@@ -12449,8 +13740,9 @@ func say_word_rows():
         "205 ^ _ do -- 'do' is followed by one call: do NAME(...)\n",
         "205|212 -- a line starts with let, return, do, if, while or for, or gives a name a value: NAME = ...\n",
         "201 ^ _ I ( -- a function starts with 'func', as in func {b}(...):, and a call stands inside one, as in do {b}(...)\n",
-        "201 ~ _ func|record -- no line starts with '{b}'; did you mean '{f}'?\n",
-        "201 -- only func and record stand outside a function; put this inside func main(): ... end\n",
+        "201 ^ _ Use|USE|uses|Uses|used|usr|user I -- no line starts with '{b}'; did you mean 'use'?\n",
+        "201 ~ _ func|record|constant -- no line starts with '{b}'; did you mean '{f}'?\n",
+        "201 -- only use, func, record and constant stand outside a function; put this inside func main(): ... end\n",
         "204 < do W -- 'do' stands in front of a call and nothing else; take it out\n",
         "204 . =|return|(|, if|while|for -- '{b}' is a statement and gives no value: make the name with let before it, then give it its value inside\n",
         "204 . _ W -- a value belongs here, and '{b}' is a word of the language\n",
@@ -12532,10 +13824,17 @@ func say_name_rows():
     return concat(
         "4 ^ E -- the compiler broke a rule of its own; please report it\n",
         "4 -- the compiler broke a rule of its own ({a}); please report it\n",
-        "404|7404 ^ None|null|nil|NULL|Nil|undefined|void|nothing -- there is no '{a}': return alone gives nothing back; where a value may be missing, use one that cannot occur, or keep a bool beside it\n",
+        "404|7404|3482 ^ None|null|nil|NULL|Nil|undefined|void|nothing -- there is no '{a}': return alone gives nothing back; where a value may be missing, use one that cannot occur, or keep a bool beside it\n",
         "404 ^ _ E -- there is no '{a}' here; make it first: let {a} = ...\n",
         "7404 ^ _ E -- there is no '{a}' here; make it first: let {a} = ..., or write \"{a}\" if it is text\n",
-        "404|7404 -- there is no '{a}' here; did you mean '{b}'?\n",
+        "9404|10404 ^ sys|System|process|os _ exit|abort -- do stop(\"why\") ends the program with a message, do process_exit(0) without one\n",
+        "9404|10404 ^ sys|System|process|os _ argv|args|Args -- program_arguments() gives the words that are typed behind the program's name (lib/program.herb)\n",
+        "9404|10404 ^ sys|System|process|os|console|Console _ stdin|in|Stdin|readLine|ReadLine -- program_ask(\"Name? \").1 is one line that is typed (lib/program.herb), and stdin_read().1 all of standard input\n",
+        "9404|10404 ^ console|Console _ -- a line of text is written with do print(\"hello\")\n",
+        "9404|10404 ^ sys|System|process|os _ out|err|error|stdout|stderr|Stdout|Stderr|log|print|println|printf|write -- a line of text is written with do print(\"hello\")\n",
+        "9404 ^ _ E -- there is no '{a}' here; make it first, let {a} = ..., or put use {a} at the top if it is a file\n",
+        "10404 -- there is no '{a}' here; did you mean '{b}'? If '{a}' is a file too, put use {a} at the top\n",
+        "404|7404|9404 -- there is no '{a}' here; did you mean '{b}'?\n",
         "1404 -- only main may call {a}; read the text there and pass it to this function\n",
         "2404 -- '{a}' is used before the line that makes it\n",
         "3404 -- '{a}' was made inside a block and ended with it; make it before the block, then change it inside\n",
@@ -12543,6 +13842,7 @@ func say_name_rows():
         "6404 ^ _ _ E -- there is no '{a}' here; make it first, or take it as a parameter: the '{a}' in '{b}' is that function's own\n",
         "6404 -- there is no '{a}' here, and the one in '{b}' is that function's own; did you mean '{c}'?\n",
         "4404 -- '{a}' needs its brackets here: {b}\n",
+        "8404|8419 -- '{a}' is a file that this one uses; what it makes is written {a}.NAME\n",
         "405 -- this stands inside more than {a} brackets, signs and blocks, the compiler's limit; give an inner part a name with let, or its own function\n",
         "406 -- function '{b}' gives a value on one path and nothing on another; give one on every path, or on none\n",
         "411 -- main reads standard input more than once; read it once with let input = stdin_read(), and pass input.1 on\n",
@@ -12557,7 +13857,8 @@ func say_name_rows():
         "429 -- the language has a function '{a}' already; give this one another name\n",
         "1429 -- function '{a}' is made twice; give one of them another name\n",
         "2429 -- main takes no parameters: write func main():\n",
-        "3429 -- there is no func main(), where a program starts\n")
+        "3429 ^ E -- there is no func main(), where a program starts\n",
+        "3429 -- {a} has no func main(), where a program starts; a file that others use is checked with the program that uses it\n")
 end
 
 -- Values and their types, records and loops.
@@ -12676,6 +13977,70 @@ func say_core_rows():
         "477 ^ _ _ E -- '{b}' never comes back, so '{a}' gets no value to work with; call it on a line of its own: do {b}(...)\n",
         "477 ^ _ _ map* -- the third value is worked out first, so this always stops; write if not has(m, key): do {b}(...) end in front, and get(m, key) here\n",
         "477 -- the third value is worked out first, so this always stops; write if i >= count(a): do {b}(...) end in front, and get(a, i) here\n")
+end
+
+-- Files, constants and use lines.
+func say_file_rows():
+    return concat(
+        "12 -- here '{a}.' means the file\n",
+        "4206 -- there is no '{a}' here; a file that is used is named first: use {a}\n",
+        "221 -- a constant is written constant NAME = VALUE\n",
+        "2221 ^ _ = -- '=' gives a name its value; to compare, write '=='\n",
+        "222 ^ _ \"* -- a file is named without quotes: use files, text\n",
+        "222 ^ _ * -- name what is taken: use name, size from deck\n",
+        "222 ^ _ .|/|~ -- a file is named without its folder: use files, text; it lies beside this one, or in the library\n",
+        "222 . _ W -- '{b}' is a word of the language, so no file that is used can have that name\n",
+        "222 > -- a name belongs after '{a}': use files, text for whole files, or use name, size from deck for names of one\n",
+        "222 -- a name belongs here: use files, text for whole files, or use name, size from deck for names of one\n",
+        "1222 ^ _ . herb -- a file is named without its '.herb': use {a}\n",
+        "1222 ^ _ . -- a file is named alone here: use {a}, and then {a}.{c}; or use {c} from {a}\n",
+        "1222 ^ _ / -- a file is named without its folder: use files, text; it lies beside this one, or in the library\n",
+        "1222 ^ _ - -- a file that is used is called by one word, with no '-' in it; write _ for each, in the file's own name too\n",
+        "1222 ^ _ as -- a file keeps its name, and so does what is taken from one; take out 'as' and the name behind it\n",
+        "1222 ^ _ , -- one file stands behind 'from'; give each other one a use line of its own\n",
+        "1222 ^ _ : -- a use line has no ':'; for names of one file write use NAME, NAME from {a}\n",
+        "1222 ^ _ and -- a ',' stands between two names, not 'and'\n",
+        "1222 ^ _ use|func|record|constant -- the names of a use line stand alone on it; put '{b}' on the next line\n",
+        "1222 < use I -- one use line names them all: use files, text; take this 'use' out\n",
+        "1222 < from I -- the names to take stand before 'from', with no ',' behind the last: use name, size from deck\n",
+        "1222 ^ _ I -- a ',' is missing before '{b}'\n",
+        "1222 -- the names of a use line stand alone on it; take out '{b}'\n",
+        "3222 -- use lines come first in a file, above everything else\n",
+        "5452 -- '{a}' is a constant, and means that everywhere in this file; pick another name\n",
+        "3405 -- this line stands behind line {a} of its file, the last that a program made of files can name; make two files of it\n",
+        "481 -- '{a}' is a constant, and nothing changes it; give the new value a name of its own with let, or, if '{a}' is to change, make it with let in main\n",
+        "1481 -- '{a}' is a file that this function uses, too; give this one another name\n",
+        "2481 -- '{a}' is a file that this one uses; pick another name here\n",
+        "3481 -- '{a}' already means something in this file; leave it out here, and write {b}.{a}\n",
+        "4481 -- '{a}' is a word of the language; pick another name for the constant\n",
+        "5481 -- '{a}' is another file, and what is made there cannot be given a value here\n",
+        "6481 -- '{a}' is made twice in this file; give one of the two another name\n",
+        "482 ^ call -- a constant is worked out while the program is built, and concat is all that can be called there; call this in a function\n",
+        "482 ^ array -- a constant is a number, true or false, or text; an array and a map are made in a function, with let\n",
+        "482 ^ tuple -- a constant is one value: a number, true or false, or text\n",
+        "482 -- a constant is a number, true or false, or text, made of these, of other constants, signs and concat\n",
+        "1482 -- '{a}' needs '{b}' first, and '{b}' needs '{a}', so neither can be worked out; write out the value of one\n",
+        "2482 -- '{a}' is made from itself; write out its value\n",
+        "3482 ^ _ E -- there is no constant '{a}' here; make it too, constant {a} = ..., or write \"{a}\" if it is text\n",
+        "3482 -- there is no constant '{a}' here; did you mean '{b}'?\n",
+        "4482 -- this divides by 0\n",
+        "5482 -- this text is longer than {a} bytes, the most that concat may make for a constant; put it together in a function\n",
+        "483 -- the file '{a}' is not in this source; it goes in front, behind a line that says '-- part: {a}.herb'\n",
+        "1483 -- this file is '{a}' itself, so take the name out here; inside it, what it makes is called without '{a}.'\n",
+        "2483 ^ E -- a line that starts '-- part: ' names a file, and this one names none\n",
+        "2483 -- the file '{a}' cannot be used by another: its name has to be one word of letters, digits and _, and none of the language's own\n",
+        "3483 -- two files are called '{a}', {b} and {c}; a program has one of each name\n",
+        "4483 -- this program is made of more than {a} files, the compiler's limit\n",
+        "484 ^ _ _ E -- the file '{b}' has no '{a}'\n",
+        "484 -- the file '{b}' has no '{a}'; did you mean '{c}'?\n",
+        "2484 -- '{a}' is a constant, and takes no brackets\n",
+        "3484 -- '{b}.{a}' needs its brackets here: {b}.{a}(...)\n",
+        "4484 ^ _ constant -- '{a}' is a constant and no type; a record of another file is written FILE.NAME\n",
+        "4484 -- '{a}' is a function and no type; a record of another file is written FILE.NAME\n",
+        "6484 -- '{a}' is made in another file: put use {b} at the top of this one, and write {b}.{a}\n",
+        "8484 -- '{a}' is a constant of the file '{b}': write {b}.{a}\n",
+        "9484 -- '{a}' is made in the program's own file, '{b}', and no use line can say that name; move it to a file that both use\n",
+        "7484 -- '{a}' is made in two files, '{b}' and '{c}'; write {b}.{a} or {c}.{a}\n")
 end
 
 -- --------------------------------------------------------------------
@@ -12902,8 +14267,45 @@ func say_cut(text, n):
     return freeze(out)
 end
 
--- The words of a row with its texts in them, each of 140 bytes at most.
-func say_words(out, words, texts, near):
+-- A text as a line of the file called own would have it. A name that another file makes
+-- is PART, a byte 1 and NAME in the tree (name_in_file): PART.NAME to every file but its own.
+-- A byte 2 stands in front of a PART that need not be one word (name_with_file).
+-- (One that starts with its file's name, text_split, is called so everywhere for as long as
+-- names_old_way finds it.) A source that is one text (own is "") has none.
+func say_spoken(text, own):
+    if length(own) == 0:
+        return text
+    end
+    let out = new_buffer()
+    let from = 0
+    for i in 0 until length(text):
+        if index(text, i) == '\x01':
+            let part = i
+            while part > from and is_ident_cont(index(text, part - 1)):
+                part = part - 1
+            end
+            let mark = say_upto(slice(text, 0, i), from, '\x02')
+            if mark < i:
+                do append_str_loop(out, text, from, mark)
+                from = mark + 1
+                part = from
+            end
+            if slice(text, part, i) == own or nc_marker_match(slice(text, i + 1, length(text)), concat(slice(text, part, i), "_")):
+                do append_str_loop(out, text, from, part)
+            else:
+                do append_str_loop(out, text, from, i)
+                do append(out, '.')
+            end
+            from = i + 1
+        end
+    end
+    do append_str_loop(out, text, from, length(text))
+    return freeze(out)
+end
+
+-- The words of a row with its texts in them, each of 140 bytes at most, about a line of
+-- the file called own.
+func say_words(out, words, texts, near, own):
     let i = 0
     while i < length(words):
         if index(words, i) == '{':
@@ -12912,7 +14314,7 @@ func say_words(out, words, texts, near):
             if which < 5:
                 text = say_text_at(texts, which)
             end
-            do append_str(out, say_cut(text, 140))
+            do append_str(out, say_cut(say_spoken(text, own), 140))
             i = i + 3
         else:
             do append(out, index(words, i))
@@ -12981,8 +14383,8 @@ end
 -- The line of a place, where it starts and stops, and the byte the place names. A
 -- place with column 0 is the first thing on its line.
 func say_line(source, place):
-    let line = place_line(place)
-    let from = 0
+    let line = line_number(place_line(place))
+    let from = file_of(source, line_file(place_line(place))).1
     while line > 1 and from < length(source):
         if index(source, from) == '\n':
             line = line - 1
@@ -13059,12 +14461,17 @@ end
 
 -- One block: the line, its words with the number, the excerpt.
 func say_block(out, source, code, place, row, texts):
+    let path = file_of(source, line_file(place_line(place))).0
     if place == 0:
         do append_str(out, "program: ")
-    else:
-        do extend(out, "line ", place_line(place), ": ")
+    elif length(path) > 0:
+        do say_shown(out, path, 0, length(path), '?')
+        do append_str(out, " ")
     end
-    do say_words(out, row.1, texts, row.2)
+    if place != 0:
+        do extend(out, "line ", line_number(place_line(place)), ": ")
+    end
+    do say_words(out, row.1, texts, row.2, file_called(path))
     if code > 99:
         do extend(out, " (ERR ", code % 1000, ")")
     end
@@ -13218,9 +14625,9 @@ func say_is_unit(tokens, i):
     return tok_is_ident_text(tokens, i, "func") or err_is_record_head(tokens, i)
 end
 
--- The same, or the ref in front of a record.
+-- The same, or the ref in front of a record, or a constant.
 func say_starts_unit(tokens, i):
-    return say_is_unit(tokens, i) or err_is_ref_record_head(tokens, i)
+    return say_is_unit(tokens, i) or err_is_ref_record_head(tokens, i) or (tok_is_ident_text(tokens, i, "constant") and err_is_valid_name_token(tokens, i + 1) and tok_is_op_text(tokens, i + 2, "="))
 end
 
 -- Whether token i opens a block that an end closes.
@@ -13400,10 +14807,21 @@ func say_has_value(tokens, at, name, begun):
     return false
 end
 
+-- Whether this file makes a constant of this name.
+func say_makes_constant(tokens, name):
+    for i, token in tokens:
+        if token.1 == name and i > 0 and tok_is_ident_text(tokens, i - 1, "constant") and tok_is_op_text(tokens, i + 1, "="): return true end
+    end
+    return false
+end
+
 -- The place of the comment behind token at - 1 when no blank follows its two dashes and
--- what does is a value that may have been meant, as in let n = --5: a whole number, or a
--- name that has a value there; 0 for none.
-func say_dashes(source, tokens, at):
+-- what does is a value that may have been meant, as in let n = --5: a whole number, a
+-- name that has a value there, a constant of this file, one of the files that it uses, or a
+-- name that it takes from one; 0 for none.
+func say_dashes(cx, at):
+    let source = cx.source
+    let tokens = cx.tokens
     let place = say_place(tokens, at - 1)
     -- Past the 65,534th byte of a line no place is known.
     if place_column(place) > 65534: return 0 end
@@ -13416,7 +14834,8 @@ func say_dashes(source, tokens, at):
     for c in word:
         if is_digit(c): digits = digits + 1 end
     end
-    if word == "" or (digits < length(word) and not say_has_value(tokens, at, word, 0)): return 0 end
+    let named = say_has_value(tokens, at, word, 0) or say_makes_constant(tokens, word) or err_name_seen(cx.parts, word) or err_name_seen(cx.taken, word)
+    if word == "" or (digits < length(word) and not named): return 0 end
     return place_after(place, i - line.2)
 end
 
@@ -13468,13 +14887,39 @@ func say_wants_record(tokens, code, at):
     return (code == 206 or code == 211) and err_is_valid_name_token(tokens, at)
 end
 
--- The first two names together where only a declaration may stand, at the start or
--- after an end that leaves no block open, that are no record's head: record Point
--- with no ':', recrod Point:. count(tokens) for none.
+-- The first token behind the use lines at the top. One may go on in the next line, at a ',' or at
+-- its from.
+func say_behind_uses(tokens):
+    let i = 0
+    let joins = ",|from"
+    while tok_is_ident_text(tokens, i, "use"):
+        i = i + 1
+        while say_goes_on(tokens, i) or say_fits(joins, 0, length(joins), say_token(tokens, i)) or say_fits(joins, 0, length(joins), say_token(tokens, i + 1)): i = i + 1 end
+    end
+    return i
+end
+
+-- Whether NAME.WHAT( stands at token at.
+func say_calls_dotted(tokens, at):
+    return tok_is_punct_text(tokens, at + 1, ".") and tok_is_punct_text(tokens, at + 3, "(")
+end
+
+-- Whether FILE.NAME += e, or its like, stands at token at, and the front is a file here.
+func say_adds_to_file(cx, at):
+    let tokens = cx.tokens
+    if not (tok_is_punct_text(tokens, at + 1, ".") and tok_is_op_text(tokens, at + 4, "=")): return false end
+    let name = get(tokens, at).1
+    return err_name_seen(cx.parts, name) and not say_has_value(tokens, at, name, 1)
+end
+
+-- The first two names together where only a declaration may stand, at the start, behind
+-- the use lines or after an end that leaves no block open, that are no record's head and
+-- no constant's: record Point with no ':', recrod Point:. count(tokens) for none.
 func say_broken_head(tokens):
     let depth = 0
-    for i in 0 until count(tokens):
-        if depth == 0 and (i == 0 or tok_is_ident_text(tokens, i - 1, "end")) and not say_starts_unit(tokens, i):
+    let start = say_behind_uses(tokens)
+    for i in start until count(tokens):
+        if depth == 0 and (i == start or tok_is_ident_text(tokens, i - 1, "end")) and not say_starts_unit(tokens, i):
             if err_is_valid_name_token(tokens, i) and err_is_valid_name_token(tokens, i + 1):
                 return i
             end
@@ -13534,38 +14979,133 @@ func say_method(tokens, at):
     return at > 1 and tok_is_punct_text(tokens, at - 1, ".") and err_is_valid_name_token(tokens, at) and tok_is_punct_text(tokens, at + 1, "(") and say_goes_on(tokens, at + 1)
 end
 
--- Refuses NAME.METHOD(...) and "text".METHOD(...) at token at, the method's name.
--- What stands before the dot is shown when it is one token.
-func say_no_method(source, tokens, at):
+-- Refuses NAME.METHOD(...) and "text".METHOD(...) at token at, the method's name. What stands
+-- before the dot is shown when it is one token.
+func say_no_method(cx, at):
+    let tokens = cx.tokens
     let whole = say_token(tokens, at - 1)
-    if tok_is_punct_text(tokens, at - 3, "."):
+    if say_means_file(tokens, at):
+        return say_no_file(cx, true, at - 2)
+    elif tok_is_punct_text(tokens, at - 3, "."):
         whole = ""
     end
-    return refuse(source, 3206, say_place(tokens, at), say_three(whole, say_token(tokens, at + 1), say_token(tokens, at + 3)))
+    return refuse(cx.source, 3206, say_place(tokens, at), say_three(whole, say_token(tokens, at + 1), say_token(tokens, at + 3)))
 end
 
--- A program with a function or a record called new_map or new_array gives it values where
--- the language's own takes types: what is wrong is its name (ERR 429 and 447).
-func say_own_maker(source, tokens):
-    for i in 1 until count(tokens):
-        let name = get(tokens, i).1
-        if name == "new_map" or name == "new_array":
-            if tok_is_ident_text(tokens, i - 1, "func"):
-                do refuse(source, 429, say_place(tokens, i - 1), atoms1(name))
-            elif tok_is_ident_text(tokens, i - 1, "record"):
-                do refuse(source, 2447, say_place(tokens, i - 1), atoms1(name))
+-- Whether NAME.WHAT has its WHAT at token at, and NAME means nothing else in this file: then
+-- it is another file, which no use line names.
+func say_means_file(tokens, at):
+    if at < 3 or not (err_is_valid_name_token(tokens, at) and tok_is_punct_text(tokens, at - 1, ".") and err_is_valid_name_token(tokens, at - 2)):
+        return false
+    end
+    return not tok_is_punct_text(tokens, at - 3, ".") and not say_stands_alone(tokens, get(tokens, at - 2).1)
+end
+
+-- Refuses NAME.WHAT, where NAME, token at, is nothing in this file. Only a file may stand there
+-- where a type belongs and in a constant. Where a function has a value there, it may as well be a
+-- name of that function, misspelled: those above it, but for one in front of a bracket or a dot,
+-- or behind a dot.
+func say_no_file(cx, is_value, at):
+    let tokens = cx.tokens
+    let unit = at
+    while unit > 0 and not say_starts_unit(tokens, unit): unit = unit - 1 end
+    let names = new_array(string)
+    let code = 4206
+    if is_value and tok_is_ident_text(tokens, unit, "func"):
+        code = 9404
+        for i in unit + 1 until at:
+            if err_is_valid_name_token(tokens, i) and not tok_is_punct_text(tokens, i + 1, "(") and not tok_is_punct_text(tokens, i + 1, ".") and not tok_is_punct_text(tokens, i - 1, "."):
+                do add(names, get(tokens, i).1)
+            end
+        end
+    end
+    return say_no_front(cx.source, code, names, cx.parts, get(tokens, at).1, get(tokens, at + 2).1, say_place(tokens, at))
+end
+
+-- Refuses a name before .WHAT that is nothing in this file, which uses these files: the file's
+-- own name, a file that no use line names, or one of names or of the files, misspelled; with
+-- code when it is near none.
+func say_no_front(source, code, names, files, name, what, place):
+    if name == file_called(file_of(source, line_file(place_line(place))).0):
+        return refuse(source, 1483, place, atoms1(name))
+    elif file_is_there(source, name):
+        return refuse(source, 4206, place, atoms1(name))
+    end
+    let all = concat(say_names(names, 0, "|"), "|", say_names(files, 0, "|"))
+    let near = say_near(name, all, 0, length(all), '|')
+    if err_name_seen(names, near):
+        code = 9404
+    elif length(near) > 0:
+        code = 10404
+    end
+    return refuse(source, code, place, say_three(name, near, what))
+end
+
+-- The first line below those at the top that starts as a use line does, in a function too, or
+-- count(tokens).
+func say_late_use(tokens):
+    for i in say_behind_uses(tokens) until count(tokens):
+        if tok_is_ident_text(tokens, i, "use") and not say_goes_on(tokens, i) and err_is_valid_name_token(tokens, i + 1) and say_goes_on(tokens, i + 1): return i end
+    end
+    return count(tokens)
+end
+
+-- Which way to word it when token at begins a line outside every function that gives a name a
+-- value no constant can have: 4201 when that is an array, a map or what a call gives, 3201 when
+-- the name gets another value elsewhere; 0 for neither.
+func say_no_constant(tokens, at):
+    let name = at
+    if not tok_is_op_text(tokens, at + 1, "="): name = at + 1 end
+    if not err_is_valid_name_token(tokens, name) or not tok_is_op_text(tokens, name + 1, "="): return 0 end
+    let value = name + 2
+    if tok_is_punct_text(tokens, value, "[") or say_calls_dotted(tokens, value): return 4201 end
+    if err_is_valid_name_token(tokens, value) and tok_is_punct_text(tokens, value + 1, "(") and get(tokens, value).1 != "concat": return 4201 end
+    let made = "let|constant|,|."
+    for i in value until count(tokens):
+        if tok_is_ident_text(tokens, i, get(tokens, name).1) and not say_fits(made, 0, length(made), get(tokens, i - 1).1):
+            if tok_is_op_text(tokens, i + 1, "=") or (say_goes_on(tokens, i + 2) and get(tokens, i + 1).0 == 5 and tok_is_op_text(tokens, i + 2, "=")): return 3201 end
+        end
+    end
+    return 0
+end
+
+-- Whether this name stands anywhere with no dot before it or behind it.
+func say_stands_alone(tokens, name):
+    for i, token in tokens:
+        if token.0 == 0 and token.1 == name and not tok_is_punct_text(tokens, i + 1, ".") and (i == 0 or not tok_is_punct_text(tokens, i - 1, ".")):
+            return true
+        end
+    end
+    return false
+end
+
+-- A program with a function or a record called new_map or new_array, in any of its files, gives
+-- it values where the language's own takes types: what is wrong is its name (ERR 429 and 447).
+func say_own_maker(source):
+    for file in files_lexed(source):
+        let tokens = file.tokens
+        for i in 1 until count(tokens):
+            let name = get(tokens, i).1
+            if name == "new_map" or name == "new_array":
+                if tok_is_ident_text(tokens, i - 1, "func"):
+                    do refuse(source, 429, say_place(tokens, i - 1), atoms1(name))
+                elif tok_is_ident_text(tokens, i - 1, "record"):
+                    do refuse(source, 2447, say_place(tokens, i - 1), atoms1(name))
+                end
             end
         end
     end
 end
 
--- What the checked parser refuses: a number and the token it could not go on
--- with, or count(tokens). An end that is missing, or one too many, is often
--- noticed far from its place, at a function or a record inside another one; so
--- the blocks are looked at first. A word too many behind an end is noticed there or
--- on the next line. And a record that is not declared right is noticed at a line
--- that uses it, which is no mistake.
-func say_structural(source, tokens, code, at):
+-- What the checked parser refuses in a file: a number and the token it could not go on
+-- with, or count(tokens), and then the mark stands behind the last. An end that is missing,
+-- or one too many, is often noticed far from its place, at a function or a record inside
+-- another one; so the blocks are looked at first. A word too many behind an end is noticed
+-- there or on the next line. A record that is not declared right, and a file whose use line
+-- stands too low, are noticed at a line that uses them, which is no mistake.
+func say_structural(cx, code, at):
+    let source = cx.source
+    let tokens = cx.tokens
     let extra = at
     if not say_after_end(tokens, at):
         if at < count(tokens):
@@ -13576,23 +15116,44 @@ func say_structural(source, tokens, code, at):
     if say_after_end(tokens, extra):
         return refuse(source, 5000 + code % 1000, say_place(tokens, extra), say_three("end", get(tokens, extra).1, ""))
     end
+    if say_late_use(tokens) < count(tokens):
+        return refuse(source, 3222, say_place(tokens, say_late_use(tokens)), atoms0())
+    end
+    let rule = code % 1000
+    if rule == 208 or rule == 211 or rule == 227:
+        do say_own_maker(source)
+    end
     if say_method(tokens, at):
-        return say_no_method(source, tokens, at)
+        return say_no_method(cx, at)
     elif say_method(tokens, at - 1):
-        return say_no_method(source, tokens, at - 1)
+        return say_no_method(cx, at - 1)
     end
     if say_wants_record(tokens, code, at) and say_broken_head(tokens) < count(tokens):
         code = 201
         at = say_broken_head(tokens)
     end
-    let rule = code % 1000
-    if rule == 208 or rule == 211 or rule == 227:
-        do say_own_maker(source, tokens)
-    end
+    rule = code % 1000
     if rule == 201 or rule == 203 or ((rule == 205 or rule == 212 or rule == 213) and (say_starts_unit(tokens, at) or say_starts_unit(tokens, at - 1))):
         do say_blocks(source, tokens, at)
     end
-    if code == 205 and say_value_left_out(tokens, at):
+    if code == 206 and say_means_file(tokens, at):
+        return say_no_file(cx, true, at - 2)
+    elif code == 211 and err_is_valid_name_token(tokens, at) and tok_is_punct_text(tokens, at + 1, ".") and err_is_valid_name_token(tokens, at + 2):
+        return say_no_file(cx, false, at)
+    elif code == 212 and say_calls_dotted(tokens, at) and say_means_file(tokens, at + 2):
+        return say_no_file(cx, true, at)
+    elif code == 212 and say_adds_to_file(cx, at):
+        return refuse(source, 5481, say_place(tokens, at + 1), atoms1(get(tokens, at).1))
+    elif code == 212 and say_calls_dotted(tokens, at) and err_name_seen(cx.parts, get(tokens, at).1) and not (say_goes_on(tokens, at) and tok_is_ident_text(tokens, at - 1, "new")):
+        code = 8212
+        if say_call_set(tokens, at + 2) == 7212:
+            code = 9212
+        elif say_call_set(tokens, at + 2) != 0:
+            code = 2212
+        end
+    elif code == 201 and say_no_constant(tokens, at) != 0:
+        code = say_no_constant(tokens, at)
+    elif code == 205 and say_value_left_out(tokens, at):
         code = 204
         at = say_line_first(tokens, at)
     elif code == 212 and say_call_set(tokens, at) != 0:
@@ -13609,8 +15170,8 @@ func say_structural(source, tokens, code, at):
         code = 7202
     end
     -- A comment may have taken the value that is missing: it is told there.
-    if code == 204 and say_dashes(source, tokens, at) != 0:
-        return refuse(source, 1204, say_dashes(source, tokens, at), atoms0())
+    if code == 204 and say_dashes(cx, at) != 0:
+        return refuse(source, 1204, say_dashes(cx, at), atoms0())
     end
     let texts = atoms0()
     let k = at
@@ -13618,13 +15179,17 @@ func say_structural(source, tokens, code, at):
         do say_add(texts, say_token(tokens, k))
         k = k + 1
     end
+    if code == 213 and at > 2 and tok_is_punct_text(tokens, at - 2, "."):
+        -- The type of a field is a record of another file.
+        do set(texts, 0, concat(say_token(tokens, at - 2), ".", get(texts, 0)))
+    end
     let row = say_find(code, texts, say_joint(tokens, at))
     let place = 0
     if row.0 == '(':
         place = say_open_bracket(tokens, at)
     elif row.0 == '<' or row.0 == ',' or row.0 == '+':
         place = say_place(tokens, at - 1)
-    elif row.0 == '>':
+    elif row.0 == '>' or at == count(tokens):
         place = place_after(say_place(tokens, at - 1), length(get(tokens, at - 1).1))
     else:
         place = say_place(tokens, at)
@@ -13677,7 +15242,10 @@ func say_maker(cx, idx, name, names):
         let node = get(cx.nodes, i)
         if node.0 == "let" or node.0 == "params" or is_loop_tag(node.0):
             for one in node.1:
-                do say_add(names, one)
+                -- A name that starts with a blank is the compiler's own (retag_do_calls).
+                if index(one, 0) != ' ':
+                    do say_add(names, one)
+                end
                 if one == name and node.0 != "params" and (i < idx or made == 0):
                     made = i
                 end
@@ -13699,11 +15267,16 @@ func say_shape(cx, name):
     if decl != 0 - 1:
         return concat(name, "(", say_names(get(cx.nodes, decl).1, 1, ", "), ")")
     end
+    return say_builtin(nc_core_spoken(name))
+end
+
+-- The same for a word of the language.
+func say_builtin(name):
     let all = say_builtins()
     let i = 0
     while i < length(all):
         let stop = say_upto(all, i, '|')
-        if slice(all, i, end_of_ident(all, i, stop)) == nc_core_spoken(name):
+        if slice(all, i, end_of_ident(all, i, stop)) == name:
             return slice(all, i, stop)
         end
         i = stop + 1
@@ -13737,6 +15310,54 @@ func say_gives(cx, name):
     return name != "main" and name != "stop" and name != "print" and name != "write" and name != "insert" and name != "reverse" and not err_is_void_builtin(name)
 end
 
+-- The file that node idx stands in, by its place among the files.
+func say_file(nodes, idx):
+    let k = line_file(place_line(get(nodes, idx).3))
+    if k == 0:
+        return 0
+    end
+    return k - 1
+end
+
+-- Whether node idx, a name, is the NAME of NAME.WHAT: the dot is the next node.
+func say_is_front(cx, idx):
+    let node = get(cx.nodes, idx + 1)
+    return node.0 == "dot" and get(node.2, 0) == idx and not is_digit(index(get(node.1, 0), 0))
+end
+
+-- Refuses the name that texts has when it is a call without its brackets, which is written
+-- as shape says; "" for no call.
+func say_no_brackets(cx, place, texts, shape):
+    if length(shape) > 0 and say_gives(cx, get(texts, 0)):
+        do refuse(cx.pool.source, 4404, place, say_three(get(texts, 0), shape, ""))
+    end
+end
+
+-- The number to refuse NAME.WHAT with, or NAME.WHAT = e, at node idx of file p, when name is
+-- nothing in its function: one of its own for a file of the program, this one, which makes a
+-- WHAT, or one that no use line here names; 404, whose words speak of no file, when this file
+-- only happens to be called so; and code for any other name.
+func say_front(cx, p, idx, name, code):
+    let node = get(cx.nodes, idx)
+    let what = get(node.1, count(node.1) - 1)
+    if node.0 == "name":
+        what = get(get(cx.nodes, idx + 1).1, 0)
+    end
+    for q, file in cx.pool.names.files:
+        if file.name == name:
+            if q != p and node.0 == "name":
+                return 4206
+            elif q != p:
+                return 5481
+            elif names_find(cx.pool.names, p, what) == 0 - 1:
+                return 404
+            end
+            return 1483
+        end
+    end
+    return code
+end
+
 -- The node idx uses name, and nothing there is called that.
 func nc_unbound(cx, idx, name):
     let source = cx.pool.source
@@ -13762,22 +15383,44 @@ func nc_unbound(cx, idx, name):
         do say(out, source, 3, nc_infer_place(cx, made), texts)
         return say_end(out)
     end
-    let shape = say_shape(cx, name)
-    if length(shape) > 0 and get(cx.nodes, idx).0 == "name" and say_gives(cx, name):
-        do say_add(texts, shape)
-        return refuse(source, 4404, place, texts)
+    let p = say_file(cx.nodes, idx)
+    let owner = say_caller_with(cx, name)
+    let code = 404
+    if get(cx.nodes, idx).0 == "name":
+        code = 7404
+        let known = names_known(cx.pool.names, p, name)
+        if length(known) > 0:
+            do say_no_brackets(cx, place, texts, say_shape(cx, known))
+        elif names_used(cx.pool.names, p, name) != 0 - 1:
+            return refuse(source, 8404, place, texts)
+        elif not say_is_front(cx, idx):
+            do names_beside(cx.pool, p, name, place)
+        end
+        do say_no_brackets(cx, place, texts, say_builtin(name))
+        for one in names_constants(cx.pool.names, p): do say_add(names, one) end
+        if say_is_front(cx, idx):
+            code = 9404
+            do say_add(names, say_names(names_of_used(cx.pool.names, p), 0, "|"))
+        elif length(owner) == 0:
+            do names_elsewhere(cx.pool, name, "constant", place)
+        end
+    end
+    if code == 9404 or get(cx.nodes, idx).0 == "field-assign":
+        code = say_front(cx, p, idx, name, code)
     end
     let all = say_names(names, 0, "|")
     let near = say_near(name, all, 0, length(all), '|')
-    let code = 404
-    let owner = say_caller_with(cx, name)
+    if code == 7404:
+        near = names_near(cx.pool.names, p, name, names, "constant")
+    elif code == 9404 and names_used(cx.pool.names, p, near) != 0 - 1:
+        code = 10404
+    end
     if length(owner) > 0 and get(cx.nodes, idx).0 != "assign":
         code = 6404
         do say_add(texts, owner)
-    elif get(cx.nodes, idx).0 == "name":
-        code = 7404
     end
     do say_add(texts, near)
+    if say_is_front(cx, idx): do say_add(texts, get(get(cx.nodes, idx + 1).1, 0)) end
     return refuse(source, code, place, texts)
 end
 
@@ -13786,20 +15429,20 @@ end
 -- known of the word, then a near record or builtin; for a name of the library's only one
 -- that starts as it does, linux_syscall6.
 func nc_no_function(cx, idx, name):
-    let names = new_array(string)
-    for fn in get(cx.nodes, cx.prog).2:
-        let one = get(get(cx.nodes, fn).1, 0)
-        if one != "main":
-            do say_add(names, one)
-        end
+    let p = say_file(cx.nodes, idx)
+    name = name_plain(name)
+    do names_elsewhere(cx.pool, name, "func", nc_infer_place(cx, idx))
+    do names_elsewhere(cx.pool, name, "record", nc_infer_place(cx, idx))
+    if names_used(cx.pool.names, p, name) != 0 - 1:
+        do refuse_word(cx.pool, 8419, nc_infer_place(cx, idx), name)
     end
+    let names = names_callable(cx.pool.names, p, "func")
     let code = 1419
     let family = say_family(name)
-    let all = say_names(names, 0, "|")
-    let near = say_near(name, all, 0, length(all), '|')
+    let near = names_near(cx.pool.names, p, name, names, "func")
     if length(near) == 0:
         code = 419
-        all = concat(say_names(record_decl_names(cx.nodes, cx.prog), 0, "|"), "|", say_builtins())
+        let all = concat(say_names(names_callable(cx.pool.names, p, "record"), 0, "|"), "|", say_builtins())
         near = say_near(name, all, 0, length(all), '|')
         if say_is_library(name) and not say_item_fits(family, near): near = "" end
     end
@@ -13819,7 +15462,7 @@ func nc_no_field(cx, idx, field, decl):
     let atoms = get(cx.nodes, decl).1
     let all = say_names(atoms, 1, ", ")
     let texts = atoms1(field)
-    do say_add(texts, get(atoms, 0))
+    do say_add(texts, name_with_file(cx.pool.names, get(cx.nodes, decl)))
     do say_add(texts, say_near(field, all, 0, length(all), ','))
     do say_add(texts, all)
     let out = new_buffer()
@@ -13849,6 +15492,14 @@ func say_a(cx, t):
         article = "a record "
     end
     return concat(article, nc_type_name(cx.pool, cx.nodes, t))
+end
+
+-- The same for int, bool or string.
+func say_with_article(name):
+    if name == "int":
+        return "an int"
+    end
+    return concat("a ", name)
 end
 
 func say_fn_name(cx, copy):
@@ -14479,10 +16130,14 @@ func nc_no_part(cx, code, idx, part, t):
     return say_end_from(cx, out, say_whole(cx, idx))
 end
 
--- Whether function name stands in the library in front of the program: linux.herb comes
--- first, the functions of a unit stand together, and none of the program's own is between
--- them. One of the program's own that is called as a unit's are comes when that is over.
+-- Whether function name is the library's: made in a file called as one of its units is. Of a
+-- source that is one text, one that stands in the library in front of the program: linux.herb
+-- comes first, the functions of a unit stand together, and none of the program's own is
+-- between them. One of the program's own that is called as a unit's are comes when that is over.
 func say_in_front(cx, name):
+    if names_has_files(cx.pool):
+        return name_part_end(name) > 0 and say_is_library(concat(slice(name, 0, name_part_end(name) - 1), "_"))
+    end
     let family = say_family(name)
     let met = false
     for i, fn in get(cx.nodes, cx.prog).2:
@@ -14648,14 +16303,21 @@ func say_own_place(cx, idx):
 end
 
 -- Node idx, a piece of a text, is a byte of text, a number that nobody wants to see.
-func nc_byte_piece(cx, idx):
-    let node = get(cx.nodes, idx)
-    let texts = atoms1("")
+func nc_byte_piece(pool, nodes, idx):
+    let node = get(nodes, idx)
+    let texts = say_three("", node.0, "")
     if node.0 == "name":
-        texts = atoms1(get(node.1, 0))
+        do set(texts, 0, get(node.1, 0))
+    elif say_is_constant(node):
+        texts = atoms1(get(node.1, 1))
     end
-    do say_add(texts, node.0)
-    return refuse(cx.pool.source, 473, node.3, texts)
+    return refuse(pool.source, 473, node.3, texts)
+end
+
+-- Whether node, a number or a letter in single quotes, stands there for a constant, whose
+-- name is its second atom (const_work_out).
+func say_is_constant(node):
+    return (node.0 == "int" or node.0 == "char") and count(node.1) > 1
 end
 
 -- Item kid of an array written out is of type got, and one before it of type first: the

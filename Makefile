@@ -35,7 +35,7 @@ check: $(SCANNER) $(BUILD)/scans compiler-source-check
 # every case that is not refused, and its program must be the first's byte for
 # byte (run --same); with SAME unset, build/same is a copy of the seed that is
 # never run. VERIFYING.md says what a case is.
-ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/nothing.cases checks/words.cases checks/messages.cases checks/libraries.cases checks/fragments.cases checks/planted.cases
+ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/nothing.cases checks/words.cases checks/parts.cases checks/messages.cases checks/libraries.cases checks/fragments.cases checks/planted.cases
 .PHONY: answers
 answers:
 	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/herbert-answers.XXXXXX") && mkdir "$$work/build" "$$work/run" && \
@@ -278,6 +278,7 @@ $(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-
 # One authoring location per stage; the tracked assembled file is what the
 # seed maker, make answers and make cli compile as the compiler's source.
 COMPILER_SOURCES := stack/compiler/frontend_vm.herb \
+                    stack/compiler/names.herb \
                     stack/compiler/types_and_inference.herb \
                     stack/compiler/core.herb \
                     stack/compiler/core_text.herb \

@@ -9,8 +9,8 @@
 -- called are compiled.
 --
 -- Its names start with a full stop, which no source can spell: core_sort is .sort in
--- the tree. So is a word: these are not reserved, a program may have a find of its own,
--- and find is .find where it has none (nc_core_retag). A word is no function. What it
+-- the tree. So is a word: these are not reserved, a file may have a find of its own,
+-- and find is .find where it has none (names_call). A word is no function. What it
 -- calls is chosen by the types it is given (nc_core_pick), in each copy anew. The older
 -- words get, count, slice, set and shorten keep their names; a call of one of the first four
 -- that the core answers in some copy is marked (nc_core_mark), so that lowering asks what it is in
@@ -46,7 +46,7 @@ end
 
 -- Words of the core's own text, and .written, which the parser makes of [key: value].
 func nc_core_own_word(name):
-    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".text") or equal(name, ".like") or equal(name, ".written")
+    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".text") or equal(name, ".like") or equal(name, ".files") or equal(name, ".written")
 end
 
 func nc_core_is_word(name):
@@ -78,20 +78,6 @@ func nc_core_only_answers(name):
     return equal(name, "buffer_length") or equal(name, "buffer_get") or equal(name, "buffer_address")
 end
 
--- Every call of a word that the program has no function for becomes a call of .word.
-func nc_core_retag(nodes, prog_idx):
-    for i in 0 until count(nodes):
-        let node = get(nodes, i)
-        if equal(node.0, "call"):
-            let word = get(node.1, 0)
-            if nc_core_takes(word).1 >= 0 and nc_func_lookup(nodes, prog_idx, word).0 == 0:
-                do set(node.1, 0, concat(".", word))
-            end
-        end
-    end
-    return nodes
-end
-
 -- --------------------------------------------------------------------
 -- Opening it
 -- --------------------------------------------------------------------
@@ -110,7 +96,8 @@ func nc_core_open(pool, nodes):
     end
 end
 
--- Parses functions given as text into the program, core_x becoming .x.
+-- Parses functions given as text into the program, core_x becoming .x. In a program made
+-- of files what stops it names one (core_stop_in_file).
 func nc_core_parse(pool, nodes, text):
     let prog = get(nodes, pool.program)
     let from = count(nodes)
@@ -119,6 +106,9 @@ func nc_core_parse(pool, nodes, text):
         let node = get(nodes, i)
         if (equal(node.0, "func") or equal(node.0, "call") or equal(node.0, "record")) and nc_marker_match(get(node.1, 0), "core_"):
             let name = slice(get(node.1, 0), 4, length(get(node.1, 0)))
+            if equal(name, "_stop_head") and equal(node.0, "call") and names_has_files(pool):
+                name = "_stop_in_file"
+            end
             do set(node.1, 0, concat(".", slice(name, 1, length(name))))
             if equal(name, "_map") and equal(node.0, "call"):
                 do set(nodes, i, ("record-new", node.1, node.2, node.3))
@@ -234,7 +224,7 @@ func nc_core_shape(cx, word, t):
     let before = "("
     if nc_type_is_record(cx.pool, t):
         fields = get(cx.nodes, nc_type_record_decl(cx.pool, t)).1
-        before = concat(get(fields, 0), "(")
+        before = concat(name_plain(get(fields, 0)), "(")
     end
     let b = new_buffer()
     do extend(b, "func core_", name, "(a, b):\n")
@@ -549,6 +539,9 @@ func nc_infer_word(cx, env, idx):
         do nc_note(cx, idx, nc_core_arg(cx, 0), 0)
         return nc_core_arg(cx, 0)
     end
+    if equal(name, ".files"):
+        return nc_type_string()
+    end
     if equal(name, ".insert") or equal(name, ".reverse") or equal(name, ".remove"):
         do nc_core_kept(cx, idx)
     end
@@ -612,7 +605,7 @@ func nc_infer_piece(cx, env, idx, i):
     let kid = nc_infer_kid(cx, idx, i)
     let t = nc_infer_expr(cx, env, kid)
     if t == nc_type_int() and nc_infer_is_byte(cx, env, kid) and cx.asks < 0:
-        do nc_byte_piece(cx, kid)
+        do nc_byte_piece(cx.pool, cx.nodes, kid)
     end
     if t == nc_type_int() or t == nc_type_string() or t == nc_type_unknown():
         return t

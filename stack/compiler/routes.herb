@@ -43,26 +43,30 @@ func nc_drive(source):
     -- Diagnostic priority is lexical, then structural, then native AST/type
     -- checks; this does not promise the globally earliest source-position error.
     -- This is an interim two-pass front end, not checked AST construction.
-    let tokens = nc_check_source(source)
-    let parsed_nodes = pool_new()
-    let parsed = parse_program(tokens, 0, parsed_nodes)
-    let nodes = retag_do_calls(nc_core_retag(retag_record_calls(parsed_nodes, parsed.0), parsed.0))
-    let type_pool = nc_type_pool_new()
-    type_pool.source = source
-    type_pool.program = parsed.0
-    let typed = nc_verify_ast(nodes, parsed.0, type_pool)
-    let prog = lower_program_poly(nodes, parsed.0, type_pool, typed.0)
+    let files = files_read(source)
+    let nodes = pool_new()
+    let program = files_parse(files, nodes)
+    let type_pool = nc_type_pool_new(source, files, program)
+    do nc_check_tree(type_pool, nodes)
+    do names_settle(type_pool, nodes)
+    nodes = retag_do_calls(retag_record_calls(nodes, program))
+    let typed = nc_verify_ast(nodes, program, type_pool)
+    let prog = lower_program_poly(nodes, program, type_pool, typed.0)
     let has_faultable = nc_prog_has_faultable(prog)
+    if names_has_files(type_pool):
+        has_faultable = 3
+    end
     if has_faultable != 0:
         do nc_append_fault_rodata(prog.1)
     end
-    if has_faultable == 2:
+    if has_faultable >= 2:
         do nc_append_set_fault_rodata(prog.1)
     end
     let analyzed = nc_analyze_program(type_pool, prog, typed.1)
     if analyzed.0 != 0:
         do nc_fail(analyzed.0, 0, "")
     end
+    do run_lines(type_pool, prog.0)
     let metas = analyzed.1
     let main_ret = get(metas, prog.2).ret
     -- link11/link12: if main returns a renderable AGGREGATE (int/bool/string/tuple,

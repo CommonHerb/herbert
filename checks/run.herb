@@ -47,7 +47,9 @@
 -- when the compiler ends with status 1, writes nothing to standard output,
 -- says exactly the words given and leaves nothing named a.out, not even a link
 -- that leads nowhere. Under each "line N: ..." the compiler shows line N of
--- the source, set in by 4, and a line with a mark. The runner checks these two
+-- the source, set in by 4, and a line with a mark; in a source made of files,
+-- each behind a line "-- part: PATH", it says "PATH line N: ..." and shows line N
+-- of that one. The runner checks these two
 -- against the source itself and takes them out, so a case holds the words
 -- alone; a case that holds them too is compared whole. Any other case passes
 -- when the compiler ends with status 0, prints its marker "0", says nothing on
@@ -471,14 +473,16 @@ func check_text_line(s, at):
     return slice(s, at, stop)
 end
 
--- Line n of the source, without its newline and a carriage return before it.
-func check_source_line(source, n):
-    let at = 0
-    while n > 1 and at < length(source):
-        at = at + length(check_text_line(source, at)) + 1
+-- Line n of the file whose text starts at at, without its newline and a carriage
+-- return before it; "" behind that file's last.
+func check_source_line(source, at, n):
+    let line = check_text_line(source, at)
+    while n > 1 and at < length(source) and not check_begins(line, "-- part: "):
+        at = at + length(line) + 1
+        line = check_text_line(source, at)
         n = n - 1
     end
-    let line = check_text_line(source, at)
+    if check_begins(line, "-- part: "): return "" end
     let stop = length(line)
     if stop > 0 and index(line, stop - 1) == '\r': return slice(line, 0, stop - 1) end
     return line
@@ -490,11 +494,27 @@ func check_begins(s, p):
     return i == length(p)
 end
 
--- The number N of a line "line N: ...", or 0.
-func check_located(said):
-    if not check_begins(said, "line "): return 0 end
+-- Where the text starts of the file that "PATH line N: ..." names, and how long PATH and
+-- the blank are. A source that starts with no part line is one text and has no PATH.
+func check_named_file(source, said):
+    let at = 0
+    while at < length(source):
+        let line = check_text_line(source, at)
+        if not check_begins(line, "-- part: ") and at == 0: return (0, 0) end
+        at = at + length(line) + 1
+        if check_begins(line, "-- part: "):
+            let path = concat(slice(line, 9, length(line)), " ")
+            if check_begins(said, path): return (at, length(path)) end
+        end
+    end
+    return (0, 0)
+end
+
+-- The number N of a line that has "line N: ..." from i on, or 0.
+func check_located(said, i):
+    if not check_begins(slice(said, i, length(said)), "line "): return 0 end
     let n = 0
-    let i = 5
+    i = i + 5
     while i < length(said) and index(said, i) >= '0' and index(said, i) <= '9':
         n = n * 10 + index(said, i) - '0'
         i = i + 1
@@ -580,13 +600,14 @@ func check_refusal(c, from, count):
         let line = check_text_line(said, at)
         at = at + length(line) + 1
         do extend(words, line, "\n")
-        let n = check_located(line)
+        let file = check_named_file(source, line)
+        let n = check_located(line, file.1)
         if n != 0:
             let shown = check_text_line(said, at)
             at = at + length(shown) + 1
             let mark = check_text_line(said, at)
             at = at + length(mark) + 1
-            if not (check_shown(check_source_line(source, n), shown) and check_mark(shown, mark)):
+            if not (check_shown(check_source_line(source, file.0, n), shown) and check_mark(shown, mark)):
                 c.show = true
                 return "the refusal does not show the line it names with a mark under it"
             end

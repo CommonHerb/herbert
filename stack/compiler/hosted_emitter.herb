@@ -307,9 +307,10 @@ func nc_fault_rodata_len():
 end
 
 -- A program that stores with set (has_faultable 2) also has ": set: position "
--- (16 bytes) after those 284 (nc_append_set_fault_rodata).
+-- (16 bytes) after those 284 (nc_append_set_fault_rodata), and so has every program made
+-- of files (3).
 func nc_set_fault_rodata_len(has_faultable):
-    if has_faultable == 2:
+    if has_faultable >= 2:
         return 16
     end
     return 0
@@ -320,9 +321,14 @@ end
 -- (50), diag_oom 357 (22), diag_reserve 379 (22), diag_write 401 (60), write_fd2
 -- 461 (46), dec_fd2 507 (75), exit1 582 (12). 594 bytes.
 -- A program that stores with set (has_faultable 2) also carries diag_set at
--- 594 (106), after everything else: 700 bytes.
+-- 594 (106), after everything else: 700 bytes. One made of files (3) carries it
+-- always, and at 700 the place helper (94), which says the file of a line: 794 bytes.
 func nc_fault_helper_len():
     return 594
+end
+
+func nc_fault_place_len():
+    return 94
 end
 
 func nc_fault_diag_set_len():
@@ -376,8 +382,11 @@ func nc_entry_layout(has_heap, has_faultable, main_ret, rplan):
     if has_faultable != 0:
         fault_len = nc_fault_helper_len()
     end
-    if has_faultable == 2:
+    if has_faultable >= 2:
         fault_len = fault_len + nc_fault_diag_set_len()
+    end
+    if has_faultable == 3:
+        fault_len = fault_len + nc_fault_place_len()
     end
     let fault_start = heap_len + head_len
     let render_start = fault_start + fault_len
@@ -419,6 +428,10 @@ end
 
 func nc_fault_diag_set_rel():
     return nc_fault_helper_len()
+end
+
+func nc_fault_place_rel():
+    return nc_fault_helper_len() + nc_fault_diag_set_len()
 end
 
 func nc_fault_write_fd2_rel():
@@ -1359,10 +1372,42 @@ func nc_emit_diag_dec_r14(buf, dec_off):
     return nc_emit_call_abs(buf, dec_off)
 end
 
-func nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off):
+-- "herbert: line N", N in r14: 25 bytes. In a program made of files a call of the place
+-- helper at place_off (0 where there is none), and a jump over the rest of the 25.
+func nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off):
+    if place_off == 0:
+        buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
+        return nc_emit_diag_dec_r14(buf, dec_off)
+    end
+    buf = nc_emit_call_abs(buf, place_off)
+    do append_str(buf, "\xeb\x12\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc")
+    return buf
+end
+
+-- "herbert: FILE line N", r14 holding 2^21 times the number of the file and N (run_line).
+-- names_off is the program's first text, a line for each file. "herbert: "; mov rcx,r14;
+-- shr rcx,21; lea rsi,[names]; xor edx,edx; then the line of names that rcx counts to, rsi
+-- its start and rdx its length: next: cmp byte [rsi+rdx],10; je +5; inc rdx; jmp next; dec
+-- rcx; jz +9; lea rsi,[rsi+rdx+1]; xor edx,edx; jmp next; it goes out; " line "; mov
+-- rax,r14; and eax,0x1fffff; the decimal; ret. 94 bytes.
+func nc_emit_place_helper(buf, ro_base, names_off, write_off, dec_off):
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 9, write_off)
+    do append_str(buf, "\x4c\x89\xf1\x48\xc1\xe9\x15")
+    let at = buffer_length(buf)
+    do append_str(buf, "\x48\x8d\x35")
+    buf = nc_append_rel32(buf, names_off, at + 7)
+    do append_str(buf, "\x31\xd2\x80\x3c\x16\x0a\x74\x05\x48\xff\xc2\xeb\xf5\x48\xff\xc9\x74\x09\x48\x8d\x74\x16\x01\x31\xd2\xeb\xe7")
+    buf = nc_emit_call_abs(buf, write_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off() + 8, 6, write_off)
+    do append_str(buf, "\x4c\x89\xf0\x25\xff\xff\x1f\x00")
+    buf = nc_emit_call_abs(buf, dec_off)
+    do append(buf, 195)
+    return buf
+end
+
+func nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off, place_off):
     do append_str(buf, "\x49\x89\xcc\x49\x89\xd5\x4d\x89\xd6")
-    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
-    buf = nc_emit_diag_dec_r14(buf, dec_off)
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_sep_index_off(), 18, write_off)
     buf = nc_emit_diag_dec_r12(buf, dec_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_mid_len_off(), 22, write_off)
@@ -1371,22 +1416,21 @@ func nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off):
     return nc_emit_jmp_abs(buf, exit_off)
 end
 
-func nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off):
-    return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_get_off(), write_off, dec_off, exit_off)
+func nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off, place_off):
+    return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_get_off(), write_off, dec_off, exit_off, place_off)
 end
 
 -- set's bounds fault: get's helper with ": set: position " (106 bytes).
-func nc_emit_diag_set(buf, ro_base, write_off, dec_off, exit_off):
-    return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_set_off(), write_off, dec_off, exit_off)
+func nc_emit_diag_set(buf, ro_base, write_off, dec_off, exit_off, place_off):
+    return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_set_off(), write_off, dec_off, exit_off, place_off)
 end
 
 -- rcx = the position, r9 = the count, r10 = the line: "herbert: line N" +
 -- the 16-byte separator at sep_off + "P out of range (count C)" and a
 -- newline. 106 bytes.
-func nc_emit_diag_position_count(buf, ro_base, sep_off, write_off, dec_off, exit_off):
+func nc_emit_diag_position_count(buf, ro_base, sep_off, write_off, dec_off, exit_off, place_off):
     do append_str(buf, "\x49\x89\xcc\x4d\x89\xcd\x4d\x89\xd6")
-    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
-    buf = nc_emit_diag_dec_r14(buf, dec_off)
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
     buf = nc_emit_fault_fragment(buf, ro_base, sep_off, 16, write_off)
     buf = nc_emit_diag_dec_r12(buf, dec_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_mid_cnt_off(), 21, write_off)
@@ -1395,10 +1439,9 @@ func nc_emit_diag_position_count(buf, ro_base, sep_off, write_off, dec_off, exit
     return nc_emit_jmp_abs(buf, exit_off)
 end
 
-func nc_emit_diag_append(buf, ro_base, write_off, dec_off, exit_off):
+func nc_emit_diag_append(buf, ro_base, write_off, dec_off, exit_off, place_off):
     do append_str(buf, "\x49\x89\xcc\x4d\x89\xd6")
-    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
-    buf = nc_emit_diag_dec_r14(buf, dec_off)
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_sep_append_off(), 21, write_off)
     buf = nc_emit_diag_dec_r12(buf, dec_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_mid_byte_off(), 20, write_off)
@@ -1409,10 +1452,9 @@ end
 -- Division or modulo by zero: the site loaded r10 with the operator's line.
 -- mov r14,r10 (3) + "herbert: line " (17) + decimal r14 (8) + ": division by
 -- zero\n" (17) + jmp exit1 (5) = 50 bytes.
-func nc_emit_diag_div(buf, ro_base, write_off, dec_off, exit_off):
+func nc_emit_diag_div(buf, ro_base, write_off, dec_off, exit_off, place_off):
     do append_str(buf, "\x4d\x89\xd6")
-    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_prefix_off(), 14, write_off)
-    buf = nc_emit_diag_dec_r14(buf, dec_off)
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_sep_div_off(), 19, write_off)
     return nc_emit_jmp_abs(buf, exit_off)
 end
@@ -1829,14 +1871,23 @@ func nc_emit_fault_exit1(buf):
     return buf
 end
 
-func nc_emit_fault_helpers(buf, ro_base, helper_start):
+-- Where the place helper is, 0 in a program that is one text.
+func nc_fault_place_off(helper_start, has_faultable):
+    if has_faultable == 3:
+        return helper_start + nc_fault_place_rel()
+    end
+    return 0
+end
+
+func nc_emit_fault_helpers(buf, ro_base, helper_start, has_faultable):
     let write_off = helper_start + nc_fault_write_fd2_rel()
     let dec_off = helper_start + nc_fault_dec_fd2_rel()
     let exit_off = helper_start + nc_fault_exit1_rel()
-    buf = nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off)
-    buf = nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off)
-    buf = nc_emit_diag_append(buf, ro_base, write_off, dec_off, exit_off)
-    buf = nc_emit_diag_div(buf, ro_base, write_off, dec_off, exit_off)
+    let place_off = nc_fault_place_off(helper_start, has_faultable)
+    buf = nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off, place_off)
+    buf = nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off, place_off)
+    buf = nc_emit_diag_append(buf, ro_base, write_off, dec_off, exit_off, place_off)
+    buf = nc_emit_diag_div(buf, ro_base, write_off, dec_off, exit_off, place_off)
     buf = nc_emit_diag_oom(buf, ro_base, write_off, exit_off)
     buf = nc_emit_diag_reserve(buf, ro_base, write_off, exit_off)
     buf = nc_emit_diag_write(buf, ro_base, write_off, dec_off, exit_off)
@@ -1846,12 +1897,19 @@ func nc_emit_fault_helpers(buf, ro_base, helper_start):
 end
 
 -- diag_set, right after the block above, only in a program that stores with
--- set (has_faultable 2); it uses the block's write, decimal and exit helpers.
-func nc_emit_set_fault_helper(buf, ro_base, helper_start, has_faultable):
-    if has_faultable != 2:
+-- set (has_faultable 2) or is made of files (3), and then the place helper; they use the
+-- block's write, decimal and exit helpers. The files' names are the program's first text.
+func nc_emit_more_fault_helpers(buf, ro_base, helper_start, has_faultable, names_off):
+    if has_faultable < 2:
         return buf
     end
-    return nc_emit_diag_set(buf, ro_base, helper_start + nc_fault_write_fd2_rel(), helper_start + nc_fault_dec_fd2_rel(), helper_start + nc_fault_exit1_rel())
+    let write_off = helper_start + nc_fault_write_fd2_rel()
+    let dec_off = helper_start + nc_fault_dec_fd2_rel()
+    buf = nc_emit_diag_set(buf, ro_base, write_off, dec_off, helper_start + nc_fault_exit1_rel(), nc_fault_place_off(helper_start, has_faultable))
+    if has_faultable == 3:
+        buf = nc_emit_place_helper(buf, ro_base, names_off, write_off, dec_off)
+    end
+    return buf
 end
 
 func nc_emit_rdi_store_rax(buf, mag):
@@ -2858,8 +2916,8 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
         end
         if has_faultable != 0:
             let ro_base = code_len + nc_rodata_len(strings) - nc_fault_rodata_len() - nc_set_fault_rodata_len(has_faultable)
-            buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan))
-            buf = nc_emit_set_fault_helper(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+            buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+            buf = nc_emit_more_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable, code_len)
         end
         ck = nc_emit_entry_check(start_len, buf, layout.5, "entry-fault")
         if ck != 0:
@@ -2886,8 +2944,8 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
     end
     if has_faultable != 0:
         let ro_base = code_len + nc_rodata_len(strings) - nc_fault_rodata_len() - nc_set_fault_rodata_len(has_faultable)
-        buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan))
-        buf = nc_emit_set_fault_helper(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+        buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+        buf = nc_emit_more_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable, code_len)
     end
     ck = nc_emit_entry_check(start_len, buf, layout.5, "entry-fault")
     if ck != 0:
@@ -3118,7 +3176,7 @@ func nc_append_fault_rodata(strings):
 end
 
 -- set's separator, after the fault rodata, for a program that stores with set
--- (nc_drive appends it when has_faultable is 2): nc_fault_sep_set_off.
+-- (nc_drive appends it when has_faultable is 2 or 3): nc_fault_sep_set_off.
 func nc_append_set_fault_rodata(strings):
     do add(strings, ": set: position ")
     return strings

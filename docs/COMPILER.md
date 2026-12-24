@@ -4,18 +4,19 @@ The production compiler is Herbert source compiled by the committed Linux/x86-64
 seed. The source is maintained as ordered stage files under `stack/compiler/`;
 `stack/native_compile_fragment.herb` is the tracked assembled artifact consumed
 by the existing self-hosting, native and historical gates. This is explicit
-source composition, not a module system or a new bootstrap path.
+source composition; the compiler's own source has no part lines and no `use`.
 
 | Source unit | Responsibility |
 | --- | --- |
 | `frontend_vm.herb` | Lexer, checked parser, AST and bytecode machinery |
+| `names.herb` | The files of a source, what a name means in each, constants, and what a running program says of a line |
 | `types_and_inference.herb` | Types, signatures and inference |
 | `core.herb` | The words for arrays, maps, order and text (`print`, `rising`, `[1, 2]` and the rest): which are the language's in a program, and what a call of one is |
 | `core_text.herb` | The functions that do them, as text; made of `stack/core.herb` by `tools/core_text.herb`, never edited |
 | `metadata.herb` | Bytecode validation, typed stack analysis and per-instruction metadata |
 | `hosted_emitter.herb` | Hosted instruction layout, native runtime and ELF emission |
 | `routes.herb` | Top-level dispatch (`nc_drive`): the `ast-dump` route, the refusal of any other `-- emit:` route by name (ERR 443), and the hosted compile |
-| `explain.herb` | What the compiler says when it refuses a program: the table of words, the line and its mark, blocks and their ends, near names |
+| `explain.herb` | What the compiler says when it refuses a program: the table of words, the file, the line and its mark, blocks and their ends, near names |
 | `driver.herb` | `main`: reads stdin and calls `nc_drive` |
 
 The order is declared once by `COMPILER_SOURCES` in the Makefile. Concatenation
@@ -85,8 +86,16 @@ What a sign and a pattern may be is said above the table, whose rows stand in gr
 `concat` takes: a full one is split). `refuse(source, code, place, texts)` prints the first row
 whose pattern fits the texts, the source line and its mark, and ends the compiler. It never comes back, so `return
 refuse(...)` fits a function of any type. A place is a line times 65,536 plus a column; every token and node carries
-one, and the bytecode keeps lines alone. The later stages refuse only what the compiler itself did wrong (`nc_fail`):
-they have no source to show.
+one, and the bytecode keeps lines alone. In a source made of files the file's number, from 1, stands above the line: 2^32
+times it in a line, 2^48 times in a place (32 bits are left for a line). So two lines are the same
+only in one file, and only what counts or shows a line takes the file off (`line_file`, `line_number`): `say_line` and
+`say_block`, which find the file's text and its path in the source itself. The later stages refuse only what the compiler
+itself did wrong (`nc_fail`): they have no source to show, and so name no file.
+
+A name that another file makes is written `PART`, a byte 1 and `NAME` in the texts too, as it is in the tree (below); the
+words then have `PART.NAME`, or `NAME` when the line they are about is in that file (`say_spoken`). A record of the
+program's own file is given its file for this as well (`name_with_file`), since another file may have one of that name; a
+byte 2 stands in front of that, for its file's name need not be one word.
 
 To add a message:
 
@@ -114,6 +123,30 @@ change, not the place where the compiler noticed; a second place is shown only w
 every program the row fits: a hint that is wrong costs more than none, so where a row cannot be sure it says only what
 is wrong. It fits on two lines of a screen 80 letters wide, `line 123: ` and the number included, a long name or
 type aside.
+
+## Files, names and constants
+
+`files_read` (`names.herb`) takes the source apart at its part lines, has each file made into tokens, and then each checked
+as a program is built (`err_parse_program`). `files_parse` puts the trees of all of them into one pool, and `names_settle`
+gives every name in it its meaning. After that no stage knows of files:
+
+- A function or a record that a part makes is called `PART`, a byte 1 and `NAME`, which no source can spell; what the
+  program's own file makes keeps its name. A call has that name, and so has a type.
+- A call that names nothing in its file is a word of the language, `.find` for `find`, or it is looked for in the older way
+  (`names_old_way`), which the library needs as long as its functions have names like `text_split`. One that is still
+  nothing gets the name it would have in its own file, and is refused if the program comes to it (419).
+- A constant is worked out here, and where it is used its value stands, as a node like that of one written out, with the
+  constant's name behind the number for the refusals. The nodes of an expression stand behind what they are made of, so one
+  pass over them gives each its value (`const_work_out`); and a constant waits for those it needs in an array
+  (`const_settle`). So neither a long row of constants nor a deep one takes the compiler's stack. The compiler's own
+  numbers are the language's: `/` in `const_operator` is the `/` it stands for.
+- What a name must not be is refused here for every function, also one that nothing calls.
+
+**In the running program** a line is one number of 31 bits (`run_line`), which a fault's site loads and the core is given:
+2^21 times its file's number, and the line. The files are numbered in the order the compiled functions meet them, and their
+names are the program's first text, a line each (`names_carried`): a file of which nothing is compiled is not there.
+Two pieces of code take the number apart, `nc_emit_place_helper` in the fault block and `core_stop_in_file` in the core. A
+source that is one text has the plain line and neither of the two.
 
 ## How types are found
 
@@ -163,7 +196,7 @@ made a tail call. Which instruction `==` is, and that `get` and `count` of a tex
 metadata scan decides from the types on its own stack, which the code itself makes.
 
 **The words of the core.** `print`, `find`, `keys` and most of the everyday words are not reserved, so a call of one is
-renamed `.find` before inference, when no function of the program has the name (`nc_core_retag`): no source can spell a
+renamed `.find` before inference, when no function of its file has the name (`names_call`): no source can spell a
 full stop there. Few are instructions; the rest are functions in Herbert, `stack/core.herb`, which the compiler carries
 as text. The first call that needs one, or the first map, has that text parsed behind the program (`nc_core_open`), and
 from there on its functions are like any others: one copy for each list of types, and nothing of what is not called. So a

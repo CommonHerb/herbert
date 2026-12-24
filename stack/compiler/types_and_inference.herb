@@ -69,6 +69,7 @@ record Pool:
     index: array(int)                -- what a type is found by (nc_type_intern)
     can: array(int)                  -- by entry: what a value may be used for (nc_type_can)
     source: string
+    names: Names                     -- its files, and what they make (names.herb)
     program: int                     -- the program's node
     core_nodes: int                  -- where the core's own nodes begin (nc_core_open),
     core_funcs: int                  -- its functions among the program's,
@@ -77,12 +78,12 @@ end
 
 -- Each type that has parts is entered once, so two types are the same exactly
 -- when their numbers are.
-func nc_type_pool_new():
+func nc_type_pool_new(source, files, program):
     let index = new_array(int)
     while count(index) < nc_type_index_size():
         do add(index, 0)
     end
-    return Pool(new_array((int, array(int))), new_array((int, int)), new_array(int), index, new_array(int), "", 0, 0, 0, 0)
+    return Pool(new_array((int, array(int))), new_array((int, int)), new_array(int), index, new_array(int), source, names_new(files), program, 0, 0, 0)
 end
 
 func nc_type_index_size():
@@ -477,7 +478,7 @@ func nc_type_name_on(out, pool, nodes, t):
     elif t < 0:
         name = nc_core_want_name(t)
     elif nc_type_is_record(pool, t) and not nc_core_is_map(pool, t):
-        name = get(get(nodes, nc_type_record_decl(pool, t)).1, 0)
+        name = name_with_file(pool.names, get(nodes, nc_type_record_decl(pool, t)))
     end
     if length(name) > 0:
         do append_str(out, name)
@@ -955,8 +956,8 @@ func nc_table_check_loop(pool, func_kids, i, n, seen, nodes, main_count, main_pa
     while i < n:
         let fn = get(nodes, get(func_kids, i))
         let name = get(fn.1, 0)
-        if err_is_builtin_name(name):
-            do refuse_word(pool, 429, fn.3, name)
+        if err_is_builtin_name(name_plain(name)):
+            do refuse_word(pool, 429, fn.3, name_plain(name))
         end
         if err_name_seen(seen, name):
             do refuse_word(pool, 1429, fn.3, name)
@@ -971,7 +972,7 @@ func nc_table_check_loop(pool, func_kids, i, n, seen, nodes, main_count, main_pa
         i = i + 1
     end
     if main_count != 1:
-        do refuse_word(pool, 3429, 0, "")
+        do refuse_word(pool, 3429, 0, get(pool.names.files, count(pool.names.files) - 1).path)
     end
     if main_params != 0:
         do refuse_word(pool, 2429, main_line, "")
@@ -1363,7 +1364,7 @@ func nc_infer_dot(cx, env, idx):
     if nc_type_is_record(cx.pool, t) and not nc_core_is_map(cx.pool, t):
         do refuse_word(cx.pool, 445, node.3, "")
     end
-    if get(cx.nodes, get(node.2, 0)).0 == "int":
+    if get(cx.nodes, get(node.2, 0)).0 == "int" and not say_is_constant(get(cx.nodes, get(node.2, 0))):
         do nc_no_part(cx, 1431, idx, "", t)
     end
     if not nc_type_is_tuple(cx.pool, t):
@@ -1728,7 +1729,7 @@ func nc_infer_callee(cx, idx):
     if callee.0 == 0:
         do nc_no_function(cx, idx, name)
     end
-    if equal(name, "main"):
+    if equal(name_plain(name), "main"):
         do refuse_word(cx.pool, 421, node.3, "")
     end
     if callee.2 != count(node.2):
@@ -2651,8 +2652,8 @@ func nc_records_check(pool, nodes, prog_idx, recs, i):
         if nc_func_lookup(nodes, prog_idx, name).0 != 0:
             return refuse_word(pool, 1447, decl.3, name)
         end
-        if err_is_builtin_name(name):
-            return refuse_word(pool, 2447, decl.3, name)
+        if err_is_builtin_name(name_plain(name)):
+            return refuse_word(pool, 2447, decl.3, name_plain(name))
         end
         if nc_record_names_dup_loop(nodes, recs, name, 0, 0) > 1:
             return refuse_word(pool, 3447, decl.3, name)
@@ -2742,18 +2743,22 @@ func nc_depth_check(pool, nodes):
     do nc_depth_check_loop(pool, nodes, 0, count(nodes), new_array(int), nc_depth_limit())
 end
 
--- Checks the whole program and types it. Gives back its copies in call order, for
--- lowering, and their signatures, for the scan of the code that lowering makes.
-func nc_verify_ast(nodes, prog_idx, pool):
-    -- Class-mix first, before the function-table check: it makes the parser stop
-    -- cleanly at end-of-input (plant_class_mix), which can drop a trailing main, and
-    -- "no main function" would then hide the real mistake. It is syntax, so it is
-    -- refused in a function nothing calls too.
+-- What the tree itself must be, before any name in it is given its meaning.
+func nc_check_tree(pool, nodes):
+    -- Class-mix first, before the names and the function-table check: it makes the parser
+    -- stop cleanly at the end of its file (plant_class_mix), which can drop a trailing
+    -- main, and "no main function" would then hide the real mistake. It is syntax, so it
+    -- is refused in a function nothing calls too.
     let mix = nc_class_mix_place(nodes)
     if mix > 0:
         do refuse_word(pool, 442, mix, "")
     end
     do nc_depth_check(pool, nodes)
+end
+
+-- Checks the whole program and types it. Gives back its copies in call order, for
+-- lowering, and their signatures, for the scan of the code that lowering makes.
+func nc_verify_ast(nodes, prog_idx, pool):
     do nc_table_check(pool, nodes, prog_idx)
     let prog = get(nodes, prog_idx)
     do nc_records_check(pool, nodes, prog_idx, prog.1, 0)

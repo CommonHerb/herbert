@@ -1,0 +1,1073 @@
+-- ====================================================================
+-- FILES, CONSTANTS, AND WHAT A NAME MEANS
+-- ====================================================================
+-- A source is one text, or several files one after another, each behind a line
+-- "-- part: PATH" that starts at its first byte. The last file is the program, and those
+-- before it are its parts. Only an input whose first line is such a line is read so.
+-- The compiler opens no file: whoever starts it puts the files together.
+--
+-- All of this is done on the tree, before a type is worked out. What a part makes is
+-- called PART, a byte 1 and NAME from here on, which no source can spell; the names of
+-- the program's own file stay as they are. Where a constant is used, its value stands. So
+-- every later stage sees one ordinary program, and only the lines say which file.
+--
+-- A plain name means, in this order: what its own file makes, what a line
+-- `use NAME from PART` gives that file, a word of the language; and never what another
+-- file makes. (names_old_way is the exception, for as long as the library's functions have
+-- names like text_split.)
+
+-- One file of the source.
+record File:
+    path: string                         -- as its part line says it; "" for a source that is one text
+    name: string                         -- what other files call it
+    tokens: array((int, string, int))
+    uses: array(int)                     -- the files that its use lines name
+    taken: array((string, int))          -- a name that a use line gives it, and the thing
+    first: int                           -- its nodes: the first of them,
+    stop: int                            -- and the one behind the last
+    number: int                          -- its place among the files that the program names when it stops, or 0
+end
+
+-- What the files make at their top level is a thing: (its file, its name, the tag of its
+-- node: func, record or constant, that node, the first of the nodes that belong to it, and
+-- its name in the tree).
+record Names:
+    files: array(File)
+    things: array((int, string, string, int, int, string))
+    heads: array(int)                    -- by names_slot: the last thing entered there, counted from 1, or 0
+    before: array(int)                   -- by thing: the one entered there before it
+    values: array((string, int, string)) -- by thing, for a constant: its value, or "" (const_node)
+    looked: array(int)                   -- by thing, while a constant is worked out: the next node to look at, or -1
+end
+
+-- --------------------------------------------------------------------
+-- The files of a source
+-- --------------------------------------------------------------------
+
+func file_marker():
+    return "-- part: "
+end
+
+func file_starts(source, at):
+    return slice(source, at, say_least(at + length(file_marker()), length(source))) == file_marker()
+end
+
+-- Where the line behind the one with byte at starts, or the end of the source.
+func file_line_behind(source, at):
+    return say_least(end_of_line(source, at, length(source)) + 1, length(source))
+end
+
+-- The first part line at or behind at, where a line starts, or the end of the source.
+func file_next(source, at):
+    while at < length(source) and not file_starts(source, at):
+        at = file_line_behind(source, at)
+    end
+    return at
+end
+
+-- The path that the part line at at gives.
+func file_path(source, at):
+    return slice(source, at + length(file_marker()), end_of_line(source, at, length(source)))
+end
+
+-- The path of file number k of the source, and where its text starts: ("", 0) in a
+-- source that is one text, whose lines have file 0.
+func file_of(source, k):
+    if k == 0 or not file_starts(source, 0):
+        return ("", 0)
+    end
+    let at = 0
+    while k > 1:
+        at = file_next(source, file_line_behind(source, at))
+        k = k - 1
+    end
+    return (file_path(source, at), file_line_behind(source, at))
+end
+
+-- Whether a file of the source is called name.
+func file_is_there(source, name):
+    let at = 0
+    while file_starts(source, at):
+        if file_called(file_path(source, at)) == name: return true end
+        at = file_next(source, file_line_behind(source, at))
+    end
+    return false
+end
+
+-- A path without its folders.
+func file_leaf(path):
+    let from = 0
+    for i, c in path:
+        if c == '/':
+            from = i + 1
+        end
+    end
+    return slice(path, from, length(path))
+end
+
+-- What other files call the file at path: its name without ".herb".
+func file_called(path):
+    let leaf = file_leaf(path)
+    let n = length(leaf) - 5
+    if n > 0 and slice(leaf, n, length(leaf)) == ".herb":
+        return slice(leaf, 0, n)
+    end
+    return leaf
+end
+
+-- The running program says a line as its file's number among those that it names times 2^21
+-- plus the line's own, in 31 bits (run_line): so many files, and so many lines in one.
+func file_limit():
+    return 1023
+end
+
+func file_line_limit():
+    return 2097151
+end
+
+func file_new(path, tokens):
+    return File(path, file_called(path), tokens, new_array(int), new_array((string, int)), 0, 0, 0)
+end
+
+-- The files of the source with their tokens.
+func files_lexed(source):
+    let files = new_array(File)
+    if not file_starts(source, 0):
+        do add(files, file_new("", lex_source(source)))
+    end
+    let at = 0
+    while file_starts(source, at):
+        let from = file_line_behind(source, at)
+        let next = file_next(source, from)
+        let line = ((count(files) + 1) << 32) | 1
+        do add(files, file_new(file_path(source, at), new_array((int, string, int))))
+        do file_name_check(source, files, next == length(source))
+        let file = get(files, count(files) - 1)
+        file.tokens = lex_file(source, from, next, line)
+        at = next
+    end
+    return files
+end
+
+-- The same, each checked: what is no token first, in all of them, and then what is not built
+-- as a program is. Each is taken by itself, so a missing end is refused in the file that
+-- lacks it.
+func files_read(source):
+    let files = files_lexed(source)
+    let records = new_array(string)
+    for file in files: do err_record_names(file.tokens, records) end
+    for file in files: do err_parse_program(source, file.tokens, records) end
+    return files
+end
+
+-- The last of files so far: a part is called by its file's name, so that is a name as any
+-- other, and no two files have the same.
+func file_name_check(source, files, is_last):
+    let n = count(files) - 1
+    let file = get(files, n)
+    if n == file_limit():
+        do refuse(source, 4483, 0, atoms1(int_to_str(n)))
+    end
+    if length(file.path) == 0 or not (is_last or file_can_be_part(file.name)):
+        do refuse(source, 2483, 0, say_three(file.path, file.name, ""))
+    end
+    for i in 0 until n:
+        if get(files, i).name == file.name:
+            do refuse(source, 3483, 0, say_three(file.name, get(files, i).path, file.path))
+        end
+    end
+end
+
+func file_can_be_part(name):
+    return length(name) > 0 and is_ident_start(index(name, 0)) and end_of_ident(name, 0, length(name)) == length(name) and not err_is_reserved_word(name)
+end
+
+-- The tree of all the files, in one pool: the place of the program's node.
+func files_parse(files, nodes):
+    let kids = new_array(int)
+    let recs = new_array(string)
+    for file in files:
+        file.first = count(nodes)
+        do parse_funcs(file.tokens, 0, nodes, kids, recs)
+        file.stop = count(nodes)
+    end
+    return add_node(nodes, "program", recs, kids, 0)
+end
+
+-- --------------------------------------------------------------------
+-- What the files make
+-- --------------------------------------------------------------------
+
+func names_new(files):
+    let heads = new_array(int)
+    while count(heads) < 4096:
+        do add(heads, 0)
+    end
+    return Names(files, new_array((int, string, string, int, int, string)), heads, new_array(int), new_array((string, int, string)), new_array(int))
+end
+
+func names_slot(names, file, name):
+    let sum = file
+    for c in name: sum = sum * 31 + c end
+    return sum & (count(names.heads) - 1)
+end
+
+-- The thing of this name that the file makes, or -1.
+func names_find(names, file, name):
+    let at = get(names.heads, names_slot(names, file, name))
+    while at != 0:
+        let thing = get(names.things, at - 1)
+        if thing.0 == file and thing.1 == name:
+            return at - 1
+        end
+        at = get(names.before, at - 1)
+    end
+    return 0 - 1
+end
+
+-- A name that this file makes, as the tree has it. The last file is the program's own.
+func name_in_file(names, file, name):
+    if file == count(names.files) - 1:
+        return name
+    end
+    return concat(get(names.files, file).name, "\x01", name)
+end
+
+-- The name of the record that decl makes, for a refusal: with its file in front, the
+-- program's own too, so that a line of any other file shows whose it is (say_spoken). That
+-- file's name need not be one word, so a byte 2 says where it starts.
+func name_with_file(names, decl):
+    let name = get(decl.1, 0)
+    if line_file(place_line(decl.3)) != count(names.files):
+        return name
+    end
+    return concat("\x02", get(names.files, count(names.files) - 1).name, "\x01", name)
+end
+
+-- A name of the tree as its own file has it.
+func name_plain(name):
+    return slice(name, name_part_end(name), length(name))
+end
+
+-- Just past the byte 1 in a name of the tree, 0 when it has none.
+func name_part_end(name):
+    let at = say_upto(name, 0, '\x01')
+    if at == length(name):
+        return 0
+    end
+    return at + 1
+end
+
+func names_collect(names, nodes, p):
+    let file = get(names.files, p)
+    let first = file.first
+    for i in file.first until file.stop:
+        let node = get(nodes, i)
+        if node.0 == "func" or node.0 == "record" or node.0 == "constant":
+            let name = get(node.1, 0)
+            let slot = names_slot(names, p, name)
+            do add(names.things, (p, name, node.0, i, first, name_in_file(names, p, name)))
+            do add(names.before, get(names.heads, slot))
+            do set(names.heads, slot, count(names.things))
+            do add(names.values, ("", 0, ""))
+            do add(names.looked, 0 - 1)
+        end
+        if node.0 == "func" or node.0 == "record" or node.0 == "constant" or node.0 == "use" or node.0 == "use-from":
+            first = i + 1
+        end
+    end
+end
+
+-- The file that this one calls name in a use line, or -1.
+func names_used(names, p, name):
+    for q in get(names.files, p).uses:
+        if get(names.files, q).name == name:
+            return q
+        end
+    end
+    return 0 - 1
+end
+
+-- What a plain name is in this file: what it makes, or what a use line gives it; or -1.
+func names_thing(names, p, name):
+    let own = names_find(names, p, name)
+    if own != 0 - 1:
+        return own
+    end
+    for taken in get(names.files, p).taken:
+        if taken.0 == name:
+            return taken.1
+        end
+    end
+    return 0 - 1
+end
+
+func names_is_constant(names, thing):
+    return thing != 0 - 1 and get(names.things, thing).2 == "constant"
+end
+
+-- The names in this file's use lines are files of this source.
+func names_use(pool, nodes, p):
+    let file = get(pool.names.files, p)
+    for i in file.first until file.stop:
+        let node = get(nodes, i)
+        if node.0 == "use":
+            for name in node.1: do names_use_file(pool, p, node.3, name) end
+        elif node.0 == "use-from":
+            do names_use_file(pool, p, node.3, get(node.1, 0))
+        end
+    end
+end
+
+func names_use_file(pool, p, place, name):
+    let files = pool.names.files
+    for q, file in files:
+        if file.name == name and q != p:
+            if names_used(pool.names, p, name) == 0 - 1:
+                do add(get(files, p).uses, q)
+            end
+            return
+        end
+    end
+    let code = 483
+    if get(files, p).name == name:
+        code = 1483
+    end
+    do refuse_word(pool, code, say_name_place(pool.source, place, name), name)
+end
+
+-- What the lines `use NAME from PART` give this file.
+func names_take(pool, nodes, p):
+    let names = pool.names
+    let file = get(names.files, p)
+    for i in file.first until file.stop:
+        let node = get(nodes, i)
+        if node.0 == "use-from":
+            for k in 1 until count(node.1):
+                let name = get(node.1, k)
+                let part = get(node.1, 0)
+                let thing = names_find(names, names_used(names, p, part), name)
+                if thing == 0 - 1:
+                    do names_reach(pool, names_used(names, p, part), name, say_name_place(pool.source, node.3, name))
+                elif names_thing(names, p, name) != 0 - 1 or names_used(names, p, name) != 0 - 1:
+                    do refuse(pool.source, 3481, say_name_place(pool.source, node.3, name), say_three(name, part, ""))
+                end
+                do add(file.taken, (name, thing))
+            end
+        end
+    end
+end
+
+-- PART.NAME at a place: the thing. Only what that file makes itself counts, and not what
+-- its own use lines give it.
+func names_reach(pool, q, name, place):
+    let names = pool.names
+    let found = names_find(names, q, name)
+    if found != 0 - 1:
+        return found
+    end
+    let part = get(names.files, q).name
+    let near = concat(part, "_", name)
+    if names_find(names, q, near) == 0 - 1:
+        let all = names_list(names, q, "")
+        near = say_near(name, all, 0, length(all), '|')
+    end
+    return refuse(pool.source, 484, place, say_three(name, part, near))
+end
+
+-- The names of all the things of this tag that the file makes, "" for any, | between them.
+func names_list(names, q, tag):
+    let list = new_array(string)
+    for thing in names.things:
+        if thing.0 == q and (length(tag) == 0 or thing.2 == tag):
+            do add(list, thing.1)
+        end
+    end
+    return say_names(list, 0, "|")
+end
+
+-- The plain names of functions, or of records, that this file can call.
+func names_callable(names, p, tag):
+    let out = new_array(string)
+    for thing in names.things:
+        if thing.2 == tag and thing.1 != "main" and (thing.0 == p or names_by_old_way(names, p, thing.0, thing.1)):
+            do add(out, thing.1)
+        end
+    end
+    for taken in get(names.files, p).taken:
+        if get(names.things, taken.1).2 == tag:
+            do add(out, taken.0)
+        end
+    end
+    return out
+end
+
+-- The nearest to a plain name among own, those that stand alone in this file, and the things of
+-- this tag of the files that it uses, which are given as PART.NAME; "" for none. Of two that
+-- are as near the first is taken, and own come first.
+func names_near(names, p, name, own, tag):
+    let all = say_names(own, 0, "|")
+    for q in get(names.files, p).uses: all = concat(all, "|", names_list(names, q, tag)) end
+    let near = say_near(name, all, 0, length(all), '|')
+    if err_name_seen(own, near): return near end
+    for q in get(names.files, p).uses:
+        let thing = names_find(names, q, near)
+        if thing != 0 - 1 and get(names.things, thing).2 == tag:
+            return concat(get(names.files, q).name, ".", near)
+        end
+    end
+    return ""
+end
+
+-- The files that this one uses, as it calls them.
+func names_of_used(names, p):
+    let out = new_array(string)
+    for q in get(names.files, p).uses: do add(out, get(names.files, q).name) end
+    return out
+end
+
+-- Refuses a plain name that a file in use has for a constant: it stands behind its file's.
+func names_beside(pool, p, name, place):
+    for q in get(pool.names.files, p).uses:
+        if names_is_constant(pool.names, names_find(pool.names, q, name)):
+            do refuse(pool.source, 8484, place, say_three(name, get(pool.names.files, q).name, ""))
+        end
+    end
+end
+
+-- The constants that a plain name can mean in this file.
+func names_constants(names, p):
+    let list = new_array(string)
+    for thing in names.things:
+        if thing.0 == p and thing.2 == "constant": do add(list, thing.1) end
+    end
+    for taken in get(names.files, p).taken:
+        if names_is_constant(names, taken.1):
+            do add(list, taken.0)
+        end
+    end
+    return list
+end
+
+-- WHILE THE LIBRARY'S FUNCTIONS HAVE NAMES LIKE text_split: a plain name that means nothing in
+-- this file is looked for in the files that it uses, or, when it uses none (as all of the
+-- library did), in every file but the program's own. The change that takes these names away
+-- deletes this function, its two calls and its row (7484), names_by_old_way with its calls,
+-- and the end of the condition in say_spoken.
+func names_old_way(pool, p, name, place):
+    let names = pool.names
+    let found = 0 - 1
+    for q in 0 until count(names.files):
+        if q != p and ((count(get(names.files, p).uses) == 0 and q != count(names.files) - 1) or names_used(names, p, get(names.files, q).name) == q):
+            let thing = names_find(names, q, name)
+            if thing != 0 - 1 and not names_is_constant(names, thing):
+                if found != 0 - 1:
+                    let first = get(names.things, found)
+                    do refuse(pool.source, 7484, place, say_three(name, get(names.files, first.0).name, get(names.files, q).name))
+                end
+                found = thing
+            end
+        end
+    end
+    return found
+end
+
+-- Whether a function of file q is one to call by its plain name from file p, as
+-- text_split is: its name says its file.
+func names_by_old_way(names, p, q, name):
+    let part = get(names.files, q).name
+    return nc_marker_match(name, concat(part, "_")) and (count(get(names.files, p).uses) == 0 or names_used(names, p, part) == q)
+end
+
+-- What the file has or can call by this plain name, as the tree has it, or "".
+func names_known(names, p, name):
+    let thing = names_thing(names, p, name)
+    for q in 0 until count(names.files):
+        if thing == 0 - 1 and names_by_old_way(names, p, q, name):
+            thing = names_find(names, q, name)
+        end
+    end
+    if thing == 0 - 1:
+        return ""
+    end
+    return get(names.things, thing).5
+end
+
+-- Each thing of this file is alone with its name, where one of the two is a constant (two
+-- functions or records are refused in words of their own, 1429, 1447 and 3447), and no thing
+-- has the name of a file that this one uses, but for a func main, which nothing calls.
+func names_alone(pool, nodes):
+    let names = pool.names
+    for i, thing in names.things:
+        let place = get(nodes, thing.3).3
+        let is_constant = thing.2 == "constant"
+        if is_constant and err_is_builtin_name(thing.1):
+            do refuse_word(pool, 4481, say_name_place(pool.source, place, thing.1), thing.1)
+        end
+        if names_used(names, thing.0, thing.1) != 0 - 1 and (thing.1 != "main" or thing.2 != "func"):
+            do refuse_word(pool, 2481, say_name_place(pool.source, place, thing.1), thing.1)
+        end
+        let last = names_find(names, thing.0, thing.1)
+        if last != i and (is_constant or names_is_constant(names, last)):
+            do names_clash(pool, nodes, 6481, get(nodes, get(names.things, last).3).3, i)
+        end
+    end
+end
+
+-- Refuses the name of a thing where it is made or given a value again, and shows where the
+-- thing is made. place is that of the line, in which the name is looked for.
+func names_clash(pool, nodes, code, place, thing):
+    let made = get(pool.names.things, thing)
+    let texts = atoms1(made.1)
+    let out = new_buffer()
+    do say(out, pool.source, code, say_name_place(pool.source, place, made.1), texts)
+    do say(out, pool.source, 3, say_name_place(pool.source, get(nodes, made.3).3, made.1), texts)
+    return say_end(out)
+end
+
+-- --------------------------------------------------------------------
+-- Giving every name its meaning
+-- --------------------------------------------------------------------
+
+func names_settle(pool, nodes):
+    let names = pool.names
+    let n = count(names.files)
+    for p in 0 until n: do names_collect(names, nodes, p) end
+    for p in 0 until n: do names_use(pool, nodes, p) end
+    do names_alone(pool, nodes)
+    for p in 0 until n: do names_take(pool, nodes, p) end
+    for thing in 0 until count(names.things):
+        if names_is_constant(names, thing):
+            do const_settle(pool, nodes, thing)
+        end
+    end
+    for p in 0 until n: do names_retag(pool, nodes, p) end
+end
+
+func names_retag(pool, nodes, p):
+    let file = get(pool.names.files, p)
+    let hiders = names_hiders(pool, nodes, p, file.first)
+    for i in file.first until file.stop:
+        let node = get(nodes, i)
+        let tag = node.0
+        if tag == "call":
+            do names_call(pool, nodes, p, hiders, i)
+        elif tag == "name" or tag == "dot":
+            let thing = names_constant(pool, nodes, p, hiders, i)
+            if thing != 0 - 1:
+                do const_put(pool.names, nodes, i, thing)
+            end
+        elif tag == "type":
+            do names_type(pool, nodes, p, i)
+        elif tag == "let" or tag == "params" or tag == "for" or tag == "for-range":
+            for name in node.1: do names_not_taken(pool, nodes, p, 5452, i, name) end
+        elif tag == "assign" or tag == "field-assign":
+            do names_not_taken(pool, nodes, p, 481, i, get(node.1, 0))
+            if tag == "field-assign" and names_used(pool.names, p, get(node.1, 0)) != 0 - 1:
+                do names_not_hidden(pool, hiders, get(node.1, 0), node.3)
+                do refuse_word(pool, 5481, node.3, get(node.1, 0))
+            end
+        elif tag == "func" or tag == "record":
+            do set(node.1, 0, name_in_file(pool.names, p, get(node.1, 0)))
+            if tag == "func":
+                hiders = names_hiders(pool, nodes, p, i + 1)
+            end
+        end
+    end
+end
+
+-- The name that node i makes or gives a value is no constant's.
+func names_not_taken(pool, nodes, p, code, i, name):
+    let thing = names_thing(pool.names, p, name)
+    if names_is_constant(pool.names, thing):
+        let at = i
+        if get(nodes, i).0 == "field-assign":
+            -- Its place is the last dot, and the name stands before the first.
+            at = get(get(nodes, i).2, 1)
+            while get(nodes, at).0 == "dot": at = get(get(nodes, at).2, 0) end
+        end
+        do names_clash(pool, nodes, code, get(nodes, at).3, thing)
+    end
+end
+
+-- What a call names. One that names nothing is this file's own that is not there: it is
+-- refused where a program comes to it (nc_no_function).
+func names_call(pool, nodes, p, hiders, i):
+    let names = pool.names
+    let node = get(nodes, i)
+    let name = get(node.1, 0)
+    let dot = say_upto(name, 0, '.')
+    let thing = 0 - 1
+    if dot == 0:
+        return
+    elif dot < length(name):
+        let part = slice(name, 0, dot)
+        do names_not_hidden(pool, hiders, part, node.3)
+        name = slice(name, dot + 1, length(name))
+        thing = names_reach(pool, names_used(names, p, part), name, node.3)
+    else:
+        thing = names_thing(names, p, name)
+    end
+    if thing == 0 - 1:
+        if err_is_builtin_name(name):
+            return
+        elif nc_core_takes(name).1 >= 0:
+            do set(node.1, 0, concat(".", name))
+            return
+        end
+        thing = names_old_way(pool, p, name, node.3)
+    end
+    if names_is_constant(names, thing):
+        do names_clash(pool, nodes, 2484, node.3, thing)
+    elif thing == 0 - 1:
+        do set(node.1, 0, name_in_file(names, p, name))
+    else:
+        do set(node.1, 0, get(names.things, thing).5)
+    end
+end
+
+-- The constant that node i, a name or a dot, stands for, or -1.
+func names_constant(pool, nodes, p, hiders, i):
+    let names = pool.names
+    let node = get(nodes, i)
+    if node.0 == "name":
+        let thing = names_thing(names, p, get(node.1, 0))
+        if names_is_constant(names, thing):
+            return thing
+        end
+        return 0 - 1
+    end
+    let whole = get(nodes, get(node.2, 0))
+    if whole.0 != "name":
+        return 0 - 1
+    end
+    let part = get(whole.1, 0)
+    if names_used(names, p, part) == 0 - 1:
+        return 0 - 1
+    end
+    do names_not_hidden(pool, hiders, part, node.3)
+    let thing = names_reach(pool, names_used(names, p, part), get(node.1, 0), node.3)
+    if not names_is_constant(names, thing):
+        do refuse(pool.source, 3484, node.3, say_three(get(node.1, 0), part, get(names.things, thing).2))
+    end
+    return thing
+end
+
+-- The name of a type in node i: a record's, and its name in the tree is put there.
+func names_type(pool, nodes, p, i):
+    let names = pool.names
+    let node = get(nodes, i)
+    let name = get(node.1, 0)
+    if err_is_reserved_word(name):
+        return
+    end
+    let dot = say_upto(name, 0, '.')
+    let thing = 0 - 1
+    if dot < length(name):
+        let part = slice(name, 0, dot)
+        name = slice(name, dot + 1, length(name))
+        thing = names_reach(pool, names_used(names, p, part), name, node.3)
+    else:
+        thing = names_thing(names, p, name)
+        if thing == 0 - 1:
+            thing = names_old_way(pool, p, name, node.3)
+        end
+    end
+    if thing == 0 - 1:
+        -- The checked parser lets no name stand here but one that some file has for a record.
+        do names_elsewhere(pool, name, "record", node.3)
+        return
+    elif get(names.things, thing).2 != "record":
+        do refuse(pool.source, 4484, node.3, say_three(name, get(names.things, thing).2, ""))
+    end
+    do set(node.1, 0, get(names.things, thing).5)
+end
+
+-- Refuses a name that another file of the program makes, which this one does not use.
+func names_elsewhere(pool, name, tag, place):
+    for q, file in pool.names.files:
+        let thing = names_find(pool.names, q, name)
+        if thing != 0 - 1 and get(pool.names.things, thing).2 == tag and name != "main":
+            let code = 6484
+            if not file_can_be_part(file.name):
+                code = 9484
+            end
+            do refuse(pool.source, code, place, say_three(name, file.name, ""))
+        end
+    end
+end
+
+-- The names that the function whose nodes start at from makes and that are parts this file
+-- uses too: (the name, the place of the line that makes it). That is no trouble until the
+-- function also writes the name with a dot behind it.
+func names_hiders(pool, nodes, p, from):
+    let out = new_array((string, int))
+    if count(get(pool.names.files, p).uses) == 0:
+        return out
+    end
+    for i in from until get(pool.names.files, p).stop:
+        let node = get(nodes, i)
+        if node.0 == "func":
+            return out
+        elif node.0 == "let" or node.0 == "params" or node.0 == "for" or node.0 == "for-range":
+            for name in node.1:
+                if names_used(pool.names, p, name) != 0 - 1:
+                    do add(out, (name, node.3))
+                end
+            end
+        end
+    end
+    return out
+end
+
+func names_not_hidden(pool, hiders, part, place):
+    for hider in hiders:
+        if hider.0 == part:
+            let out = new_buffer()
+            do say(out, pool.source, 1481, say_name_place(pool.source, hider.1, part), atoms1(part))
+            do say(out, pool.source, 12, place, atoms1(part))
+            do say_end(out)
+        end
+    end
+end
+
+-- --------------------------------------------------------------------
+-- Constants
+-- --------------------------------------------------------------------
+-- A value is (its type: int, char for a letter in single quotes, bool or string; its
+-- number, 1 for true; its text), and ("", 0, "") for what has none yet, or never will.
+
+-- Works out the constant first, and before it each one that it needs, in the order they
+-- need each other. waiting holds those begun and not done, each needed by the one before it:
+-- a row of any length takes no stack of the compiler's.
+func const_settle(pool, nodes, first):
+    let names = pool.names
+    let waiting = kids1(first)
+    while count(waiting) > 0:
+        let thing = get(waiting, count(waiting) - 1)
+        let next = const_next(pool, nodes, thing)
+        if next == 0 - 1:
+            do const_work_out(pool, nodes, thing)
+            do shorten(waiting, count(waiting) - 1)
+        elif get(names.looked, next) != 0 - 1:
+            do const_ring(pool, nodes, thing, next)
+        else:
+            do add(waiting, next)
+        end
+    end
+end
+
+-- A constant that this one names and that has no value yet, or -1. The look goes on from
+-- there the next time.
+func const_next(pool, nodes, thing):
+    let names = pool.names
+    let made = get(names.things, thing)
+    if length(get(names.values, thing).0) > 0:
+        return 0 - 1
+    end
+    if get(names.looked, thing) == 0 - 1:
+        do set(names.looked, thing, made.4)
+    end
+    for i in get(names.looked, thing) until made.3:
+        do set(names.looked, thing, i)
+        if get(nodes, i).0 == "name" or get(nodes, i).0 == "dot":
+            let needs = names_constant(pool, nodes, made.0, new_array((string, int)), i)
+            if needs != 0 - 1 and length(get(names.values, needs).0) == 0:
+                return needs
+            end
+        end
+    end
+    return 0 - 1
+end
+
+func const_ring(pool, nodes, thing, needs):
+    let things = pool.names.things
+    let texts = say_three(get(things, thing).5, get(things, needs).5, "")
+    let code = 1482
+    if thing == needs:
+        code = 2482
+    end
+    let out = new_buffer()
+    do say(out, pool.source, code, get(nodes, get(pool.names.looked, thing)).3, texts)
+    if thing != needs:
+        do say(out, pool.source, 3, say_name_place(pool.source, get(nodes, get(things, needs).3).3, get(things, needs).1), texts)
+    end
+    return say_end(out)
+end
+
+-- The nodes of a constant stand in one run, each behind those it is made of, so one pass
+-- gives every node its value. All of them become the last one's, so that nothing of the
+-- way there is left to be read as a part of the program.
+func const_work_out(pool, nodes, thing):
+    let names = pool.names
+    let made = get(names.things, thing)
+    if length(get(names.values, thing).0) > 0:
+        return
+    end
+    let values = new_array((string, int, string))
+    for i in made.4 until made.3:
+        do add(values, const_node(pool, nodes, made.0, made.4, values, i))
+    end
+    let value = const_known(pool, nodes, made.0, made.4, values, made.3 - 1)
+    do set(names.values, thing, value)
+    let atoms = atoms1(concat(value.1))
+    if value.0 == "string":
+        atoms = text_atoms(value.2)
+    elif value.0 == "bool":
+        atoms = atoms1("false")
+        if value.1 == 1:
+            atoms = atoms1("true")
+        end
+    else:
+        -- A refusal can say which constant the number is.
+        do add(atoms, made.5)
+    end
+    let tag = value.0
+    if tag == "string":
+        tag = "str"
+    end
+    for i in made.4 until made.3:
+        do set(nodes, i, (tag, atoms, kids0(), get(nodes, i).3))
+    end
+end
+
+-- The value of the constant in place of node i.
+func const_put(names, nodes, i, thing):
+    let value = get(nodes, get(names.things, thing).4)
+    do set(nodes, i, (value.0, value.1, value.2, get(nodes, i).3))
+end
+
+func const_node(pool, nodes, p, first, values, i):
+    let node = get(nodes, i)
+    let tag = node.0
+    if tag == "int" or tag == "char":
+        return (tag, parse_decimal(get(node.1, 0)), "")
+    elif tag == "bool":
+        return const_bool(get(node.1, 0) == "true")
+    elif tag == "str":
+        return ("string", 0, string_from_atoms(node.1))
+    elif tag == "name" or tag == "dot":
+        let thing = names_constant(pool, nodes, p, new_array((string, int)), i)
+        if thing != 0 - 1:
+            return get(pool.names.values, thing)
+        end
+    elif tag == "not":
+        return const_bool(const_kid(pool, nodes, p, first, values, i, 0, "bool") == 0)
+    elif tag == "neg" or tag == "bnot":
+        let n = const_kid(pool, nodes, p, first, values, i, 0, "int")
+        if tag == "neg":
+            return ("int", 0 - n, "")
+        end
+        return ("int", ~n, "")
+    elif tag == "and" or tag == "or":
+        let a = const_kid(pool, nodes, p, first, values, i, 0, "bool")
+        let b = const_kid(pool, nodes, p, first, values, i, 1, "bool")
+        if tag == "and":
+            return const_bool(a + b == 2)
+        end
+        return const_bool(a + b > 0)
+    elif tag == "eq" or tag == "ne":
+        return const_equality(pool, nodes, p, first, values, i)
+    elif tag == "call" and get(node.1, 0) == "concat":
+        return const_concat(pool, nodes, p, first, values, i)
+    elif count(node.2) == 2 and nc_depth_node_cost(tag) == 1 and tag != "tuple" and tag != "array" and tag != "call":
+        let a = const_kid(pool, nodes, p, first, values, i, 0, "int")
+        return const_operator(pool, node, a, const_kid(pool, nodes, p, first, values, i, 1, "int"))
+    end
+    return ("", 0, "")
+end
+
+func const_bool(b):
+    if b:
+        return ("bool", 1, "")
+    end
+    return ("bool", 0, "")
+end
+
+-- The value of node i, which must have one.
+func const_known(pool, nodes, p, first, values, i):
+    let value = get(values, i - first)
+    if length(value.0) > 0:
+        return value
+    end
+    let node = get(nodes, i)
+    if node.0 == "call" and get(node.1, 0) == ".written":
+        return refuse_word(pool, 482, node.3, "array")
+    elif node.0 == "call" and get(node.1, 0) == "decimal":
+        return refuse_word(pool, 449, node.3, "")
+    elif node.0 == "dot":
+        return const_no_part(pool, nodes, p, node)
+    elif node.0 != "name":
+        return refuse_word(pool, 482, node.3, node.0)
+    end
+    let name = get(node.1, 0)
+    if names_thing(pool.names, p, name) != 0 - 1:
+        return refuse_word(pool, 482, node.3, "call")
+    end
+    do names_beside(pool, p, name, node.3)
+    do names_elsewhere(pool, name, "constant", node.3)
+    let own = names_constants(pool.names, p)
+    do add(own, "true")
+    do add(own, "false")
+    return refuse(pool.source, 3482, node.3, say_three(name, names_near(pool.names, p, name, own, "constant"), ""))
+end
+
+-- Refuses a dot that stands for no constant: a number with a point, NAME.WHAT of a file
+-- that no use line names, or a part of something else.
+func const_no_part(pool, nodes, p, node):
+    let front = get(nodes, get(node.2, 0))
+    if front.0 == "int":
+        return refuse_word(pool, 1431, node.3, "")
+    elif front.0 == "name" and not is_digit(index(get(node.1, 0), 0)) and names_thing(pool.names, p, get(front.1, 0)) == 0 - 1:
+        return say_no_front(pool.source, 4206, new_array(string), names_of_used(pool.names, p), get(front.1, 0), get(node.1, 0), front.3)
+    end
+    return refuse_word(pool, 482, node.3, "dot")
+end
+
+-- The number of kid k of node i, of type want: an int, or a bool.
+func const_kid(pool, nodes, p, first, values, i, k, want):
+    let node = get(nodes, i)
+    let kid = get(node.2, k)
+    let value = const_known(pool, nodes, p, first, values, kid)
+    let got = const_type(value)
+    if got != want:
+        let word = say_word_at(pool.source, node.3)
+        let texts = say_three(say_with_article(got), word, say_with_article(want))
+        do say_add(texts, "")
+        do say_add(texts, say_find(6, say_three(got, word, want), 0).1)
+        do refuse(pool.source, 430, get(nodes, kid).3, texts)
+    end
+    return value.1
+end
+
+func const_type(value):
+    if value.0 == "char":
+        return "int"
+    end
+    return value.0
+end
+
+func const_equality(pool, nodes, p, first, values, i):
+    let node = get(nodes, i)
+    let a = const_known(pool, nodes, p, first, values, get(node.2, 0))
+    let b = const_known(pool, nodes, p, first, values, get(node.2, 1))
+    if const_type(a) != const_type(b):
+        do refuse(pool.source, 1430, node.3, say_three(const_type(a), const_type(b), ""))
+    end
+    return const_bool((a.1 == b.1 and a.2 == b.2) == (node.0 == "eq"))
+end
+
+-- The most bytes that a concat may make for a constant: the compiler takes 30 to 50 of memory for each.
+func const_text_limit():
+    return 1000000
+end
+
+-- The pieces of a concat as print writes them.
+func const_concat(pool, nodes, p, first, values, i):
+    let node = get(nodes, i)
+    if not err_value_builtin_arity_ok("concat", count(node.2)):
+        do refuse(pool.source, 420, node.3, say_three(int_to_str(count(node.2)), say_builtin("concat"), ""))
+    end
+    let out = new_buffer()
+    for kid in node.2:
+        let value = const_known(pool, nodes, p, first, values, kid)
+        if value.0 == "string":
+            do extend(out, value.2)
+        elif value.0 == "int":
+            do extend(out, value.1)
+        elif value.0 == "char":
+            do refuse(pool.source, 473, get(nodes, kid).3, say_three("", "char", ""))
+        elif value.1 == 1:
+            do extend(out, "true")
+        else:
+            do extend(out, "false")
+        end
+    end
+    if buffer_length(out) > const_text_limit():
+        do refuse_word(pool, 5482, node.3, int_to_str(const_text_limit()))
+    end
+    return ("string", 0, freeze(out))
+end
+
+-- What the running program would work out: the compiler's own int is the language's.
+func const_operator(pool, node, a, b):
+    let tag = node.0
+    let n = 0
+    if tag == "lt":
+        return const_bool(a < b)
+    elif tag == "le":
+        return const_bool(a <= b)
+    elif tag == "gt":
+        return const_bool(a > b)
+    elif tag == "ge":
+        return const_bool(a >= b)
+    elif tag == "add":
+        n = a + b
+    elif tag == "sub":
+        n = a - b
+    elif tag == "mul":
+        n = a * b
+    elif tag == "band":
+        n = (a & b)
+    elif tag == "bor":
+        n = (a | b)
+    elif tag == "bxor":
+        n = (a ^ b)
+    elif tag == "shl":
+        n = (a << b)
+    elif tag == "shr":
+        n = (a >> b)
+    elif b == 0:
+        do refuse_word(pool, 4482, node.3, "")
+    elif tag == "div":
+        n = a / b
+    else:
+        n = a % b
+    end
+    return ("int", n, "")
+end
+
+-- --------------------------------------------------------------------
+-- What a running program says of a line
+-- --------------------------------------------------------------------
+
+-- Whether the source is made of files, so that a program that stops names one.
+func names_has_files(pool):
+    return length(get(pool.names.files, 0).path) > 0
+end
+
+-- Numbers the files that the program can stop in, those with a function that is compiled, in
+-- the order it calls them, and gives back their names, each with a newline after it. So
+-- a part that a program does not need leaves nothing in it, not even its name.
+func names_carried(pool, nodes, copies):
+    let out = new_buffer()
+    let n = 0
+    for copy in copies:
+        let k = line_file(place_line(get(nodes, get(get(nodes, pool.program).2, copy.fn)).3))
+        if k != 0 and get(pool.names.files, k - 1).number == 0:
+            let file = get(pool.names.files, k - 1)
+            n = n + 1
+            file.number = n
+            do extend(out, file_leaf(file.path), "\n")
+        end
+    end
+    return freeze(out)
+end
+
+-- A line as the running program has it, in 31 bits: in a program made of files its file's
+-- number times 2^21 and its own (nc_emit_place_helper and core_stop_in_file take it apart).
+func run_line(pool, line):
+    if line_file(line) == 0:
+        return line
+    end
+    if line_number(line) > file_line_limit():
+        do refuse_word(pool, 3405, place_of(line, 0), int_to_str(file_line_limit()))
+    end
+    return (get(pool.names.files, line_file(line) - 1).number << 21) | line_number(line)
+end
+
+func run_lines(pool, funcs):
+    for fn in funcs:
+        for i, line in fn.6: do set(fn.6, i, run_line(pool, line)) end
+    end
+end
