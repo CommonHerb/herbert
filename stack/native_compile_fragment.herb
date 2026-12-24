@@ -1995,12 +1995,6 @@ func emit_exprs(kids, i, n, env, ir, strings, nodes, prog_idx, type_pool, caller
     return ir
 end
 
--- decimal(n) and decimal(n, width), the older way to write a number, are syntax and not
--- calls of their own: they stand only as a piece.
-func nc_is_decimal_piece(node):
-    return equal(node.0, "call") and equal(get(node.1, 0), "decimal")
-end
-
 -- Lowers the pieces of the call idx, its kids from i on, left to right, and then the
 -- text tail, each to two words: text as it is (address, length), a number as n and its
 -- width (0 when it has none). What each piece is in this copy inference has noted
@@ -2021,15 +2015,12 @@ func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, cal
             mask = 0
         end
         let width = nc_zeros_width(nodes, piece)
-        if width > 0 or nc_is_decimal_piece(piece) or ((kinds.0 >> i) & 1) == 1:
-            if width > 0 or nc_is_decimal_piece(piece):
-                if count(piece.2) == 2:
-                    width = nc_width_literal(nodes, get(piece.2, 1))
-                end
-                ir = emit_expr(get(piece.2, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-            else:
-                ir = emit_expr(get(kids, i), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        if width > 0 or ((kinds.0 >> i) & 1) == 1:
+            let number = get(kids, i)
+            if width > 0:
+                number = get(piece.2, 0)
             end
+            ir = emit_expr(number, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
             ir = emit_instr_line(ir, op_push_int(), width, 0, line)
             mask = (mask | (1 << k))
         elif equal(piece.0, "str") and i + 1 == count(kids) and length(tail) > 0:
@@ -3486,8 +3477,8 @@ func err_for_counts_down(cx, start, at, stop_end):
     let b = err_plain_number(cx.tokens, at + 1, stop_end)
     if not (a.0 and b.0 and a.1 > b.1): return end
     let passes = ""
-    if a.1 - b.1 > 0: passes = concat(decimal(a.1 - b.1)) end
-    do refuse(cx.source, 219, get(cx.tokens, at).2, say_three(get(cx.tokens, start - 2).1, passes, concat(decimal(a.1))))
+    if a.1 - b.1 > 0: passes = concat(a.1 - b.1) end
+    do refuse(cx.source, 219, get(cx.tokens, at).2, say_three(get(cx.tokens, start - 2).1, passes, concat(a.1)))
 end
 
 -- for NAME in ITEMS ':', for PLACE, NAME in ITEMS ':' or for NAME in START
@@ -6737,7 +6728,7 @@ end
 --   do extend(a, ", y: ") do core_put(a, b.y)
 --   do extend(a, ")") end
 func nc_core_shape(cx, word, t):
-    let name = concat(word, "_", decimal(t))
+    let name = concat(word, "_", t)
     if nc_core_lookup(cx, concat(".", name)).0 != 0:
         return concat(".", name)
     end
@@ -6750,7 +6741,7 @@ func nc_core_shape(cx, word, t):
     let b = new_buffer()
     do extend(b, "func core_", name, "(a, b):\n")
     for i in 0 until count(nc_type_children(cx.pool, t)):
-        let part = concat(decimal(i))
+        let part = concat(i)
         if count(fields) > 0:
             part = get(fields, i + 1)
             before = concat(before, part, ": ")
@@ -7118,13 +7109,9 @@ func nc_infer_pieces(cx, env, idx, i):
     end
 end
 
--- One of them: its type. decimal(n) is text, the number being written as it stands
--- there. A byte of text is a number that nobody wants to see (ERR 473).
+-- One of them: its type. A byte of text is a number that nobody wants to see (ERR 473).
 func nc_infer_piece(cx, env, idx, i):
     let kid = nc_infer_kid(cx, idx, i)
-    if nc_is_decimal_piece(get(cx.nodes, kid)):
-        return nc_infer_decimal(cx, env, kid)
-    end
     let t = nc_infer_expr(cx, env, kid)
     if t == nc_type_int() and nc_infer_is_byte(cx, env, kid) and cx.asks < 0:
         do nc_byte_piece(cx, kid)
@@ -7140,35 +7127,15 @@ func nc_infer_piece(cx, env, idx, i):
     return t
 end
 
--- decimal(n) or decimal(n, width), the older way to write a number among pieces: n is
--- an int and width an int literal from 1 to 20 (449).
-func nc_infer_decimal(cx, env, idx):
-    let node = get(cx.nodes, idx)
-    if count(node.2) != 1 and count(node.2) != 2:
-        do nc_wrong_count(cx, idx)
-    end
-    if count(node.2) == 2 and nc_width_literal(cx.nodes, get(node.2, 1)) == 0:
-        do refuse_word(cx.pool, 449, node.3, "")
-    end
-    do nc_infer_want(cx, env, idx, 0, nc_type_int())
-    return nc_type_string()
-end
-
--- The value of the int literal idx when it is a width that the instruction takes, from
--- 1 to 20; 0 for any other node.
-func nc_width_literal(nodes, idx):
-    let node = get(nodes, idx)
-    if equal(node.0, "int") and parse_decimal(get(node.1, 0)) <= 20:
-        return parse_decimal(get(node.1, 0))
-    end
-    return 0
-end
-
--- zeros(n, 3) with such a width is one instruction, as a piece too: that width, or 0
--- for any other call, which the core answers.
+-- zeros(n, 3) with its width written as a number from 1 to 20 is one instruction, as a
+-- piece too: that width, or 0 for any other call, which the core answers.
 func nc_zeros_width(nodes, node):
-    if equal(node.0, "call") and equal(get(node.1, 0), ".zeros"):
-        return nc_width_literal(nodes, get(node.2, 1))
+    if not (equal(node.0, "call") and equal(get(node.1, 0), ".zeros")):
+        return 0
+    end
+    let width = get(nodes, get(node.2, 1))
+    if equal(width.0, "int") and parse_decimal(get(width.1, 0)) <= 20:
+        return parse_decimal(get(width.1, 0))
     end
     return 0
 end
@@ -11353,14 +11320,14 @@ end
 
 -- Text made of pieces: concat (op 69) and extend (op 70). Each of the k pieces
 -- (1 to 64) is two words, pushed left to right, so piece 0 is deepest, at
--- rsp + 16(k - 1): a string's address then its length, or a decimal's n then
+-- rsp + 16(k - 1): a string's address then its length, or a number's n then
 -- its width (0 for none), the second word on top. Bit i of the mask says that
--- piece i is a decimal. Both ops walk the pieces twice with the two helpers
+-- piece i is a number. Both ops walk the pieces twice with the two helpers
 -- below, r10 going from piece 0 down to rsp, so their length is the same for
 -- every k and mask. Scratch registers only (rax rcx rdx rsi rdi r8 r9 r10 r11);
 -- the direction flag is clear by the process ABI.
 --
--- Pass 1, 99 bytes: r9 = the total length. A decimal's digits are counted by
+-- Pass 1, 99 bytes: r9 = the total length. A number's digits are counted by
 -- dividing by 10, and its width word becomes its field's width, the larger of
 -- the digits and the width and one more for a minus sign, so that pass 2 reads
 -- either kind's length from the same word. Leaves the mask in r8.
@@ -11372,7 +11339,7 @@ func nc_emit_pieces_measure(buf, k, mask):
     buf = nc_append_le32(buf, 16 * (k - 1))
     -- each piece (offset 29): its bit falls out of r11; a string adds its length.
     do append_str(buf, "\x49\xd1\xeb\x72\x05\x4d\x03\x0a\xeb\x33")
-    -- a decimal (offset 39): rax = the size of n, rsi = its digits, at least one.
+    -- a number (offset 39): rax = the size of n, rsi = its digits, at least one.
     do append_str(buf, "\x49\x8b\x42\x08\x48\x85\xc0\x79\x03\x48\xf7\xd8")
     do append_str(buf, "\x31\xf6\x31\xd2\x48\xf7\xf1\x48\xff\xc6\x48\x85\xc0\x75\xf3")
     -- the larger of the digits and the width (offset 66), and one more when n is
@@ -11391,7 +11358,7 @@ func nc_emit_pieces_write(buf, k):
     buf = nc_append_le32(buf, 16 * (k - 1))
     -- each piece (offset 8): its bit, its length in rcx; a string is copied.
     do append_str(buf, "\x49\xd1\xe8\x49\x8b\x0a\x72\x08\x49\x8b\x72\x08\xf3\xa4\xeb\x30")
-    -- a decimal (offset 24): the field filled with '0', rdx its start; below zero
+    -- a number (offset 24): the field filled with '0', rdx its start; below zero
     -- a '-' there and rax the size of n (offset 35); then the digits written
     -- backwards from the field's end (offset 46).
     do append_str(buf, "\x48\x89\xfa\xb0\x30\xf3\xaa\x49\x8b\x42\x08")
@@ -12586,6 +12553,7 @@ func say_name_rows():
         "420 -- {a} given, and the call is written {b}\n",
         "421 -- a program starts at main once, and no function may call it; put what should run again in a function of its own\n",
         "424 -- function '{a}' can never return: every way through it makes a call that never ends; give it a return that makes no such call\n",
+        "429 ^ decimal -- 'decimal' is a word kept for the language; give this function another name\n",
         "429 -- the language has a function '{a}' already; give this one another name\n",
         "1429 -- function '{a}' is made twice; give one of them another name\n",
         "2429 -- main takes no parameters: write func main():\n",
@@ -12645,11 +12613,12 @@ func say_type_rows():
         "5447 ^ _ E -- record '{a}' holds an array or a map of its own kind, which cannot be built yet; keep every {a} in one array, and write int here, its place\n",
         "5447 -- record '{a}' holds an array or a map of itself through '{b}', which cannot be built yet; keep every {a} in one array, and write int here, its place\n",
         "1447 -- a function is called '{a}' too; give the record or the function another name\n",
+        "2447 ^ decimal -- 'decimal' is a word kept for the language; give the record another name\n",
         "2447 -- the language has a function '{a}' already; give the record another name\n",
         "3447 -- record '{a}' is made more than once; give each its own name\n",
         "4447 -- field '{a}' stands here more than once; give each field its own name\n",
         "448 -- making a record does nothing on a line of its own; give it a name with let\n",
-        "449 -- a number is written out as it is: concat(\"n = \", n), and with zeros in front as zeros(n, 3)\n",
+        "449 -- 'decimal' is gone: a number is written out as it is, concat(\"n = \", n), and with zeros in front as zeros(n, 3)\n",
         "450 -- '{a}' belongs to its for loop, and only the loop changes it; to skip a pass write continue, to count another way use while\n",
         "451 ^ int -- for goes through an array, a map, a string or a buffer, not a number; to count, write 'for NAME in 0 until STOP:'\n",
         "451 ^ (* -- for goes through an array, a map, a string or a buffer, not a tuple; an array is written [1, 2]\n",
@@ -13093,11 +13062,11 @@ func say_block(out, source, code, place, row, texts):
     if place == 0:
         do append_str(out, "program: ")
     else:
-        do extend(out, "line ", decimal(place_line(place)), ": ")
+        do extend(out, "line ", place_line(place), ": ")
     end
     do say_words(out, row.1, texts, row.2)
     if code > 99:
-        do extend(out, " (ERR ", decimal(code % 1000), ")")
+        do extend(out, " (ERR ", code % 1000, ")")
     end
     do append_str(out, "\n")
     if place != 0:
@@ -13671,7 +13640,7 @@ end
 
 -- The builtins and the words of the core, as a call of each is written.
 func say_builtins():
-    return "add(array, item)|append(buffer, byte)|buffer_address(buffer)|buffer_copy(to, at, from, start, n)|buffer_fill(buffer, n, byte)|buffer_get(buffer, i)|buffer_length(buffer)|buffer_set(buffer, i, byte)|clogger()|concat(value, ... 64 at most)|count(x)|decimal(n) or decimal(n, width)|equal(text, text)|extend(buffer, value, ... 64 at most)|falling(array) or falling(array, by)|find(x, y)|flogger(text)|freeze(buffer)|fwriter(text)|get(x, i) or get(x, i, other)|has(x, y)|index(text, i)|insert(array, i, item)|join(texts, between)|keys(map)|length(text)|letter(byte)|linux_syscall6(number, a, b, c, d, e, f)|new_array(TYPE)|new_buffer()|new_map(KEY, VALUE)|print(value, ... 64 at most)|process_exit(status)|remove(x, i)|reverse(array)|rising(array) or rising(array, by)|set(x, i, item)|shorten(x, n)|show(value)|slice(x, from, to)|stderr_write(text)|stdin_read()|stop(value, ... 64 at most)|values(map)|write(value, ... 64 at most)|zeros(n, width)"
+    return "add(array, item)|append(buffer, byte)|buffer_address(buffer)|buffer_copy(to, at, from, start, n)|buffer_fill(buffer, n, byte)|buffer_get(buffer, i)|buffer_length(buffer)|buffer_set(buffer, i, byte)|clogger()|concat(value, ... 64 at most)|count(x)|equal(text, text)|extend(buffer, value, ... 64 at most)|falling(array) or falling(array, by)|find(x, y)|flogger(text)|freeze(buffer)|fwriter(text)|get(x, i) or get(x, i, other)|has(x, y)|index(text, i)|insert(array, i, item)|join(texts, between)|keys(map)|length(text)|letter(byte)|linux_syscall6(number, a, b, c, d, e, f)|new_array(TYPE)|new_buffer()|new_map(KEY, VALUE)|print(value, ... 64 at most)|process_exit(status)|remove(x, i)|reverse(array)|rising(array) or rising(array, by)|set(x, i, item)|shorten(x, n)|show(value)|slice(x, from, to)|stderr_write(text)|stdin_read()|stop(value, ... 64 at most)|values(map)|write(value, ... 64 at most)|zeros(n, width)"
 end
 
 -- The names from place from on, with between between them.
@@ -13765,7 +13734,7 @@ func say_gives(cx, name):
     if name == "stdin_read" or name == "clogger":
         return get(cx.copies, cx.at).parent == 0 - 1
     end
-    return name != "main" and name != "decimal" and name != "stop" and name != "print" and name != "write" and name != "insert" and name != "reverse" and not err_is_void_builtin(name)
+    return name != "main" and name != "stop" and name != "print" and name != "write" and name != "insert" and name != "reverse" and not err_is_void_builtin(name)
 end
 
 -- The node idx uses name, and nothing there is called that.
@@ -14027,7 +13996,7 @@ func say_takes(cx, node, k):
         elif name == ".keys" or name == ".values":
             -- In nc_builtin_types an m is a buffer.
             return 'm'
-        elif name == "decimal" or name == ".zeros" or name == ".letter":
+        elif name == ".zeros" or name == ".letter":
             letters = "ii"
         elif name == "slice":
             letters = "tii"
@@ -14747,7 +14716,7 @@ end
 func main():
     let incoming = stdin_read()
     if incoming.0 != 0:
-        do stderr_write(concat("compiler: stdin read failed (errno ", decimal(incoming.0), ")\n"))
+        do stderr_write(concat("compiler: stdin read failed (errno ", incoming.0, ")\n"))
         do process_exit(1)
     end
     let source = incoming.1
