@@ -165,6 +165,13 @@ was wrong. Until then a copy may also give some value (`nc_type_some`), or hand 
 nobody knows is typed with an unknown parameter, for it may be one that never comes back. To the later stages nothing is
 an int, and the int is 0, so they know nothing of it; a `main` that gives nothing ends in `process_exit` (`emit_ret`).
 
+**A type is built once and found again by its number.** A record's type is built when its declaration is checked, and
+with it those of the records it names; `nc_type_deep_limit` bounds how deep that may go through all of them (405), for
+what builds a type from its text calls itself for every level. What else goes through the whole of a type takes the
+types in the order they were entered, parts first, and keeps the answer by entry (`nc_type_width`, `nc_type_deep`,
+`nc_type_can`, `nc_type_erase`): inference may make one of any depth, and a function that called itself for each part
+would take the stack.
+
 **A type comes only from what makes a value**: a literal, `new_array`, a record, a builtin, a parameter, or what a
 function gives back. A use only checks: `x + 1` wants an int, and says nothing about `x`. One thing alone can be
 missing, what a function gives back, until a `return` of it has been typed. Until then a call of it is **unknown** (type
@@ -189,6 +196,13 @@ arm or a loop's body). A later visit may find it going on, with a type nobody kn
 known to come out of, nothing is said of any local (`nc_infer_join`), and a `return`, `break` or call that no path is
 known to come to counts for nothing (`nc_infer_reached`).
 
+A copy is **live** once a path from `main` is known to come to a call of it (`Copy.live`); one that only code behind a
+`stop` calls is typed and left out of the program. In it a path counts for its own function, so its returns, its calls
+and what its loops leave are held as anywhere; but what waits for a path from `main` waits there too
+(`nc_infer_comes`): the `print` beside `main`'s value (474), the letter that comes round a loop (473), the names after
+a loop (430), and the word that never gets its value (477), which is told at the end for live copies alone. A call that
+makes a copy live has it visited again.
+
 What is still unknown at the end waits for a call that never comes back (or reads an array that is always empty,
 `nc_func_traps`): the value is never made, and `drop_dead_code` takes out the code that would use it. It runs only for
 a copy marked `cut`, with such a call or a `process_exit` on one of its paths, and for one in which a last `do` was
@@ -202,7 +216,8 @@ as text. The first call that needs one, or the first map, has that text parsed b
 from there on its functions are like any others: one copy for each list of types, and nothing of what is not called. So a
 program without them is the same bytes as if they were not there. Which function a word calls, its types say
 (`nc_core_pick`), in each copy anew; `same`, `before` and `put` for a tuple or a record are written as text on the spot,
-one for each type (`nc_core_shape`). A map is a record of the core's, of four arrays and a count, whose key and value
+one for each type (`nc_core_shape`); `same` for a record asks first whether the two are one and the same (`core_one`, a
+word of the core's own that is one comparison of two words). A map is a record of the core's, of four arrays and a count, whose key and value
 types are put in where it is made. Two things follow for whoever changes this:
 
 - Nobody has seen the core's lines. A function of it that can stop the program takes the line of the call as one

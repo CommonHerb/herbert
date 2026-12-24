@@ -62,18 +62,20 @@ election: results.csv, row 9: Dana Pruitt already has votes from Ashby 002
 election: results.csv, row 12: Bell 015 has votes for others and none for José Okafor; write 0 if there were none
 ```
 
-So it is for a candidate counted twice in a precinct, for a precinct where some candidates have votes and another's
-cell is still empty, for a name missing, for a candidate who is a number, as when a comma was forgotten, for more than
-99,999,999 votes in one precinct, for a quote mark without its other half (`José "Joe" Okafor` has both), and for a row
-with more cells than there are columns ([csv.herb](../lib/README.md#csvherb) has the rules for both). And so it is for
-what nobody would see in the table: letters that are not in UTF-8 (a spreadsheet's plain `CSV` has them: save the file as
-`CSV UTF-8`), a control character, a line break or a tab among them, and the unseen mark that begins such a file when it
-stands further on, where two files were joined.
+So it is for a candidate counted twice in a precinct, for a precinct where some candidates have votes and another's cell
+is still empty, for a name missing, for a candidate who is a number, as when a comma was forgotten, for more than
+99,999,999 votes in one precinct, all the candidates of a race together, for a quote mark without its other half (`José
+"Joe" Okafor` has both), and for a row with something in a cell behind the last column
+([csv.herb](../lib/README.md#csvherb) has the rules for both). And so it is for what nobody would see in the table:
+letters that are not in UTF-8 (a spreadsheet's plain `CSV` has them: save the file as `CSV UTF-8`), a control character,
+a line break or a tab among them, and the unseen mark that begins such a file when it stands further on, where two files
+were joined.
 
 ## How it is written
 
 `election.herb` stands on [the everyday library](../lib/README.md#the-everyday-library), with a map of the races, and in
-each a map of its candidates and one of its precincts; `rising` puts the rows in order. 1,700 precincts, a small state,
-take a sixth of a second for two races of ten candidates (34,000 lines); 9,000 take under a second for three races of
-five (135,000 lines) and a second and a half for ten races of three (270,000). The cases of `make answers`
-(`checks/first.cases`) hold its table and its refusals, and `make player` its files and its arguments.
+each a map of its candidates and one of its precincts, whose key is `show((county, precinct))`: a comma or anything else
+in the names never makes one precinct of two. `rising` puts the rows in order. 1,700 precincts, a small state, take a
+quarter of a second for two races of ten candidates (34,000 lines); 9,000 take a second for three races of five (135,000
+lines) and two seconds for ten races of three (270,000). The cases of `make answers` (`checks/first.cases`) hold its
+table and its refusals, and `make player` its files and its arguments.

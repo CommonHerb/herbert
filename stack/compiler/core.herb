@@ -46,7 +46,7 @@ end
 
 -- Words of the core's own text, and .written, which the parser makes of [key: value].
 func nc_core_own_word(name):
-    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".text") or equal(name, ".like") or equal(name, ".files") or equal(name, ".written")
+    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".text") or equal(name, ".like") or equal(name, ".files") or equal(name, ".one") or equal(name, ".written")
 end
 
 func nc_core_is_word(name):
@@ -215,6 +215,9 @@ end
 --   do extend(a, "Spot(x: ") do core_put(a, b.x)
 --   do extend(a, ", y: ") do core_put(a, b.y)
 --   do extend(a, ")") end
+-- same for a record asks first whether the two are one and the same record (core_one),
+-- and then goes through no field: a record that is reached by two ways and compared with
+-- itself would otherwise be gone through twice, and what it holds four times.
 func nc_core_shape(cx, word, t):
     let name = concat(word, "_", t)
     if nc_core_lookup(cx, concat(".", name)).0 != 0:
@@ -228,6 +231,9 @@ func nc_core_shape(cx, word, t):
     end
     let b = new_buffer()
     do extend(b, "func core_", name, "(a, b):\n")
+    if equal(word, "same") and count(fields) > 0:
+        do extend(b, "if core_one(a, b): return true end\n")
+    end
     for i in 0 until count(nc_type_children(cx.pool, t)):
         let part = concat(i)
         if count(fields) > 0:
@@ -542,6 +548,9 @@ func nc_infer_word(cx, env, idx):
     if equal(name, ".files"):
         return nc_type_string()
     end
+    if equal(name, ".one"):
+        return nc_type_bool()
+    end
     if equal(name, ".insert") or equal(name, ".reverse") or equal(name, ".remove"):
         do nc_core_kept(cx, idx)
     end
@@ -561,7 +570,7 @@ func nc_infer_says(cx, env, idx):
         do nc_wrong_count(cx, idx)
     end
     do nc_infer_pieces(cx, env, idx, 0)
-    if nc_infer_reached(cx) and cx.says == 0:
+    if nc_infer_comes(cx) and cx.says == 0:
         cx.says = idx
     end
 end
@@ -727,26 +736,81 @@ end
 -- --------------------------------------------------------------------
 
 -- ERR 476: do add(get(m, key, new_array(int)), x) changes an array that nobody holds
--- when the key is not there. idx is the call that changes its first value.
+-- when the key is not there, and so does do add(get(m, key, (new_array(int), 1)).0, x).
+-- idx is the call that changes its first value.
 func nc_core_kept(cx, idx):
-    let node = get(cx.nodes, nc_infer_kid(cx, idx, 0))
-    if not (equal(node.0, "call") and equal(get(node.1, 0), "get") and count(node.2) == 3):
-        return
+    let by = nc_core_new(cx, nc_infer_kid(cx, idx, 0), [(0, 0)], 0, 0)
+    if by == 0: return end
+    let texts = atoms1(nc_core_spoken(get(get(cx.nodes, idx).1, 0)))
+    for call in get(cx.copies, cx.at).calls:
+        -- What the get looks in: an array or a map.
+        if call.0 == by: do say_add(texts, nc_type_name(cx.pool, cx.nodes, get(get(cx.copies, call.1).params, 0))) end
     end
-    let other = get(cx.nodes, get(node.2, 2))
-    let made = equal(other.0, "array")
-    if equal(other.0, "call"):
-        let maker = get(other.1, 0)
-        made = equal(maker, "new_array") or equal(maker, "new_buffer") or equal(maker, "new_map") or equal(maker, ".written") or (equal(maker, "slice") and nc_type_is_array(cx.pool, nc_core_arg(cx, 0))) or equal(maker, ".rising") or equal(maker, ".falling") or equal(maker, ".keys") or equal(maker, ".values")
-    end
-    if made:
-        let texts = atoms1(nc_core_spoken(get(get(cx.nodes, idx).1, 0)))
-        for call in get(cx.copies, cx.at).calls:
-            -- What get looks in: an array or a map.
-            if call.0 == nc_infer_kid(cx, idx, 0): do say_add(texts, nc_type_name(cx.pool, cx.nodes, get(get(cx.copies, call.1).params, 0))) end
+    do refuse(cx.pool.source, 476, nc_infer_place(cx, by), texts)
+end
+
+-- The get, or 0, in whose third value a new array, map or buffer is made that is what the
+-- word may change. at is the node looked at, and by the get whose third value it stands in,
+-- or 0. What is still taken out of its value stands in steps, each a dot or a get, or a word
+-- that copies items, and the place of the one after it; step is the first, or 0. What a name
+-- or a function of the program gives is not followed: somebody may hold that.
+func nc_core_new(cx, at, steps, step, by):
+    let node = get(cx.nodes, at)
+    let name = ""
+    if node.0 == "call": name = get(node.1, 0) end
+    if node.0 == "dot" or name == "get":
+        if count(node.2) == 3:
+            let other = nc_core_new(cx, get(node.2, 2), steps, step, at)
+            if other != 0: return other end
         end
-        do refuse(cx.pool.source, 476, other.3, texts)
+        do add(steps, (at, step))
+        return nc_core_new(cx, get(node.2, 0), steps, count(steps) - 1, by)
     end
+    -- These make a new array of items that are not new; slice of a text makes none.
+    let copies = name == "slice" or name == ".rising" or name == ".falling" or name == ".values"
+    if step == 0:
+        let makes = node.0 == "array" or name == "new_array" or name == "new_buffer" or name == "new_map" or name == ".written" or name == ".keys"
+        if makes or (copies and nc_type_is_array(cx.pool, nc_core_arg(cx, 0))): return by end
+        return 0
+    end
+    if copies:
+        -- It stood at another place there, or under a key.
+        do add(steps, (at, get(steps, step).1))
+        return nc_core_new(cx, get(node.2, 0), steps, count(steps) - 1, by)
+    end
+    let asked = get(cx.nodes, get(steps, step).0)
+    let part = 0 - 1
+    if asked.0 == "dot" and node.0 == "tuple": part = parse_decimal(get(asked.1, 0)) end
+    if asked.0 == "dot" and node.0 == "record-new": part = nc_record_field_index(cx.nodes, nc_record_decl_find(cx.nodes, cx.prog, get(node.1, 0)), get(asked.1, 0)) end
+    if part >= 0 and part < count(node.2):
+        return nc_core_new(cx, get(node.2, part), steps, get(steps, step).1, by)
+    end
+    if asked.0 != "call" or not (node.0 == "array" or name == ".written"): return 0 end
+    -- An item, or the value of a key: each that the get may come to.
+    let items = node.2
+    if name == ".written": items = get(cx.nodes, get(node.2, 0)).2 end
+    let wanted = ""
+    if get(asked.1, 0) == "get": wanted = nc_core_plain(get(cx.nodes, get(asked.2, 1))) end
+    for i, item in items:
+        let key = concat("int ", i)
+        let value = item
+        if name == ".written":
+            key = nc_core_plain(get(cx.nodes, nc_infer_kid(cx, item, 0)))
+            value = nc_infer_kid(cx, item, 1)
+        end
+        if key == wanted or key == "" or wanted == "":
+            let found = nc_core_new(cx, value, steps, get(steps, step).1, by)
+            if found != 0: return found end
+        end
+    end
+    return 0
+end
+
+-- A place or a key as it is written out, or "" when it is worked out.
+func nc_core_plain(node):
+    if node.0 == "int": return concat("int ", parse_decimal(get(node.1, 0))) end
+    if node.0 == "str": return concat("text ", string_from_atoms(node.1)) end
+    return ""
 end
 
 -- ERR 477: a call that never comes back as a value of a word that only answers. The word
@@ -754,7 +818,7 @@ end
 func nc_core_never_answers(cx):
     for i, copy in cx.copies:
         for call in copy.calls:
-            if get(cx.copies, call.1).returns == nc_type_unknown():
+            if copy.live and get(cx.copies, call.1).returns == nc_type_unknown():
                 do nc_core_waits(cx, i, call.0)
             end
         end

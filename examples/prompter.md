@@ -19,5 +19,5 @@ lines are parted to fit the window, and again when the window or its font gets a
 terminal's font larger (Ctrl and `+` in most terminals). **Not for a script in letters two columns wide,** Chinese,
 Japanese, Korean or emoji: each counts as one here, and the ends of such lines are past the window's edge, not seen.
 
-`prompter.herb` is 49 lines of code on [the everyday library](../lib/README.md#the-everyday-library): `text_wrapped` parts
+`prompter.herb` is 50 lines of code on [the everyday library](../lib/README.md#the-everyday-library): `text_wrapped` parts
 the lines, and `terminal_key_until` keeps it rolling while keys are pressed. `make player` holds it to that.

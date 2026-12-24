@@ -21,14 +21,18 @@
 use files, linux, program, text
 
 -- The terminal and the program on it. ours and theirs are the terminal's two
--- ends, before its settings when the program started. screen is the letters on
+-- ends, before its settings when the program started, and flags how it is open (whether
+-- a read from it waits). shell is the process that has the place of a person's shell
+-- there (player_start). screen is the letters on
 -- it, 100 to a line and 40 lines; row and column where the next one goes; code
 -- how far into an Escape code the reading is (3, past a ;), first and number
 -- its numbers.
 -- said is what was written since the screen beside was last left (or all of it),
 -- held which changes made with codes still stand (1 the screen beside, 2 the
 -- cursor hidden, 4 lines not wrapped, 8 a colour; 16, letters came since the
--- colours were last put back; 32, a drawing is only half read), and green how
+-- colours were last put back; 32, a drawing is begun and not ended), strange the first
+-- code written that is none of those kept here, or "": nobody knows what it leaves
+-- behind; and green how
 -- many parts of the snake the last drawing had, a living head among them; drawn
 -- counts them while it is drawn.
 -- head is where the snake's head is in the last whole drawing (they end with
@@ -41,7 +45,9 @@ record Player:
     ours: int
     theirs: int
     program: int
+    shell: int
     before: buffer
+    flags: int
     room: buffer
     screen: buffer
     row: int
@@ -51,6 +57,7 @@ record Player:
     number: int
     said: buffer
     held: int
+    strange: string
     green: int
     drawn: int
     head: int
@@ -78,7 +85,11 @@ func player_terminal(p, wide, high):
     p.theirs = linux_open(linux_cstring(concat("/dev/pts/", linux_u32(p.room, 0))), 258 | linux_o_cloexec(), 0)
     do player_size(p, wide, high)
     if linux_error(player_control(p.theirs, 21505, p.before)): do player_lost("the terminal cannot be read") end
+    p.flags = player_flags(p.theirs)
 end
+
+-- How fd is open (72, fcntl): whoever shares it sees what one of them changes in this.
+func player_flags(fd): return linux_syscall6(72, fd, 3, 0, 0, 0, 0) end
 
 -- The window made another size, and wiped, so that what is seen from here on is
 -- drawn in it.
@@ -97,13 +108,25 @@ func player_stop(p):
     if p.program == 0: return end
     do linux_syscall6(62, 0 - p.program, 9, 0, 0, 0, 0)
     do linux_syscall6(61, p.program, 0, 0, 0, 0, 0)
+    do player_shell(p)
     do linux_close(p.ours)
     do linux_close(p.theirs)
     p.program = 0
 end
 
--- The program at path started on a new terminal with the arguments given, as
--- the terminal's own (112, setsid; 21518), with a core limit of one byte. The
+-- The end of the process that has the place of the shell.
+func player_shell(p):
+    do linux_syscall6(62, p.shell, 9, 0, 0, 0, 0)
+    do linux_syscall6(61, p.shell, 0, 0, 0, 0, 0)
+end
+
+-- The program at path started on a new terminal with the arguments given, as a
+-- shell starts it: another process takes the terminal for its own (112, setsid; 21518),
+-- stays there, and gives it to the program (21520) once that is a group of its own (109, 121),
+-- for which the program waits (21519). So a program that leaves others running when it ends is
+-- seen to: Linux itself would end them if it had been the terminal's first. The
+-- program is this check's own child all the same (56, clone; 32768 says so). It has a
+-- core limit of one byte. The
 -- signals the checks send it, 1, 2, 3 and 15, are Linux's own in it (13),
 -- whatever this check was given: one ignored here (by nohup, or a shell that
 -- runs make in the background) would stay ignored in it.
@@ -113,6 +136,7 @@ func player_start(p, path, given, wide, high):
     do shorten(p.said, 0)
     p.code = 0
     p.held = 0
+    p.strange = ""
     p.head = 4000
     p.leaps = 0
     let argv = linux_buffer(8 * (count(given) + 2))
@@ -122,11 +146,30 @@ func player_start(p, path, given, wide, high):
         do linux_put64(argv, 8 * (i + 1), buffer_address(linux_cstring(get(given, i))))
         i = i + 1
     end
-    p.program = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
-    if linux_error(p.program): do player_lost("Linux starts no new process") end
-    if p.program == 0:
+    let pipe = linux_buffer(8)
+    do linux_syscall6(293, buffer_address(pipe), linux_o_cloexec(), 0, 0, 0, 0)
+    p.shell = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux_error(p.shell): do player_lost("Linux starts no new process") end
+    -- Not yet known; 0 is what the program itself finds here.
+    p.program = 1
+    if p.shell == 0:
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
         do linux_syscall6(112, 0, 0, 0, 0, 0, 0)
         do linux_syscall6(16, p.theirs, 21518, 0, 0, 0, 0)
+        p.program = linux_syscall6(56, 32785, 0, 0, 0, 0, 0)
+        if p.program != 0:
+            while linux_syscall6(121, p.program, 0, 0, 0, 0, 0) != p.program: do linux_syscall6(24, 0, 0, 0, 0, 0, 0) end
+            do linux_put64(p.room, 0, p.program)
+            do player_control(p.theirs, 21520, p.room)
+            do linux_write(linux_u32(pipe, 4), p.room, 0, 8)
+            while true: do linux_syscall6(34, 0, 0, 0, 0, 0, 0) end
+        end
+    end
+    if p.program == 0:
+        do linux_syscall6(109, 0, 0, 0, 0, 0, 0)
+        let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+        do linux_put64(p.room, 0, 0)
+        while linux_u32(p.room, 0) != me: do player_control(p.theirs, 21519, p.room) end
         do linux_syscall6(33, p.theirs, 0, 0, 0, 0, 0)
         do linux_syscall6(33, p.theirs, 1, 0, 0, 0, 0)
         do linux_syscall6(33, p.theirs, 2, 0, 0, 0, 0)
@@ -145,6 +188,10 @@ func player_start(p, path, given, wide, high):
         do linux_syscall6(59, buffer_address(linux_cstring(path)), buffer_address(argv), buffer_address(names), 0, 0, 0)
         do process_exit(127)
     end
+    do linux_close(linux_u32(pipe, 4))
+    if linux_read(linux_u32(pipe, 0), p.room, 0, 8) != 8 or linux_error(linux_u64(p.room, 0)): do player_lost("Linux starts no new process") end
+    p.program = linux_u64(p.room, 0)
+    do linux_close(linux_u32(pipe, 0))
 end
 
 func player_blank(p, from, stop):
@@ -156,12 +203,13 @@ end
 
 -- One byte the program wrote, put where a terminal would put it. A code is
 -- Escape, [, numbers with ; between them, and a letter; the one number of an H
--- without a ; is its row. An Escape starts a new one also when a program was
--- killed half way through the last.
+-- without a ; is its row, and first is -1 behind a ?. An Escape starts a new one also
+-- when a program was killed half way through the last.
 func player_see(p, c):
     if c == 27:
         p.code = 1
     elif p.code == 1:
+        if c != '[' and p.strange == "": p.strange = concat("Escape ", letter(c)) end
         p.code = 2
         p.first = 0
         p.number = 0
@@ -171,7 +219,9 @@ func player_see(p, c):
         p.first = p.number
         p.number = 0
         p.code = 3
-    elif p.code > 1 and c != '?':
+    elif p.code > 1 and c == '?':
+        p.first = -1
+    elif p.code > 1:
         if p.code == 2 and c == 'H':
             p.first = p.number
             p.number = 0
@@ -201,7 +251,11 @@ func player_obey(p, letter):
         p.column = 0
         if p.number > 0: p.column = p.number - 1 end
     end
+    let known = letter == 'H' or letter == 'm' or (letter == 'K' and p.number == 0) or (letter == 'J' and (p.number == 0 or p.number == 2))
+    if (letter == 'h' or letter == 'l') and p.first == -1: known = p.number == 1049 or p.number == 25 or p.number == 7 or p.number == 2026 end
+    if not known and p.strange == "": p.strange = concat("Escape [", p.number, letter(letter)) end
     if letter == 'K': do player_blank(p, p.row * 100 + p.column, p.row * 100 + 100) end
+    if letter == 'J' and p.number == 2: do player_blank(p, 0, 4000) end
     if letter == 'J': do player_blank(p, p.row * 100 + p.column, 4000) end
     if letter == 'h' and p.number == 2026: p.drawn = 0 end
     if (letter == 'h' or letter == 'l') and p.number == 2026: do player_hold(p, 32, letter == 'h') end
@@ -321,25 +375,47 @@ func player_end(p):
     return (0, st >> 8)
 end
 
+-- Whether a program of the group is still there after two seconds, and then it is ended.
+func player_remains(p, group):
+    let stop = linux_clock_ms(p.room) + 2000
+    while linux_syscall6(62, 0 - group, 0, 0, 0, 0, 0) == 0:
+        if linux_clock_ms(p.room) > stop:
+            do linux_syscall6(62, 0 - group, 9, 0, 0, 0, 0)
+            return true
+        end
+        do player_read(p, 20)
+    end
+    return false
+end
+
 -- Whether the program ended by itself with the status wanted, or for one below
--- zero by that signal, and left the terminal as it was: "" or what is wrong.
+-- zero by that signal, with all that it started, and left the terminal as it was: ""
+-- or what is wrong.
 func player_judge(p, wanted):
+    let group = p.program
     let ended = player_end(p)
     if ended.0 == 2:
         do player_stop(p)
         return "it did not end"
     end
+    let remains = player_remains(p, group)
     let after = linux_buffer(60)
     do player_control(p.theirs, 21505, after)
+    let flags = player_flags(p.theirs)
+    do player_shell(p)
     do linux_close(p.ours)
     do linux_close(p.theirs)
     if ended.0 == 1 and ended.1 != -wanted: return concat("it was stopped by signal ", ended.1) end
     if ended.0 == 0 and ended.1 != wanted: return concat("its exit status is ", ended.1) end
+    if remains: return "a program that it started is still there" end
+    if flags != p.flags: return "the terminal does not wait for keys any more" end
     if not text_is(after, 0, 60, text_string(p.before, 0, 60)): return "the terminal's settings are not put back" end
     if (p.held & 1) != 0: return "the screen beside is not left" end
     if (p.held & 2) != 0: return "the cursor is not put back" end
     if (p.held & 4) != 0: return "the wrapping of lines is not put back" end
     if (p.held & 8) != 0: return "the colours are not put back" end
+    if (p.held & 32) != 0: return "the end of a drawing is still waited for" end
+    if p.strange != "": return concat("it wrote a code that is not known here: ", p.strange) end
     return ""
 end
 
@@ -566,6 +642,20 @@ func player_stand_in():
     do linux_done("")
 end
 
+-- This program as a stand-in that leaves the terminal not waiting for keys (4, and 2048).
+func player_unwaiting():
+    do linux_syscall6(72, 0, 4, (player_flags(0) | 2048), 0, 0, 0)
+    do linux_done("")
+end
+
+-- This program as a stand-in that leaves another of its own behind, for ten seconds.
+func player_behind():
+    let b = linux_buffer(16)
+    do linux_put64(b, 0, 10)
+    if linux_syscall6(57, 0, 0, 0, 0, 0, 0) == 0: do linux_sleep(b) end
+    do linux_done("")
+end
+
 -- This program as a stand-in that draws in two halves, 0.3 seconds apart.
 func player_halves():
     let b = linux_buffer(16)
@@ -602,6 +692,8 @@ func player_codes(p, codes): return player_run(p, "/proc/self/exe", concat("--wr
 func main():
     let given = program_arguments()
     if count(given) == 1 and equal(get(given, 0), "--settings"): do player_stand_in() end
+    if count(given) == 1 and equal(get(given, 0), "--unwaiting"): do player_unwaiting() end
+    if count(given) == 1 and equal(get(given, 0), "--behind"): do player_behind() end
     if count(given) == 1 and equal(get(given, 0), "--halves"): do player_halves() end
     if count(given) == 2 and equal(get(given, 0), "--write"): do linux_done(get(given, 1)) end
     if count(given) != 2: do player_lost("usage: player BUILD EXAMPLES") end
@@ -610,7 +702,7 @@ func main():
     let election = concat(build, "election")
     let snake = concat(build, "snake")
     let results = concat(examples, "election.csv")
-    let p = Player(0, 0, 0, linux_buffer(60), linux_buffer(4112), linux_buffer(4000), 0, 0, 0, 0, 0, linux_buffer(8192), 0, 0, 0, 0, 0, 0, 0, false, 0, 0)
+    let p = Player(0, 0, 0, 0, linux_buffer(60), 0, linux_buffer(4112), linux_buffer(4000), 0, 0, 0, 0, 0, linux_buffer(8192), 0, "", 0, 0, 0, 0, 0, 0, false, 0, 0)
     let bell = concat("Sheriff, Bell: 1 of 2 precincts in (50.0%)\n",
                       "  Harlan Voss                    633   47.9%\n",
                       "  Dana Pruitt                    598   45.2%\n",
@@ -651,6 +743,7 @@ func main():
     p.deaf = false
     do player_tally(p, "snake: asked from outside to stop", player_kill(p, snake, false, 15), "")
     do player_tally(p, "snake: the game killed", player_kill(p, snake, true, 9), "")
+    do player_tally(p, "snake: its keeper killed, which is then not there to give the terminal back; the game goes with it", player_kill(p, snake, false, 9), "the terminal's settings are not put back")
     do player_tally(p, "snake: the game itself asked to stop, by HUP", player_kill(p, snake, true, 1), "")
     do player_tally(p, "snake: the game itself asked to stop, by INT", player_kill(p, snake, true, 2), "")
     do player_tally(p, "snake: the game itself asked to stop, by QUIT", player_kill(p, snake, true, 3), "")
@@ -681,6 +774,11 @@ func main():
         let now = player_file(concat("{\"properties\": {\"stationName\": \"Bluefield\", \"timestamp\": \"2026-12-22T22:53:00Z\", \"textDescription\": ", sky, ", \"temperature\": {\"value\": 8.9}}}"))
         do player_tally(p, concat("weather: ", sky, " for the sky leaves the degrees alone in the sentence"), player_run(p, concat(build, "weather"), concat(now, "|", player_file("{\"properties\": {\"periods\": []}}")), 0, "It was 48 degrees at Bluefield at 5:53 PM.\n"), "")
     end
+    -- 36.49999982, 37.4999999, 0.5 and 36.49999999999999928, none of them rounded on the way.
+    for measured in [("2.4999999", 36), ("3.0555555", 37), ("-17.5", 1), ("2.4999999999999996", 36)]:
+        let now = player_file(concat("{\"properties\": {\"stationName\": \"Bluefield\", \"timestamp\": \"2026-12-22T22:53:00Z\", \"temperature\": {\"value\": ", measured.0, "}}}"))
+        do player_tally(p, concat("weather: ", measured.0, " degrees Celsius are rounded once"), player_run(p, concat(build, "weather"), concat(now, "|", player_file("{\"properties\": {\"periods\": []}}")), 0, concat("It was ", measured.1, " degrees at Bluefield at 5:53 PM.\n")), "")
+    end
     do player_tally(p, "countdown: past its end, held, given another length, and left", player_countdown(p, concat(build, "countdown")), "")
     do player_tally(p, "countdown: T and Q in capitals, and Escape where a length is asked for", player_capitals(p, concat(build, "countdown")), "")
     do player_tally(p, "countdown: a length that is none", player_run(p, concat(build, "countdown"), "2:3", 1, "countdown: this is not a length of time: \"2:3\"\n"), "")
@@ -695,6 +793,11 @@ func main():
     do player_tally(p, "planted: a program that leaves lines not wrapped", player_codes(p, "\x1b[?7l\x1b[?25l\x1b[?25h\x1b[?25h"), "the wrapping of lines is not put back")
     do player_tally(p, "planted: a program that leaves a colour on", player_codes(p, "\x1b[0m\x1b[0;42m"), "the colours are not put back")
     do player_tally(p, "planted: a program that leaves the screen beside with its colours as they come", player_codes(p, "\x1b[?1049h\x1b[0mx\x1b[?1049l"), "the colours are not put back")
+    do player_tally(p, "planted: a program that begins a drawing and does not end it", player_codes(p, "\x1b[?2026h"), "the end of a drawing is still waited for")
+    do player_tally(p, "planted: a program that leaves the terminal in a way not known here", player_codes(p, "\x1b[?2004h"), "it wrote a code that is not known here: Escape [2004h")
+    do player_tally(p, "planted: another, with no [", player_codes(p, "\x1b="), "it wrote a code that is not known here: Escape =")
+    do player_tally(p, "planted: a program that leaves the terminal not waiting for keys", player_run(p, "/proc/self/exe", "--unwaiting", 0, ""), "the terminal does not wait for keys any more")
+    do player_tally(p, "planted: a program that leaves another behind", player_run(p, "/proc/self/exe", "--behind", 0, ""), "a program that it started is still there")
     do player_tally(p, "planted: a page with one figure other than expected", player_run(p, election, results, 0, bell), "it said something else")
     do player_tally(p, "planted: another exit status than expected", player_run(p, election, "", 2, ""), "its exit status is 1")
     do player_stop(p)

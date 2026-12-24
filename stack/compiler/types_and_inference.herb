@@ -64,7 +64,8 @@ end
 -- pool.
 record Pool:
     parts: array((int, array(int)))  -- each type's kind and what it is made of
-    erased: array((int, int))        -- erased record types by record type (nc_type_erase)
+    erased: array(int)               -- by entry: the type as the later stages know it (nc_type_erase)
+    deeps: array(int)                -- by entry: how deep it goes (nc_type_deep)
     widths: array(int)               -- by entry (nc_type_width)
     index: array(int)                -- what a type is found by (nc_type_intern)
     can: array(int)                  -- by entry: what a value may be used for (nc_type_can)
@@ -83,7 +84,7 @@ func nc_type_pool_new(source, files, program):
     while count(index) < nc_type_index_size():
         do add(index, 0)
     end
-    return Pool(new_array((int, array(int))), new_array((int, int)), new_array(int), index, new_array(int), source, names_new(files), program, 0, 0, 0)
+    return Pool(new_array((int, array(int))), new_array(int), new_array(int), new_array(int), index, new_array(int), source, names_new(files), program, 0, 0, 0)
 end
 
 func nc_type_index_size():
@@ -426,6 +427,32 @@ func nc_type_depth_limit():
     return 256
 end
 
+-- How deep type t goes with every record in it spelled out: 0 for a plain type, and one
+-- more than its deepest part for a tuple, an array and a record, so two more for a map.
+-- Kept by entry and filled in their order, as the widths are.
+func nc_type_deep(pool, t):
+    if t < nc_type_struct_base():
+        return 0
+    end
+    for i in count(pool.deeps) until t - nc_type_struct_base() + 1:
+        let deepest = 0
+        for part in nc_type_children(pool, i + nc_type_struct_base()):
+            if nc_type_deep(pool, part) > deepest: deepest = nc_type_deep(pool, part) end
+        end
+        do add(pool.deeps, deepest + 1)
+    end
+    return get(pool.deeps, t - nc_type_struct_base())
+end
+
+-- How many brackets and records may stand around a bracket or a record's name in a type,
+-- those of the records that it names counted (ERR 405): as many as one declaration can
+-- hold. Building a type that is written takes 0.4 KB of stack for each, so eight records that
+-- each hold the next inside 2,900 brackets would take more than 8 MiB without it. One that
+-- inference makes of others may go deeper: nothing calls itself for its parts.
+func nc_type_deep_limit():
+    return lex_depth_limit()
+end
+
 func nc_type_is_int_bool(t):
     return t == nc_type_int() or t == nc_type_bool()
 end
@@ -512,9 +539,9 @@ func nc_type_name_on(out, pool, nodes, t):
     return true
 end
 
-func nc_type_from_type_expr_children(pool, nodes, kids, i, n, out, visiting):
+func nc_type_from_type_expr_children(pool, nodes, kids, i, n, out, visiting, deep):
     while i < n:
-        let r = nc_type_from_type_expr_v(pool, nodes, get(kids, i), visiting)
+        let r = nc_type_from_type_expr_v(pool, nodes, get(kids, i), visiting, deep)
         if r.0 != 0:
             return r
         end
@@ -581,9 +608,9 @@ func nc_ints_with(a, v):
     return out
 end
 
-func nc_record_field_types(pool, nodes, kids, i, out, visiting):
+func nc_record_field_types(pool, nodes, kids, i, out, visiting, deep):
     while i < count(kids):
-        let r = nc_type_from_type_expr_v(pool, nodes, get(kids, i), visiting)
+        let r = nc_type_from_type_expr_v(pool, nodes, get(kids, i), visiting, deep)
         if r.0 != 0:
             return (r.0, out)
         end
@@ -639,25 +666,40 @@ func nc_record_again(pool, nodes, idx, decl_idx, visiting):
     do say_end(out)
 end
 
-func nc_record_type(pool, nodes, decl_idx, visiting):
+-- deep is how many brackets and records stand around the record's fields: 0 for one that
+-- is declared, and one more than around its name for one that a type names. One built
+-- before goes as deep as it is known to; (405, 0) for one past the limit.
+func nc_record_type(pool, nodes, decl_idx, visiting, deep):
     let decl = get(nodes, decl_idx)
     let kind = nc_record_kind_base() + decl_idx
     let known = nc_type_find_kind(pool, kind, 0, count(pool.parts))
     if known != 0 - 1:
+        if deep + nc_type_deep(pool, known) > nc_type_deep_limit() + 1:
+            return (405, 0)
+        end
         return (0, known)
     end
-    let fields = nc_record_field_types(pool, nodes, decl.2, 0, new_array(int), nc_ints_with(visiting, decl_idx))
+    if deep > nc_type_deep_limit():
+        return (405, 0)
+    end
+    let fields = nc_record_field_types(pool, nodes, decl.2, 0, new_array(int), nc_ints_with(visiting, decl_idx), deep)
     if fields.0 != 0:
         return (fields.0, 0)
     end
     return (0, nc_type_intern(pool, kind, fields.1, 0, count(fields.1)))
 end
 
+-- The type that is written at node type_idx, for new_array and new_map.
 func nc_type_from_type_expr(pool, nodes, type_idx):
-    return nc_type_from_type_expr_v(pool, nodes, type_idx, new_array(int))
+    let r = nc_type_from_type_expr_v(pool, nodes, type_idx, new_array(int), 0)
+    if r.0 != 0:
+        do refuse_word(pool, 1405, get(nodes, type_idx).3, int_to_str(nc_type_deep_limit()))
+    end
+    return r
 end
 
-func nc_type_from_type_expr_v(pool, nodes, type_idx, visiting):
+-- deep is how many brackets and records stand around the node (nc_type_deep_limit).
+func nc_type_from_type_expr_v(pool, nodes, type_idx, visiting, deep):
     let node = get(nodes, type_idx)
     if equal(node.0, "type"):
         let name = get(node.1, 0)
@@ -676,33 +718,40 @@ func nc_type_from_type_expr_v(pool, nodes, type_idx, visiting):
         let decl = nc_record_decl_scan(nodes, name, 0)
         if decl != 0 - 1:
             do nc_record_again(pool, nodes, type_idx, decl, visiting)
-            return nc_record_type(pool, nodes, decl, visiting)
+            return nc_record_type(pool, nodes, decl, visiting, deep + 1)
         end
         return nc_fail(434, place_line(node.3), "")
+    end
+    if deep >= nc_type_deep_limit():
+        return (405, 0)
     end
     if equal(node.0, "type-array"):
         if count(node.2) != 1:
             return nc_fail(434, place_line(node.3), "")
         end
-        let elem = nc_type_from_type_expr_v(pool, nodes, get(node.2, 0), nc_ints_with(visiting, 0 - 1))
+        let elem = nc_type_from_type_expr_v(pool, nodes, get(node.2, 0), nc_ints_with(visiting, 0 - 1), deep + 1)
         if elem.0 != 0:
             return elem
         end
         return (0, nc_type_intern_array(pool, elem.1))
     end
     if equal(node.0, "type-map"):
-        let key = nc_type_from_type_expr_v(pool, nodes, get(node.2, 0), nc_ints_with(visiting, 0 - 1)).1
-        if not nc_core_is_key(key):
-            do refuse_word(pool, 471, get(nodes, get(node.2, 0)).3, nc_type_name(pool, nodes, key))
+        -- A map is a record of arrays: its key and its value stand two deeper.
+        let key = nc_type_from_type_expr_v(pool, nodes, get(node.2, 0), nc_ints_with(visiting, 0 - 1), deep + 2)
+        if key.0 == 0 and not nc_core_is_key(key.1):
+            do refuse_word(pool, 471, get(nodes, get(node.2, 0)).3, nc_type_name(pool, nodes, key.1))
         end
-        let value = nc_type_from_type_expr_v(pool, nodes, get(node.2, 1), nc_ints_with(visiting, 0 - 1)).1
-        return (0, nc_core_map_type(pool, nodes, key, value))
+        let value = nc_type_from_type_expr_v(pool, nodes, get(node.2, 1), nc_ints_with(visiting, 0 - 1), deep + 2)
+        if key.0 != 0 or value.0 != 0 or deep + 1 >= nc_type_deep_limit():
+            return (405, 0)
+        end
+        return (0, nc_core_map_type(pool, nodes, key.1, value.1))
     end
     if equal(node.0, "type-tuple"):
         if count(node.2) < 2:
             return nc_fail(434, place_line(node.3), "")
         end
-        return nc_type_from_type_expr_children(pool, nodes, node.2, 0, count(node.2), new_array(int), visiting)
+        return nc_type_from_type_expr_children(pool, nodes, node.2, 0, count(node.2), new_array(int), visiting, deep + 1)
     end
     return nc_fail(434, place_line(node.3), "")
 end
@@ -1266,6 +1315,7 @@ record Copy:
     cut: bool                            -- a path in it ends at a call: code to drop (drop_dead_code)
     byte: bool                           -- a return of it gives a byte of text (nc_infer_gives_byte)
     number: int                          -- its place in call order, -1 before it has one
+    live: bool                           -- a path from main is known to come to a call of it (nc_infer_comes)
 end
 
 record Infer:
@@ -1398,7 +1448,7 @@ func nc_infer_record_new(cx, env, idx):
     if equal(name, ".map"):
         return nc_infer_map_new(cx, env, idx)
     end
-    let made = nc_record_type(cx.pool, cx.nodes, nc_record_decl_find(cx.nodes, cx.prog, name), new_array(int)).1
+    let made = nc_record_type(cx.pool, cx.nodes, nc_record_decl_find(cx.nodes, cx.prog, name), new_array(int), 0).1
     let fields = nc_type_children(cx.pool, made)
     if count(node.2) != count(fields):
         do nc_wrong_count(cx, idx)
@@ -1660,7 +1710,7 @@ func nc_infer_builtin(cx, env, idx):
     end
     let types = nc_builtin_types(cx.pool, name)
     do nc_infer_args(cx, env, idx, types.0)
-    if equal(name, "buffer_fill"):
+    if equal(name, "buffer_fill") or equal(name, "buffer_set") or equal(name, "buffer_copy"):
         do nc_core_kept(cx, idx)
     end
     if equal(name, "index"):
@@ -1687,6 +1737,7 @@ func nc_infer_items(cx, env, idx):
     end
     let is_array = nc_type_is_array(cx.pool, t)
     if equal(name, "shorten"):
+        do nc_core_kept(cx, idx)
         if t != nc_type_buffer() and t != nc_type_unknown() and not is_array:
             do nc_misfit(cx, 437, idx, 0, t, nc_want_array_buffer())
         end
@@ -1757,6 +1808,14 @@ func nc_infer_reached(cx):
     return not (cx.ended or cx.dead)
 end
 
+-- Whether a path from main is known to come here: one in this copy, and one to a call of
+-- this copy. A function that only code behind a stop calls is typed and left out, and what
+-- waits for a path waits in it too: a print beside main's value (ERR 474), a letter that
+-- comes round a loop (ERR 473), a word that never gets its value (ERR 477).
+func nc_infer_comes(cx):
+    return nc_infer_reached(cx) and get(cx.copies, cx.at).live
+end
+
 -- What the call idx of function fn gives back, the types of its n arguments being
 -- known (nc_infer_parts).
 -- While that is unknown, the copy being visited waits for it, and the path it
@@ -1768,6 +1827,11 @@ func nc_infer_call_to(cx, idx, fn, n):
         do add(get(cx.copies, cx.at).calls, (idx, to))
     end
     let callee = get(cx.copies, to)
+    if nc_infer_comes(cx) and not callee.live:
+        -- What waited in it for a path is told at its next visit.
+        callee.live = true
+        callee.due = true
+    end
     if callee.fresh and to < cx.first:
         cx.first = to
     end
@@ -1810,7 +1874,7 @@ func nc_infer_copy_of(cx, fn, n, call):
     let i = 0
     while i < n:
         if nc_type_depth(cx, get(params, i)) > nc_type_depth_limit():
-            do nc_too_deep(cx, fn, call)
+            do nc_too_deep(cx, fn, call, i)
         end
         i = i + 1
     end
@@ -1823,7 +1887,7 @@ func nc_infer_add_copy(cx, fn, params, call):
     do nc_check_input_scope(cx.pool, cx.nodes, node)
     let traps = nc_func_traps(cx.nodes, node)
     let at = count(cx.copies)
-    do add(cx.copies, Copy(fn, params, cx.at, call, nc_type_unknown(), 0, new_array(int), true, true, false, new_array((int, int)), new_array((int, int, int)), traps, false, false, false, 0 - 1))
+    do add(cx.copies, Copy(fn, params, cx.at, call, nc_type_unknown(), 0, new_array(int), true, true, false, new_array((int, int)), new_array((int, int, int)), traps, false, false, false, 0 - 1, cx.at < 0))
     return at
 end
 
@@ -2072,6 +2136,8 @@ func nc_infer_loop_body(cx, env, body_env, idx):
         let out = nc_infer_body(cx, body_env, nc_infer_kid(cx, idx, count(get(cx.nodes, idx).2) - 1), 1)
         if nc_infer_reached(cx):
             do add(cx.exits, out)
+        end
+        if nc_infer_comes(cx):
             do add(cx.rounds, out)
         end
         cx.dead = dead
@@ -2146,6 +2212,10 @@ func nc_infer_loop_end(cx, env, ends, idx):
         let copy = get(cx.copies, cx.at)
         copy.stops = copy.stops or (count(ends) > 0 and not body_holds("return", get(loop.2, 1), cx.nodes))
         cx.ended = true
+    end
+    if not get(cx.copies, cx.at).live:
+        -- No pass is known to come to its end, as in a loop behind a stop (nc_infer_comes).
+        return env
     end
     do add(ends, env)
     return nc_infer_join(cx, env, ends, nc_infer_place(cx, idx))
@@ -2296,7 +2366,7 @@ func nc_infer_stmt(cx, env, idx):
     if equal(tag, "break") or equal(tag, "continue"):
         if nc_infer_reached(cx):
             do add(cx.exits, env)
-            if equal(tag, "continue"):
+            if equal(tag, "continue") and nc_infer_comes(cx):
                 do add(cx.rounds, env)
             end
         end
@@ -2553,47 +2623,31 @@ end
 -- Downstream of inference a record is an array of one item, the tuple of its fields. What
 -- lowering, metadata and the emitter know besides is how one is made (op_new_array with room
 -- for one, op_arr_add_keep) and two operations for a field, op_get_field and op_set_field.
-func nc_type_erase_list(pool, kids, i, out):
-    while i < count(kids):
-        do add(out, nc_type_erase(pool, get(kids, i)))
-        i = i + 1
-    end
+func nc_type_erase_list(pool, kids):
+    let out = new_array(int)
+    for kid in kids: do add(out, nc_type_erase(pool, kid)) end
     return out
 end
 
--- Erased record types, by record type: a diamond of shared records would
--- otherwise be erased once per path, which is exponential in its depth.
-func nc_type_erase_memo_find(memo, t, i):
-    while i < count(memo):
-        let e = get(memo, i)
-        if e.0 == t:
-            return e.1
-        end
-        i = i + 1
-    end
-    return 0 - 1
-end
-
+-- Kept by entry and filled in their order, as the widths are: a type's parts stand before
+-- it, so one of any depth takes no stack, and one that holds a type twice no time for it.
 func nc_type_erase(pool, t):
     if t < nc_type_struct_base():
         return t
     end
-    if nc_type_is_array(pool, t):
-        return nc_type_intern_array(pool, nc_type_erase(pool, nc_type_array_elem(pool, t)))
-    end
-    let is_record = nc_type_is_record(pool, t)
-    if is_record:
-        let known = nc_type_erase_memo_find(pool.erased, t, 0)
-        if known != 0 - 1:
-            return known
+    for i in count(pool.erased) until t - nc_type_struct_base() + 1:
+        let entry = i + nc_type_struct_base()
+        let parts = nc_type_erase_list(pool, nc_type_children(pool, entry))
+        let out = 0
+        if nc_type_is_array(pool, entry):
+            out = nc_type_intern_array(pool, get(parts, 0))
+        else:
+            out = nc_type_intern_tuple(pool, parts)
+            if nc_type_is_record(pool, entry): out = nc_type_intern_array(pool, out) end
         end
+        do add(pool.erased, out)
     end
-    let out = nc_type_intern_tuple(pool, nc_type_erase_list(pool, nc_type_children(pool, t), 0, new_array(int)))
-    if is_record:
-        out = nc_type_intern_array(pool, out)
-        do add(pool.erased, (t, out))
-    end
-    return out
+    return get(pool.erased, t - nc_type_struct_base())
 end
 
 -- The copies' signatures as the later stages know them: (each copy's parameter
@@ -2610,7 +2664,7 @@ func nc_signatures(pool, copies, erase):
             gives = nc_type_int()
         end
         if erase:
-            do add(params, nc_type_erase_list(pool, copy.params, 0, new_array(int)))
+            do add(params, nc_type_erase_list(pool, copy.params))
             do add(returns, nc_type_erase(pool, gives))
         else:
             do add(params, copy.params)
@@ -2662,9 +2716,8 @@ func nc_records_check(pool, nodes, prog_idx, recs, i):
         if length(dup) > 0:
             return refuse_word(pool, 4447, decl.3, dup)
         end
-        let rt = nc_record_type(pool, nodes, decl_idx, new_array(int))
-        if rt.0 != 0:
-            return rt.0
+        if nc_record_type(pool, nodes, decl_idx, new_array(int), 0).0 != 0:
+            return refuse(pool.source, 2405, decl.3, say_three(name, int_to_str(nc_type_deep_limit()), ""))
         end
         i = i + 1
     end
@@ -2731,6 +2784,10 @@ func nc_depth_check_loop(pool, nodes, i, n, depth, limit):
     while i < n:
         let node = get(nodes, i)
         let d = nc_node_depth_kids(depth, node.2, 0, count(node.2), 0) + nc_depth_node_cost(node.0)
+        if equal(node.0, "call") and equal(get(node.1, 0), "new_map"):
+            -- One call to whoever wrote it, as new_array is, and here a call of two (parse_new_map).
+            d = d - 1
+        end
         if d > limit:
             do refuse_word(pool, 405, node.3, int_to_str(limit))
         end

@@ -733,11 +733,22 @@ func parse_dot(tokens, pos, pool):
     return parse_dot_loop(tokens, r.1, pool, r.0)
 end
 
+-- What stands behind a dot, as the tree has it: a field's name, or a place in a tuple
+-- without the zeros in front. So t.00 is t.0 to whoever holds two of them against each
+-- other (nc_same_path), as it is to whoever reads the number.
+func dot_part(text):
+    let from = 0
+    while from + 1 < length(text) and index(text, from) == '0':
+        from = from + 1
+    end
+    return slice(text, from, length(text))
+end
+
 func parse_dot_loop(tokens, pos, pool, lidx):
     while tok_is_punct_text(tokens, pos, "."):
         let dot_tok = get(tokens, pos)
         let idx_tok = get(tokens, pos + 1)
-        let new_idx = add_node(pool, "dot", atoms1(idx_tok.1), kids1(lidx), dot_tok.2)
+        let new_idx = add_node(pool, "dot", atoms1(dot_part(idx_tok.1)), kids1(lidx), dot_tok.2)
         pos = pos + 2
         lidx = new_idx
     end
@@ -999,7 +1010,7 @@ func parse_assign(tokens, pos, pool, line):
     end
     let record = add_node(pool, "name", atoms, kids0(), line)
     while pos + 2 < last:
-        record = add_node(pool, "dot", atoms1(get(tokens, pos + 2).1), kids1(record), get(tokens, pos + 1).2)
+        record = add_node(pool, "dot", atoms1(dot_part(get(tokens, pos + 2).1)), kids1(record), get(tokens, pos + 1).2)
         pos = pos + 2
     end
     let value = parse_expr(tokens, last + 2, pool)
@@ -2116,6 +2127,11 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
     if equal(name, ".files"):
         return emit_instr_line(ir, op_push_str(), 0, 0, node.3)
     end
+    if equal(name, ".one"):
+        -- Whether two records are one and the same: a record is one word, where it lies.
+        ir = emit_exprs(node.2, 0, 2, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_eq(), 0, 0, node.3)
+    end
     if equal(name, ".show"):
         return emit_said(idx, "", env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
@@ -2377,7 +2393,7 @@ func record_new_type(node_idx, nodes, prog_idx, type_pool, caller_inst_idx, poly
     if equal(name, ".map"):
         return lowered_type(type_pool, poly, caller_inst_idx, node_idx)
     end
-    return nc_type_erase(type_pool, nc_record_type(type_pool, nodes, nc_record_decl_find(nodes, prog_idx, name), new_array(int)).1)
+    return nc_type_erase(type_pool, nc_record_type(type_pool, nodes, nc_record_decl_find(nodes, prog_idx, name), new_array(int), 0).1)
 end
 
 func if_ends_return(kids, i, n, nodes):
@@ -3659,7 +3675,7 @@ end
 func err_parse_record(cx, at):
     let name = get(cx.tokens, at + 1).1
     if equal(name, "record"):
-        return err_refuse(cx, 213, at)
+        return err_refuse(cx, 213, at + 1)
     end
     let pos = at + 3
     let n_fields = 0

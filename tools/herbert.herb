@@ -16,13 +16,15 @@
 -- run starts the program in its own place, so what it reads and writes, its folder, its
 -- environment, its status and the signals sent to it are the program's; it is called as FILE
 -- is, without the .herb. build writes NAME, or FILE's name without the .herb in the folder
--- one is in, in one step at the end, and over nothing but a program: it looks at what is
--- there before it builds and once more before that step. Nothing else is left
--- behind, unless this command is itself stopped half way. What the compiler refuses is said
+-- one is in, in one step at the end, and over nothing but a program that it made earlier: it
+-- looks at what is there before it builds, and again when what is there then and the new
+-- program have changed places, where nothing can come between (put_in_place). Nothing else is
+-- left behind, unless this command is itself stopped half way. What the compiler refuses is said
 -- in its words, with status 1. Status 2 is for what this command cannot do, or does not
--- understand.
+-- understand. (So files_read and its like, which end the program with status 1 when the disk
+-- fails them, and leave what it made where it is, are not for this one: see look.)
 
-use child, files, folder, linux, program, text
+use child, files, folder, linux, text
 
 constant uses = concat(
     "herbert run show.herb      builds the program in show.herb and starts it;\n",
@@ -41,6 +43,17 @@ record Work:
     home: string                         -- the folder of this command, with a / behind it
     library: string                      -- the library's folder, so too; "" for none
 end
+
+-- What a program must find as this command found it, and what this command changes for itself:
+-- which of a new file's permissions are left out (umask), and what becomes of two signals.
+record Before:
+    mask: int
+    children: buffer                     -- 17, sent when a program that was started ends
+    large: buffer                        -- 25, sent when a file grows past what is allowed
+end
+
+-- What look and there say of a path when nothing has that name.
+constant nothing = "there is no such file or folder"
 
 func quit(message):
     do stderr_write(concat("herbert: ", message, "\n"))
@@ -62,51 +75,106 @@ func leaf(path):
     return get(pieces, count(pieces) - 1)
 end
 
--- What is at path: (0, its text, its disk, its number) for a plain file, or one that a link
--- leads to, and otherwise (Linux's error, "", 0, 0). A folder is error -21.
-func look(path):
+-- What Linux says of path: (0, its facts), of a link itself (6) or of what it leads to (4);
+-- or (Linux's error, facts that are all 0).
+func asked(call, path):
     let facts = linux_buffer(144)
-    let fd = linux_open(linux_cstring(path), linux_o_cloexec() + linux_o_nonblock(), 0)
-    if linux_error(fd): return (fd, "", 0, 0) end
-    do linux_fstat(fd, facts)
-    if files_kind(facts) != linux_s_ifreg():
-        do linux_close(fd)
-        if files_kind(facts) == 16384: return (-21, "", 0, 0) end
-        return (-22, "", 0, 0)
+    return (files_look(call, linux_cstring(path), facts), facts)
+end
+
+-- Which file the facts are of: its disk and its number there, which no two files share.
+func mark_of(facts): return (linux_u64(facts, 0), linux_u64(facts, 8)) end
+
+-- Whether anything has the name path: ("", which file it is, or leads to), or (why not, (0, 0)),
+-- which is `nothing` only when nothing at all has that name.
+func there(path):
+    let found, facts = asked(4, path)
+    if found == 0: return ("", mark_of(facts)) end
+    if found == -2:
+        found = asked(6, path).0
+        if found == 0: return ("it is a link that leads nowhere", (0, 0)) end
     end
-    let text = files_take(fd, path)
+    return (files_reason(found), (0, 0))
+end
+
+-- The plain file at path, or that a link there leads to: ("", its text, which file it is), or
+-- (why it cannot be read, "", (0, 0)).
+func look(path):
+    let fd = linux_open(linux_cstring(path), linux_o_cloexec() + linux_o_nonblock(), 0)
+    if linux_error(fd): return (files_reason(fd), "", (0, 0)) end
+    let facts = linux_buffer(144)
+    let why = ""
+    let b = new_buffer()
+    let known = linux_fstat(fd, facts)
+    if known != 0:
+        why = files_reason(known)
+    elif files_kind(facts) == 16384:
+        why = "it is a folder"
+    elif files_kind(facts) != linux_s_ifreg():
+        why = "it is no plain file"
+    elif files_size(facts) > 1000000000:
+        why = "it is too large"
+    else:
+        -- Linux says 0 for the size of a file in /proc, and another may grow meanwhile.
+        do buffer_fill(b, files_size(facts) + 4096, 0)
+        let got = linux_read_file_loop(fd, b, 0, buffer_length(b) - 1)
+        while got.0 == -27 and got.1 == buffer_length(b):
+            do buffer_fill(b, got.1, 0)
+            got = linux_read_file_loop(fd, b, got.1, buffer_length(b) - 1)
+        end
+        if got.0 != 0: why = files_reason(got.0) end
+        do shorten(b, got.1)
+    end
     do linux_close(fd)
-    return (0, text, linux_u64(facts, 0), linux_u64(facts, 8))
+    if why != "": return (why, "", (0, 0)) end
+    return ("", freeze(b), mark_of(facts))
 end
 
-func is_folder(path):
-    let facts = linux_buffer(144)
-    return not linux_error(files_look(4, linux_cstring(path), facts)) and files_kind(facts) == 16384
+-- What Linux told this command at its start, in a file of /proc: texts, each with a byte 0 behind it.
+func told(path):
+    let found = look(path)
+    if found.0 != "": do quit(concat("cannot read ", path, ": ", found.0)) end
+    let texts = text_split(found.1, "\0")
+    do remove(texts, count(texts) - 1)
+    return texts
 end
 
-func why(error):
-    if error == -22: return "it is no plain file" end
-    return files_reason(error)
-end
-
--- What build must not put its program in the place of, in words: "" where nothing is, or a
--- program.
-func in_the_way(path):
-    let facts = linux_buffer(144)
-    let there = files_look(6, linux_cstring(path), facts)
-    if there == -2: return "" end
-    let what = "is there, and is no program"
+-- What has the name path and may not be written over, in words that call it name: "" where
+-- nothing is, or a program that this command made.
+func in_the_way(path, name):
+    let found, facts = asked(6, path)
+    if found == -2: return "" end
+    let what = "is there, and is no program that herbert made"
     if files_kind(facts) == 16384: what = "is a folder" end
     if files_kind(facts) == 40960: what = "is a link" end
     if files_kind(facts) == linux_s_ifreg():
         let fd = linux_open(linux_cstring(path), linux_o_cloexec() + linux_o_nonblock(), 0)
-        if linux_error(fd): there = fd end
-        if there == 0 and linux_read(fd, facts, 0, 4) == 4 and text_string(facts, 0, 4) == "\x7fELF": what = "" end
-        do linux_close(fd)
+        found = fd
+        if not linux_error(fd):
+            let head = linux_buffer(112)
+            found = linux_read(fd, head, 0, 112)
+            do linux_close(fd)
+            if found == 112 and is_program(head, files_size(facts)):
+                what = "is a program that nobody may start"
+                if (linux_u32(facts, 24) & 73) != 0: what = "" end
+            end
+        end
     end
-    if there != 0: return concat("cannot tell what is at ", path, ": ", files_reason(there)) end
+    if linux_error(found): return concat("cannot tell what is at ", name, ": ", files_reason(found)) end
     if what == "": return "" end
-    return concat(path, " ", what, "; give the program another name: herbert build FILE to NAME")
+    return concat(name, " ", what, "; give the program another name: herbert build FILE to NAME")
+end
+
+-- Whether a file of this size that starts with these 112 bytes is a program as the compiler
+-- writes one (nc_emit_ehdr and nc_emit_phdr in stack/compiler/hosted_emitter.herb). All of them start
+-- with the same 96: a program for this processor, made to be started where it says, of one part,
+-- which may be read and run and not written, and without a table of parts. Behind that stands
+-- the size of the file, twice: so one that somebody has put something behind is none.
+func is_program(head, size):
+    let same = concat("\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0\x01\0\0\0\x78\0\x40\0\0\0\0\0",
+                      "\x40\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x40\0\x38\0\x01\0\0\0\0\0\0\0",
+                      "\x01\0\0\0\x05\0\0\0\0\0\0\0\0\0\0\0\0\0\x40\0\0\0\0\0\0\0\x40\0\0\0\0\0")
+    return text_is(head, 0, 96, same) and linux_u64(head, 96) == size and linux_u64(head, 104) == size
 end
 
 -- Writes s to standard output, and gives back whether that could be done.
@@ -125,22 +193,31 @@ end
 -- --------------------------------------------------------------------
 
 -- The next word or sign of s from at on, past blanks and comments: where it starts and
--- stops, both the end of s when there is none.
+-- stops, both the end of s when there is none. Behind a word, on its line, the dashes of a
+-- comment want a blank on each side (ERR 113); without, the first is a sign here, and so
+-- nothing that a use line can go on with.
 func next_word(s, at):
+    let behind = at > 0 and is_name_byte(get(s, at - 1))
     while at < count(s):
         let c = get(s, at)
         let to = at
         while to < count(s) and is_name_byte(get(s, to)): to = to + 1 end
         if to > at: return (at, to) end
-        if c == '-' and at + 1 < count(s) and get(s, at + 1) == '-':
+        if c == '-' and at + 1 < count(s) and get(s, at + 1) == '-' and not (behind and is_glued(s, at)):
             while at < count(s) and get(s, at) != '\n': at = at + 1 end
         elif text_gap(c):
+            if c == '\n': behind = false end
             at = at + 1
         else:
             return (at, at + 1)
         end
     end
     return (at, at)
+end
+
+-- Whether the two dashes at at lack a blank on one side.
+func is_glued(s, at):
+    return not text_gap(get(s, at - 1)) or (at + 2 < count(s) and not text_gap(get(s, at + 2)))
 end
 
 func is_name_byte(c):
@@ -202,24 +279,31 @@ func gather(w, path, name, mark, s):
     do add(w.texts, concat("-- part: ", path, "\n", s, last))
 end
 
--- The file that the one at user calls name in this line of it.
+-- The file that the one at user calls name in this line of it. It is read when it is met for
+-- the first time; which file it is, and whether the library has one of that name too, is
+-- asked every time.
 func gather_used(w, user, line, name):
     let path = concat(folder_part(user), name, ".herb")
     let shared = concat(w.library, name, ".herb")
     let says = concat(user, " line ", line, " uses ", name, ", and ")
-    let found = look(path)
-    let lib = (-2, "", 0, 0)
-    if count(w.library) > 0: lib = look(shared) end
-    if found.0 == 0 and lib.0 == 0 and (found.2, found.3) != (lib.2, lib.3): do quit(concat(says, "there are two: ", path, " and the library's ", shared, "; give yours another name")) end
-    if found.0 == -2 and lib.0 == -2: do quit(concat(says, "there is no such file: not ", path, ", and not ", in_library(w, name))) end
-    if found.0 == -2:
+    let mine = there(path)
+    let theirs = (nothing, (0, 0))
+    if count(w.library) > 0: theirs = there(shared) end
+    if mine.0 != "" and mine.0 != nothing: do quit(concat(says, path, " cannot be read: ", mine.0)) end
+    if theirs.0 != "" and theirs.0 != nothing: do quit(concat(says, shared, " cannot be read: ", theirs.0)) end
+    if mine.0 == nothing and theirs.0 == nothing: do quit(concat(says, "there is no such file: not ", path, ", and not ", in_library(w, name))) end
+    if mine.0 == "" and theirs.0 == "" and mine.1 != theirs.1: do quit(concat(says, "there are two: ", path, " and the library's ", shared, "; give yours another name")) end
+    if mine.0 == nothing:
         path = shared
-        found = lib
+        mine = theirs
     end
-    if found.0 != 0: do quit(concat(says, path, " cannot be read: ", why(found.0))) end
-    let mark = (found.2, found.3)
-    if not has(w.names, name): do gather(w, path, name, mark, found.1)
-    elif get(w.marks, find(w.names, name)) != mark: do quit(concat("two files of this program are called ", name, ": ", get(w.paths, find(w.names, name)), " and ", path, "; give yours another name")) end
+    if not has(w.names, name):
+        let found = look(path)
+        if found.0 != "": do quit(concat(says, path, " cannot be read: ", found.0)) end
+        do gather(w, path, name, found.2, found.1)
+    elif get(w.marks, find(w.names, name)) != mine.1:
+        do quit(concat("two files of this program are called ", name, ": ", get(w.paths, find(w.names, name)), " and ", path, "; give yours another name"))
+    end
 end
 
 -- Where the library would have it.
@@ -240,10 +324,22 @@ func home():
     return folder_part(text_string(room, 0, n))
 end
 
+-- The folder lib beside the command, or else the one that HERBERT_LIB names. One of these that
+-- is there and cannot be looked into is not passed over: a file of one's own with the name of
+-- one of the library's would run in its place without a word.
 func library_of(home, environment):
-    if is_folder(concat(home, "lib")): return concat(home, "lib/") end
+    let place = concat(home, "lib")
+    let found = asked(4, place)
+    if found.0 == 0 and files_kind(found.1) == 16384: return concat(place, "/") end
+    let why = there(place).0
+    if why != "" and why != nothing: do quit(concat("the library, ", place, ", cannot be read: ", why)) end
     for entry in environment:
-        if text_begins(entry, "HERBERT_LIB=") and is_folder(text_after(entry, "=")): return concat(text_after(entry, "="), "/") end
+        if text_begins(entry, "HERBERT_LIB=") and entry != "HERBERT_LIB=":
+            place = text_after(entry, "=")
+            found = asked(4, place)
+            if found.0 != 0 or files_kind(found.1) != 16384: do quit(concat("HERBERT_LIB names ", place, ", and there is no such folder")) end
+            return concat(place, "/")
+        end
     end
     return ""
 end
@@ -253,56 +349,133 @@ end
 -- gone, for where nobody reads them any more Linux ends this command on the spot.
 func compile(w, own):
     let fd = linux_open(linux_cstring(concat(own.1, "/source")), 577 + linux_o_cloexec(), 384)
-    if linux_error(fd): do give_up(own, concat("cannot write in ", own.1, ": ", why(fd))) end
-    for s in w.texts:
-        let failed = files_put(fd, s).1
-        if failed != 0: do give_up(own, concat("cannot write in ", own.1, ": ", why(failed))) end
+    let failed = fd
+    if not linux_error(fd):
+        failed = 0
+        for s in w.texts:
+            if failed == 0: failed = files_put(fd, s).1 end
+        end
+        let closed = linux_close(fd)
+        if failed == 0: failed = closed end
     end
-    do linux_close(fd)
+    if failed != 0: do give_up(own, concat("cannot write in ", own.1, ": ", files_reason(failed))) end
     let c = child_new()
     let argv = child_arguments(1)
     do child_argument(argv, 0, linux_cstring("compiler"))
     let ran = child_run(c, linux_cstring(own.1), linux_cstring(concat(w.home, "compiler")), argv, linux_cstring("source"), linux_cstring("marker"), linux_cstring("errors"), 0)
-    if ran.0 > 1: do give_up(own, concat("cannot start the compiler, ", w.home, "compiler")) end
+    if ran.0 == 2: do give_up(own, concat("cannot start the compiler, ", w.home, "compiler")) end
+    if ran.0 > 2: do give_up(own, concat("Linux gives no process for the compiler, or no files for it in ", own.1, "; is the disk full, or is too much open?")) end
     if ran.0 == 1: do give_up(own, concat("the compiler was stopped by signal ", ran.1)) end
     if ran.1 == 0: return end
-    let words = look(concat(own.1, "/errors")).1
-    -- Words that are not all there, or only that the compiler could not write its program.
-    if not text_ends(words, "\n") or text_begins(words, "compiler: output "): do give_up(own, concat("the compiler could not write in ", own.1, "; is the disk full?")) end
-    do folder_remove(own.3, linux_cstring(own.2))
-    do stderr_write(words)
+    let words = look(concat(own.1, "/errors"))
+    if words.0 != "": do give_up(own, concat("cannot read what the compiler says, in ", own.1, ": ", words.0)) end
+    -- Words that are not all there, or only that the compiler could not do its work.
+    if not text_ends(words.1, "\n") or is_failure(words.1): do give_up(own, concat("the compiler could not read or write in ", own.1, "; is the disk full?")) end
+    let left = cleared(own)
+    do stderr_write(words.1)
+    if left != "": do quit(left) end
     do process_exit(1)
 end
 
+-- Whether words are one of the three lines in which the compiler says that it could not read or
+-- write. They are compared to their end, for a file's name, which starts a refusal, may be anything.
+func is_failure(words):
+    if text_begins(words, "compiler: stdin read failed (errno ") and text_ends(words, ")\n"): return true end
+    return words == "compiler: output publication failed\n" or words == "compiler: output published, but the success marker could not be written\n"
+end
+
+-- Takes the folder own away, with all that is in it: "", or what to say when that cannot be.
+func cleared(own):
+    let gone = folder_remove(own.3, linux_cstring(own.2))
+    if gone == 0: return "" end
+    return concat("the folder ", own.1, ", in which herbert worked, cannot be deleted: ", files_reason(gone))
+end
+
 func give_up(own, message):
-    do folder_remove(own.3, linux_cstring(own.2))
+    let left = cleared(own)
+    if left != "": message = concat(message, "; and ", left) end
     do quit(message)
+end
+
+-- Linux's renaming of one path to another in one step (316, renameat2): onto nothing alone (how
+-- 1), or so that what is at the two changes places (2).
+func renamed(from, to, how): return linux_syscall6(316, -100, buffer_address(from), -100, buffer_address(to), how, 0) end
+
+-- Puts the program at made, in own, in the place called output, or ends the command. Nothing is
+-- there; or what is there changes places with it and is looked at where nobody else comes, and
+-- is put back when it is not to be written over. Whatever comes in between, nothing is
+-- deleted but a program that this command made: what is in own then, and is neither that nor
+-- the new one, stays there, and is told.
+func put_in_place(own, made, output):
+    let from = linux_cstring(made)
+    let to = linux_cstring(output)
+    let new = mark_of(asked(6, made).1)
+    let moved = renamed(from, to, 1)
+    while moved == -17:
+        moved = renamed(from, to, 2)
+        if moved == 0:
+            let way = in_the_way(made, output)
+            if way == "": return end
+            if renamed(from, to, 2) != 0: do renamed(from, to, 1) end
+            let back = asked(6, made)
+            if back.0 != -2 and mark_of(back.1) != new: do quit(concat(way, "; and something that was there lies in ", made, " now")) end
+            do give_up(own, way)
+        end
+        -- What was there has gone meanwhile.
+        if moved == -2: moved = renamed(from, to, 1) end
+    end
+    if moved == -22:
+        -- Not every disk can do these two (one on another computer may not): then the last look
+        -- comes just before the step.
+        let way = in_the_way(output, output)
+        if way != "": do give_up(own, way) end
+        moved = linux_syscall6(82, buffer_address(from), buffer_address(to), 0, 0, 0, 0)
+    end
+    if moved != 0: do give_up(own, concat("cannot write ", output, ": ", files_new_reason(moved))) end
+end
+
+-- What becomes of signal number n from here on (13, rt_sigaction), as Linux keeps it: 0 is what
+-- Linux does by itself, 1 that the signal is ignored. Gives back what it was.
+func signal(n, action):
+    let was = linux_buffer(32)
+    do linux_syscall6(13, n, buffer_address(action), buffer_address(was), 8, 0, 0)
+    return was
 end
 
 -- Starts the program at own/a.out in the place of this command, with these words. It is
 -- opened first and its folder removed, so that nothing is left behind; and before that it gets
 -- its name, by which Linux goes on calling it.
-func start(own, name, words, environment):
+func start(own, before, name, words, environment):
     let made = linux_cstring(concat(own.1, "/a.out"))
     let fd = linux_open(made, linux_o_cloexec(), 0)
+    if linux_error(fd): do give_up(own, concat("cannot start the program: ", files_reason(fd))) end
     do linux_syscall6(82, buffer_address(made), buffer_address(linux_cstring(concat(own.1, "/", name))), 0, 0, 0, 0)
-    do folder_remove(own.3, linux_cstring(own.2))
+    let left = cleared(own)
+    if left != "": do stderr_write(concat("herbert: ", left, "\n")) end
     let argv = child_arguments(count(words) + 1)
     do child_argument(argv, 0, linux_cstring(name))
     for i, word in words: do child_argument(argv, i + 1, linux_cstring(word)) end
     let envp = child_arguments(count(environment))
     for i, entry in environment: do child_argument(envp, i, linux_cstring(entry)) end
+    do linux_syscall6(95, before.mask, 0, 0, 0, 0, 0)
+    do signal(17, before.children)
+    do signal(25, before.large)
     -- execveat with AT_EMPTY_PATH: the program is the open file itself.
     let failed = linux_syscall6(322, fd, buffer_address(linux_cstring("")), buffer_address(argv), buffer_address(envp), 4096, 0)
     let advice = ""
     if failed == -13: advice = concat("; programs may not be started in ", folder_part(own.1), ", so put another folder in TMPDIR") end
-    do quit(concat("cannot start the program: ", why(failed), advice))
+    do quit(concat("cannot start the program: ", files_reason(failed), advice))
 end
 
 func main():
-    -- Whoever started this may have said that nobody waits for its children. The compiler is waited for.
-    do linux_syscall6(13, 17, buffer_address(linux_buffer(32)), 0, 8, 0, 0)
-    let words = program_arguments()
+    -- Whoever started this may have said that nobody waits for its children: the compiler is waited for.
+    -- A file that grows too large is an error like a full disk, and not the end of this command. And
+    -- the files it makes for itself are for its owner alone, whatever else is left out of new ones.
+    let ignore = linux_buffer(32)
+    do linux_put64(ignore, 0, 1)
+    let before = Before(linux_syscall6(95, 63, 0, 0, 0, 0, 0), signal(17, linux_buffer(32)), signal(25, ignore))
+    let words = told("/proc/self/cmdline")
+    if count(words) > 0: do remove(words, 0) end
     if count(words) == 0 or get(words, 0) == "help" or get(words, 0) == "--help" or get(words, 0) == "-h":
         if not written(uses): do quit("cannot write to standard output") end
         return
@@ -317,7 +490,7 @@ func main():
     let file = get(words, 1)
     let name = leaf(file)
     if not text_ends(name, ".herb") or name == ".herb":
-        if look(concat(file, ".herb")).0 == 0: do quit(concat("write the whole name: herbert ", verb, " ", file, ".herb")) end
+        if there(concat(file, ".herb")).0 == "": do quit(concat("write the whole name: herbert ", verb, " ", file, ".herb")) end
         do quit(concat(file, " is not called as a Herbert file is, NAME.herb"))
     end
     name = slice(name, 0, count(name) - 5)
@@ -329,14 +502,16 @@ func main():
         do quit(concat("too many words: ", "herbert build ", file, " to NAME, or herbert ", verb, " ", file))
     end
     let root = look(file)
-    if root.0 != 0: do quit(concat("cannot read ", file, ": ", why(root.0))) end
-    if verb == "build" and in_the_way(output) != "": do quit(in_the_way(output)) end
+    if root.0 != "": do quit(concat("cannot read ", file, ": ", root.0)) end
+    if verb == "build":
+        let way = in_the_way(output, output)
+        if way != "": do quit(way) end
+    end
 
-    let environment = text_split(files_read("/proc/self/environ"), "\0")
-    do remove(environment, count(environment) - 1)
+    let environment = told("/proc/self/environ")
     let at = home()
     let w = Work(new_array(string), new_array((int, int)), new_array(string), new_array(string), at, library_of(at, environment))
-    do gather(w, file, name, (root.2, root.3), root.1)
+    do gather(w, file, name, root.2, root.1)
 
     -- build works beside its output, so that its last step is one renaming; the other two
     -- where the computer keeps what is short-lived.
@@ -348,22 +523,19 @@ func main():
     let own = folder_own(under, ".herbert")
     if own.0 != 0: do quit(concat("cannot make a folder to work in, in ", under, ": ", files_new_reason(own.0))) end
     do compile(w, own)
-    -- It may be started by all whom a new file of this person's is for.
-    let made = linux_cstring(concat(own.1, "/a.out"))
-    let mask = linux_syscall6(95, 63, 0, 0, 0, 0, 0)
-    do linux_syscall6(95, mask, 0, 0, 0, 0, 0)
-    let ready = linux_syscall6(90, buffer_address(made), (493 & ~mask), 0, 0, 0, 0)
-    if ready != 0: do give_up(own, concat("cannot make what was built a program that can be started: ", why(ready))) end
-    if verb == "run": do start(own, name, slice(words, 2, count(words)), environment) end
-    if verb == "check":
-        do folder_remove(own.3, linux_cstring(own.2))
-        do say_done(concat(file, ": no mistakes found in what main calls"))
-        return
+    -- What stays may be started by all whom a new file of this person's is for.
+    let made = concat(own.1, "/a.out")
+    let whom = (493 & ~before.mask)
+    if verb == "run": whom = 448 end
+    let ready = linux_syscall6(90, buffer_address(linux_cstring(made)), whom, 0, 0, 0, 0)
+    if ready != 0: do give_up(own, concat("cannot make what was built a program that can be started: ", files_reason(ready))) end
+    if verb == "run": do start(own, before, name, slice(words, 2, count(words)), environment) end
+    let done = concat(file, ": no mistakes found in what main calls")
+    if verb == "build":
+        do put_in_place(own, made, output)
+        done = concat("built ", output)
     end
-    let way = in_the_way(output)
-    if way != "": do give_up(own, way) end
-    let moved = linux_syscall6(82, buffer_address(made), buffer_address(linux_cstring(output)), 0, 0, 0, 0)
-    do folder_remove(own.3, linux_cstring(own.2))
-    if moved != 0: do quit(concat("cannot write ", output, ": ", files_new_reason(moved))) end
-    do say_done(concat("built ", output))
+    let left = cleared(own)
+    if left != "": do quit(concat(done, "; and ", left)) end
+    do say_done(done)
 end

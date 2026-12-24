@@ -22,5 +22,5 @@ Herbert does not fetch pages yet. The feed says `2026-12-23T03:30:00+00:00`, and
 What a story leaves out, or gives as `null`, is an empty cell. A feed that is not JSON ends the program with the line and
 the column, and one without `items` with what it has instead.
 
-`feedsheet.herb` is 28 lines of code on [the everyday library](../lib/README.md#the-everyday-library). `make player` holds
+`feedsheet.herb` is 23 lines of code on [the everyday library](../lib/README.md#the-everyday-library). `make player` holds
 it to the table above.

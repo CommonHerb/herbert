@@ -93,12 +93,20 @@ seeds: $(BUILD)/seeds $(BUILD)/reseed $(BUILD)/run $(BUILD)/seed-stand-in
 # seed) and lib/ too, which is where it looks for them (tools/herbert.herb). make install
 # puts the three in PREFIX/lib/herbert, and PREFIX/bin/herbert as a link to the command;
 # PREFIX is the .local of whoever types it unless they say otherwise. The files of lib/ that
-# it puts there are listed in PREFIX/lib/herbert/installed: by that list make uninstall takes
-# them away, and the next make install those that the library no longer has. PREFIX/bin and
-# PREFIX/lib stay. Neither touches a herbert that is not such a link, nor a folder that is one,
-# and install no lib/herbert that no such link leads to.
+# it puts there are listed in PREFIX/lib/herbert/installed, each with its checksum: by that list
+# make uninstall takes them away, and the next make install before it puts its own there. That
+# list, herbert and compiler are replaced and taken away whatever is in them. Any other file
+# that is not in the list, or is no longer what the list says, is somebody's own: it stays and
+# is named; and when it has the name of a file of the library, make install changes nothing.
+# PREFIX/bin and PREFIX/lib stay. Neither touches a herbert that is not such a link, nor a
+# folder that is one, and install no lib/herbert that no such link leads to.
 PREFIX ?= $(HOME)/.local
-unlist = if test -f installed; then grep -xE 'lib/[A-Za-z0-9_]+\.herb' installed | while read -r file; do rm -f -- "$$file"; done; fi
+LIBRARY := $(sort $(wildcard lib/*.herb))
+# In PREFIX/lib/herbert: the files of the list that are as it says; and all else that is there.
+ours = if test -f installed; then grep -xE '[0-9a-f]{64}  lib/[A-Za-z0-9_]+\.herb' installed | LC_ALL=C sha256sum -c 2>/dev/null | sed -n 's/: OK$$//p'; fi
+others = { find . -mindepth 1 -maxdepth 1 ! -name lib ! -name herbert ! -name compiler ! -name installed; find ./lib -mindepth 1 -maxdepth 1; } | sed 's|^\./||' | grep -vxF -e "$$($(ours))" | LC_ALL=C sort
+unlist = $(ours) | while read -r file; do rm -f -- "$$file"; done
+named = while IFS= read -r file; do printf '  %s/%s\n' "$$home" "$$file"; done
 .PHONY: herbert install uninstall
 herbert: $(BUILD)/herbert
 	@cp bootstrap/seed/gen1.seed $(BUILD)/compiler.new && chmod 755 $(BUILD)/compiler.new && mv $(BUILD)/compiler.new $(BUILD)/compiler
@@ -113,11 +121,20 @@ install: herbert
 	    printf 'install: %s is there already, and is not what make install puts there; nothing is changed. Look in that folder, and delete it when nothing in it is yours\n' "$$home" >&2; exit 1; \
 	  fi; \
 	  mkdir -p "$(PREFIX)/bin" "$$home/lib"; \
+	  own=$$(cd "$$home" && $(others)); \
+	  taken=$$(printf '%s\n' $(LIBRARY) | grep -xF -e "$$own" || :); \
+	  if test -n "$$taken"; then \
+	    { printf 'install: nothing is changed. These have the name of a file of the library, and are not as make install puts them there; move each to another place, and type make install again:\n'; \
+	      printf '%s\n' "$$taken" | $(named); } >&2; exit 1; \
+	  fi; \
 	  (cd "$$home" && $(unlist)); \
-	  printf '%s\n' $(sort $(wildcard lib/*.herb)) > "$$home/installed"; \
+	  sha256sum $(LIBRARY) > "$$home/installed"; \
 	  install -m 755 $(BUILD)/herbert $(BUILD)/compiler "$$home"; \
-	  install -m 644 lib/*.herb "$$home/lib"; \
+	  install -m 644 $(LIBRARY) "$$home/lib"; \
 	  ln -sfn ../lib/herbert/herbert "$$command"; \
+	  if test -n "$$own"; then \
+	    { printf 'install: these are not from make install, and stay:\n'; printf '%s\n' "$$own" | $(named); } >&2; \
+	  fi; \
 	  case ":$${PATH:-}:" in \
 	    *":$(PREFIX)/bin:"*) printf 'herbert is %s\n' "$$command";; \
 	    *) printf 'herbert is %s; to type it by its name alone, put %s in PATH\n' "$$command" "$(PREFIX)/bin";; \
@@ -130,7 +147,10 @@ uninstall:
 	  fi; \
 	  (cd "$$home" && { $(unlist); rm -f -- herbert compiler installed; }); \
 	  rm -f -- "$$command"; \
-	  rmdir -- "$$home/lib" "$$home" 2>/dev/null || printf 'uninstall: %s has more in it than make install put there, and that stays; look in it, and delete it when you need nothing of that\n' "$$home" >&2
+	  rmdir -- "$$home/lib" "$$home" 2>/dev/null || :; \
+	  if test -d "$$home"; then \
+	    { printf 'uninstall: these are not from make install, or somebody has changed them, and they stay; delete each that you do not need:\n'; (cd "$$home" && $(others)) | $(named); } >&2; \
+	  fi
 
 # The command's checks, written in Herbert (checks/herbert.herb): what a person can
 # type, each thing that can be wrong, that nothing is written over but a program and
@@ -266,7 +286,7 @@ seeds_SOURCES := $(SEED_LIBS) checks/seeds.herb
 seed-stand-in_SOURCES := lib/linux.herb lib/text.herb checks/seed_stand_in.herb
 cli_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb checks/cli.herb
 herbert_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb tools/herbert.herb
-command_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb checks/herbert.herb
+command_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb lib/fault.herb checks/herbert.herb
 helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb lib/fault.herb checks/helper.herb
 .PHONY: first-steps maze notes scope scope-helper knock $(EVERYDAY_APPS) hosted-apps
 first-steps: $(BUILD)/first-steps

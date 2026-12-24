@@ -351,8 +351,9 @@ instead, with `use files` as well:
   library's that was given something it cannot work with.
 - **What a program prints** goes out with `print`, a line at a time; a long page goes out faster when it is built in a
   buffer with `extend`, `text_add_left`, `text_add_right` and `text_add_number` and printed once with `linux_print`.
-- **A text that grows** in a loop goes into a buffer. `concat` makes the whole text again each time round, which for
-  15,000 lines uses up all the memory there is. So, to put the lines of a file back after a change:
+- **A text that grows** in a loop goes into a buffer. `concat` makes the whole text again each time round, and 10,000
+  lines of 80 letters joined that way use up all the memory there is. So, to put the lines of a file back after a change,
+  each with a plain `\n` at its end, whatever ended it before:
 
   ```herbert
   let page = new_buffer()
@@ -377,7 +378,9 @@ instead, with `use files` as well:
   and then `if at < 0: at = 0 end`.
 - **Memory.** Nothing is given back during a run (3.5 GiB in all). A file read as text takes twice its size, and its
   lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
-  A program that runs for days keeps to the calls that are not marked *allocates*; [text.herb](#textherb) shows one.
+  A program that runs for days keeps to the calls that are not marked *allocates*, as [the one that reads for
+  ever](#textherb) does. In [clock.herb](#clockherb) and [json.herb](#jsonherb) a line of its own, *Memory*, says which
+  take some, and in [terminal.herb](#terminalherb) the last paragraph.
 - **Not here yet,** and coming to the language or to this library: numbers with a point.
 
 Programs written on it, to read or to start from: [election](../examples/election.md), [overdue](../examples/overdue.md)
@@ -401,7 +404,8 @@ ends. But so many bytes of a buffer from a place must lie inside it, and so must
 stops, or the answer is the function's error), and a new buffer of a size below zero ends the program out of memory. A
 time to wait is no count: to `linux_poll`, `linux_poll_many` and `child_run` one below zero is no limit, so where it is
 worked out, as `until - now` is, ask first whether it is still above 0. (To `clock_wait` it is no wait at all, and a
-knock refuses a limit below 1.)
+knock refuses a limit below 1.) And the places after a point that `text_rounded`, `csv_rounded` and `json_rounded` are
+asked for go from 0 to 18: any other number of them stops the program.
 
 **When a call of yours gives a library function the wrong kind of value,** the compiler marks the value in your file and
 shows below it where the library uses it. For some functions it is the other way round, as when `"|"` is given
@@ -427,10 +431,10 @@ a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 o
 | `linux_decimal(b, offset, n)` | the offset after `n` written in decimal, a minus sign first when it is below zero (the same as `text_put_whole`) |
 | `linux_nul_end(b, from, limit)` | the first NUL at or after `from`, or `limit` |
 | `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno, or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. *Allocates* `cap` bytes, however small the file |
-| `linux_environment()` | the environment as a buffer, read once; *allocates* 1 MiB |
+| `linux_environment()` | the environment as a buffer, read once; *allocates* 1 MiB, and one that is larger stops the program |
 | `linux_env(env, name)` | the value of `name` in `env`, `""` when absent or empty; *allocates* |
 | `linux_hostname()` | the host name; *allocates* |
-| `linux_arguments()` | (buffer, size): the command line, read once; *allocates* 64 KiB |
+| `linux_arguments()` | (buffer, size): the command line, read once; *allocates* 64 KiB, and one that is longer, the program's name and a byte behind each argument counted, stops the program. [`program_arguments`](#programherb) takes any |
 | `linux_argument(args, k)` | argument `k` (0 is the program) as a string, `""` when missing or empty; *allocates* |
 | `linux_argument_count(args)` | how many arguments there are, the program included (1 when none was given) |
 | `linux_clock_ms(clockbuf)`, `linux_clock_us(clockbuf)` | milliseconds, microseconds, on the monotonic clock (`clockbuf` at least 16 bytes), or -errno. It counts from no fixed moment: it is for lengths of time, never for the time of day |
@@ -788,8 +792,8 @@ With `1.204` for a county's votes it prints the rows before that one and stops: 
 | --- | --- |
 | `csv_read(path)` | the table in the file, a `CsvTable`: `names`, an array of the texts in the first row that has anything in it, and `rows`, an array with an array of cells for every row after it; *allocates* |
 | `csv_table(s)` | the same from the text `s`: `csv_table(program_input())` is what is piped in, and `csv_table("county,votes")` a new table without rows; *allocates* |
-| `csv_there(t, name)` | whether there is a column of that name, for a program that asks before it adds one; stops when there are two |
-| `csv_column(t, name)` | the place of the column of that name, for `get(row, place)`; blanks round the name and capitals (the letters `text_lower` knows) make no difference. Stops when there is none, and says which there are, or when there are two |
+| `csv_there(t, name)` | whether there is a column of that name, for a program that asks before it adds one; stops when there are two; *allocates* |
+| `csv_column(t, name)` | the place of the column of that name, for `get(row, place)`; blanks round the name and capitals (the letters `text_lower` knows) make no difference. Stops when there is none, and says which there are, or when there are two. Ask once, before the loop: it *allocates* |
 | `csv_whole(t, i, place)` | the whole number in row `i` of `t.rows`, as [`text_to_whole`](#textherb) reads it, blanks round it aside; its stop names the file, the row and the column, and it stops for a row or a column that is not there |
 | `csv_rounded(t, i, place, places)` | any number there, as `text_rounded` reads it: `csv_rounded(t, i, paid, 2)` is an amount in cents |
 | `csv_where(t, i)` | where row `i` of `t.rows` was read, for a stop of your own: `results.csv, row 7`, the number a spreadsheet shows beside it, and `results.csv, new row 1` for one added since. It goes by the place, so ask before rows are taken out or put in another order; *allocates* |
@@ -820,14 +824,15 @@ a file that is there, read it, add to `t.rows` and save it:
   too (`text_trim` takes them off).
 - **Rows.** A row shorter than the names gets empty cells, so `get(row, place)` always finds one: a spreadsheet may leave out
   the commas behind a row's last word. So a comma forgotten between two cells shows only in what is then in the wrong
-  one. Rows with nothing in them but blanks are left out, and counted by `csv_where`.
+  one. Cells behind the last name are let go when there is nothing in them but blanks, for a spreadsheet may write commas
+  too many as well. Rows with nothing in them but blanks are left out, and counted by `csv_where`.
 - **A file cut off** on its way, or while another program was writing it, is found when the last row has too few cells
   and no line end behind it: that stops. One cut inside its last cell, or right behind a row, looks whole.
 - **Numbers where semicolons part the cells.** People who save such files write 3,5 for three and a half, so `3,500` could
   be either, and `csv_whole` and `csv_rounded` stop at a comma there.
 - **Where it stops,** with the file and the row, rather than guess: a quote mark that is never closed, something behind a
-  closing one, a blank in front of one (`Council, "Lee, Ann"`), more cells than names, letters that are not UTF-8 (Excel's
-  plain `CSV` has them: save it as `CSV UTF-8`), a file with nothing in it.
+  closing one, a blank in front of one (`Council, "Lee, Ann"`), something in a cell behind the last name, letters that are
+  not UTF-8 (Excel's plain `CSV` has them: save it as `CSV UTF-8`), a file with nothing in it.
 - **A title above the names** is taken for the names; `csv_column` then stops and shows it. **A file without names** loses
   its first row to `t.names`. Put them in front: `csv_table(concat("name,tickets\n", files_unmarked(files_read(path))))`,
   with the mark the file has between them.
@@ -882,8 +887,9 @@ All three are whole numbers, so `+`, `-` and `<` do the work:
 - **A date** is the number of a day. `date + 7` is a week on, and
   `do print(clock_date("2027-05-11") - clock_today(), " days")` says how many are left.
 - **A time of day** is seconds after midnight. **A length of time** is seconds. `end - runs` is when to start, and if
-  that is before midnight, or after the next, it still comes out as the clock shows it then. How long it is from one time
-  to another that may be past midnight is `(end - start) % 86400`.
+  that is before midnight, or after the next, it still comes out as the clock shows it then, up to 100 hours either way:
+  from there on it is taken for a slip, and stops the program. How long it is from one time to another that may be past
+  midnight is `(end - start) % 86400`.
 
 | Function | Gives |
 | --- | --- |
@@ -929,7 +935,9 @@ end
   ```
 - **One for the other.** A time or a length given where a date is wanted ends the program, and so does a date given where
   a time of day is: `rundown: 739973 was used as a time of day, and is the date 2026-12-23`. So does a moment given for
-  either; `clock_at` makes both of one. Slips it cannot see:
+  either; `clock_at` makes both of one. It goes by how large the number is, so there are slips it cannot see:
+  - a length from 101:21:18 to 1014:27:39 given for a date, and a moment of the first weeks of 1970: up to January 5 for a
+    time of day (from December 27 on), and then up to February 12 for a date.
   - a moment beside `clock_now()`, which is the time of day: `clock_moment(s) > clock_now()` holds for ever, and
     `clock_moment_now()` is what is meant.
   - `2:10` read by `clock_time`, which makes ten past two in the morning of it. A length is read by `clock_duration`.
@@ -944,8 +952,10 @@ end
   that is skipped (2:30 in March) comes an hour later.
 - **Where "here" is:** what the variable `TZ` says (`TZ=Europe/London herbert run rundown.herb`), or else the computer's own zone.
   A `TZ` that names no zone ends the program.
-- **Memory.** `clock_now`, `clock_today`, `clock_stamp` and `clock_at` take 410 to 800 bytes each time, so asked once a
-  second they take 35 to 70 MB a day.
+- **Memory.** `clock_now`, `clock_today`, `clock_stamp` and `clock_at` take 350 to 800 bytes each time, so asked once a
+  second they take 30 to 70 MB a day; `clock_wait_until` takes three or four times as much. `clock_milliseconds`,
+  `clock_moment_now`, `clock_wait` and what reads a time of day or a moment take 40 to 90, and what gives a text takes
+  about its length. Dates and lengths are read, and dates taken apart, without any.
 
 Its internal steps are the names not in the table.
 
@@ -1003,31 +1013,39 @@ func main():
 end
 ```
 
+Its next moment is counted from now, not from the last one: a loop that is always behind its moment never hears a key.
+
 | Function | Gives |
 | --- | --- |
 | `terminal_open()` | takes the window over and gives a `Terminal`, whose fields `wide` and `high` say how many letters and lines it has now. Stops when there is no terminal, and when it is taken over already; *allocates* |
 | `terminal_draw(screen, page)` | nothing: `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit, but for letters that take two columns. Drawn over the old page in one piece, so nothing flickers |
 | `terminal_key(screen)` | the next key, as text, however long it takes: the letter itself (`"a"`, `"é"`, `" "`), or its name: `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"home"`, `"end"`, `"page up"`, `"page down"`. Also `"resize"` when the window has another size, or the program was halted and goes on |
-| `terminal_key_until(screen, moment)` | the same, but `""` once it is that moment, as [`clock_milliseconds()`](#clockherb) counts: 1000 of them are a second |
+| `terminal_key_until(screen, moment)` | the same, but `""` once it is that moment, as [`clock_milliseconds()`](#clockherb) counts: 1000 of them are a second. A key that is waiting by then is for the next call |
 | `terminal_ask(screen, prompt)` | (more, line), as `program_ask` gives it: the line typed at the bottom of the window, up to Enter, which may be empty; (false, "") when Escape is pressed. Backspace takes back a letter. A long text that is pasted shows when all of it has come |
 | `terminal_menu(screen, title, choices)` | the place in the array `choices`, from 0, of the one taken with the arrows and Enter; -1 when Escape is pressed. It starts at the first one, every time it is called, so it is for taking one thing and not for marking many. Longer than the window, it moves along. Stops when there is nothing to choose from |
 | `terminal_close(screen)` | nothing: the window as it was, and then what the program printed meanwhile. For a program that goes on after it: one that only ends need not call it |
 | `terminal_paint(s, style)` | `s` in a style of plain words: `"red"`, `"bold green"`, `"white on red"`. The colours are black, red, green, yellow, blue, purple, cyan, white and grey. Any other style stops the program: `""`, `"red on"`, two colours for one thing. It needs no `terminal_open`, and then gives plain `s` when standard output is no terminal; *allocates* |
 
-A list to pick from, `ls | pick`, which prints the name taken and so works as `rm "$(ls | pick)"`:
+A list to pick from. This one shows what is in the folder where it is started, and then the text of the file taken:
 
 ```herbert
-use program, terminal
+use files, linux, terminal
 
 func main():
-    let lines = program_lines()
+    let names = rising(files_names("."))
+    let shown = new_array(string)
+    for name in names: do add(shown, linux_one_line(name)) end
     let screen = terminal_open()
-    let at = terminal_menu(screen, "Which one?", lines)
+    let at = terminal_menu(screen, "Which file?", shown)
     do terminal_close(screen)
     if at < 0: do stop("nothing was picked") end
-    do print(get(lines, at))
+    do write(files_read(get(names, at)))
 end
 ```
+
+The menu gives a place, and `get(names, at)` is the name itself, whatever was shown for it. Take names from `files_names`
+or `files_under` and never from lines, such as `ls` prints: a name may have a line break in it (`linux_one_line` shows it
+as `\n`), and one half of it may be the name of another file.
 
 - **How it ends.** At its own end, at a stop, at a fault, at Ctrl-C and when it is asked from outside to stop, the window is
   put back, and whoever started the program sees the same exit status or signal as without all this. `terminal_open`
@@ -1056,11 +1074,12 @@ end
 - **Keys not told** (F1, Ctrl with a letter, Alt, the mouse) are passed over whole. Shift or Ctrl held with an arrow
   changes nothing.
 
-A page drawn again takes nothing from the heap; `terminal_paint` takes its result every time, so a program that runs for
-weeks paints what it can once, before its loop. `terminal_take`, `terminal_is`, `terminal_control`,
-`terminal_place`, `terminal_split`, `terminal_give_back`, `terminal_least`, `terminal_measure`, `terminal_send`,
-`terminal_byte`, `terminal_name`, `terminal_escape`, `terminal_fill`, `terminal_lay`, `terminal_one_line`,
-`terminal_no_style` and `terminal_colour` are its internal steps.
+A page drawn again and a wait for a key take nothing from the heap, a letter that is pressed some 30 bytes, a line asked
+for and a menu some hundreds and more as they get longer. `terminal_paint` takes its result every time, so a program that
+runs for weeks paints what it can once, before its loop.
+`terminal_take`, `terminal_is`, `terminal_control`, `terminal_place`, `terminal_split`, `terminal_give_back`,
+`terminal_least`, `terminal_measure`, `terminal_send`, `terminal_byte`, `terminal_name`, `terminal_escape`,
+`terminal_fill`, `terminal_lay`, `terminal_one_line`, `terminal_no_style` and `terminal_colour` are its internal steps.
 
 ### json.herb
 
@@ -1135,16 +1154,21 @@ have no name, so theirs is `""`. This keeps every score of a game, and begins th
 ```
 
 - **What is there stays.** An object has each name once, so a second `json_put` of one stops the program. To change a
-  value, make the object anew:
+  value, or to put it in where it may not be there yet, make the object anew without it, and put it in last:
 
   ```herbert
       let old = json_read("settings.json")
       let new = json_of("{}")
-      for name in json_names(old, ""):
-          if name == "volume": do json_put_whole(new, name, 7) else: do json_put(new, name, json_at(old, name)) end
+      let values = json_items(old, "")
+      for i, name in json_names(old, ""):
+          if name != "volume": do json_put(new, name, get(values, i)) end
       end
+      do json_put_whole(new, "volume", 7)
       do json_save("settings.json", new)
   ```
+
+  The values come from `json_items`, by their place, and not by their names from `json_at`: a name may be empty, and
+  as a path that is the whole object.
 - **What went in is a copy.** Fill a list or an object before it goes into another: to put more into it afterwards stops
   the program, because the other would not have it. Only a whole document can be put into, not a part of one.
 - **A name with a dot in it** needs nothing special: in `{"main.py": {"size": 2}}` the path is `main.py.size`. The
@@ -1155,11 +1179,12 @@ have no name, so theirs is `""`. This keeps every score of a game, and begins th
 - **Text** comes out as UTF-8, whatever escapes it was written with. A byte order mark in front of a file is passed over.
   Half of a `\u` pair, which a feed that cuts an emoji in two leaves behind, comes out as � (U+FFFD). A file that is not
   UTF-8 stops the program at the byte.
-- **Size.** 50 MB of stories take some 150 MB of the 3.5 GiB and half a second, a list of 25 million bare numbers 1 GB,
-  and `json_items` 40 bytes more for each value it gives. A document may be nested as deep as it likes. Looking a name up,
-  or putting one in, goes through the names of its object: to visit all of a large object use `json_names` and
-  `json_items`. When more has been put into a document, the next question reads all of it again: ask first and put
-  afterwards, not in turns by the thousand.
+- **Memory.** 50 MB of stories take some 150 MB of the 3.5 GiB and half a second, a list of 25 million bare numbers 1
+  GB, and `json_items` 56 to 72 bytes more for each value it gives. Asking for one number, for `true`, or whether a
+  value is there takes none, `json_at` 40 bytes, and a text only when it is written with a backslash in it. A document
+  may be nested as deep as it likes. Looking a name up, or putting one in, goes through the names of its object: to
+  visit all of a large object use `json_names` and `json_items`. When more has been put into a document, the next
+  question reads all of it again: ask first and put afterwards, not in turns by the thousand.
 
 Its internal steps are the names not in the table.
 

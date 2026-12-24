@@ -9,30 +9,44 @@ herbert build show.herb to bin/s  # the same, bin/s
 herbert check show.herb           # only looks for mistakes
 ```
 
-`make herbert` in this checkout makes it: `./build/herbert`. `make install` puts it under your home, with what it needs: the
-command in `~/.local/lib/herbert`, beside the compiler and a copy of `lib/`, and a link to it in `~/.local/bin`.
-`make install PREFIX=/somewhere` puts it there instead, and `make uninstall`, with the same `PREFIX`, takes away again what
-it put there, by the list it keeps in `lib/herbert/installed`. Your own files in `lib/herbert` stay, and it says so; the
-folders `bin` and `lib` stay too, empty or not. Neither touches a `herbert` that is somebody else's.
+`make herbert` in this checkout makes it: `./build/herbert`. `make install` puts it under your home, with what it needs:
+the command in `~/.local/lib/herbert`, beside the compiler and a copy of `lib/`, and a link to it in `~/.local/bin`.
+`make install PREFIX=/somewhere` puts it there instead, and `make uninstall`, with the same `PREFIX`, takes away again
+what it put there. In `lib/herbert`, the files `herbert`, `compiler` and `installed` are its own: `make install` puts
+new ones in their place, and `make uninstall` deletes them, whatever is in them by then. `installed` lists the files of
+the library, and any other file there that is not in the list, or that you have changed since, is yours: it stays, and
+both name it. When one of yours has the name of a file of the library, `make install` changes nothing, and names it for
+you to move. The folders `bin` and `lib` stay too, empty or not. Neither touches a `herbert` that is somebody else's.
 
 - **The files of a program.** The command reads `show.herb` and every file that `use` lines lead to
   ([the language guide](LANGUAGE.md), section 1, More than one file). `use deck` is `deck.herb` in the folder of the file that says so,
   or else in the library. One that is in both is refused, so that a file of yours never hides one of the library's
-  without a word, and one that is in neither, with the two places that were looked in.
-- **The library** is the folder `lib` beside the command, or, when there is none, the folder that `HERBERT_LIB` names.
-- **run** starts the program in its own place: what it reads and writes, its folder, its environment, its status and the
-  signals sent to it are the program's, which is called `show`. It works in `$TMPDIR`, or `/tmp`, and leaves nothing behind.
-- **build** puts the program in place in one step, and only over nothing or over an older program: a file that is no
-  program, a folder or a link is refused, and a source with a mistake leaves the older program as it was. The program may
-  be started by whoever your new files are for (your `umask`).
+  without a word, and one that is in neither, with the two places that were looked in. What is there in either place and
+  cannot be read stops the command too: it never takes the other in its stead.
+- **The library** is the folder `lib` beside the command, or, when there is none, the folder that `HERBERT_LIB` names. When
+  that is not there, the command says so and stops.
+- **run** starts the program in its own place, and as you started the command: what it reads and writes, its folder, its
+  environment, its limits, its status, the signals sent to it and what becomes of them are the program's, which is called
+  `show`. It works in `$TMPDIR`, or `/tmp`, and leaves nothing behind.
+- **build** puts the program in place in one step, and only over nothing or over a program that it made earlier. Any
+  other file (a text, an object file, a library, another compiler's program, one that nobody may start), a folder or a
+  link is refused, and a source with a mistake leaves the older program as it was. It knows a program of its own by the
+  first 112 bytes, which are the same in all of them but for the size of the file: one that you have put something
+  behind is yours. (Whoever writes a program byte by byte can begin it so too, and that one it would take for its own.)
+  The program may be started by whoever your new files are for (your `umask`).
+- **What appears there while it builds** is refused in the same way, and stays: the two change places, and what came out is
+  looked at and put back. Some disks cannot do that (a network share, for one). There the command looks just before
+  its last step, and a file that appears in the instant between the two is lost.
 - **check** says what the other two would refuse, and makes nothing. A function that `main` does not come to is only looked
   at for how it is built; so a mistake in what it works out is not found before something calls it. A file with no `main`,
   which others use, is checked with the program that uses it.
-- **Stopped half way,** in the moment that the compiler takes, the command leaves a folder `.herbert-` and a number where it
-  works: for build, beside the program. You may delete it.
+- **Stopped half way,** in the moment that building takes, the command leaves a folder `.herbert-` and a number where it
+  works: for build, beside the program. You may delete it, but look at the `a.out` in it first: for the instant in which a
+  file of yours that appeared meanwhile is looked at, it lies there.
 - **Status.** What the compiler refuses is shown in its words, with status 1. Status 2 is the command's own: a file that is
-  not there, words it does not understand, a full disk, or standard output that cannot be written to; then the program that
-  build made is there all the same, and it says so.
+  not there, words it does not understand, a disk that is full or gives an error, too much open or running, or standard
+  output that cannot be written to; then the program that build made is there all the same, and it says so. Its own
+  folder is gone after each of these; when that cannot be deleted, it says where it is.
 
 ## Without the command
 

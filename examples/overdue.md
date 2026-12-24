@@ -24,5 +24,5 @@ The spreadsheet needs the columns `agency`, `request`, `due` and `answered`, in 
 A request is open as long as `answered` is empty. A date is written `2026-12-18` or, as an American spreadsheet has it,
 `12/18/2026`; any other ends the program and names the row: `overdue: requests.csv, row 4: this is no date: "Friday"`.
 
-`overdue.herb` is 33 lines of code on [the everyday library](../lib/README.md#the-everyday-library): `csv` reads the
+`overdue.herb` is 34 lines of code on [the everyday library](../lib/README.md#the-everyday-library): `csv` reads the
 table, `clock` the dates, and `terminal_paint` does the red. `make player` holds it to the page above.

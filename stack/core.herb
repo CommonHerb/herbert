@@ -3,12 +3,12 @@
 -- stack/compiler/core_text.herb of it, the text that the compiler carries, without
 -- the comments; stack/compiler/core.herb says how a program comes to use it.
 --
---   * A name that starts with core_ is the core's own. Six of them mean a function
+--   * A name that starts with core_ is the core's own. Some of them mean a function
 --     for the type of the value they are given: core_same, core_before, core_hash,
 --     core_put and core_text pick one of the functions below, or one that the
 --     compiler writes for a tuple or a record; core_like(a) is a new array of a's
---     type, and core_files() the names of the files that the program is made of, a
---     line for each.
+--     type, core_files() the names of the files that the program is made of, a
+--     line for each, and core_one(a, b) whether two records are one and the same.
 --   * No function is called core_ and then a word of the language (core_stop), or
 --     one is taken for the other.
 --   * A function that can stop the program takes the line of the call last, which
@@ -359,6 +359,8 @@ end
 -- Closes the gaps that keys taken out have left, and enters every key again. The slots are
 -- used again too while they are enough, so a map that keeps its size takes about as much
 -- memory again, once (up to three times as much for a power of two), and then no more.
+-- Where there are eight or more for each key, their array is shortened, and it is added to
+-- when it must grow: one that grows again after most was taken out takes none anew.
 func core_rebuild(m):
     let to = 0
     for i, mark in m.marks:
@@ -372,11 +374,11 @@ func core_rebuild(m):
     do shorten(m.marks, to)
     do shorten(m.keys, to)
     do shorten(m.values, to)
-    if (to + 1) * 4 > count(m.slots):
-        m.slots = core_slots(count(m.slots) * 2)
-    else:
-        for i in 0 until count(m.slots): do set(m.slots, i, 0) end
-    end
+    let want = count(m.slots)
+    if (to + 1) * 4 > want: want = want * 2 end
+    while want > 8 and (to + 1) * 8 <= want: want = want / 2 end
+    if want < count(m.slots): do shorten(m.slots, want) end
+    do core_clear(m.slots, want)
     for i, mark in m.marks: do core_enter(m.slots, mark, i + 1) end
 end
 
@@ -418,7 +420,7 @@ func core_remove_key(m, key, line):
     do set(m.slots, at, 1)
     do set(m.marks, i - 1, 0)
     m.live = m.live - 1
-    return get(m.values, i - 1)
+    return core_taken(m, get(m.values, i - 1))
 end
 
 -- What stands in a, the map's keys or its values, beside a key that is still there:
@@ -536,8 +538,9 @@ end
 -- --------------------------------------------------------------------
 
 -- There every call of core_stop_head is one of this, and line is 2097152 times the number
--- of its file in core_files(), plus the line there. (It stands last: a program carries the
--- numbers of the lines above, and one more line there would change them all.)
+-- of its file in core_files(), plus the line there. (It stands behind all that was there
+-- before it, and what came later stands behind it: a program carries the numbers of the
+-- lines above, and one more line there would change them all.)
 func core_stop_in_file(b, line, word, what):
     let names = core_files()
     let at = 0
@@ -551,4 +554,22 @@ func core_stop_in_file(b, line, word, what):
         at = at + 1
     end
     do extend(b, " line ", line % 2097152, ": ", word, ": ", what)
+end
+
+-- --------------------------------------------------------------------
+-- Maps that lose their keys
+-- --------------------------------------------------------------------
+
+-- Empties every slot, and adds empty ones until there are want.
+func core_clear(slots, want):
+    for i in 0 until count(slots): do set(slots, i, 0) end
+    while count(slots) < want: do add(slots, 0) end
+end
+
+-- value was taken out of m. With three places in four left by keys taken out, keys, values
+-- and a for would go through them all, however few are still there: so the gaps are closed.
+-- What a for goes through is its own, and is not touched.
+func core_taken(m, value):
+    if count(m.keys) > 16 and m.live * 4 < count(m.keys): do core_rebuild(m) end
+    return value
 end

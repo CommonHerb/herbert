@@ -19,32 +19,51 @@
 -- (stand_in). Each check gets a folder WORK/N, puts files in it and starts the command
 -- there, through /usr/bin/env, which gives it the environment: TMPDIR, WORK/tmp, and what
 -- the check names. It must end within 30 seconds as the check expects, with that status and
--- exactly that output and error output.
--- Afterwards WORK/tmp must be empty, and WORK/N hold the files it held before and those
--- that the check expects, and no other.
+-- exactly that output and error output, the number in the name of the command's own folder
+-- aside (check_known).
+-- Afterwards nothing more may be in WORK/tmp, and WORK/N must hold the files it held before, each the same
+-- file with the same bytes and permissions, and those that the check expects, and no other.
+--
+-- Where a disk, or Linux, must refuse something, this program itself stands between env and the
+-- command (check_with): it sets a limit, or has Linux fail one call for good (lib/fault.herb),
+-- and starts the command in its own place. A file whose reading fails is a link to
+-- /proc/self/mem, which can be opened and gives error 5 at its first byte.
 --
 -- The last checks are planted: a run is judged against an answer that is wrong on purpose,
 -- once for each thing that check_judge can find, and passes only on exactly that.
 
-use child, files, folder, linux, text
+use child, fault, files, folder, linux, text
 
 constant hello = "func main():\n    do print(\"hello\")\nend\n"
 constant deck = "constant size = 52\nfunc name(n): return concat(\"card \", n) end\nfunc over(n): return 1 / n end\n"
 -- A compiler that says what stands between "-- says " and a | in the source, and ends with
--- status 1; or that makes a program, and before it, as somebody else might meanwhile, a file
--- of the name behind "-- makes " beside the folder it works in; or that is killed, by "-- dies ".
+-- status 1; or that makes a program, itself, which says hello by any other name; and before it, as
+-- somebody else might meanwhile, beside the folder it works in, a file called as what stands behind
+-- "-- makes ", a link by "-- links " or a folder by "-- folds "; or whose words cannot be
+-- read, by "-- hides "; or that is killed, by "-- dies ".
 constant stand_in = concat(
-    "use files, text\n",
+    "use files, linux, text\n",
+    "func after(source, mark): return linux_cstring(concat(\"../\", text_before(text_after(source, mark), \"|\"))) end\n",
     "func main():\n",
-    "    let source = files_read(\"source\")\n",
-    "    if has(source, \"-- dies \"): do linux_syscall6(62, linux_syscall6(39, 0, 0, 0, 0, 0, 0), 9, 0, 0, 0, 0) end\n",
-    "    if has(source, \"-- makes \"):\n",
-    "        do files_save(concat(\"../\", text_before(text_after(source, \"-- makes \"), \"|\")), \"a letter to somebody\")\n",
-    "        do files_save(\"a.out\", \"\\x7fELF\")\n",
+    "    if linux_program_name() != \"compiler\":\n",
+    "        do print(\"hello\")\n",
     "        return\n",
     "    end\n",
-    "    do stderr_write(text_before(text_after(source, \"-- says \"), \"|\"))\n",
-    "    do process_exit(1)\n",
+    "    let source = files_read(\"source\")\n",
+    "    if has(source, \"-- dies \"): do linux_syscall6(62, linux_syscall6(39, 0, 0, 0, 0, 0, 0), 9, 0, 0, 0, 0) end\n",
+    "    if has(source, \"-- hides \"):\n",
+    "        do linux_syscall6(87, buffer_address(linux_cstring(\"errors\")), 0, 0, 0, 0, 0)\n",
+    "        do linux_syscall6(88, buffer_address(linux_cstring(\"/proc/self/mem\")), buffer_address(linux_cstring(\"errors\")), 0, 0, 0, 0)\n",
+    "        do process_exit(1)\n",
+    "    end\n",
+    "    if has(source, \"-- says \"):\n",
+    "        do stderr_write(text_before(text_after(source, \"-- says \"), \"|\"))\n",
+    "        do process_exit(1)\n",
+    "    end\n",
+    "    if has(source, \"-- makes \"): do files_save(concat(\"../\", text_before(text_after(source, \"-- makes \"), \"|\")), \"a letter to somebody\") end\n",
+    "    if has(source, \"-- links \"): do linux_syscall6(88, buffer_address(linux_cstring(\"a.herb\")), buffer_address(after(source, \"-- links \")), 0, 0, 0, 0) end\n",
+    "    if has(source, \"-- folds \"): do linux_syscall6(83, buffer_address(after(source, \"-- folds \")), 448, 0, 0, 0, 0) end\n",
+    "    do files_save(\"a.out\", files_read(\"/proc/self/exe\"))\n",
     "end\n")
 constant usage = "herbert run show.herb      builds the program in show.herb and starts it;\n                           words behind that are given to the program\nherbert build show.herb    makes a program that stays, called show;\n                           for another name write to NAME behind that\nherbert check show.herb    only looks for mistakes\n"
 
@@ -55,9 +74,11 @@ record Check:
     number: int
     command: string                      -- the command that is started
     more: array(string)                  -- what env is told besides TMPDIR: NAME=VALUE, or --WORD
+    under: array(string)                 -- what stands before the command, if anything (check_under)
     input: string                        -- standard input
     ran: (int, int)                      -- how it ended, as child_run says it
-    left: array(string)                  -- the files in its folder before
+    left: map(string, string)            -- what was in its folder before (check_state)
+    kept: int                            -- how much was in WORK/tmp before: what an earlier check left there
     passed: int
     failed: int
 end
@@ -76,12 +97,13 @@ func check_program(from, to):
     do linux_syscall6(90, buffer_address(linux_cstring(to)), 493, 0, 0, 0, 0)
 end
 
--- The names in a folder, and those in a folder of it, which has a / behind its own.
+-- The names in a folder, and those in a folder of it, which has a / behind its own. A link is a
+-- name like a file's.
 func check_names(path):
     let found = new_array(string)
     let facts = linux_buffer(144)
     for name in files_names(path):
-        do files_look(4, linux_cstring(concat(path, "/", name)), facts)
+        do files_look(6, linux_cstring(concat(path, "/", name)), facts)
         if files_kind(facts) == 16384:
             do add(found, concat(name, "/"))
             for inner in files_names(concat(path, "/", name)): do add(found, concat(name, "/", inner)) end
@@ -92,24 +114,125 @@ func check_names(path):
     return found
 end
 
+-- What each of these is, by its name: its kind and permissions, its number on the disk, and the
+-- checksum of a file that this check may read, or where a link leads. So a file that was
+-- written over, or that another was put in the place of, is not the one it was.
+func check_state(path):
+    let state = new_map(string, string)
+    let facts = linux_buffer(144)
+    for name in check_names(path):
+        let whole = concat(path, "/", name)
+        do files_look(6, linux_cstring(whole), facts)
+        let holds = ""
+        if files_kind(facts) == 40960: holds = check_leads(whole) end
+        if files_kind(facts) == linux_s_ifreg() and (linux_u32(facts, 24) & 256) != 0: holds = files_checksum(whole) end
+        do set(state, name, concat(linux_u32(facts, 24), " ", linux_u64(facts, 8), " ", holds))
+    end
+    return state
+end
+
+-- Where the link at path leads.
+func check_leads(path):
+    let room = linux_buffer(4096)
+    let n = linux_syscall6(89, buffer_address(linux_cstring(path)), buffer_address(room), 4096, 0, 0, 0)
+    if n < 0: return "nowhere" end
+    return text_string(room, 0, n)
+end
+
+func check_link(leads, path):
+    if linux_syscall6(88, buffer_address(linux_cstring(leads)), buffer_address(linux_cstring(path)), 0, 0, 0, 0) != 0: do check_die(concat("cannot make the link ", path)) end
+end
+
+func check_permit(path, mode):
+    if linux_syscall6(90, buffer_address(linux_cstring(path)), mode, 0, 0, 0, 0) != 0: do check_die(concat("cannot set who may use ", path)) end
+end
+
+-- s with N for each number behind ".herbert-", which is the command's own and nobody knows
+-- beforehand.
+func check_known(s):
+    let pieces = text_split(s, ".herbert-")
+    for i, piece in pieces:
+        let at = 0
+        while i > 0 and at < count(piece) and text_digit(get(piece, at)): at = at + 1 end
+        if at > 0: do set(pieces, i, concat("N", slice(piece, at, count(piece)))) end
+    end
+    return join(pieces, ".herbert-")
+end
+
+-- A program that the command made earlier, as elf(5) has such a file: 64 bytes that say what it is
+-- (2, a program; 62, this processor; where it starts; no table of parts), 56 for its one part (5, to be
+-- read and run; where it goes; its size here, twice), and the text older behind them, 125 in all.
+func check_older():
+    let zeros = text_repeat("\0", 7)
+    return concat("\x7fELF\x02\x01\x01\0\0", zeros, "\x02\0\x3e\0\x01\0\0\0", "\x78\0\x40\0\0\0\0\0",
+                  "\x40", zeros, "\0", zeros, "\0\0\0\0\x40\0\x38\0\x01\0\0\0\0\0\0\0",
+                  "\x01\0\0\0\x05\0\0\0\0", zeros, "\0\0\x40\0\0\0\0\0\0\0\x40\0\0\0\0\0",
+                  "\x7d", zeros, "\x7d", zeros, "\0\x10\0\0\0\0\0\0", "older")
+end
+
+-- The same with another byte at this place.
+func check_image(at, byte):
+    let s = check_older()
+    return concat(slice(s, 0, at), letter(byte), slice(s, at + 1, count(s)))
+end
+
 -- --------------------------------------------------------------------
 -- One check
 -- --------------------------------------------------------------------
 
 -- A new folder with these files in it, given as NAME, TEXT, NAME, TEXT... A NAME that ends in
--- / is a folder.
+-- / is a folder, and a file that begins as a program does may be started.
 func check_stage(c, files):
     c.number = c.number + 1
     c.folder = concat(c.work, "/", c.number)
     c.command = concat(c.work, "/bin/herbert")
     c.more = new_array(string)
+    c.under = new_array(string)
     c.input = ""
     do check_make_folder(c.folder)
     for i, name in files:
         let path = concat(c.folder, "/", name)
         if i % 2 == 0 and text_ends(name, "/"): do check_make_folder(path) end
-        if i % 2 == 0 and not text_ends(name, "/"): do files_save(path, get(files, i + 1)) end
+        if i % 2 == 0 and not text_ends(name, "/"):
+            do files_save(path, get(files, i + 1))
+            if text_begins(get(files, i + 1), "\x7fELF"): do check_permit(path, 493) end
+        end
     end
+end
+
+-- From here on this program stands before the command, as check_with has it.
+func check_under(c, what, how): c.under = [check_leads("/proc/self/exe"), "--with", what, how] end
+
+-- This program as what stands before the command: WHAT HOW PROGRAM WORDS... Under size no file
+-- grows past HOW bytes, and under files no more than HOW are open at once (160, setrlimit; 1
+-- and 7). Under fails one call of Linux's never works, for PROGRAM and what that starts: HOW is its
+-- number and the error it gives, or these and one of its arguments, counted from 0, with the
+-- value that this one must have.
+func check_with(words):
+    let how = new_array(int)
+    for piece in text_split(get(words, 1), ":"): do add(how, text_to_whole(piece)) end
+    let argv = child_arguments(count(words) - 2)
+    for i in 2 until count(words): do child_argument(argv, i - 2, linux_cstring(get(words, i))) end
+    let entries = text_split(files_read("/proc/self/environ"), "\0")
+    let envp = child_arguments(count(entries))
+    for i in 0 until count(entries) - 1: do child_argument(envp, i, linux_cstring(get(entries, i))) end
+    let program = linux_cstring(get(words, 2))
+    let limit = linux_buffer(16)
+    do linux_put64(limit, 0, get(how, 0))
+    do linux_put64(limit, 8, get(how, 0))
+    let done = 0
+    -- What this check was started with open is closed (436): the numbers of the command's own files count here.
+    do linux_syscall6(436, 3, 4294967295, 0, 0, 0, 0)
+    if get(words, 0) == "size": done = linux_syscall6(160, 1, buffer_address(limit), 0, 0, 0, 0) end
+    if get(words, 0) == "files": done = linux_syscall6(160, 7, buffer_address(limit), 0, 0, 0, 0) end
+    if get(words, 0) == "fails":
+        let f = fault_new()
+        if count(how) == 2: do fault_fail(f, get(how, 0), get(how, 1)) end
+        if count(how) == 4: do fault_fail_equal(f, get(how, 0), get(how, 1), get(how, 2), get(how, 3)) end
+        done = fault_start(fault_ready(f))
+    end
+    if done == 0: do linux_syscall6(59, buffer_address(program), buffer_address(argv), buffer_address(envp), 0, 0, 0) end
+    do check_die(concat("cannot start the command under ", get(words, 0), " ", get(words, 1)))
 end
 
 -- Starts the command in that folder with these words.
@@ -118,11 +241,15 @@ func check_start(c, words): do check_start_to(c, words, linux_cstring(concat(c.w
 -- The same with its output and error output to these files, or, when a path is empty, to
 -- this check's own.
 func check_start_to(c, words, output, errors):
-    c.left = check_names(c.folder)
-    let given = ["env", concat("TMPDIR=", c.work, "/tmp")]
+    c.left = check_state(c.folder)
+    c.kept = count(files_names(concat(c.work, "/tmp")))
+    -- A file that grows too large ends a program by a signal, unless that is ignored, as files_save has
+    -- it in this check: the command starts at Linux's own way.
+    let given = ["env", "--default-signal=XFSZ", concat("TMPDIR=", c.work, "/tmp")]
     for entry in c.more:
-        if text_begins(entry, "--"): do insert(given, 1, entry) else: do add(given, entry) end
+        if text_begins(entry, "--"): do insert(given, 2, entry) else: do add(given, entry) end
     end
+    for word in c.under: do add(given, word) end
     do add(given, c.command)
     for word in words: do add(given, word) end
     let argv = child_arguments(count(given))
@@ -131,18 +258,25 @@ func check_start_to(c, words, output, errors):
     c.ran = child_run(c.child, linux_cstring(c.folder), linux_cstring("/usr/bin/env"), argv, linux_cstring(concat(c.work, "/in")), output, errors, 30)
 end
 
--- Whether the command ended with this status, output and error output, and made these files
--- and no other: "", or what is wrong.
+-- Whether the command ended with this status, output and error output, and made these files,
+-- new or in the place of older ones, and left all else as it was: "", or what is wrong.
 func check_judge(c, status, output, errors, made):
     if c.ran.0 == 1: return concat("it was stopped by signal ", c.ran.1) end
     if c.ran.0 != 0: return "it could not be started" end
-    if files_read(concat(c.work, "/err")) != errors: return "its error output is wrong" end
+    if check_known(files_read(concat(c.work, "/err"))) != errors: return "its error output is wrong" end
     if files_read(concat(c.work, "/out")) != output: return "its output is wrong" end
     if c.ran.1 != status: return "its status is wrong" end
-    if count(files_names(concat(c.work, "/tmp"))) != 0: return "it left something in TMPDIR" end
-    let wanted = slice(c.left, 0, count(c.left))
-    for name in made: do add(wanted, name) end
-    if join(rising(wanted), " ") != join(rising(check_names(c.folder)), " "): return "the files in its folder are not those expected" end
+    if count(files_names(concat(c.work, "/tmp"))) != c.kept: return "it left something in TMPDIR" end
+    let now = check_state(c.folder)
+    for name in made:
+        if get(now, name, "") == get(c.left, name, ""): return "the files in its folder are not those expected" end
+    end
+    for name, what in c.left:
+        if not has(made, name) and get(now, name, "") != what: return concat("it did something to ", name) end
+    end
+    for name in keys(now):
+        if not has(made, name) and not has(c.left, name): return "the files in its folder are not those expected" end
+    end
     return ""
 end
 
@@ -173,6 +307,7 @@ end
 func check_words(c, root):
     let none = new_array(string)
     do check_one(c, "alone it says its three uses", none, none, 0, usage, "", none)
+    for word in ["help", "--help", "-h"]: do check_one(c, concat("and so it does for ", word), none, [word], 0, usage, "", none) end
     do files_save(concat(c.work, "/out"), "")
     do check_stage(c, none)
     do check_start_to(c, none, linux_cstring("/dev/full"), linux_cstring(concat(c.work, "/err")))
@@ -187,6 +322,7 @@ func check_words(c, root):
     let part = "program: a.herb has no func main(), where a program starts; a file that others use is checked with the program that uses it (ERR 429)\n"
     do check_one(c, "a file that ends in the middle of its use line", ["a.herb", "use deck", "deck.herb", deck], ["check", "a.herb"], 1, "", part, none)
     let after = ": use files, text for whole files, or use name, size from deck for names of one (ERR 222)\n    "
+    do check_one(c, "and one that ends in a comment with nothing in it", ["a.herb", "use deck --", "deck.herb", deck], ["check", "a.herb"], 1, "", part, none)
     do check_one(c, "a use line with nothing behind it is told by the compiler", ["a.herb", "use\nfunc main(): return 1 end\n"], ["run", "a.herb"], 1, "", concat("a.herb line 1: a name belongs after 'use'", after, "use\n       ^\n"), none)
     do check_one(c, "and one with nothing behind its from", ["a.herb", "use size from\nfunc main(): return 1 end\n"], ["run", "a.herb"], 1, "", concat("a.herb line 1: a name belongs after 'from'", after, "use size from\n                 ^\n"), none)
     do check_one(c, "and one with quotes", ["a.herb", "use \"deck\"\nfunc main(): return 1 end\n"], ["run", "a.herb"], 1, "", "a.herb line 1: a file is named without quotes: use files, text (ERR 222)\n    use \"deck\"\n        ^^^^^^\n", none)
@@ -196,6 +332,9 @@ func check_words(c, root):
     for there in ["my.herb", "your.herb"]:
         do check_one(c, "a use line with a dash in a name", ["a.herb", "use my-deck\nfunc main(): return 1 end\n", there, deck], ["run", "a.herb"], 1, "", "a.herb line 1: a file that is used is called by one word, with no '-' in it; write _ for each, in the file's own name too (ERR 222)\n    use my-deck\n          ^\n", none)
         do check_one(c, "a use line with a folder in it", ["a.herb", "use my/deck\nfunc main(): return 1 end\n", there, deck], ["run", "a.herb"], 1, "", "a.herb line 1: a file is named without its folder: use files, text; it lies beside this one, or in the library (ERR 222)\n    use my/deck\n          ^\n", none)
+        do check_one(c, "a use line with a comment that lacks both its blanks", ["a.herb", "use my--deck\nfunc main(): return 1 end\n", there, "use nowhere\n"], ["run", "a.herb"], 1, "", "a.herb line 1: '--' starts a comment: put a blank on each side of it, or write 'a - -1' to take away a number below zero (ERR 113)\n    use my--deck\n          ^^\n", none)
+        do check_one(c, "one that lacks the blank behind", ["a.herb", "use upper\nuse\tmy --deck\nfunc main(): return 1 end\n", there, "use nowhere\n"], ["run", "a.herb"], 1, "", "a.herb line 2: '--' starts a comment: put a blank on each side of it, or write 'a - -1' to take away a number below zero (ERR 113)\n    use\tmy --deck\n       \t   ^^\n", none)
+        do check_one(c, "one that lacks the blank in front", ["a.herb", "use left from my-- deck\nfunc main(): return 1 end\n", there, "use nowhere\n"], ["run", "a.herb"], 1, "", "a.herb line 1: '--' starts a comment and takes nothing away: put a blank on each side of it, or write i = i - 1 to count down (ERR 113)\n    use left from my-- deck\n                    ^^\n", none)
         do check_one(c, "a use line without a comma", ["a.herb", "use my left from text\nfunc main(): return 1 end\n", there, deck], ["run", "a.herb"], 1, "", "a.herb line 1: a ',' is missing before 'left' (ERR 222)\n    use my left from text\n           ^^^^\n", none)
     end
     let reserved = text_words(text_before(text_after(files_read(concat(root, "/docs/LANGUAGE.md")), "reserved words: `"), "`"))
@@ -205,6 +344,8 @@ func check_words(c, root):
     end
     do check_one(c, "a use line that gives a file another name", ["a.herb", "use deck as d\nfunc main(): return 1 end\n", "deck.herb", deck], ["run", "a.herb"], 1, "", "a.herb line 1: a file keeps its name, and so does what is taken from one; take out 'as' and the name behind it (ERR 222)\n    use deck as d\n             ^^\n", none)
     do check_one(c, "a use line with a number", ["a.herb", "use 3\nfunc main(): return 1 end\n"], ["run", "a.herb"], 1, "", concat("a.herb line 1: a name belongs here", after, "use 3\n        ^\n"), none)
+    do check_one(c, "and one behind its from", ["a.herb", "use size from 3\nfunc main(): return 1 end\n"], ["run", "a.herb"], 1, "", concat("a.herb line 1: a name belongs here", after, "use size from 3\n                  ^\n"), none)
+    do check_one(c, "a file that ends one letter behind the dashes of its use line", ["a.herb", "use deck --x"], ["check", "a.herb"], 1, "", "a.herb line 1: '--' starts a comment: put a blank on each side of it, or write 'a - -1' to take away a number below zero (ERR 113)\n    use deck --x\n             ^^\n", none)
     do check_one(c, "a file of a single sign", ["a.herb", "-"], ["check", "a.herb"], 1, "", "a.herb line 1: only use, func, record and constant stand outside a function; put this inside func main(): ... end (ERR 201)\n    -\n    ^\n", none)
     do check_stage(c, none)
     do linux_syscall6(88, buffer_address(linux_cstring("/dev/null")), buffer_address(linux_cstring(concat(c.folder, "/a.herb"))), 0, 0, 0, 0)
@@ -218,6 +359,7 @@ end
 
 func check_running(c):
     let none = new_array(string)
+    let mask = linux_syscall6(95, 18, 0, 0, 0, 0, 0)
     do check_one(c, "a program of one file is started", ["a.herb", hello], ["run", "a.herb"], 0, "hello\n", "", none)
     do check_stage(c, ["a.herb", "use linux, program\nfunc main():\n    for word in program_arguments(): do print(\"[\", word, \"]\") end\n    for line in program_lines(): do print(\"(\", line, \")\") end\n    do print(linux_env(linux_environment(), \"SHOW\"))\n    do stderr_write(\"to the other\")\n    do process_exit(7)\nend\n"])
     c.input = "one\ntwo"
@@ -225,14 +367,49 @@ func check_running(c):
     c.command = concat(c.work, "/bare/herbert")
     do check_start(c, ["run", "a.herb", "x", "", "y z"])
     do check_tally(c, "its words, input, environment, error output and status are the program's", check_judge(c, 7, "[x]\n[]\n[y z]\n(one)\n(two)\nsix at noon\n", "to the other", none), "")
+    let large = text_repeat("0123456789", 12000)
+    do check_stage(c, ["a.herb", "use linux, program\nfunc main():\n    let word = get(program_arguments(), 0)\n    do print(count(word), \" \", word == linux_env(linux_environment(), \"LARGE\"), \" \", linux_env(linux_environment(), \"LAST\"))\nend\n"])
+    do check_real(c)
+    do add(c.more, concat("LARGE=", large))
+    do add(c.more, "LAST=one")
+    do check_start(c, ["run", "a.herb", large])
+    do check_tally(c, "a word and an environment of 120,000 bytes each", check_judge(c, 0, "120000 true one\n", "", none), "")
     do check_one(c, "it runs in the folder that the command was started in", ["sub/", "", "sub/a.herb", "use files\nfunc main(): do print(files_near()) end\n"], ["run", "sub/a.herb"], 0, concat(c.work, "/", c.number + 1, "\n"), "", none)
     do check_stage(c, ["a.herb", "func main():\n    do linux_syscall6(62, linux_syscall6(39, 0, 0, 0, 0, 0, 0), 15, 0, 0, 0, 0)\nend\n"])
     do check_start(c, ["run", "a.herb"])
     do check_tally(c, "a signal that the program is sent ends it, and the starter sees that", check_judge(c, 0, "", "", none), "it was stopped by signal 15")
+    -- A program that tells how it was started: each signal that is not left to Linux, those that
+    -- are held back, the sixteen limits, who may use its new files, how readily it gives way to
+    -- others, what is open and how, and its environment.
+    let found = concat("use files, linux\nfunc main():\n    let b = linux_buffer(32)\n",
+                       "    for n in 1 until 65:\n        do linux_syscall6(13, n, 0, buffer_address(b), 8, 0, 0)\n        if linux_u64(b, 0) != 0: do print(\"signal \", n, \": \", linux_u64(b, 0)) end\n    end\n",
+                       "    do linux_syscall6(14, 0, 0, buffer_address(b), 8, 0, 0)\n    do print(\"held back: \", linux_u64(b, 0))\n",
+                       "    for n in 0 until 16:\n        do linux_syscall6(302, 0, n, 0, buffer_address(b), 0, 0)\n        do print(\"limit \", n, \": \", linux_u64(b, 0), \" \", linux_u64(b, 8))\n    end\n",
+                       "    do print(\"umask \", linux_syscall6(95, 0, 0, 0, 0, 0, 0), \", gives way \", linux_syscall6(140, 0, 0, 0, 0, 0, 0))\n",
+                       "    for fd in rising(files_names(\"/proc/self/fd\")): do print(\"open: \", fd, \" \", linux_syscall6(72, text_to_fd(fd), 3, 0, 0, 0, 0)) end\n",
+                       "    do print(files_read(\"/proc/self/environ\"))\nend\nfunc text_to_fd(s): return get(s, 0) - '0' end\n")
+    let ignored = "--ignore-signal=CHLD,XFSZ,PIPE,USR1"
+    for way in ["", ignored]:
+        do check_stage(c, ["a.herb", found])
+        do check_real(c)
+        if way != "": do add(c.more, way) end
+        do check_start(c, ["build", "a.herb"])
+        let built = check_judge(c, 0, "built a\n", "", ["a"])
+        c.command = concat(c.folder, "/a")
+        do check_start(c, none)
+        let alone = files_read(concat(c.work, "/out"))
+        if built == "" and (has(alone, "signal 17: 1\n") != (way != "") or has(alone, "signal 25: 1\n") != (way != "")): built = "the program does not see how it was started" end
+        do check_real(c)
+        if way != "": do add(c.more, way) end
+        do check_start(c, ["run", "a.herb"])
+        if built == "": built = check_judge(c, 0, alone, "", none) end
+        do check_tally(c, concat("a program is started as if there were no command between, ", way), built, "")
+    end
     do check_stage(c, ["a.herb", hello])
-    c.more = ["--ignore-signal=CHLD"]
+    do linux_syscall6(95, 256, 0, 0, 0, 0, 0)
     do check_start(c, ["run", "a.herb"])
-    do check_tally(c, "started by somebody who waits for nobody", check_judge(c, 0, "hello\n", "", none), "")
+    do linux_syscall6(95, 18, 0, 0, 0, 0, 0)
+    do check_tally(c, "where a person's new files may not even be read by themselves", check_judge(c, 0, "hello\n", "", none), "")
     do check_one(c, "a program that stops is called as its file is, without the .herb", ["my show.herb", "func main(): do stop(\"no more\") end\n"], ["run", "my show.herb"], 1, "", "my show: no more\n", none)
     do check_stage(c, ["a.herb", "use linux, text\nfunc main():\n    let room = linux_buffer(4096)\n    let n = linux_syscall6(89, buffer_address(linux_cstring(\"/proc/self/exe\")), buffer_address(room), 4096, 0, 0, 0)\n    do print(text_ends(text_string(room, 0, n), \"/a (deleted)\"))\nend\n"])
     c.more = [concat("HERBERT_LIB=", c.work, "/real")]
@@ -240,6 +417,7 @@ func check_running(c):
     do check_start(c, ["run", "a.herb"])
     do check_tally(c, "Linux knows a program by its file's name too, and that file is gone", check_judge(c, 0, "true\n", "", none), "")
     do check_one(c, "a fault names the file", ["a.herb", "use deck\nfunc main(): return deck.over(0) end\n", "deck.herb", deck], ["run", "a.herb"], 1, "", "herbert: deck.herb line 3: division by zero\n", none)
+    do linux_syscall6(95, mask, 0, 0, 0, 0, 0)
 end
 
 func check_files(c):
@@ -247,12 +425,62 @@ func check_files(c):
     do check_one(c, "a file beside the one that uses it", ["sub/", "", "sub/a.herb", "use deck\nfunc main(): do print(deck.name(deck.size)) end\n", "sub/deck.herb", deck], ["run", "sub/a.herb"], 0, "card 52\n", "", none)
     do check_one(c, "one of the library, and one that it uses there", ["a.herb", "use upper\nfunc main(): do print(upper.twice(4)) end\n"], ["run", "a.herb"], 0, "8\n", "", none)
     do check_one(c, "one that two use is there once, two may use each other, and a last line needs no end", ["a.herb", "use b, c\nfunc main(): do print(b.f(3), c.f(3)) end", "b.herb", "use c, d\nfunc f(n):\n    if n == 0: return d.one() end\n    return c.f(n - 1)\nend", "c.herb", "use b, d\nfunc f(n):\n    if n == 0: return d.one() + 1 end\n    return b.f(n - 1)\nend", "d.herb", "func one(): return 1 end"], ["run", "a.herb"], 0, "21\n", "", none)
-    do check_one(c, "use lines in every way that they are written", ["a.herb", "-- first\nuse b, -- one\n    c\nuse one, two from d -- some\n-- use nothing\n\nfunc main(): do print(b.f(), c.f(), one(), two()) end\n", "b.herb", "func f(): return 1 end\n", "c.herb", "func f(): return 2 end\n", "d.herb", "func one(): return 3 end\nfunc two(): return 4 end\n"], ["run", "a.herb"], 0, "1234\n", "", none)
+    do check_one(c, "use lines in every way that they are written", ["a.herb", "-- first\nuse b, -- one\n    c\n--odd\nuse one, --even\ntwo\n--\nfrom d -- some\n-- use nothing\nuse azAZ_09\n\nfunc main(): do print(b.f(), c.f(), one(), two(), azAZ_09.f()) end\n", "azAZ_09.herb", "func f(): return 5 end\n", "b.herb", "func f(): return 1 end\n", "c.herb", "func f(): return 2 end\n", "d.herb", "func one(): return 3 end\nfunc two(): return 4 end\n"], ["run", "a.herb"], 0, "12345\n", "", none)
     do check_one(c, "a file that is nowhere, with both places that were looked in", ["sub/", "", "sub/a.herb", "use deck\nfunc main(): return 1 end\n"], ["run", "sub/a.herb"], 2, "", concat("herbert: sub/a.herb line 1 uses deck, and there is no such file: not sub/deck.herb, and not ", c.work, "/bin/lib/deck.herb\n"), none)
-    do check_one(c, "one that a file which is used names, further down", ["a.herb", "use b\nfunc main(): return 1 end\n", "b.herb", "-- first\n\nuse upper,\n    deck\n"], ["check", "a.herb"], 2, "", concat("herbert: b.herb line 4 uses deck, and there is no such file: not deck.herb, and not ", c.work, "/bin/lib/deck.herb\n"), none)
+    do check_one(c, "one that a file which is used names, further down", ["a.herb", "use b\nfunc main(): return 1 end\n", "b.herb", "\n-- first\nuse upper,\n    deck\n"], ["check", "a.herb"], 2, "", concat("herbert: b.herb line 4 uses deck, and there is no such file: not deck.herb, and not ", c.work, "/bin/lib/deck.herb\n"), none)
+    do check_one(c, "one that a line takes a name from", ["a.herb", "\nuse size\n    from deck\nfunc main(): return size end\n"], ["check", "a.herb"], 2, "", concat("herbert: a.herb line 3 uses deck, and there is no such file: not deck.herb, and not ", c.work, "/bin/lib/deck.herb\n"), none)
     do check_one(c, "the first of two in a use line of two lines", ["a.herb", "use deck,\n    upper\nfunc main(): return 1 end\n"], ["check", "a.herb"], 2, "", concat("herbert: a.herb line 1 uses deck, and there is no such file: not deck.herb, and not ", c.work, "/bin/lib/deck.herb\n"), none)
     do check_one(c, "a file of the library that is a folder", ["a.herb", "use odd\nfunc main(): return 1 end\n"], ["check", "a.herb"], 2, "", concat("herbert: a.herb line 1 uses odd, and ", c.work, "/bin/lib/odd.herb cannot be read: it is a folder\n"), none)
     do check_one(c, "a file that is beside it and in the library", ["a.herb", "use upper\nfunc main(): return 1 end\n", "upper.herb", deck], ["check", "a.herb"], 2, "", concat("herbert: a.herb line 1 uses upper, and there are two: upper.herb and the library's ", c.work, "/bin/lib/upper.herb; give yours another name\n"), none)
+    -- What the library has and cannot be read is in the way of a file of one's own all the same.
+    let two = concat("herbert: a.herb line 1 uses upper, and there are two: upper.herb and the library's ", c.work, "/bin/lib/upper.herb; give yours another name\n")
+    do check_permit(concat(c.work, "/bin/lib/upper.herb"), 0)
+    do check_one(c, "a file that is beside it, and in the library where nobody may read it", ["a.herb", "use upper\nfunc main(): return upper.f() end\n", "upper.herb", "func f(): return 1 end\n"], ["run", "a.herb"], 2, "", two, none)
+    do check_one(c, "a file of the library that nobody may read", ["a.herb", "use upper\nfunc main(): return 1 end\n"], ["run", "a.herb"], 2, "", concat("herbert: a.herb line 1 uses upper, and ", c.work, "/bin/lib/upper.herb cannot be read: you are not allowed to\n"), none)
+    do check_permit(concat(c.work, "/bin/lib/upper.herb"), 384)
+    do check_one(c, "a file that is beside it, and a folder of the library", ["a.herb", "use odd\nfunc main(): return odd.f() end\n", "odd.herb", "func f(): return 1 end\n"], ["run", "a.herb"], 2, "", concat("herbert: a.herb line 1 uses odd, and there are two: odd.herb and the library's ", c.work, "/bin/lib/odd.herb; give yours another name\n"), none)
+    do check_one(c, "a file that is beside it, and a link of the library that leads nowhere", ["a.herb", "use lost\nfunc main(): return lost.f() end\n", "lost.herb", "func f(): return 1 end\n"], ["run", "a.herb"], 2, "", concat("herbert: a.herb line 1 uses lost, and ", c.work, "/bin/lib/lost.herb cannot be read: it is a link that leads nowhere\n"), none)
+    do check_stage(c, ["a.herb", "use upper\nfunc main(): return 1 end\n"])
+    do check_link("nowhere", concat(c.folder, "/upper.herb"))
+    do check_start(c, ["run", "a.herb"])
+    do check_tally(c, "a link beside it that leads nowhere, and a file of the library", check_judge(c, 2, "", "herbert: a.herb line 1 uses upper, and upper.herb cannot be read: it is a link that leads nowhere\n", none), "")
+    do check_permit(concat(c.work, "/bin/lib"), 0)
+    do check_one(c, "a library that nobody may look into", ["a.herb", "use upper\nfunc main(): return upper.f() end\n", "upper.herb", "func f(): return 1 end\n"], ["run", "a.herb"], 2, "", concat("herbert: a.herb line 1 uses upper, and ", c.work, "/bin/lib/upper.herb cannot be read: you are not allowed to\n"), none)
+    do check_permit(concat(c.work, "/bin/lib"), 448)
+    for named in ["", "/nowhere", "/dev/null"]:
+        do check_stage(c, ["a.herb", "use upper\nfunc main(): return upper.f() end\n", "upper.herb", "func f(): return 1 end\n"])
+        c.command = concat(c.work, "/bare/herbert")
+        let says = concat("herbert: HERBERT_LIB names ", named, ", and there is no such folder\n")
+        if named == "":
+            do check_link("nowhere", concat(c.work, "/bare/lib"))
+            says = concat("herbert: the library, ", c.work, "/bare/lib, cannot be read: it is a link that leads nowhere\n")
+        else:
+            c.more = [concat("HERBERT_LIB=", named)]
+        end
+        do check_start(c, ["run", "a.herb"])
+        do check_tally(c, concat("a library that is not where it is said to be, ", named), check_judge(c, 2, "", says, none), "")
+        if named == "": do linux_syscall6(87, buffer_address(linux_cstring(concat(c.work, "/bare/lib"))), 0, 0, 0, 0, 0) end
+    end
+    do check_stage(c, ["a.herb", "use text\nfunc main(): do print(text_upper(\"hello\")) end\n"])
+    do check_real(c)
+    do files_save(concat(c.work, "/bare/lib"), "no folder")
+    do check_start(c, ["run", "a.herb"])
+    do check_tally(c, "a file called lib beside the command is no library", check_judge(c, 0, "HELLO\n", "", none), "")
+    do linux_syscall6(87, buffer_address(linux_cstring(concat(c.work, "/bare/lib"))), 0, 0, 0, 0, 0)
+    -- 294 and 254 are Linux's queue of what is done with a file (inotify): 32, it was opened, and 16,
+    -- closed again, 16 bytes for each. This check itself opens each once before the command starts.
+    do check_stage(c, ["a.herb", "use b, c, both\nfunc main(): return b.x() + c.y() + both.z end\n", "b.herb", "use both, a\nfunc x(): return both.z end\n", "c.herb", "use both, b\nfunc y(): return both.z end\n", "both.herb", "constant z = 7\n"])
+    let queue = linux_syscall6(294, 526336, 0, 0, 0, 0, 0)
+    for name in ["a.herb", "b.herb", "c.herb", "both.herb"]:
+        if linux_error(linux_syscall6(254, queue, buffer_address(linux_cstring(concat(c.folder, "/", name))), 48, 0, 0, 0)): do check_die("cannot watch a file") end
+    end
+    do check_start(c, ["run", "a.herb"])
+    let events = linux_buffer(4096)
+    let got = linux_read(queue, events, 0, 4096)
+    do linux_close(queue)
+    let why = check_judge(c, 0, "21\n", "", none)
+    if why == "" and got != 256: why = concat("four files were opened and closed ", got / 32 - 4, " times") end
+    do check_tally(c, "a file that several use is read once, and so is the program's own", why, "")
     do check_one(c, "a program called as a file that the library uses", ["lower.herb", "use upper\nfunc main(): return 1 end\n"], ["run", "lower.herb"], 2, "", concat("herbert: two files of this program are called lower: lower.herb and ", c.work, "/bin/lib/lower.herb; give yours another name\n"), none)
     do check_one(c, "a folder where a file should be", ["a.herb", "use deck\nfunc main(): return 1 end\n", "deck.herb/", ""], ["run", "a.herb"], 2, "", "herbert: a.herb line 1 uses deck, and deck.herb cannot be read: it is a folder\n", none)
     do check_stage(c, ["a.herb", hello])
@@ -273,12 +501,16 @@ func check_files(c):
     c.command = concat(c.work, "/bare/herbert")
     do check_start(c, ["run", "a.herb"])
     do check_tally(c, "no library at all", check_judge(c, 2, "", concat("herbert: a.herb line 1 uses upper, and there is no such file: not upper.herb, and not in a library, for there is none: no folder ", c.work, "/bare/lib, and none that HERBERT_LIB names\n"), none), "")
+    do check_stage(c, ["sub/", "", "sub/a.herb", "use upper\nfunc main(): return upper.f() end\n", "upper.herb", "func f(): return 1 end\n"])
+    c.command = concat(c.work, "/bare/herbert")
+    do check_start(c, ["run", "sub/a.herb"])
+    do check_tally(c, "nor is the folder that one is in the library", check_judge(c, 2, "", concat("herbert: sub/a.herb line 1 uses upper, and there is no such file: not sub/upper.herb, and not in a library, for there is none: no folder ", c.work, "/bare/lib, and none that HERBERT_LIB names\n"), none), "")
     do check_stage(c, ["a.herb", "use upper\nfunc main(): do print(upper.twice(2)) end\n"])
     c.more = [concat("HERBERT_LIB=", c.work, "/bare")]
     do check_start(c, ["run", "a.herb"])
     do check_tally(c, "the library beside the command goes before HERBERT_LIB", check_judge(c, 0, "4\n", "", none), "")
     do check_stage(c, ["a.herb", "use upper\nfunc main(): do print(upper.twice(2)) end\n"])
-    do linux_syscall6(88, buffer_address(linux_cstring("bin/herbert")), buffer_address(linux_cstring(concat(c.work, "/link"))), 0, 0, 0, 0)
+    do check_link("bin/herbert", concat(c.work, "/link"))
     c.command = concat(c.work, "/link")
     do check_start(c, ["run", "a.herb"])
     do check_tally(c, "started through a link it finds its compiler and its library", check_judge(c, 0, "4\n", "", none), "")
@@ -290,8 +522,9 @@ func check_building(c):
     let said = "a.herb line 3: the file 'deck' has no 'nane'; did you mean 'name'? (ERR 484)\n        return deck.nane(1)\n                    ^^^^\n"
     do check_one(c, "what the compiler refuses is said in its words, by run", ["a.herb", wrong, "deck.herb", deck], ["run", "a.herb"], 1, "", said, none)
     do check_one(c, "and by check", ["a.herb", wrong, "deck.herb", deck], ["check", "a.herb"], 1, "", said, none)
-    do check_one(c, "and by build, which leaves the older program as it was", ["a.herb", wrong, "deck.herb", deck, "a", "\x7fELF older"], ["build", "a.herb"], 1, "", said, none)
-    if files_read(concat(c.folder, "/a")) != "\x7fELF older": do check_tally(c, "a refused build", "the older program is not as it was", "") end
+    do check_one(c, "and by build, which leaves the older program as it was", ["a.herb", wrong, "deck.herb", deck, "a", check_older()], ["build", "a.herb"], 1, "", said, none)
+    do check_one(c, "a mistake in a file called as the compiler's own words begin", ["compiler: output day.herb", "func main(): return nope end\n"], ["check", "compiler: output day.herb"], 1, "", "compiler: output day.herb line 1: there is no 'nope' here; make it first: let nope = ..., or write \"nope\" if it is text (ERR 404)\n    func main(): return nope end\n                        ^^^^\n", none)
+    do check_one(c, "and in one called as another of these", ["compiler: stdin read failed (errno 5).herb", "func main(): return nope end\n"], ["check", "compiler: stdin read failed (errno 5).herb"], 1, "", "compiler: stdin read failed (errno 5).herb line 1: there is no 'nope' here; make it first: let nope = ..., or write \"nope\" if it is text (ERR 404)\n    func main(): return nope end\n                        ^^^^\n", none)
     do check_one(c, "check finds nothing wrong, and keeps nothing", ["a.herb", hello], ["check", "a.herb"], 0, "a.herb: no mistakes found in what main calls\n", "", none)
     do check_one(c, "build names the program after its file, in the folder one is in", ["sub/", "", "sub/a.herb", hello], ["build", "sub/a.herb"], 0, "built a\n", "", ["a"])
     -- Bit by bit: what the owner, the group and the rest may do with it, 7 being everything and 5 all but write.
@@ -303,31 +536,87 @@ func check_building(c):
     do check_one(c, "and for its owner alone where new files are", ["a.herb", hello], ["build", "a.herb"], 0, "built a\n", "", ["a"])
     do check_tally(c, "and nobody else may start it", check_mode(c, "/a", 448), "")
     do linux_syscall6(95, mask, 0, 0, 0, 0, 0)
-    do check_one(c, "build puts it where one says, over an older program", ["a.herb", hello, "sub/", "", "sub/b", "\x7fELF older"], ["build", "a.herb", "to", "sub/b"], 0, "built sub/b\n", "", none)
+    do check_one(c, "build puts it where one says, over an older program", ["a.herb", hello, "sub/", "", "sub/b", check_older()], ["build", "a.herb", "to", "sub/b"], 0, "built sub/b\n", "", ["sub/b"])
     c.command = concat(c.folder, "/sub/b")
     do check_start(c, ["x"])
     do check_tally(c, "and that program runs", check_judge(c, 0, "hello\n", "", none), "")
+    c.command = concat(c.work, "/bin/herbert")
+    do check_start(c, ["build", "a.herb", "to", "sub/b"])
+    do check_tally(c, "and is written over in its turn", check_judge(c, 0, "built sub/b\n", "", ["sub/b"]), "")
     do check_stage(c, ["a.herb", hello, "sub/", ""])
     do check_start(c, ["build", "a.herb", "to", concat(c.folder, "/sub/b")])
     do check_tally(c, "also by a whole path", check_judge(c, 0, concat("built ", c.folder, "/sub/b\n"), "", ["sub/b"]), "")
-    do check_one(c, "build writes over no file that is no program", ["a.herb", hello, "a", "a letter to somebody"], ["build", "a.herb"], 2, "", "herbert: a is there, and is no program; give the program another name: herbert build FILE to NAME\n", none)
-    if files_read(concat(c.folder, "/a")) != "a letter to somebody": do check_tally(c, "a file that is no program", "it was written over", "") end
-    do check_one(c, "nor over one that begins almost as a program does", ["a.herb", hello, "a", "\x7fELse"], ["build", "a.herb"], 2, "", "herbert: a is there, and is no program; give the program another name: herbert build FILE to NAME\n", none)
-    do check_one(c, "nor over its own source", ["a.herb", hello], ["build", "a.herb", "to", "a.herb"], 2, "", "herbert: a.herb is there, and is no program; give the program another name: herbert build FILE to NAME\n", none)
-    do check_one(c, "nor over a folder", ["a.herb", hello, "a/", ""], ["build", "a.herb"], 2, "", "herbert: a is a folder; give the program another name: herbert build FILE to NAME\n", none)
+    let other = "; give the program another name: herbert build FILE to NAME\n"
+    let no = concat(" is there, and is no program that herbert made", other)
+    do check_one(c, "build writes over no file that is no program", ["a.herb", hello, "a", "a letter to somebody"], ["build", "a.herb"], 2, "", concat("herbert: a", no), none)
+    do check_one(c, "nor over one that begins almost as a program does", ["a.herb", hello, "a", check_image(3, 'f')], ["build", "a.herb"], 2, "", concat("herbert: a", no), none)
+    do check_one(c, "nor over the beginning of one", ["a.herb", hello, "a", slice(check_older(), 0, 40)], ["build", "a.herb"], 2, "", concat("herbert: a", no), none)
+    do check_one(c, "nor over an object file", ["a.herb", hello, "a.o", check_image(16, 1)], ["build", "a.herb", "to", "a.o"], 2, "", concat("herbert: a.o", no), none)
+    do check_one(c, "nor over a library", ["a.herb", hello, "a", check_image(16, 3)], ["build", "a.herb"], 2, "", concat("herbert: a", no), none)
+    do check_one(c, "nor over what a crash left", ["a.herb", hello, "a", check_image(16, 4)], ["build", "a.herb"], 2, "", concat("herbert: a", no), none)
+    do check_one(c, "nor over a program for another processor", ["a.herb", hello, "a", check_image(18, 183)], ["build", "a.herb"], 2, "", concat("herbert: a", no), none)
+    -- Another compiler's program: with a table of parts (64 bytes in); without one, but with another start, a second
+    -- part, or a size for what stands in such a table (64); whose part may be written too (7); of which not all is
+    -- brought into memory (120 bytes of 125); or which is given more memory than it has bytes (200).
+    for theirs in [(40, 64), (24, 0), (56, 2), (58, 64), (68, 7), (96, 120), (104, 200)]:
+        do check_one(c, concat("nor over a program that another compiler made, byte ", theirs.0), ["a.herb", hello, "a", check_image(theirs.0, theirs.1)], ["build", "a.herb"], 2, "", concat("herbert: a", no), none)
+    end
+    do check_one(c, "nor over an older program that somebody has put something behind", ["a.herb", hello, "a", concat(check_older(), "my own")], ["build", "a.herb"], 2, "", concat("herbert: a", no), none)
+    do check_stage(c, ["a.herb", hello, "a", check_older()])
+    do check_permit(concat(c.folder, "/a"), 420)
+    do check_start(c, ["build", "a.herb"])
+    do check_tally(c, "nor over a program that nobody may start", check_judge(c, 2, "", concat("herbert: a is a program that nobody may start", other), none), "")
+    do check_one(c, "nor over its own source", ["a.herb", hello], ["build", "a.herb", "to", "a.herb"], 2, "", concat("herbert: a.herb", no), none)
+    do check_one(c, "nor over a folder", ["a.herb", hello, "a/", ""], ["build", "a.herb"], 2, "", concat("herbert: a is a folder", other), none)
     for path in ["nowhere", "sub/b"]:
-        do check_stage(c, ["a.herb", hello, "sub/", "", "sub/b", "\x7fELF older"])
-        do linux_syscall6(88, buffer_address(linux_cstring(path)), buffer_address(linux_cstring(concat(c.folder, "/a"))), 0, 0, 0, 0)
+        do check_stage(c, ["a.herb", hello, "sub/", "", "sub/b", check_older()])
+        do check_link(path, concat(c.folder, "/a"))
         do check_start(c, ["build", "a.herb"])
-        do check_tally(c, concat("nor over a link, to ", path), check_judge(c, 2, "", "herbert: a is a link; give the program another name: herbert build FILE to NAME\n", none), "")
+        do check_tally(c, concat("nor over a link, to ", path), check_judge(c, 2, "", concat("herbert: a is a link", other), none), "")
     end
     do check_one(c, "nor behind a file", ["a.herb", hello], ["build", "a.herb", "to", "a.herb/b"], 2, "", "herbert: cannot tell what is at a.herb/b: part of that path is not a folder\n", none)
-    do check_stage(c, ["a.herb", hello, "a", "\x7fELF older"])
-    do linux_syscall6(90, buffer_address(linux_cstring(concat(c.folder, "/a"))), 73, 0, 0, 0, 0)
+    do check_stage(c, ["a.herb", hello, "a", check_older()])
+    do check_permit(concat(c.folder, "/a"), 73)
     do check_start(c, ["build", "a.herb"])
     do check_tally(c, "nor over what it may not look at", check_judge(c, 2, "", "herbert: cannot tell what is at a: you are not allowed to\n", none), "")
     do check_odd(c, "a compiler that is killed", hello, "-- dies ", ["check", "a.herb"], "the compiler was stopped by signal 9", none)
-    do check_odd(c, "nor over a file that appears while it builds", hello, "-- makes a|", ["build", "a.herb"], "a is there, and is no program; give the program another name: herbert build FILE to NAME", ["a"])
+    -- What appears while it builds. Linux has a call that puts a program in place only where nothing is,
+    -- or gives back what was there (316, renameat2; its last word, argument 4, is 1 or 2), and there are disks that know
+    -- neither, or only the first: 22 is what these answer. Where a plain renaming (82) fails, it is
+    -- seen that the command does with these two alone.
+    for how in ["82:5", "316:22", "316:22:4:2"]:
+        let where = concat("on a disk that answers ", how)
+        for told in ["-- makes a|", "-- links a|", "-- folds a|"]:
+            do check_stage(c, ["a.herb", concat(hello, told)])
+            c.command = concat(c.work, "/odd/herbert")
+            do check_under(c, "fails", how)
+            do check_start(c, ["build", "a.herb"])
+            let says = concat("herbert: a", no)
+            let there = ["a"]
+            if told == "-- links a|": says = concat("herbert: a is a link", other) end
+            if told == "-- folds a|":
+                says = concat("herbert: a is a folder", other)
+                there = ["a/"]
+            end
+            let why = check_judge(c, 2, "", says, there)
+            if why == "" and told == "-- makes a|" and files_read(concat(c.folder, "/a")) != "a letter to somebody": why = "it was written over" end
+            if why == "" and told == "-- links a|" and check_leads(concat(c.folder, "/a")) != "a.herb": why = "it was written over" end
+            do check_tally(c, concat("nor over what appears while it builds, ", told, ", ", where), why, "")
+        end
+        for old in ["nothing", "an older one"]:
+            do check_stage(c, ["a.herb", hello])
+            if old != "nothing": do check_stage(c, ["a.herb", hello, "a", check_older()]) end
+            do check_under(c, "fails", how)
+            do check_start(c, ["build", "a.herb"])
+            let why = check_judge(c, 0, "built a\n", "", ["a"])
+            c.under = new_array(string)
+            c.command = concat(c.folder, "/a")
+            do check_start(c, none)
+            if why == "": why = check_judge(c, 0, "hello\n", "", none) end
+            do check_tally(c, concat("a program in the place of ", old, ", ", where), why, "")
+        end
+    end
+    do check_one(c, "a folder to build in that is not for this person", ["a.herb", hello], ["build", "a.herb", "to", "/herbert-checks"], 2, "", "herbert: cannot make a folder to work in, in /: you may not make files in its folder\n", none)
     do check_one(c, "a folder to build in that is not there", ["a.herb", hello], ["build", "a.herb", "to", "sub/a"], 2, "", "herbert: cannot make a folder to work in, in sub: the folder it should go in is not there\n", none)
 end
 
@@ -355,16 +644,112 @@ func check_failing(c):
     c.more = [concat("HERBERT_LIB=", c.work, "/real")]
     do check_start(c, ["build", "stand.herb", "to", concat(c.work, "/odd/compiler")])
     do check_tally(c, "the odd compiler is built", check_judge(c, 0, concat("built ", c.work, "/odd/compiler\n"), "", none), "")
-    for told in ["-- says |", "-- says a.herb line 1: there is no 'nope' he|", "-- says compiler: output publication failed\n|", "-- says compiler: output published, but the success marker could not be written\n|"]:
+    let full = "herbert: the compiler could not read or write in ./.herbert-N; is the disk full?\n"
+    for told in ["-- says |", "-- says a.herb line 1: there is no 'nope' he|", "-- says compiler: output publication failed\n|", "-- says compiler: output published, but the success marker could not be written\n|", "-- says compiler: stdin read failed (errno 5)\n|"]:
         do check_stage(c, ["a.herb", concat(hello, told)])
         c.command = concat(c.work, "/odd/herbert")
         do check_start(c, ["build", "a.herb"])
-        let said = files_read(concat(c.work, "/err"))
-        let ours = said
-        if text_begins(said, "herbert: the compiler could not write in ./.herbert-") and text_ends(said, "; is the disk full?\n"): ours = "" end
-        do files_save(concat(c.work, "/err"), ours)
-        do check_tally(c, concat("what a compiler with no room to write leaves is told: ", told), check_judge(c, 2, "", "", none), "")
+        do check_tally(c, concat("what a compiler that cannot read or write leaves is told: ", told), check_judge(c, 2, "", full, none), "")
     end
+    do check_odd(c, "what the compiler says cannot be read", hello, "-- hides ", ["build", "a.herb"], "cannot read what the compiler says, in ./.herbert-N: the disk gave an error", none)
+    do check_stage(c, new_array(string))
+    do check_link("/proc/self/mem", concat(c.folder, "/a.herb"))
+    do check_start(c, ["check", "a.herb"])
+    do check_tally(c, "a source that cannot be read to its end", check_judge(c, 2, "", "herbert: cannot read a.herb: the disk gave an error\n", none), "")
+    do check_stage(c, ["a.herb", "use b\nfunc main(): return 1 end\n"])
+    do check_link("/proc/self/mem", concat(c.folder, "/b.herb"))
+    do check_start(c, ["build", "a.herb"])
+    do check_tally(c, "nor a file that it uses", check_judge(c, 2, "", "herbert: a.herb line 1 uses b, and b.herb cannot be read: the disk gave an error\n", none), "")
+    -- The command and the compiler as they are, with less than they need. Behind each: what is said, and "" for
+    -- one that only must end with status 2 and leave nothing, since its words cannot be written.
+    let long = concat(hello, text_repeat("-- a line that says nothing\n", 100))
+    let wrong = "func main(): return nope end\n"
+    let no_room = "herbert: cannot write in ./.herbert-N: it would be larger than is allowed here\n"
+    let no_start = "herbert: Linux gives no process for the compiler, or no files for it in ./.herbert-N; is the disk full, or is too much open?\n"
+    let stays = ", in which herbert worked, cannot be deleted: the disk can only be read\n"
+    let cases = [
+        ("size", "0", hello, ""), ("size", "20", hello, ""), ("size", "1000", long, no_room), ("size", "2000", hello, full), ("size", "4095", hello, full),
+        ("files", "3", hello, "herbert: cannot read /proc/self/cmdline: too many files are open\n"),
+        ("files", "4", hello, "herbert: cannot write in ./.herbert-N: too many files are open\n"),
+        ("files", "5", hello, no_start), ("files", "6", hello, no_start),
+        ("fails", "1:28:0:4", hello, "herbert: cannot write in ./.herbert-N: the disk is full\n"),
+        ("fails", "3:5:0:4", hello, "herbert: cannot write in ./.herbert-N: the disk gave an error\n"),
+        ("fails", "1:28:0:1", hello, full), ("fails", "1:28:0:2", wrong, ""), ("fails", "74:5", hello, full),
+        ("fails", "57:11", hello, no_start), ("fails", "59:2", hello, ""),
+        ("fails", "90:5", hello, "herbert: cannot make what was built a program that can be started: the disk gave an error\n"),
+        ("fails", "316:28", hello, "herbert: cannot write a: the disk is full\n"),
+        ("fails", "0:5", hello, "herbert: cannot read /proc/self/cmdline: the disk gave an error\n")]
+    for given in cases:
+        let what, how, source, says = given
+        for verb in ["build", "check", "run"]:
+            let wanted = says
+            if verb != "build": wanted = join(text_split(says, "./.herbert-N"), concat(c.work, "/tmp/.herbert-N")) end
+            if verb == "build" or how != "316:28":
+                do check_stage(c, ["a.herb", source])
+                do check_under(c, what, how)
+                do check_start(c, [verb, "a.herb"])
+                if says == "": do files_save(concat(c.work, "/err"), "") end
+                do check_tally(c, concat(verb, " under ", what, " ", how, " leaves nothing"), check_judge(c, 2, "", wanted, none), "")
+            end
+        end
+    end
+    -- A folder that cannot be deleted (263, unlinkat) is told, wherever that is found out; and a
+    -- program is run all the same.
+    for verb in ["build", "check", "run"]:
+        for source in [hello, wrong]:
+            do check_stage(c, ["a.herb", source])
+            do check_under(c, "fails", "263:30")
+            do check_start(c, [verb, "a.herb"])
+            let place = concat("the folder ", c.work, "/tmp/.herbert-N", stays)
+            let made = none
+            if verb == "build":
+                place = concat("the folder ./.herbert-N", stays)
+                made = ["a"]
+            end
+            let said = concat("herbert: built a; and ", place)
+            if verb == "check": said = concat("herbert: a.herb: no mistakes found in what main calls; and ", place) end
+            if verb == "run": said = concat("herbert: ", place) end
+            let status = 2
+            let output = ""
+            if verb == "run" and source == hello:
+                status = 0
+                output = "hello\n"
+            end
+            if source == wrong:
+                said = concat("a.herb line 1: there is no 'nope' here; make it first: let nope = ..., or write \"nope\" if it is text (ERR 404)\n    func main(): return nope end\n                        ^^^^\nherbert: ", place)
+                made = none
+            end
+            -- It is there, then; and this check takes it away before it looks at the rest.
+            let left = ""
+            for under in [c.folder, concat(c.work, "/tmp")]:
+                let fd = linux_open(linux_cstring(under), 589824, 0)
+                for name in files_names(under):
+                    if text_begins(name, ".herbert-") and folder_remove(fd, linux_cstring(name)) == 0: left = concat(left, name) end
+                end
+                do linux_close(fd)
+            end
+            let why = check_judge(c, status, output, said, made)
+            if why == "" and check_known(left) != ".herbert-N": why = "the folder that it names is not there" end
+            do check_tally(c, concat("a folder that cannot be deleted is told, by ", verb, " ", count(source)), why, "")
+        end
+    end
+    do check_stage(c, ["a.herb", concat(hello, "-- says |")])
+    c.command = concat(c.work, "/odd/herbert")
+    do check_under(c, "fails", "263:30")
+    do check_start(c, ["check", "a.herb"])
+    let fd = linux_open(linux_cstring(concat(c.work, "/tmp")), 589824, 0)
+    for name in files_names(concat(c.work, "/tmp")): do folder_remove(fd, linux_cstring(name)) end
+    do linux_close(fd)
+    let where = concat(c.work, "/tmp/.herbert-N")
+    do check_tally(c, "a folder that cannot be deleted is told behind what else is wrong", check_judge(c, 2, "", concat("herbert: the compiler could not read or write in ", where, "; is the disk full?; and the folder ", where, stays), none), "")
+    do check_stage(c, ["a.herb", hello])
+    do check_under(c, "fails", "2:24:1:524288")
+    do check_start(c, ["run", "a.herb"])
+    do check_tally(c, "a program that cannot be opened to be started", check_judge(c, 2, "", "herbert: cannot start the program: too many files are open\n", none), "")
+    do check_stage(c, ["a.herb", hello])
+    do check_under(c, "fails", "322:13")
+    do check_start(c, ["run", "a.herb"])
+    do check_tally(c, "a folder where programs may not be started", check_judge(c, 2, "", concat("herbert: cannot start the program: you are not allowed to; programs may not be started in ", c.work, "/tmp/, so put another folder in TMPDIR\n"), none), "")
     do files_save(concat(c.work, "/out"), "")
     do check_stage(c, ["a.herb", hello])
     do check_start_to(c, ["build", "a.herb"], linux_cstring("/dev/full"), linux_cstring(concat(c.work, "/err")))
@@ -390,9 +775,45 @@ func check_failing(c):
     do linux_close(linux_u32(pipe, 4))
 end
 
+-- The line with which make itself ends when what it runs has refused, from the end of errors; "" for none.
+func check_stopped(errors):
+    for line in text_lines(errors):
+        if text_begins(line, "make: *** "): return concat(line, "\n") end
+    end
+    return ""
+end
+
 -- Whether two folders hold what these say and nothing else.
 func check_holds(a, in_a, b, in_b):
     if join(rising(check_names(a)), " ") != in_a or join(rising(check_names(b)), " ") != in_b: return "other files are there" end
+    return ""
+end
+
+-- Whether the folder mine, PREFIX/lib/herbert, holds what make install puts there, with the
+-- bytes and permissions that they should have, and these files besides, given as NAME, TEXT...
+func check_installed(root, mine, besides):
+    let wanted = new_map(string, string)
+    for name in files_names(concat(root, "/lib")):
+        if text_ends(name, ".herb"): do set(wanted, concat("lib/", name), concat("420 ", files_checksum(concat(root, "/lib/", name)))) end
+    end
+    for name in ["herbert", "compiler"]: do set(wanted, name, concat("493 ", files_checksum(concat(root, "/build/", name)))) end
+    let facts = linux_buffer(144)
+    for i, name in besides:
+        if i % 2 == 0:
+            if files_read(concat(mine, "/", name)) != get(besides, i + 1): return concat(name, " is not as it was") end
+            do set(wanted, name, "")
+        end
+    end
+    for name in check_names(mine):
+        if name != "lib/" and name != "installed" and not has(wanted, name): return concat(name, " is there") end
+    end
+    for name, what in wanted:
+        let path = concat(mine, "/", name)
+        if not files_there(path): return concat(name, " is not there") end
+        do files_look(6, linux_cstring(path), facts)
+        if what != "" and concat((linux_u32(facts, 24) & 4095), " ", files_checksum(path)) != what: return concat(name, " is not what it should be") end
+    end
+    if check_leads(concat(mine, "/../../bin/herbert")) != "../lib/herbert/herbert": return "bin/herbert does not lead to it" end
     return ""
 end
 
@@ -401,41 +822,76 @@ func check_installing(c, root, maker):
     let none = new_array(string)
     let place = concat(c.work, "/home")
     let install = ["-s", "-C", root, "install", concat("PREFIX=", place)]
+    let uninstall = ["-s", "-C", root, "uninstall", concat("PREFIX=", place)]
     let said = concat("herbert is ", place, "/bin/herbert; to type it by its name alone, put ", place, "/bin in PATH\n")
+    let mine = concat(place, "/lib/herbert")
     do check_stage(c, ["a.herb", "use text\nfunc main(): do print(text_upper(\"hello\")) end\n"])
     c.command = maker
     do check_start(c, install)
-    do check_tally(c, "make install", check_judge(c, 0, said, "", none), "")
-    -- As if the library had had one file more, called dropped, when that ran.
-    let mine = concat(place, "/lib/herbert")
-    let list = files_read(concat(mine, "/installed"))
+    let why = check_judge(c, 0, said, "", none)
+    if why == "": why = check_installed(root, mine, none) end
+    do check_tally(c, "make install", why, "")
+    -- As if the library had had one file more, called dropped, when that ran, and another text in one.
+    let listed = files_read(concat(mine, "/installed"))
     do files_save(concat(mine, "/lib/dropped.herb"), "an older library's")
-    do files_save(concat(mine, "/installed"), concat(list, "lib/dropped.herb\n"))
+    do files_save(concat(mine, "/lib/clock.herb"), "an older clock")
+    for name in ["herbert", "compiler"]: do files_save(concat(mine, "/", name), "an older one") end
+    let list = concat(listed, files_checksum(concat(mine, "/lib/dropped.herb")), "  lib/dropped.herb\n", files_checksum(concat(mine, "/lib/clock.herb")), "  lib/clock.herb\n")
+    do files_save(concat(mine, "/installed"), list)
     do check_start(c, install)
-    do check_tally(c, "and once more, over itself", check_judge(c, 0, said, "", none), "")
-    let why = ""
-    if files_there(concat(mine, "/lib/dropped.herb")) or files_read(concat(mine, "/installed")) != list: why = "it is still there" end
-    do check_tally(c, "which takes away what the library no longer has", why, "")
+    why = check_judge(c, 0, said, "", none)
+    if why == "": why = check_installed(root, mine, none) end
+    if why == "" and files_read(concat(mine, "/installed")) != listed: why = "its list is another" end
+    do check_tally(c, "and once more, over an older one, with what the library no longer has", why, "")
     c.command = concat(place, "/bin/herbert")
     do check_start(c, ["run", "a.herb"])
     do check_tally(c, "what it installs runs, with the library", check_judge(c, 0, "HELLO\n", "", none), "")
-    -- What is not from here stays where it is, and a lib/herbert that no herbert leads to is somebody's own.
-    let uninstall = ["-s", "-C", root, "uninstall", concat("PREFIX=", place)]
+    -- What is not from here stays where it is, and is named: a file that is in no list, one that somebody
+    -- changed, and one that the list names by a way round.
     do files_save(concat(mine, "/lib/mine.herb"), "my own")
-    do files_save(concat(mine, "/lib/dropped.herb"), "an older library's")
-    do files_save(concat(mine, "/installed"), concat(list, "lib/dropped.herb\n", mine, "/lib/mine.herb\nlib/../lib/mine.herb\n"))
+    do files_save(concat(mine, "/notes"), "my notes")
+    let own = ["lib/mine.herb", "my own", "notes", "my notes"]
     c.command = maker
+    do check_start(c, install)
+    why = check_judge(c, 0, said, concat("install: these are not from make install, and stay:\n  ", mine, "/lib/mine.herb\n  ", mine, "/notes\n"), none)
+    if why == "": why = check_installed(root, mine, own) end
+    do check_tally(c, "make install names what is not its own, and leaves it", why, "")
+    -- An older library had no text.herb and no json.herb, and somebody has a file called as the one, and has changed the other.
+    do files_save(concat(mine, "/lib/text.herb"), "my own text")
+    do files_save(concat(mine, "/lib/json.herb"), "my own json")
+    let without = ""
+    for line in text_lines(listed):
+        if not text_ends(line, "  lib/text.herb"): without = concat(without, line, "\n") end
+    end
+    do files_save(concat(mine, "/installed"), without)
+    let before = show(check_state(mine))
+    do check_start(c, install)
+    why = check_judge(c, 2, "", concat("install: nothing is changed. These have the name of a file of the library, and are not as make install puts them there; move each to another place, and type make install again:\n  ", mine, "/lib/json.herb\n  ", mine, "/lib/text.herb\n", check_stopped(files_read(concat(c.work, "/err")))), none)
+    if why == "" and before != show(check_state(mine)): why = "it changed something" end
+    do check_tally(c, "make install changes nothing where a file of somebody's own has the name of one of the library", why, "")
+    for name in ["text", "json"]: do linux_syscall6(87, buffer_address(linux_cstring(concat(mine, "/lib/", name, ".herb"))), 0, 0, 0, 0, 0) end
+    do check_start(c, install)
+    why = check_installed(root, mine, own)
+    if why == "" and files_read(concat(mine, "/installed")) != listed: why = "its list is another" end
+    do check_tally(c, "and all is well once these are gone", why, "")
+    do files_save(concat(mine, "/lib/dropped.herb"), "an older library's")
+    do files_save(concat(mine, "/lib/json.herb"), "my own json")
+    let sum = files_checksum(concat(mine, "/lib/mine.herb"))
+    do files_save(concat(mine, "/installed"), concat(listed, files_checksum(concat(mine, "/lib/dropped.herb")), "  lib/dropped.herb\n", sum, "  ", mine, "/lib/mine.herb\n", sum, "  lib/../lib/mine.herb\nlib/mine.herb\n", files_checksum(concat(mine, "/notes")), "  notes\n"))
     do check_start(c, uninstall)
-    do check_tally(c, "make uninstall, with a file of one's own among them", check_judge(c, 0, "", concat("uninstall: ", mine, " has more in it than make install put there, and that stays; look in it, and delete it when you need nothing of that\n"), none), "")
-    do check_tally(c, "it leaves that file and nothing else", check_holds(place, "bin/ lib/ lib/herbert", mine, "lib/ lib/mine.herb"), "")
+    let names = concat("  ", mine, "/lib/json.herb\n  ", mine, "/lib/mine.herb\n  ", mine, "/notes\n")
+    do check_tally(c, "make uninstall, with files of one's own among them", check_judge(c, 0, "", concat("uninstall: these are not from make install, or somebody has changed them, and they stay; delete each that you do not need:\n", names), none), "")
+    why = check_holds(place, "bin/ lib/ lib/herbert", mine, "lib/ lib/json.herb lib/mine.herb notes")
+    if why == "" and concat(files_read(concat(mine, "/lib/json.herb")), files_read(concat(mine, "/lib/mine.herb")), files_read(concat(mine, "/notes"))) != "my own jsonmy ownmy notes": why = "they are not as they were" end
+    do check_tally(c, "it leaves those files and nothing else", why, "")
     for again in [uninstall, install]:
         do check_start(c, again)
-        why = check_holds(place, "bin/ lib/ lib/herbert", mine, "lib/ lib/mine.herb")
+        why = check_holds(place, "bin/ lib/ lib/herbert", mine, "lib/ lib/json.herb lib/mine.herb notes")
         if c.ran.1 == 0: why = "it was not refused" end
         if get(again, 3) == "install" and not has(files_read(concat(c.work, "/err")), "Look in that folder, and delete it when nothing in it is yours\n"): why = "it does not say what to do" end
         do check_tally(c, concat("then nothing is touched by make ", get(again, 3)), why, "")
     end
-    do linux_syscall6(87, buffer_address(linux_cstring(concat(mine, "/lib/mine.herb"))), 0, 0, 0, 0, 0)
+    for name in ["lib/json.herb", "lib/mine.herb", "notes"]: do linux_syscall6(87, buffer_address(linux_cstring(concat(mine, "/", name))), 0, 0, 0, 0, 0) end
     do linux_syscall6(84, buffer_address(linux_cstring(concat(mine, "/lib"))), 0, 0, 0, 0, 0)
     do linux_syscall6(84, buffer_address(linux_cstring(mine)), 0, 0, 0, 0, 0)
     do check_start(c, install)
@@ -517,17 +973,44 @@ func check_planted(c):
     do check_tally(c, "planted: a file that nobody expects", check_judge(c, 0, "hello\n", "", none), "the files in its folder are not those expected")
     do files_save(concat(c.work, "/tmp/b"), "")
     do check_tally(c, "planted: something left in TMPDIR", check_judge(c, 0, "hello\n", "", ["b"]), "it left something in TMPDIR")
+    do linux_syscall6(87, buffer_address(linux_cstring(concat(c.work, "/tmp/b"))), 0, 0, 0, 0, 0)
+    do check_tally(c, "planted: a file that is there as it should be", check_judge(c, 0, "hello\n", "", ["b"]), "")
+    c.left = check_state(c.folder)
+    do check_tally(c, "planted: a file that should be written over, and is not", check_judge(c, 0, "hello\n", "", ["b"]), "the files in its folder are not those expected")
+    -- The same file with another letter in it, another file with the same bytes, other permissions, and a
+    -- link that leads to the same.
+    let old = linux_cstring(concat(c.folder, "/b"))
+    let beside = linux_cstring(concat(c.folder, "/c"))
+    let fd = linux_open(old, 1, 0)
+    do linux_write(fd, old, 0, 1)
+    do linux_close(fd)
+    do check_tally(c, "planted: a file that was written over", check_judge(c, 0, "hello\n", "", none), "it did something to b")
+    c.left = check_state(c.folder)
+    do files_save(concat(c.folder, "/c"), files_read(concat(c.folder, "/b")))
+    do linux_syscall6(82, buffer_address(beside), buffer_address(old), 0, 0, 0, 0)
+    do check_tally(c, "planted: a file in the place of one that holds the same", check_judge(c, 0, "hello\n", "", none), "it did something to b")
+    c.left = check_state(c.folder)
+    do check_permit(concat(c.folder, "/b"), 511)
+    do check_tally(c, "planted: a file that others may use now", check_judge(c, 0, "hello\n", "", none), "it did something to b")
+    do check_link("b", concat(c.folder, "/c"))
+    c.left = check_state(c.folder)
+    do linux_syscall6(87, buffer_address(beside), 0, 0, 0, 0, 0)
+    do check_link("a.herb", concat(c.folder, "/c"))
+    do check_tally(c, "planted: a link that leads elsewhere now", check_judge(c, 0, "hello\n", "", none), "it did something to c")
 end
 
 func main():
     let args = linux_arguments()
+    if linux_argument(args, 1) == "--with": do check_with(slice(text_split(files_read("/proc/self/cmdline"), "\0"), 2, linux_argument_count(args))) end
     if linux_argument_count(args) != 6: do check_die("usage: command HERBERT COMPILER ROOT MAKE UNDER (absolute paths)") end
+    -- Whoever started this may have said that nobody waits for its children (17). This one waits.
+    do linux_syscall6(13, 17, buffer_address(linux_buffer(32)), 0, 8, 0, 0)
     let own = folder_own(linux_argument(args, 5), "herbert-command")
     if own.0 != 0: do check_die("cannot make a folder to work in") end
     let root = linux_argument(args, 3)
     let work = own.1
     let none = new_array(string)
-    let c = Check(child_new(), work, work, 0, "", none, "", (0, 0), none, 0, 0)
+    let c = Check(child_new(), work, work, 0, "", none, none, "", (0, 0), new_map(string, string), 0, 0, 0)
     for name in ["/tmp", "/bin", "/bin/lib", "/bin/lib/odd.herb", "/bare", "/none", "/odd", "/real"]: do check_make_folder(concat(work, name)) end
     for place in ["/bin", "/bare"]:
         do check_program(linux_argument(args, 1), concat(work, place, "/herbert"))
@@ -536,6 +1019,7 @@ func main():
     for place in ["/none", "/odd"]: do check_program(linux_argument(args, 1), concat(work, place, "/herbert")) end
     do files_save(concat(work, "/bin/lib/upper.herb"), "use lower\nfunc twice(n): return lower.same(n) + n end\n")
     do files_save(concat(work, "/bin/lib/lower.herb"), "func same(n): return n end\n")
+    do check_link("nowhere", concat(work, "/bin/lib/lost.herb"))
     do files_save(concat(work, "/bin/lib/files.herb"), "func files_near():\n    let room = new_buffer()\n    do buffer_fill(room, 4096, 0)\n    let n = linux_syscall6(79, buffer_address(room), 4096, 0, 0, 0, 0)\n    do shorten(room, n - 1)\n    return freeze(room)\nend\n")
     for name in files_names(concat(root, "/lib")):
         if text_ends(name, ".herb"): do files_save(concat(work, "/real/", name), files_read(concat(root, "/lib/", name))) end

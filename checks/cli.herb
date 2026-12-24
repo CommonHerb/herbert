@@ -61,8 +61,14 @@
 --     run the same way, giving its answer within 128 MiB;
 --   - a function whose copies grow without end, and one of thousands of copies
 --     that call each other, refused within the same limits, and 15,000 names in
---     a row, refused within 2 seconds of it; and nine functions that ask 1,900 signs deep
+--     a row, refused within 4 seconds of it; and nine functions that ask 1,900 signs deep
 --     what their caller gives, which is refused on a stack of 8 MiB;
+--   - 24 arrays, each of a pair of the one before, twice, whose types are reached by
+--     millions of ways, compiled within 64 MiB; eight records that each hold the next
+--     inside 2,900 brackets, the first one first or the last, refused in words on a stack
+--     of 8 MiB; a chain of 3,001 records that each hold the next, compiled, and one of
+--     3,002, refused, in either order; and an array 120,000 deep that 4,000 functions make,
+--     each around what the one before gave, compiled within 256 MiB on that stack;
 --   - the check runner itself: given a stand-in compiler that breaks the
 --     compiler's contract one way at a time, it must find each (see below);
 --     and given a second compiler (run --same), it must find a program that
@@ -105,9 +111,12 @@
 --   unshown    refuses the source in its own words, without the line under them
 --   showing    refuses line 2 of the source in its own words, with line 3 under
 --              them in its place
+--   unended    refuses the source in its own words, without the last newline
+--   placeless  refuses the source in words that name no line of it
 -- And a source made of files, whose first line is "-- part: one.herb", it refuses in line
 -- 2 of one.herb, and shows line 2 of the file behind it; or in line 3 of one.herb, which has
--- two, when after.herb is behind it, and shows the line that names that.
+-- two, when after.herb is behind it, and shows the line that names that; or, when "one.herb
+-- two.herb" is behind it, in line 1 of that, and shows nothing.
 -- The check writes a file of planted cases, at least one for each word, and has RUNNER
 -- run them with the stand-in as the compiler: each case names the finding
 -- the runner must report, and the runner must pass every one. The "sleep"
@@ -139,7 +148,7 @@
 -- status 2 and its one line when OTHER is a file of text it may run but
 -- Linux will not start; when the one case is refused (so that no case asks
 -- OTHER for a program) and OTHER is not there, a file it may not run or a
--- folder; and when it is given no CASES.
+-- folder; when it is given no CASES; and when a file of cases was cut short.
 --
 -- The last checks are planted, as the runner's are: a finished check's folder
 -- is judged again against an answer that is wrong on purpose, once for each
@@ -1006,7 +1015,8 @@ func cli_nested():
 end
 
 -- 15,000 names in a row, each given what the one before holds, a letter first, and the
--- last one where text belongs.
+-- last one where text belongs. To say so takes 2 seconds on a busy computer, and 16 when the
+-- refusal goes back from name to name for the letter.
 func cli_names():
     let b = new_buffer()
     do extend(b, "func main():\nlet x0 = 'a'\n")
@@ -1024,6 +1034,44 @@ func cli_asked():
     do extend(b, "func g(n):\nif n < 0: return end\nlet z = g(n - 1)\nlet w = k(n)\n")
     for i in 0 until 9: do extend(b, "do h", i, "(w)\n") end
     do extend(b, "return 5\nend\nfunc main(): do g(3) end\n")
+    return freeze(b)
+end
+
+-- n arrays, each of one item: a pair of the array before, twice. The last is reached by
+-- 2^n ways, and main gives how many items it has, 1.
+func cli_pairs(n):
+    let b = new_buffer()
+    do extend(b, "func main():\nlet t0 = [1]\n")
+    for i in 0 until n: do extend(b, "let t", i + 1, " = [(t", i, ", t", i, ")]\n") end
+    do extend(b, "return count(t", n, ")\nend\n")
+    return freeze(b)
+end
+
+-- n records, each of which holds the next inside so many brackets and the last a number: R0
+-- first, or last when last_first. A record is four lines.
+func cli_records(n, brackets, last_first):
+    let b = new_buffer()
+    for k in 0 until n:
+        let i = k
+        if last_first: i = n - 1 - k end
+        do extend(b, "record R", i, ":\na: ", cli_times("(int, ", brackets))
+        if i == n - 1: do extend(b, "int") else: do extend(b, "R", i + 1) end
+        do extend(b, cli_times(")", brackets), "\nb: int\nend\n")
+    end
+    do extend(b, "func main(): return 7 end\n")
+    return freeze(b)
+end
+
+-- 4,000 functions, each of which gives what the one before gave, in 30 brackets more. What
+-- main does with the last stands behind its exit: the type is made and used all the same, and
+-- the program is small.
+func cli_arrays():
+    let b = new_buffer()
+    let open = cli_times("[", 30)
+    let close = cli_times("]", 30)
+    do extend(b, "func f0(): return ", open, "1", close, " end\n")
+    for i in 1 until 4000: do extend(b, "func f", i, "(): return ", open, "f", i - 1, "()", close, " end\n") end
+    do extend(b, "func main():\ndo print(7)\ndo process_exit(0)\nlet a = [f3999()]\nend\n")
     return freeze(b)
 end
 
@@ -1197,6 +1245,18 @@ func cli_stand_in(input, name):
     let image = linux_cstring(self.1)
     let size = length(self.1)
     let other = cli_other(name)
+    if text_begins(source, "-- part: one.herb\n-- part: one.herb two.herb\n"):
+        do stderr_write("one.herb two.herb line 1: refused by the stand-in (ERR 1)\n")
+        do process_exit(1)
+    end
+    if cli_asks(source, "placeless"):
+        do stderr_write("refused by the stand-in (ERR 1)\n")
+        do process_exit(1)
+    end
+    if cli_asks(source, "unended"):
+        do stderr_write("line 1: refused by the stand-in (ERR 1)\n    -- stand-in unended\n    ^")
+        do process_exit(1)
+    end
     if text_begins(source, "-- part: one.herb\n"):
         let behind = slice(source, text_place(source, "\n-- part: ", 0) + 1, length(source))
         let line = 2
@@ -1306,7 +1366,10 @@ func cli_planted_cases():
     do cli_planted_case(b, "a refusal that shows 99 bytes of a line of 123", concat("showing\n-- ", ends, cli_times("b", 20), "\n-- ", slice(ends, 4, 100)), "the refusal does not show the line it names with a mark under it", true)
     do extend(b, "case planted: a refusal that names a file and shows the line of another\nplanted the refusal does not show the line it names with a mark under it\nsource until ----\n-- part: one.herb\nfirst\nsecond\n-- part: two.herb\nthird\nfourth\n----\nrefused until ----\none.herb line 2: refused by the stand-in (ERR 1)\n----\nend\n")
     do extend(b, "case planted: a refusal that names a line behind the last of a file and shows the line of the next file's name\nplanted the refusal does not show the line it names with a mark under it\nsource until ----\n-- part: one.herb\nfirst\nsecond\n-- part: after.herb\nthird\n----\nrefused until ----\none.herb line 3: refused by the stand-in (ERR 1)\n----\nend\n")
-    do extend(b, "cases 26\n")
+    do cli_planted_case(b, "a refusal whose last line has no newline", "unended", "the refusal's last line does not end", true)
+    do extend(b, "case planted: a refusal that names a file whose name goes on where another's ends, and shows no line\nplanted the refusal does not show the line it names with a mark under it\nsource until ----\n-- part: one.herb\n-- part: one.herb two.herb\nfirst\n----\nrefused until ----\none.herb two.herb line 1: refused by the stand-in (ERR 1)\n----\nend\n")
+    do extend(b, "case planted: a refusal in words that name no line\nplanted the refusal names no line of the source\nsource until ----\n-- stand-in placeless\n----\nrefused until ----\nrefused by the stand-in (ERR 1)\n----\nend\n")
+    do extend(b, "cases 29\n")
     return freeze(b)
 end
 
@@ -1461,11 +1524,14 @@ func main():
     do cli_tally(k, "1,000 ifs with a function of its own in each arm compile within 64 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arms(), 65536, "1000"), "")
     do cli_tally(k, "a program of 4,096 function instances, as many as there may be, compiles within 64 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_instances(4095), 65536, "4095"), "")
     do cli_tally(k, "a function of 3,125 copies that calls ten of them in one statement, 25 times over, in an if, is refused for the mistake in main within 96 MiB and 20 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_sums(), 20, 98304, "line 34: this is a string, and '+' takes an int here; concat(a, b) joins texts, text_to_whole(s) reads a number from one (ERR 430)\n    return r + \"bad\"\n               ^^^^^\n"), "")
-    do cli_tally(k, "15,000 names in a row, each given what the one before holds, and the last where text belongs, are refused within 64 MiB and 2 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_names(), 2, 65536, "line 15002: this is an int, and 'length' takes a string here (ERR 430)\n    return length(x14999)\n                  ^^^^^^\n"), "")
+    do cli_tally(k, "15,000 names in a row, each given what the one before holds, and the last where text belongs, are refused within 64 MiB and 4 seconds of processor time, under a 4 GiB address-space limit", cli_refused_within(k, cli_names(), 4, 65536, "line 15002: this is an int, and 'length' takes a string here (ERR 430)\n    return length(x14999)\n                  ^^^^^^\n"), "")
     do cli_tally(k, "nine functions that each take, 1,900 signs deep, what the function gives that calls them are refused for its missing return within 64 MiB and 2 seconds of processor time on a stack of 8 MiB, under a 4 GiB address-space limit", cli_refused_within(k, cli_asked(), 2, 65536, "line 27: function 'g' gives a value on one path and nothing on another; give one on every path, or on none (ERR 406)\n    return 5\n    ^^^^^^\nline 15: 'g' gives nothing back here\n    if n < 0: return end\n              ^^^^^^\n"), "")
     do cli_tally(k, "a tuple nested 254 deep, printed, compared and put in order, compiles within 160 MiB and 10 seconds of processor time and runs within 128 MiB, under a 4 GiB address-space limit", cli_within(k, cli_nested(), 10, 163840, "1271"), "")
     do cli_tally(k, "40 loops in each other, each leaving a letter in two names, compile within 64 MiB and 2 seconds of processor time and run within 128 MiB, under a 4 GiB address-space limit", cli_within(k, cli_letters(), 2, 65536, "(1, 97, 98)"), "")
     do cli_tally(k, "3,300 ifs one after another, more than may be open at one place, compile within 64 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, concat("func main():\nlet x = 0\n", cli_times("if x == 0: x = 1 else: x = 0 end\n", 3300), "return x\nend\n"), 65536, "0"), "")
+    do cli_tally(k, "24 arrays, each of one pair of the array before, twice, compile within 64 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_pairs(24), 65536, "1"), "")
+    do cli_tally(k, "eight records that each hold the next inside 2,900 brackets are refused in words within 64 MiB and 2 seconds of processor time on a stack of 8 MiB, under a 4 GiB address-space limit", cli_refused_within(k, cli_records(8, 2900, false), 2, 65536, "line 1: record 'R0' is nested more than 3000 deep, counting what its records hold, the compiler's limit; keep those in an array, and their places here (ERR 405)\n    record R0:\n    ^^^^^^\n"), "")
+    do cli_tally(k, "the same eight with the last one first are refused at the first that is too deep, within 64 MiB and 2 seconds of processor time on a stack of 8 MiB, under a 4 GiB address-space limit", cli_refused_within(k, cli_records(8, 2900, true), 2, 65536, "line 5: record 'R6' is nested more than 3000 deep, counting what its records hold, the compiler's limit; keep those in an array, and their places here (ERR 405)\n    record R6:\n    ^^^^^^\n"), "")
     do cli_tally(k, "a row of 4,096 functions, the last two 1,996 blocks deep, the compiler's worst use of its stack that is known, compiles within 192 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_deep(), 196608, "7"), "")
     do cli_tally(k, "ten functions 1,500 loops deep, each calling the next from its innermost line, compile within 128 MiB on a stack of 8 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_loops(), 131072, "7"), "")
     do cli_tally(k, "5,000 constants, each made of the next, compile within 64 MiB and run within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_constants(), 65536, "5000"), "")
@@ -1527,6 +1593,18 @@ func main():
     do cli_tally(k, "one of 1,024 is refused, and leaves an old a.out as it was", cli_refusal(k, cli_files(1024), "program: this program is made of more than 1023 files, the compiler's limit (ERR 483)\n"), "")
     do cli_tally(k, "a function on line 2,097,151 of its file, the last that a program made of files can name, compiles within 64 MiB, under a 4 GiB address-space limit", cli_ceiling(k, concat("-- part: a.herb\n", cli_times("\n", 2097150), "func f(): return 1 end\n-- part: b.herb\nfunc main(): return f() end\n"), 65536, "1"), "")
     do cli_tally(k, "a function on line 2,097,152 of its file, one more than a program made of files can name, is refused, and leaves an old a.out as it was", cli_refusal(k, concat("-- part: a.herb\n", cli_times("\n", 2097151), "  func f(): return 1 end\n-- part: b.herb\nfunc main(): return f() end\n"), "a.herb line 2097152: this line stands behind line 2097151 of its file, the last that a program made of files can name; make two files of it (ERR 405)\n      func f(): return 1 end\n      ^^^^\n"), "")
+    -- Behind those with the lowest ceilings, for what makes these sources this check holds from here on.
+    for last_first in [false, true]:
+        let way = "the first one first"
+        let at = 1
+        if last_first:
+            way = "the last one first"
+            at = 4 * 3001 + 1
+        end
+        do cli_tally(k, concat("a chain of 3,001 records that each hold the next, ", way, ", compiles within 160 MiB and 5 seconds of processor time on a stack of 8 MiB, under a 4 GiB address-space limit"), cli_within(k, cli_records(3001, 0, last_first), 5, 163840, "7"), "")
+        do cli_tally(k, concat("and one of 3,002, ", way, ", is refused at the one that holds all the others"), cli_refused_within(k, cli_records(3002, 0, last_first), 5, 163840, concat("line ", at, ": record 'R0' is nested more than 3000 deep, counting what its records hold, the compiler's limit; keep those in an array, and their places here (ERR 405)\n    record R0:\n    ^^^^^^\n")), "")
+    end
+    do cli_tally(k, "an array 120,000 deep that 4,000 functions make compiles within 256 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arrays(), 262144, "7"), "")
     do cli_tally(k, "a mistake on the last of a file's 5,000 lines is refused there, and leaves an old a.out as it was", cli_refusal(k, concat("-- part: lib/big.herb\n", cli_times("-- a line\n", 4999), "func last(x): return x + \"a\" end\n-- part: show.herb\nuse big\nfunc main(): return big.last(1) end\n"), "lib/big.herb line 5000: this is a string, and '+' takes an int here; concat(a, b) joins texts, text_to_whole(s) reads a number from one (ERR 430)\n    func last(x): return x + \"a\" end\n                             ^^^\n"), "")
     let blanks = cli_times(" ", 70000)
     do cli_tally(k, "a mistake whose sign stands past the 65,534th byte of its line is refused without naming another word, 120 bytes of the line shown", cli_refusal(k, concat("func main():\n    return \"a\"", blanks, "+ 1\nend\n"), concat("line 2: this is a string, and '...' takes an int here; text_to_whole(s) reads a number from text (with use text) (ERR 430)\n        return \"a\"", slice(blanks, 0, 106), "\n               ^^^\n")), "")
@@ -1682,7 +1760,16 @@ func main():
             which = which + 1
         end
     end
-    do cli_tally(k, "the check runner stops with status 2 when the second compiler cannot be started, even when no case would ask it for a program (not there, a file it may not run, a folder), and when it is given no CASES", why, "")
+    if length(why) == 0:
+        -- A file of cases that was cut short, between two cases: its count is gone.
+        let cut = new_buffer()
+        do cli_planted_case(cut, "a refusal in a file that was cut short", "dangling", "the compiler refused it and still wrote a program", true)
+        do cli_put(k, concat(k.work, "/stops/cut.cases"), freeze(cut), 420)
+        let x = cli_wait(k, cli_start(k, concat(k.work, "/stops"), k.runner, cli_same_argv(k, s_flag, s_other, r_stand, t_work, r_root, cli_path(concat(k.work, "/stops/cut.cases"))), cli_reading(k, "/dev/null"), cli_writing(k, concat(k.work, "/stops/out")), cli_writing(k, concat(k.work, "/stops/err")), 18, 0, 0, 0, 120))
+        if x.0 != 0 or x.1 != 2: why = "the runner did not stop with status 2 when a file of cases was cut short" end
+        if length(why) == 0 and not cli_holds(concat(k.work, "/stops/err"), "check runner: cases file: its closing count of cases is missing\n"): why = "the runner did not say that a file of cases was cut short" end
+    end
+    do cli_tally(k, "the check runner stops with status 2 when the second compiler cannot be started, even when no case would ask it for a program (not there, a file it may not run, a folder), when it is given no CASES, and when a file of cases was cut short", why, "")
 
     -- make answers itself, from the checkout's Makefile, with a copy of the
     -- stand-in as SAME: the stand-in writes itself for every source, so every
@@ -1744,7 +1831,7 @@ func main():
     let r = cli_wait(k, runner_pid)
     why = ""
     if r.0 != 0 or r.1 != 0: why = "the runner did not end with status 0" end
-    if length(why) == 0 and not cli_holds(concat(k.work, "/runner/out"), "26 cases, 26 gave their answers\n"): why = "the runner did not pass every planted case" end
+    if length(why) == 0 and not cli_holds(concat(k.work, "/runner/out"), "29 cases, 29 gave their answers\n"): why = "the runner did not pass every planted case" end
     if length(why) == 0 and not cli_holds(concat(k.work, "/runner/err"), ""): why = "the runner said something on standard error" end
     do cli_tally(k, "the check runner finds each way the stand-in compiler breaks the contract", why, "")
 

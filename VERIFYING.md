@@ -11,11 +11,11 @@ none of them would notice.
 | `make check` | every tracked file that is not `.herb` is in `BOOTSTRAP-ALLOWLIST`, and the reverse; the assembled compiler source is exactly its stage files | `checks/scans.herb`, the Makefile |
 | `make answers` | the compiler rebuilds the seed byte for byte; every case, a program with its right answer or its exact refusal | `checks/run.herb` |
 | `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves; that `make program` builds the everyday library's first program, which names your own file and its line when it stops | `checks/cli.herb` |
-| `make command` | the `herbert` command: what it gives a program, what it says of each thing that is wrong, that it writes over nothing but a program and leaves nothing behind; that every example builds by its name alone, and that the compiler knows the files of the library; `make install` and `make uninstall` | `checks/herbert.herb` |
+| `make command` | the `herbert` command: what it gives a program, what it says of each thing that is wrong, that it writes over nothing but a program of its own, also when something appears there meanwhile, and leaves nothing behind when the disk, Linux or the compiler fails it; that every example builds by its name alone, and that the compiler knows the files of the library; `make install` and `make uninstall` | `checks/herbert.herb` |
 | `make hands` | Notes, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
-| `make player` | the everyday programs' command lines; snake, countdown and prompter used at a terminal, and the terminal left as it was | `checks/player.herb` |
+| `make player` | the everyday programs' command lines; snake, countdown and prompter used at a terminal, and the terminal left as it was, with nothing running behind | `checks/player.herb` |
 
 ## Which to run
 
@@ -47,10 +47,10 @@ first's program, which lies in the same folder, passes: this finds mistakes, not
   `loops`, `types`, `numbers`, `nothing`, `words` (arrays, maps, order, `print`) and `parts` (constants, and programs made
   of several files), what a refusal says in `messages`,
   `lib/` in `libraries`, the older interpreters in `stack/` and the compiler's lexer in `fragments`, failures the runner
-  must find in `planted`. Each file ends with its count of cases, which the runner checks.
+  must find in `planted`. Each file ends with its count of cases, without which the runner stops.
 - The words of a refusal may be copied from the compiler; then read them as the person who made that mistake would. The
   runner holds the line shown under them to the source, so a case has the words alone, or the whole refusal where the
-  place of the mark matters.
+  place of the mark matters. Words that name no line start `program: `, or the runner fails them.
 - Show that it fails, on a one-line fault planted in the code it holds.
 - All cases run in one folder, not emptied between them: use names of the case's own.
 - A `memory` ceiling counts what the runner itself holds, about 16 MiB more for each file read before it, so put one
@@ -108,7 +108,7 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   signal, the command lines it refuses.
 - **Snake:** its speeds, WASD, a window made narrower, a full board.
 - **The terminal's window, in `lib/terminal.herb`:** a program started in the background, one asked to halt while it does
-  not wait for a key, a terminal that goes away, an arrow key that comes slowly. How it looks: the screens the checks keep know the codes this library writes, no others.
+  not wait for a key, a terminal that goes away, an arrow key that comes slowly. How it looks. (The screens the checks keep know the codes this library writes, and fail a program that writes another.)
 - **The clock:** that a wait goes on after the program is halted (Linux sees to it), a clock set by hand, the computer's
   own zone files beyond the one a case makes.
 - **The seed maker:** a write or a sync failing while the new seed goes in; a run cut off between its two renames; one
@@ -122,9 +122,11 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   lines; on the `ast-dump` route, line numbers and the middle of a large tree. The older lexer's probe has no shift, the
   older emitter's no slice, unconditional jump or string escape. That a `concat` past 4 GiB with a number in it is out of
   memory, and not a crash.
-- **The words for arrays, maps and order:** how long a map (but for one whose keys differ only in their highest bits), a
-  sort or a compile with them takes, and, but for one map that keeps its size, the heap they use. That a `print` of many
-  pieces goes out in one write. What `stop` calls a program that lies in the root folder.
+- **The words for arrays, maps and order:** how long a map (but for one whose keys differ only in their highest bits, one
+  that lost nearly all its keys, and one that was large and stays small), a sort or a compile with them takes, and, but
+  for one map that keeps its size and one that is emptied and filled again, the heap they use. How long `find` and `has`
+  take in a text. That a `print` of many pieces goes out in one write. What `stop` calls a program that lies in the root
+  folder.
 - **Numbers below zero in the older interpreters** (`stack/`) but for klondike, whose case holds how it compares and prints
   them: the evaluator and the bytecode machine print them the same way, but only ever run the probe inside them. The two
   suke programs nothing builds: the compiler refuses them (ERR 404).
@@ -135,9 +137,9 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   filter stops a program that calls Linux the 32-bit way.
 - `folder_remove` stopping at a mount; the word counter's message for input it cannot read; what `make program` refuses
   ([docs/BUILDING.md](docs/BUILDING.md)); `make reseed` on the real checkout.
-- **The `herbert` command:** what it leaves when it is itself stopped half way; a disk that is really full (a compiler that
-  cannot write is played by a program); the name that Linux shows for a program it started; a folder in `$TMPDIR` where
-  programs may not be started.
+- **The `herbert` command:** what it leaves when it is itself stopped half way; a disk that is really full, or knows no
+  exchange of two files (limits, and calls that Linux is told to fail, stand for these); somebody who puts a second file
+  in the program's place while the first is looked at; the name that Linux shows for a program it started.
 - Any program for longer than a check runs, and the compiler on arbitrary programs.
 - The seed's origin: reproducing it shows consistency, not independence ([the seed guide](bootstrap/seed/README.md)).
 
