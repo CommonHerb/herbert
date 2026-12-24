@@ -1,0 +1,891 @@
+-- ====================================================================
+-- THE CORE: THE WORDS FOR ARRAYS, MAPS, ORDER AND TEXT
+-- ====================================================================
+-- Most of these words are functions written in Herbert (stack/core.herb), which the
+-- compiler carries as text (core_text.herb). A program that uses none of them never
+-- parses it. The first call that needs one, or the first map, puts the core's
+-- functions behind the program's own; from there on they are functions like any
+-- other, one copy for each list of parameter types, and only the copies that are
+-- called are compiled.
+--
+-- Its names start with a full stop, which no source can spell: core_sort is .sort in
+-- the tree. So is a word: these are not reserved, a program may have a find of its own,
+-- and find is .find where it has none (nc_core_retag). A word is no function. What it
+-- calls is chosen by the types it is given (nc_core_pick), in each copy anew. The older
+-- words get, count, slice, set and shorten keep their names; a call of one of the first four
+-- that the core answers in some copy is marked (nc_core_mark), so that lowering asks what it is in
+-- this copy (emits_core_call).
+
+-- --------------------------------------------------------------------
+-- The words
+-- --------------------------------------------------------------------
+
+-- The words that are not reserved, and the fewest and the most values each takes;
+-- (0, -1), which no call fits, for any other name.
+func nc_core_takes(word):
+    if equal(word, "print"):
+        return (0, 64)
+    end
+    if equal(word, "write") or equal(word, "stop"):
+        return (1, 64)
+    end
+    if equal(word, "rising") or equal(word, "falling"):
+        return (1, 2)
+    end
+    if equal(word, "insert"):
+        return (3, 3)
+    end
+    if equal(word, "show") or equal(word, "letter") or equal(word, "reverse") or equal(word, "keys") or equal(word, "values"):
+        return (1, 1)
+    end
+    if equal(word, "zeros") or equal(word, "find") or equal(word, "has") or equal(word, "remove") or equal(word, "join"):
+        return (2, 2)
+    end
+    return (0, 0 - 1)
+end
+
+-- Words of the core's own text, and .written, which the parser makes of [key: value].
+func nc_core_own_word(name):
+    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".text") or equal(name, ".like") or equal(name, ".written")
+end
+
+func nc_core_is_word(name):
+    return index(name, 0) == '.' and (nc_core_takes(nc_core_spoken(name)).1 >= 0 or nc_core_own_word(name))
+end
+
+-- A name as the program has it: .find is find.
+func nc_core_spoken(name):
+    if index(name, 0) == '.':
+        return slice(name, 1, length(name))
+    end
+    return name
+end
+
+-- Whether a word only works out an answer, so that do WORD(...) does nothing.
+func nc_core_only_answers(name):
+    if equal(name, ".show") or equal(name, ".letter") or equal(name, ".zeros") or equal(name, ".find") or equal(name, ".has") or equal(name, ".join"):
+        return true
+    end
+    if equal(name, ".rising") or equal(name, ".falling") or equal(name, ".keys") or equal(name, ".values") or equal(name, "new_map"):
+        return true
+    end
+    if equal(name, "get") or equal(name, "count") or equal(name, "slice") or equal(name, "concat") or equal(name, "freeze"):
+        return true
+    end
+    if equal(name, "length") or equal(name, "index") or equal(name, "equal") or equal(name, "new_array") or equal(name, "new_buffer"):
+        return true
+    end
+    return equal(name, "buffer_length") or equal(name, "buffer_get") or equal(name, "buffer_address")
+end
+
+-- Every call of a word that the program has no function for becomes a call of .word.
+func nc_core_retag(nodes, prog_idx):
+    for i in 0 until count(nodes):
+        let node = get(nodes, i)
+        if equal(node.0, "call"):
+            let word = get(node.1, 0)
+            if nc_core_takes(word).1 >= 0 and nc_func_lookup(nodes, prog_idx, word).0 == 0:
+                do set(node.1, 0, concat(".", word))
+            end
+        end
+    end
+    return nodes
+end
+
+-- --------------------------------------------------------------------
+-- Opening it
+-- --------------------------------------------------------------------
+
+func nc_core_open(pool, nodes):
+    if pool.core_map != 0:
+        return
+    end
+    pool.core_nodes = count(nodes)
+    pool.core_funcs = count(get(nodes, pool.program).2)
+    do nc_core_parse(pool, nodes, nc_core_text())
+    for i in pool.core_nodes until count(nodes):
+        if equal(get(nodes, i).0, "record"):
+            pool.core_map = i
+        end
+    end
+end
+
+-- Parses functions given as text into the program, core_x becoming .x.
+func nc_core_parse(pool, nodes, text):
+    let prog = get(nodes, pool.program)
+    let from = count(nodes)
+    do parse_funcs(lex_source(text), 0, nodes, prog.2, prog.1)
+    for i in from until count(nodes):
+        let node = get(nodes, i)
+        if (equal(node.0, "func") or equal(node.0, "call") or equal(node.0, "record")) and nc_marker_match(get(node.1, 0), "core_"):
+            let name = slice(get(node.1, 0), 4, length(get(node.1, 0)))
+            do set(node.1, 0, concat(".", slice(name, 1, length(name))))
+            if equal(name, "_map") and equal(node.0, "call"):
+                do set(nodes, i, ("record-new", node.1, node.2, node.3))
+            end
+        end
+    end
+    do retag_do_calls_loop(nodes, from)
+end
+
+-- Whether the core has this function, its place among the program's, how many
+-- parameters it has, and its own place (nc_func_lookup).
+func nc_core_lookup(cx, name):
+    let funcs = get(cx.nodes, cx.prog).2
+    return nc_func_lookup_loop(funcs, cx.pool.core_funcs, count(funcs), name, cx.nodes)
+end
+
+-- Whether a copy's function is the core's, and not one that a person wrote.
+func nc_core_has(cx, copy):
+    return cx.pool.core_map != 0 and get(cx.copies, copy).fn >= cx.pool.core_funcs
+end
+
+-- --------------------------------------------------------------------
+-- The type of a map
+-- --------------------------------------------------------------------
+
+-- A map is the core's record .map with its key and value types put in: one word
+-- wherever it goes, and erased and laid out as any record.
+func nc_core_is_map(pool, t):
+    return pool.core_map != 0 and nc_type_kind(pool, t) == nc_record_kind_base() + pool.core_map
+end
+
+func nc_core_map_type(pool, nodes, key, value):
+    do nc_core_open(pool, nodes)
+    let ints = nc_type_intern_array(pool, nc_type_int())
+    let fields = kids2(ints, ints)
+    do add(fields, nc_type_intern_array(pool, key))
+    do add(fields, nc_type_intern_array(pool, value))
+    do add(fields, nc_type_int())
+    return nc_type_intern(pool, nc_record_kind_base() + pool.core_map, fields, 0, 5)
+end
+
+func nc_core_map_key(pool, t):
+    return nc_type_array_elem(pool, get(nc_type_children(pool, t), 2))
+end
+
+func nc_core_map_value(pool, t):
+    return nc_type_array_elem(pool, get(nc_type_children(pool, t), 3))
+end
+
+func nc_core_is_key(t):
+    return t == nc_type_int() or t == nc_type_string()
+end
+
+-- --------------------------------------------------------------------
+-- What a word calls
+-- --------------------------------------------------------------------
+
+-- The type of value k of the call that was typed last (nc_infer_parts).
+func nc_core_arg(cx, k):
+    return get(cx.parts, cx.used + k)
+end
+
+-- Value k of the call idx is a place in an array or a text.
+func nc_core_place(cx, idx, k):
+    if nc_core_arg(cx, k) != nc_type_unknown():
+        do nc_core_fit(cx, 8430, idx, k, nc_type_int())
+    end
+end
+
+-- Value k of the call idx must be of type want.
+func nc_core_fit(cx, code, idx, k, want):
+    if nc_core_arg(cx, k) != want:
+        do nc_misfit(cx, code, idx, k, nc_core_arg(cx, k), want)
+    end
+end
+
+-- The function that does same, before, hash, put or text for type t.
+func nc_core_for_type(cx, word, t):
+    if t == nc_type_bool():
+        return concat(word, "_bool")
+    end
+    if equal(word, ".text"):
+        return ".text_any"
+    end
+    if t == nc_type_int():
+        return concat(word, "_int")
+    end
+    if t == nc_type_string():
+        return concat(word, "_text")
+    end
+    if nc_type_is_array(cx.pool, t):
+        return concat(word, "_array")
+    end
+    if nc_core_is_map(cx.pool, t):
+        return concat(word, "_map")
+    end
+    return nc_core_shape(cx, slice(word, 1, length(word)), t)
+end
+
+-- The function that does same, before or put for one tuple or record type is written
+-- here as Herbert text, once for each type, from the type's own parts. As put for a
+-- Spot(x: int, y: int):
+--   func core_put_9(a, b):
+--   do extend(a, "Spot(x: ") do core_put(a, b.x)
+--   do extend(a, ", y: ") do core_put(a, b.y)
+--   do extend(a, ")") end
+func nc_core_shape(cx, word, t):
+    let name = concat(word, "_", decimal(t))
+    if nc_core_lookup(cx, concat(".", name)).0 != 0:
+        return concat(".", name)
+    end
+    let fields = new_array(string)
+    let before = "("
+    if nc_type_is_record(cx.pool, t):
+        fields = get(cx.nodes, nc_type_record_decl(cx.pool, t)).1
+        before = concat(get(fields, 0), "(")
+    end
+    let b = new_buffer()
+    do extend(b, "func core_", name, "(a, b):\n")
+    for i in 0 until count(nc_type_children(cx.pool, t)):
+        let part = concat(decimal(i))
+        if count(fields) > 0:
+            part = get(fields, i + 1)
+            before = concat(before, part, ": ")
+        end
+        if equal(word, "put"):
+            do extend(b, "do extend(a, \"", before, "\") do core_put(a, b.", part, ")\n")
+        elif equal(word, "same"):
+            do extend(b, "if not core_same(a.", part, ", b.", part, "): return false end\n")
+        else:
+            do extend(b, "if not core_same(a.", part, ", b.", part, "): return core_before(a.", part, ", b.", part, ") end\n")
+        end
+        before = ", "
+    end
+    if equal(word, "put"):
+        do extend(b, "do extend(a, \")\") end\n")
+    elif equal(word, "same"):
+        do extend(b, "return true end\n")
+    else:
+        do extend(b, "return false end\n")
+    end
+    do nc_core_parse(cx.pool, cx.nodes, freeze(b))
+    return concat(".", name)
+end
+
+-- The function that the call idx of a word calls, by the types it is given, all known.
+func nc_core_pick(cx, idx, name):
+    let t = nc_core_arg(cx, 0)
+    if nc_core_own_word(name) and not equal(name, ".written"):
+        if equal(name, ".put"):
+            t = nc_core_arg(cx, 1)
+        end
+        return nc_core_for_type(cx, name, t)
+    end
+    if equal(name, "new_map") or equal(name, ".written"):
+        return nc_core_pick_new(cx, idx, name, t)
+    end
+    if equal(name, ".letter") or equal(name, ".zeros"):
+        do nc_core_fit(cx, 430, idx, 0, nc_type_int())
+        if equal(name, ".letter"):
+            return ".letter_of"
+        end
+        do nc_core_fit(cx, 430, idx, 1, nc_type_int())
+        return ".zeros_wide"
+    end
+    if nc_core_is_map(cx.pool, t):
+        return nc_core_pick_map(cx, idx, name, t)
+    end
+    if t == nc_type_string() and (equal(name, ".find") or equal(name, ".has")):
+        do nc_core_fit(cx, 430, idx, 1, t)
+        return concat(name, "_text")
+    end
+    if t == nc_type_string() and equal(name, "get"):
+        do nc_core_place(cx, idx, 1)
+        do nc_core_fit(cx, 430, idx, 2, nc_type_int())
+        return ".get_item_or"
+    end
+    if not nc_type_is_array(cx.pool, t):
+        do nc_misfit(cx, 435, idx, 0, t, nc_core_wants(name))
+    end
+    return nc_core_pick_array(cx, idx, name, t)
+end
+
+-- new_map(KEY, VALUE), given as two arrays, and [key: value, ...], as an array of
+-- pairs.
+func nc_core_pick_new(cx, idx, name, t):
+    let key = nc_type_array_elem(cx.pool, t)
+    let to = ".empty_map"
+    if equal(name, ".written"):
+        key = get(nc_type_children(cx.pool, key), 0)
+        to = ".map_of"
+    end
+    if not nc_core_is_key(key):
+        let at = nc_infer_kid(cx, nc_infer_kid(cx, idx, 0), 0)
+        if equal(name, ".written"):
+            at = nc_infer_kid(cx, at, 0)
+        end
+        do refuse_word(cx.pool, 471, nc_infer_place(cx, at), nc_type_name(cx.pool, cx.nodes, key))
+    end
+    return to
+end
+
+func nc_core_pick_map(cx, idx, name, t):
+    if equal(name, "count"):
+        return ".count_keys"
+    end
+    if equal(name, ".keys"):
+        return ".all_keys"
+    end
+    if equal(name, ".values"):
+        return ".all_values"
+    end
+    if not (equal(name, "get") or equal(name, "set") or equal(name, ".has") or equal(name, ".remove")):
+        do nc_misfit(cx, 435, idx, 0, t, nc_core_wants(name))
+    end
+    do nc_core_fit(cx, 10430, idx, 1, nc_core_map_key(cx.pool, t))
+    if equal(name, ".has"):
+        return ".has_key"
+    end
+    if equal(name, ".remove"):
+        return ".remove_key"
+    end
+    if count(get(cx.nodes, idx).2) == 2:
+        return ".get_key"
+    end
+    do nc_core_fit(cx, 7430, idx, 2, nc_core_map_value(cx.pool, t))
+    if equal(name, "set"):
+        return ".set_key"
+    end
+    return ".get_key_or"
+end
+
+func nc_core_pick_array(cx, idx, name, t):
+    let item = nc_type_array_elem(cx.pool, t)
+    if equal(name, ".keys") or equal(name, ".values"):
+        do nc_misfit(cx, 435, idx, 0, t, nc_core_wants(name))
+    end
+    if equal(name, ".reverse"):
+        return ".reverse_items"
+    end
+    if equal(name, ".rising") or equal(name, ".falling"):
+        return nc_core_pick_order(cx, idx, name)
+    end
+    if equal(name, ".join"):
+        do nc_core_fit(cx, 435, idx, 0, nc_type_intern_array(cx.pool, nc_type_string()))
+        do nc_core_fit(cx, 430, idx, 1, nc_type_string())
+        return ".join_texts"
+    end
+    if equal(name, ".find") or equal(name, ".has"):
+        if (nc_type_can(cx.pool, item) & nc_can_compare()) == 0:
+            do nc_misfit(cx, 470, idx, 0, t, nc_want_comparable())
+        end
+        do nc_core_fit(cx, 436, idx, 1, item)
+        return concat(name, "_item")
+    end
+    do nc_core_place(cx, idx, 1)
+    if equal(name, ".remove"):
+        return ".remove_item"
+    end
+    if equal(name, "slice"):
+        do nc_core_place(cx, idx, 2)
+        return ".cut"
+    end
+    do nc_core_fit(cx, 436, idx, 2, item)
+    if equal(name, ".insert"):
+        return ".insert_item"
+    end
+    return ".get_item_or"
+end
+
+-- rising(a) and falling(a) go by a's items, rising(a, by) by those of by.
+func nc_core_pick_order(cx, idx, name):
+    let last = count(get(cx.nodes, idx).2) - 1
+    let by = nc_core_arg(cx, last)
+    if not nc_type_is_array(cx.pool, by):
+        do nc_misfit(cx, 435, idx, last, by, nc_want_array())
+    end
+    if (nc_type_can(cx.pool, nc_type_array_elem(cx.pool, by)) & nc_can_order()) == 0:
+        do nc_misfit(cx, 470, idx, last, by, nc_want_ordered())
+    end
+    if last == 1:
+        return concat(name, "_by")
+    end
+    return concat(name, "_items")
+end
+
+-- --------------------------------------------------------------------
+-- What a word wants, for a refusal
+-- --------------------------------------------------------------------
+
+-- These stand where a type does in nc_misfit, when more than one type will do. None is
+-- the type of anything.
+func nc_want_array():
+    return 0 - 10
+end
+
+func nc_want_writable():
+    return 0 - 11
+end
+
+func nc_want_comparable():
+    return 0 - 12
+end
+
+func nc_want_ordered():
+    return 0 - 13
+end
+
+func nc_want_map():
+    return 0 - 14
+end
+
+func nc_want_array_map():
+    return 0 - 15
+end
+
+func nc_want_array_text():
+    return 0 - 16
+end
+
+func nc_want_array_map_text():
+    return 0 - 17
+end
+
+func nc_want_array_buffer():
+    return 0 - 18
+end
+
+-- What a word takes first.
+func nc_core_wants(name):
+    if equal(name, "get") or equal(name, "count") or equal(name, ".has"):
+        return nc_want_array_map_text()
+    end
+    if equal(name, "slice") or equal(name, ".find"):
+        return nc_want_array_text()
+    end
+    if equal(name, "set") or equal(name, ".remove"):
+        return nc_want_array_map()
+    end
+    if equal(name, ".keys") or equal(name, ".values"):
+        return nc_want_map()
+    end
+    return nc_want_array()
+end
+
+func nc_core_want_name(want):
+    if want == nc_want_writable():
+        return "what can be written as text"
+    end
+    if want == nc_want_comparable():
+        return "an array of what == compares"
+    end
+    if want == nc_want_ordered():
+        return "an array of numbers, text, bools or tuples of them"
+    end
+    if want == nc_want_map():
+        return "a map"
+    end
+    if want == nc_want_array_map():
+        return "an array or a map"
+    end
+    if want == nc_want_array_text():
+        return "an array or a string"
+    end
+    if want == nc_want_array_map_text():
+        return "an array, a map or a string"
+    end
+    if want == nc_want_array_buffer():
+        return "an array or a buffer"
+    end
+    return "an array"
+end
+
+-- --------------------------------------------------------------------
+-- Typing the calls
+-- --------------------------------------------------------------------
+
+-- The call idx of a word, or of a builtin that the core answers, once its n values are
+-- typed: name is the function it calls. One that can stop the program has one parameter
+-- more, the line of the call, which lowering adds (emit_user_call).
+func nc_core_call(cx, idx, name, n):
+    do nc_core_open(cx.pool, cx.nodes)
+    let callee = nc_core_lookup(cx, name)
+    if callee.2 > n:
+        do nc_infer_part(cx, n, nc_type_int())
+    end
+    return nc_infer_call_to(cx, idx, callee.1, callee.2)
+end
+
+-- Whether the core answers a call of get, count, slice, shorten or new_map with n values,
+-- the first of type t: any of a map, a third value for get, and a slice of an array.
+func nc_core_answers(pool, name, n, t):
+    if equal(name, "new_map") or (equal(name, "get") and n == 3):
+        return true
+    end
+    return (nc_core_is_map(pool, t) and not equal(name, "shorten")) or (equal(name, "slice") and nc_type_is_array(pool, t))
+end
+
+-- The call idx of one of the older words where the core answers it, its values typed.
+func nc_core_builtin(cx, idx):
+    let node = get(cx.nodes, idx)
+    do nc_core_mark(node)
+    return nc_core_call(cx, idx, nc_core_pick(cx, idx, get(node.1, 0)), count(node.2))
+end
+
+-- The call idx of a word that is no builtin: what it gives. The words that give nothing
+-- but insert and reverse, which are functions, are typed below.
+func nc_infer_word(cx, env, idx):
+    let node = get(cx.nodes, idx)
+    let name = get(node.1, 0)
+    let takes = nc_core_takes(nc_core_spoken(name))
+    if takes.1 >= 0 and (count(node.2) < takes.0 or count(node.2) > takes.1):
+        do nc_wrong_count(cx, idx)
+    end
+    if equal(name, ".show") or equal(name, ".stop"):
+        do nc_infer_pieces(cx, env, idx, 0)
+        do nc_infer_part(cx, 0, nc_type_string())
+        if equal(name, ".show"):
+            return nc_type_string()
+        end
+        return nc_core_call(cx, idx, ".stop_said", 1)
+    end
+    if not nc_infer_parts(cx, env, node.2):
+        cx.ended = cx.ended or cx.asks < 0
+        return nc_type_unknown()
+    end
+    if equal(name, ".like"):
+        do nc_note(cx, idx, nc_core_arg(cx, 0), 0)
+        return nc_core_arg(cx, 0)
+    end
+    if equal(name, ".insert") or equal(name, ".reverse") or equal(name, ".remove"):
+        do nc_core_kept(cx, idx)
+    end
+    let to = nc_core_pick(cx, idx, name)
+    if nc_zeros_width(cx.nodes, node) > 0:
+        return nc_type_string()
+    end
+    return nc_core_call(cx, idx, to, count(node.2))
+end
+
+-- print and write, which give nothing. The first that a path comes to is kept, for a
+-- value that main gives back would be printed after it (ERR 474).
+func nc_infer_says(cx, env, idx):
+    let node = get(cx.nodes, idx)
+    let takes = nc_core_takes(nc_core_spoken(get(node.1, 0)))
+    if count(node.2) < takes.0 or count(node.2) > takes.1:
+        do nc_wrong_count(cx, idx)
+    end
+    do nc_infer_pieces(cx, env, idx, 0)
+    if nc_infer_reached(cx) and cx.says == 0:
+        cx.says = idx
+    end
+end
+
+-- A node whose lowering depends on the copy gets one atom more.
+func nc_core_mark(node):
+    if not nc_core_marked(node):
+        do add(node.1, "by type")
+    end
+end
+
+func nc_core_marked(node):
+    return count(node.1) > 0 and equal(get(node.1, count(node.1) - 1), "by type")
+end
+
+-- The pieces that concat, extend, print, write, stop and show take, the kids of the call
+-- idx from i on: text as it is, a number written out, anything else as .text gives it.
+-- What each is in this copy is noted for lowering in two masks, bit k for kid k: the
+-- numbers, and those that go through .text. (Kid 64 of an extend has bit 0, for a shift
+-- goes by its count's last six bits, and kid 0, the buffer, needs none.)
+func nc_infer_pieces(cx, env, idx, i):
+    let numbers = 0
+    let others = 0
+    while i < count(get(cx.nodes, idx).2):
+        let t = nc_infer_piece(cx, env, idx, i)
+        if t == nc_type_int():
+            numbers = (numbers | (1 << i))
+        elif t != nc_type_string() and t != nc_type_unknown():
+            others = (others | (1 << i))
+        end
+        i = i + 1
+    end
+    if (numbers | others) != 0:
+        do nc_core_mark(get(cx.nodes, idx))
+        do nc_note(cx, idx, numbers, others)
+    end
+end
+
+-- One of them: its type. decimal(n) is text, the number being written as it stands
+-- there. A byte of text is a number that nobody wants to see (ERR 473).
+func nc_infer_piece(cx, env, idx, i):
+    let kid = nc_infer_kid(cx, idx, i)
+    if nc_is_decimal_piece(get(cx.nodes, kid)):
+        return nc_infer_decimal(cx, env, kid)
+    end
+    let t = nc_infer_expr(cx, env, kid)
+    if t == nc_type_int() and nc_infer_is_byte(cx, env, kid) and cx.asks < 0:
+        do nc_byte_piece(cx, kid)
+    end
+    if t == nc_type_int() or t == nc_type_string() or t == nc_type_unknown():
+        return t
+    end
+    if (nc_type_can(cx.pool, t) & nc_can_write()) == 0:
+        do nc_misfit(cx, 470, idx, i, t, nc_want_writable())
+    end
+    do nc_infer_part(cx, 0, t)
+    do nc_core_call(cx, nc_piece_key(kid), nc_core_for_type(cx, ".text", t), 1)
+    return t
+end
+
+-- decimal(n) or decimal(n, width), the older way to write a number among pieces: n is
+-- an int and width an int literal from 1 to 20 (449).
+func nc_infer_decimal(cx, env, idx):
+    let node = get(cx.nodes, idx)
+    if count(node.2) != 1 and count(node.2) != 2:
+        do nc_wrong_count(cx, idx)
+    end
+    if count(node.2) == 2 and nc_width_literal(cx.nodes, get(node.2, 1)) == 0:
+        do refuse_word(cx.pool, 449, node.3, "")
+    end
+    do nc_infer_want(cx, env, idx, 0, nc_type_int())
+    return nc_type_string()
+end
+
+-- The value of the int literal idx when it is a width that the instruction takes, from
+-- 1 to 20; 0 for any other node.
+func nc_width_literal(nodes, idx):
+    let node = get(nodes, idx)
+    if equal(node.0, "int") and parse_decimal(get(node.1, 0)) <= 20:
+        return parse_decimal(get(node.1, 0))
+    end
+    return 0
+end
+
+-- zeros(n, 3) with such a width is one instruction, as a piece too: that width, or 0
+-- for any other call, which the core answers.
+func nc_zeros_width(nodes, node):
+    if equal(node.0, "call") and equal(get(node.1, 0), ".zeros"):
+        return nc_width_literal(nodes, get(node.2, 1))
+    end
+    return 0
+end
+
+-- A piece that goes through .text has a call of its own beside the one it may be: that
+-- one is noted under the piece's node, this one under a number below zero.
+func nc_piece_key(node):
+    return 0 - 1 - node
+end
+
+-- The node that a call is noted under, or its piece's.
+func nc_call_node(key):
+    if key < 0:
+        return 0 - 1 - key
+    end
+    return key
+end
+
+-- --------------------------------------------------------------------
+-- Bytes of text (ERR 473)
+-- --------------------------------------------------------------------
+
+-- Whether node idx, an int just typed, is a byte of text and no number yet: a letter in
+-- single quotes, what get or index took from text, what a function gave back that took
+-- it, or a name that holds one. Any sum makes a number of it.
+func nc_infer_is_byte(cx, env, idx):
+    let node = get(cx.nodes, idx)
+    if equal(node.0, "name"):
+        return nc_class_env_lookup_info(env, get(node.1, 0)).2 == nc_type_byte()
+    end
+    return equal(node.0, "char") or cx.byte == idx
+end
+
+-- What a name holds that is given node idx, of type t.
+func nc_infer_held(cx, env, idx, t):
+    if t == nc_type_int() and nc_infer_is_byte(cx, env, idx):
+        return nc_type_byte()
+    end
+    return t
+end
+
+-- The copy being typed gives back a byte of text, so a call of it is one too: the copies
+-- that called it as if it gave a number are due again.
+func nc_infer_gives_byte(cx):
+    let copy = get(cx.copies, cx.at)
+    if not copy.byte:
+        copy.byte = true
+        for i in copy.waiting:
+            let caller = get(cx.copies, i)
+            caller.due = true
+        end
+    end
+end
+
+-- --------------------------------------------------------------------
+-- Literals
+-- --------------------------------------------------------------------
+
+-- [e1, e2, ...]: every item of the first one's type (ERR 436). The pairs of a map
+-- written out are typed so too, and there the key or the value is marked. Nothing is
+-- refused while the statement will be typed again (nc_infer_own_stmt): the type of an
+-- item in front may be known then. Where one stays unknown, or never comes back, the
+-- others say the type for lowering all the same: those in front of it are worked out,
+-- and stand in the array by then.
+func nc_infer_array(cx, env, idx):
+    let kids = get(cx.nodes, idx).2
+    let known = nc_infer_parts(cx, env, kids)
+    let first = nc_type_unknown()
+    for i, kid in kids:
+        let t = nc_core_arg(cx, i)
+        if first == nc_type_unknown():
+            first = t
+        elif t != first and t != nc_type_unknown() and cx.first >= count(cx.copies):
+            do nc_unlike(cx, kid, first, t, nc_core_arg(cx, 0) != nc_type_unknown())
+        end
+    end
+    if first != nc_type_unknown():
+        do nc_note(cx, idx, nc_type_intern_array(cx.pool, first), 0)
+    end
+    if not known:
+        return nc_type_unknown()
+    end
+    return nc_type_intern_array(cx.pool, first)
+end
+
+-- == or != of node idx, both sides of type t, a tuple or a record: by its parts.
+func nc_infer_same(cx, idx, t):
+    do nc_core_open(cx.pool, cx.nodes)
+    do nc_core_mark(get(cx.nodes, idx))
+    do nc_infer_part(cx, 0, t)
+    do nc_infer_part(cx, 1, t)
+    do nc_core_call(cx, idx, nc_core_for_type(cx, ".same", t), 2)
+    return nc_type_bool()
+end
+
+-- --------------------------------------------------------------------
+-- Changes that go wrong in silence
+-- --------------------------------------------------------------------
+
+-- ERR 476: do add(get(m, key, new_array(int)), x) changes an array that nobody holds
+-- when the key is not there. idx is the call that changes its first value.
+func nc_core_kept(cx, idx):
+    let node = get(cx.nodes, nc_infer_kid(cx, idx, 0))
+    if not (equal(node.0, "call") and equal(get(node.1, 0), "get") and count(node.2) == 3):
+        return
+    end
+    let other = get(cx.nodes, get(node.2, 2))
+    let made = equal(other.0, "array")
+    if equal(other.0, "call"):
+        let maker = get(other.1, 0)
+        made = equal(maker, "new_array") or equal(maker, "new_buffer") or equal(maker, "new_map") or equal(maker, ".written") or (equal(maker, "slice") and nc_type_is_array(cx.pool, nc_core_arg(cx, 0))) or equal(maker, ".rising") or equal(maker, ".falling") or equal(maker, ".keys") or equal(maker, ".values")
+    end
+    if made:
+        let texts = atoms1(nc_core_spoken(get(get(cx.nodes, idx).1, 0)))
+        for call in get(cx.copies, cx.at).calls:
+            -- What get looks in: an array or a map.
+            if call.0 == nc_infer_kid(cx, idx, 0): do say_add(texts, nc_type_name(cx.pool, cx.nodes, get(get(cx.copies, call.1).params, 0))) end
+        end
+        do refuse(cx.pool.source, 476, other.3, texts)
+    end
+end
+
+-- ERR 477: a call that never comes back as a value of a word that only answers. The word
+-- never comes to give its answer, and get works its third value out though it needs none.
+func nc_core_never_answers(cx):
+    for i, copy in cx.copies:
+        for call in copy.calls:
+            if get(cx.copies, call.1).returns == nc_type_unknown():
+                do nc_core_waits(cx, i, call.0)
+            end
+        end
+    end
+end
+
+-- The call idx in this copy never comes back: refused where a word waits for its value.
+func nc_core_waits(cx, copy, idx):
+    -- A node stands behind its kids.
+    let up = idx + 1
+    while not nc_int_array_has(get(cx.nodes, up).2, 0, count(get(cx.nodes, up).2), idx): up = up + 1 end
+    let user = get(cx.nodes, up)
+    if not equal(user.0, "call") or not nc_core_only_answers(get(user.1, 0)):
+        return
+    end
+    let texts = say_three(nc_core_spoken(get(user.1, 0)), nc_core_spoken(get(get(cx.nodes, idx).1, 0)), "")
+    if count(user.2) == 3 and equal(get(user.1, 0), "get") and get(user.2, 2) == idx:
+        do set(texts, 2, nc_type_name(cx.pool, cx.nodes, lowered_note(cx.copies, copy, up).1))
+    end
+    do refuse(cx.pool.source, 477, nc_infer_place(cx, idx), texts)
+end
+
+-- ERR 475: in the body of the for idx, which goes through the name or field items, a call
+-- that moves its items, unless every way on from it comes to a break or a return. This
+-- goes from the last statement up and gives back whether the loop is left for certain from
+-- the body's start on. leaves is whether it is behind the body, at_break and at_continue
+-- whether it is where those two lead: for a loop within, to what follows that one. What
+-- stands behind a return and the like never runs.
+func nc_moves_in_body(cx, idx, items, body, leaves, at_break, at_continue):
+    let stmts = get(cx.nodes, body).2
+    let i = 0
+    let ends = false
+    while i < count(stmts) and not ends:
+        ends = stmt_ends_return(get(stmts, i), cx.nodes)
+        i = i + 1
+    end
+    leaves = leaves or ends
+    while i > 0:
+        i = i - 1
+        let stmt = get(cx.nodes, get(stmts, i))
+        if equal(stmt.0, "break"):
+            leaves = at_break
+        elif equal(stmt.0, "continue"):
+            leaves = at_continue
+        elif is_loop_tag(stmt.0):
+            leaves = nc_moves_in_stmt(cx, idx, items, stmt, leaves, leaves, leaves, leaves)
+        else:
+            leaves = nc_moves_in_stmt(cx, idx, items, stmt, leaves, leaves, at_break, at_continue)
+        end
+    end
+    return leaves
+end
+
+-- The same for one statement, or one arm of an if, from its last part up. leaves is whether
+-- the loop is left from the statement's end on, and past whether it is where a condition
+-- does not hold: at the next arm, or at that end.
+func nc_moves_in_stmt(cx, idx, items, stmt, past, leaves, at_break, at_continue):
+    let before = past
+    let k = count(stmt.2)
+    while k > 0:
+        k = k - 1
+        let kid = get(stmt.2, k)
+        let node = get(cx.nodes, kid)
+        if equal(node.0, "body"):
+            before = nc_moves_in_body(cx, idx, items, kid, leaves, at_break, at_continue) and before
+        elif equal(node.0, "clause"):
+            before = nc_moves_in_stmt(cx, idx, items, node, before, leaves, at_break, at_continue)
+        elif equal(node.0, "else"):
+            before = nc_moves_in_stmt(cx, idx, items, node, true, leaves, at_break, at_continue)
+        elif not before:
+            do nc_moves_in_expr(cx, idx, items, kid)
+        end
+    end
+    return before
+end
+
+func nc_moves_in_expr(cx, idx, items, at):
+    let node = get(cx.nodes, at)
+    if equal(node.0, "call") and count(node.2) > 0:
+        let name = get(node.1, 0)
+        let cut = equal(name, "shorten")
+        if (cut or equal(name, ".remove") or equal(name, ".insert") or equal(name, ".reverse")) and nc_same_path(cx.nodes, get(node.2, 0), items):
+            -- A buffer takes shorten alone of these: the rest are refused where they stand.
+            let notes = get(cx.copies, cx.at).notes
+            if cut or nc_type_is_array(cx.pool, get(notes, nc_note_find(notes, idx)).1):
+                do nc_moves(cx, idx, items, at)
+            end
+        end
+    end
+    for kid in node.2:
+        do nc_moves_in_expr(cx, idx, items, kid)
+    end
+end
+
+-- Whether both nodes are the same name, or the same field of the same one.
+func nc_same_path(nodes, a, b):
+    let x = get(nodes, a)
+    let y = get(nodes, b)
+    if not equal(x.0, y.0) or not (equal(x.0, "name") or equal(x.0, "dot")):
+        return false
+    end
+    return equal(get(x.1, 0), get(y.1, 0)) and (equal(x.0, "name") or nc_same_path(nodes, get(x.2, 0), get(y.2, 0)))
+end

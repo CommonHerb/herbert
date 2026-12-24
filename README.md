@@ -39,14 +39,33 @@ make scope && ./build/scope
 - [Knock](examples/knock.md) asks whether a computer answers at an IPv4 address and port (`./build/knock 127.0.0.1 22`).
 - [The rundown sheet](examples/rundown_sheet.herb) times a show, story by story; its first comment says how to run it.
 
-To build your own program:
+To build your own program, put this in `hello.herb`:
+
+```herbert
+func main():
+    let days = ["Monday": 8, "Tuesday": 6]
+    do set(days, "Wednesday", 9)
+    for day, hours in days: do print(day, ": ", hours, " hours") end
+    do print("longest first: ", falling(values(days)))
+end
+```
 
 ```sh
-make program SOURCE=my-program.herb SUPPORT=everyday
+make program SOURCE=hello.herb
 ./build/program
 ```
 
-`SUPPORT=everyday` puts [the everyday library](lib/README.md#the-everyday-library) in front of it: files, arguments,
+It prints:
+
+```text
+Monday: 8 hours
+Tuesday: 6 hours
+Wednesday: 9 hours
+longest first: [9, 8, 6]
+```
+
+[The language guide](docs/LANGUAGE.md) starts with programs like this one. With `SUPPORT=everyday` behind it,
+`make program` puts [the everyday library](lib/README.md#the-everyday-library) in front of a program: files, arguments,
 text, spreadsheets, dates and times, JSON, the terminal's window and chance. What a program does not call adds nothing
 to it. [docs/BUILDING.md](docs/BUILDING.md) covers other support libraries, output names and source-file diagnostics,
 and [lib/README.md](lib/README.md) the reusable Herbert code the programs share. The windowed programs need an X11 or
@@ -57,7 +76,7 @@ and the desktop's display server and drivers are the host services Herbert relie
 
 - Whole numbers only (64-bit, and past the largest comes the smallest): no decimals.
 - Memory is not given back while a program runs; long-lived programs build their storage once and reuse it.
-- `==` compares numbers, true/false values and text, but not tuples, records or arrays.
+- `==` compares numbers, true/false values, text, and tuples and records of them, but not arrays or maps.
 
 Every rule and limit, with its error number, is in [the language guide](docs/LANGUAGE.md); its G items are the ones
 people hit first. The editor's own limits are in [the Notes guide](examples/notes.md).
@@ -76,13 +95,13 @@ people hit first. The editor's own limits are in [the Notes guide](examples/note
 
 ## Layout
 
-- `stack/`: Herbert source of the compiler (`stack/compiler/`, assembled into `stack/native_compile_fragment.herb`),
-  and the older interpreter and VM fragments the checks run.
+- `stack/`: Herbert source of the compiler (`stack/compiler/` and `stack/core.herb`, assembled into
+  `stack/native_compile_fragment.herb`), and the older interpreter and VM fragments the checks run.
 - `lib/` and `examples/`: the support libraries and the programs.
 - `bootstrap/seed/`: the committed compiler and its checksum.
 - `checks/`: the checks, written in Herbert, and their cases: programs with their right answers.
-- `tools/`: `scan.herb`, the allowlist scanner, and `reseed.herb`, the seed maker. No C, Python or shell source is
-  left.
+- `tools/`: `scan.herb`, the allowlist scanner, `reseed.herb`, the seed maker, and `core_text.herb`, which makes a part
+  of the compiler's source of another. No C, Python or shell source is left.
 - `BOOTSTRAP-ALLOWLIST`: every tracked file that is not `.herb`, checked by `make check`.
 
 A claim about Herbert counts when a check shows it; start with

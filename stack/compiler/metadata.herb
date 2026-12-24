@@ -431,6 +431,19 @@ record MetaScan:
     has_heap: int
 end
 
+-- GET (29) of a text is INDEX, with 1 for the words of its fault, and COUNT (30) of one
+-- is LENGTH. The text stands on top of the stack, or below get's position.
+func nc_meta_of_text(stack, instr):
+    let n = count(stack)
+    if instr.0 == 29 and n > 1 and get(stack, n - 2) == nc_type_string():
+        return (23, 1, 0)
+    end
+    if instr.0 == 30 and n > 0 and get(stack, n - 1) == nc_type_string():
+        return (22, 0, 0)
+    end
+    return instr
+end
+
 func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, code, new_array_meta, lines, i, n, stack, local_types, stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap, flow):
     while i < n:
         let line = get(lines, i)
@@ -456,6 +469,10 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
         let call_entry = (0, 0, 0)
         let heap_entry = (0, 0, 0)
         let instr = get(code, i)
+        if instr.0 == 29 or instr.0 == 30:
+            instr = nc_meta_of_text(stack, instr)
+            do set(code, i, instr)
+        end
         let op = instr.0
         if op == 17 or op == 18 or op == 19:
             if instr.1 <= i or instr.1 >= n:
@@ -835,7 +852,7 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             heap_entry = (5, elem_w, elem_t)
             stack = arr.1
         elif op == 63:
-            -- ARR_ADD_KEEP: add, leaving the array (a record) on the stack.
+            -- ARR_ADD_KEEP: add, leaving the array (a record, or one written out) on the stack.
             let val = nc_stack_pop(stack, line)
             if val.0 != 0:
                 return MetaScan(val.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
@@ -934,15 +951,23 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
                 return MetaScan(sw.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(sw.1, nc_type_int())
-        elif (op >= 58 and op <= 62) or op == 66 or op == 67 or op == 71:
+        elif op == 71:
+            -- SHORTEN: pops n and a buffer or an array, both of which start their
+            -- header with their length; pushes n.
+            let size = nc_meta_pop_expect(stack, nc_type_int(), line)
+            let kept = nc_stack_pop(size.1, line)
+            if kept.2 != nc_type_buffer() and not nc_type_is_array(pool, kept.2):
+                do nc_fail(437, line, "")
+            end
+            stack = nc_stack_push(kept.1, nc_type_int())
+        elif (op >= 58 and op <= 62) or op == 66 or op == 67:
             -- buffer_copy (66) pops dst, at, src, from, n: buffers at the first
             -- and third argument (remaining 1 and 3), ints elsewhere; pushes n.
             -- buffer_fill (67) pops b, n, v: a buffer first, ints after; pushes n.
-            -- shorten (71) pops b, n; pushes n.
             let arity = 1
             if op == 58:
                 arity = 7
-            elif op == 60 or op == 71:
+            elif op == 60:
                 arity = 2
             elif op == 61:
                 arity = 3

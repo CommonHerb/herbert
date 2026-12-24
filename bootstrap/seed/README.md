@@ -53,7 +53,7 @@ make reseed          # the seed maker (tools/reseed.herb, a Herbert program the
                      # 128 MiB, and give its answer to every case of make answers
                      # (but checks/rebuild.cases, which asks for the old seed);
                      # only then are gen1.seed and gen1.seed.sha256 replaced
-git add stack/compiler/*.herb stack/native_compile_fragment.herb \
+git add stack/core.herb stack/compiler/*.herb stack/native_compile_fragment.herb \
         bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
 make verify-local    # every check; what make reseed's last line asks
 ```

@@ -6,34 +6,111 @@ same checkout; the seed integrity pin lives in `bootstrap/seed/gen1.seed.sha256`
 every malformed program is diagnosed cleanly. What the tests check, and their limits, is in
 [VERIFYING.md](../VERIFYING.md).
 
-For a small tool that reads a file or its input and prints a page, look at Example 9 first: it is written on the
-everyday library (section 4, Files and the command line).
+Section 1 is where to start. For a small tool that reads a file or its input and prints a page, look at Example 9 next:
+it is written on the everyday library (section 4, Files and the command line).
 
 Sections 1–7 cover hosted programs, and every example in them is a complete program for the hosted compiler (Examples 8
 and 9 with library units in front). Section 8 covers a first line that starts `-- emit: `: the `ast-dump` inspection
 route, and the refusal of any other route name.
 
-## 1. What Herbert is
+## 1. Start here
 
-Herbert is a small, self-hosting statically-typed language whose gen-1 **seed is a compiler** (a freestanding x86-64 ELF): it reads Herbert **source on stdin** and writes a compiled native executable to `./a.out`. A program is a sequence of `func` definitions (and optional `record` declarations) with a zero-argument `func main()` entry point; what it gives back is printed, and a `main` that gives nothing prints nothing. Iteration is a `for` or `while` loop, or recursion. The seed implements the native subset described below; semantic coverage and runtime resource handling are not complete.
+```herbert
+func main():
+    do print("hello")
+end
+```
+**stdout:** `hello\n`
+
+A program starts at `func main():`. A line that ends in `:` opens a block and `end` closes it; `do` calls a function for what it does. Put this in `hello.herb`, make a program of it with `make program SOURCE=hello.herb`, and start it with `./build/program` (section 5).
+
+The next one counts votes, and uses most of what a small tool needs: `let` makes a name, `=` gives it a new value, and `for` goes through things.
+
+```herbert
+func main():
+    let votes = ["Ada": 5, "Bo": 9, "Cy": 5]
+    do set(votes, "Di", 2)
+    let total = 0
+    let order = new_array((int, string))
+    for name, n in votes:
+        total = total + n
+        do add(order, (-n, name))
+    end
+    for i, line in rising(order):
+        let n = -line.0
+        do print(i + 1, ". ", line.1, " ", n, " votes, ", n * 100 / total, "%")
+    end
+end
+```
+**stdout:** `1. Bo 9 votes, 42%\n2. Ada 5 votes, 23%\n3. Cy 5 votes, 23%\n4. Di 2 votes, 9%\n`
+
+**Writing.** `do print(...)` writes a line, and `do write(...)` the same without the end of the line. What stands between the brackets are **pieces**, up to 64 with commas between them; `print()` alone is an empty line. A text goes out as it is, a number as its digits, and any other value as a program would write it: `true`, `(1, "x")`, `[1, 2]`, `["a": 1]`, `Spot(x: 3, y: 4)`. Nothing is put between the pieces, so a blank is part of one: `print("total ", n)`. They are worked out left to right, each where it stands.
+
+- The same pieces go into `concat(...)`, which gives one text of them all, into `do extend(b, ...)`, which adds them to a buffer, and into `do stop(...)`, below. `show(x)` is the text of one value.
+- `zeros(7, 3)` is `007`, a number with zeros in front up to so many digits. It never cuts, and a minus sign comes on top: `zeros(-7, 3)` is `-007`.
+- Inside another value a text stands in quotes, with `\n`, `\t`, `\r`, `\0`, `\"` and `\\` in it written so, and any other control byte by its two hex digits, as `\x1b`. An array with nothing in it is `[]`, such a map `[:]`.
+- A buffer, which collects text a bit at a time (section 3), is no piece, and neither is a value that holds one (`ERR 470`): `freeze(b)` is its text.
+
+**Arrays.** `[3, 1, 2]` is an array: items in a row, each at its place, counted from 0. All are of the first one's type (`ERR 436`). They may stand on lines of their own, with no comma after the last. One with no items is made by their type, `new_array(int)` (`[]` is `ERR 224`).
+
+**Maps.** A map keeps values under keys: `["Ada": 5, "Bo": 9]`, or `new_map(string, int)` with nothing in it. The keys are numbers or texts (`ERR 471`), all of one kind (`ERR 436`), and the values anything, all of one type. A map keeps its keys in the order they came: a key that gets another value stays where it is, one taken out and put back goes to the end. The same key twice between the brackets stops the program: `herbert: line N: map: key "Ada" is there twice`. An array or a map that is written out in a function is made anew at each call, which takes memory that is not given back during a run (section 3, What takes heap): make a table once, in `main`, and hand it on.
+
+| The word | with an array | with a map | with a text |
+|---|---|---|---|
+| `count(x)` | how many items | how many keys | how many bytes |
+| `get(x, i)` | the item at place `i` | the value of key `i` | the byte at place `i`, a number |
+| `get(x, i, other)` | the same, and `other` when there is no such place | the same, and `other` when the key is not there | as with an array |
+| `has(x, y)` | whether an item is `y` | whether there is a key `y` | whether the text `y` stands in it |
+| `find(x, y)` | the first place of `y`, or -1 | | the same, `y` being a text |
+| `slice(x, from, to)` | a new array of the items at `from` up to, not including, `to` | | that part of it |
+| `do set(x, i, v)` | puts `v` in the place of item `i` | gives key `i`, new or not, the value `v` | |
+| `remove(x, i)` | takes item `i` out and gives it back | takes key `i` out and gives back its value | |
+| `do add(a, v)`, `do insert(a, i, v)` | puts `v` at the end; at place `i`, and the rest move up | | |
+| `do reverse(a)`, `do shorten(a, n)` | turns it round; keeps the first `n` items | | |
+| `keys(m)`, `values(m)` | | a new array of them, in the map's order | |
+| `join(a, between)` | one text of an array of texts, with the text `between` between them | | |
+
+- `for item in a:` goes through an array, `for i, item in a:` with its place, `for key, value in m:` through a map (Iteration, in section 3). So over an array of pairs two names are the place and the whole pair, not its parts: write `for pair in pairs: let name, n = pair`.
+- What is not there stops the program, and says so: `herbert: line N: get: position 9 out of range (count 3)`, or `herbert: line N: get: no key "Eve" in this map`. Ask first with `has`, or give `get` its third value. That one is worked out every time, needed or not, so `get(m, key, stop("no such name"))` would always stop, and is refused (`ERR 477`): to stop in words of your own, ask before it, `if not has(m, key): do stop("no such name") end`, or of an array `if i >= count(a)`.
+- An array and a map are shared (section 3): a function that adds to one it was given adds to the one its caller has. `slice(a, 0, count(a))` is a copy.
+- An array or a map that is made on the spot for `get`'s third value is nobody's: `do add(get(m, key, new_array(int)), x)` would lose `x` when the key is new, and is refused (`ERR 476`). So is `[1, 2]`, `slice(...)`, `keys(...)` or any other word there that makes a new one; what a function of your own makes there is not seen. Write `if not has(m, key): do set(m, key, new_array(int)) end` in front, and then `do add(get(m, key), x)`.
+- `count(m)`, `get(m, key)`, `set` and `remove` take about as long in a large map as in a small one. `find` and `has` look through an array item by item, and `insert` and `remove` move all the items behind.
+
+**Order.** `rising(a)` is a new array with the items of `a` in order, the smallest first, and `falling(a)` one with the largest first; `a` stays as it was, and equal items keep the order they had. In order go numbers, texts (byte by byte, so `"Zebra"` comes before `"apple"`), `false` before `true`, and tuples of these, by the first part that differs. So to order by one thing and then by another, collect tuples with the thing first, as the votes above: `(-n, name)` puts the most votes first, and names in order where the votes are equal. `rising(a, by)` puts any items in the order of a second array, as long as `a`: `rising(people, ages)`. So `falling(keys(votes), values(votes))` is the names in a map of votes, the most votes first. An array of records needs that form (`ERR 470`).
+
+**Letters.** A letter in a text is a number from 0 to 255, its byte: `get(s, 0)` is one, a `for` over a text gives them, and `'a'` in single quotes is 97. `letter(c)` is its text. Because one that is written out would be a number that nobody wants to see, a byte is refused as a piece (`ERR 473`): write `letter(c)`, or `c + 0` for the number. This holds for a name that was given one, also in an earlier pass of its loop, and for what a function gives back. A byte that was put into an array, a map, a tuple, a record or a function's parameter is a plain number there, and so is one that `buffer_get` reads: counting letters in a `map(int, int)` prints `104 1` for one h, so make `letter(c)` the key. An é is two bytes, and `count("é")` is 2.
+
+**Stopping.** `do stop("no such file: ", path)` ends the program from anywhere, with status 1 and its pieces on standard error behind the program's name: `tally: no such file: may.txt`. Nothing behind it runs, so a function may end with it where a `return` would stand. `do process_exit(0)` ends the program without a word, with status 0.
+
+**The words are not reserved.** `print`, `find`, `keys` and the others above are names that the language answers when your program has no function of that name. A `func find(...)` of your own is then the one that is called, everywhere in the program. (`new_map` and the names listed in section 2 are the language's alone.)
+
+**Older names,** which still stand in much of our own source, and mean what is beside them:
+
+| Older | Now |
+|---|---|
+| `do flogger(s)` | `do write(s)` |
+| `length(s)`, `index(s, i)` | `count(s)`, `get(s, i)` of a text; a fault says `index:` for `get:` |
+| `equal(a, b)` | `a == b` |
+| `decimal(n)`, `decimal(n, 3)`, as a piece | `n`, `zeros(n, 3)` |
 
 ## 2. THE SEED-NATIVE SUBSET (accept vs reject — read this first)
 
-Stay inside the **accept-list**. Unsupported or malformed programs are not guaranteed to fail cleanly in every case; the explicit boundaries below matter.
+Herbert is a small, statically typed language whose compiler is written in Herbert. The committed **seed** is that compiler as a finished x86-64 program: it reads Herbert source on standard input and writes a program to `./a.out` (section 5). A program is a row of `func` definitions, and of `record` declarations where it needs them, with a `func main()` where it starts; what `main` gives back is printed, and a `main` that gives nothing prints nothing. Stay inside the **accept-list**. Unsupported or malformed programs are not guaranteed to fail cleanly in every case; the explicit boundaries below matter.
 
 **ACCEPTED (proven to compile + run):**
 - `func NAME(params): <body> end`, with `func main()` taking **zero** params.
-- Statements: `let NAME = EXPR`, `let NAME, NAME = EXPR` (a tuple taken apart), `NAME = EXPR` (rebind existing), `return EXPR`, `return` alone, `do CALL(...)` (any call, for its effect; a result is discarded), `if/elif/else/end`, `while EXPR: ... end`, `for NAME in ITEMS: ... end`, `for PLACE, NAME in ITEMS: ... end`, `for NAME in START until STOP: ... end`, and inside a loop `break` and `continue`.
-- Infix arithmetic `+ - *` and all six comparisons `< <= > >= == !=` on `int` values, below zero too; `==` and `!=` also take two bools or two strings (§3, Comparing). `/ %` exist; a zero divisor ends the program with `herbert: line N: division by zero` (§3, Whole numbers). A minus sign goes in front of an int: `-x` is `0 - x`.
+- Statements: `let NAME = EXPR`, `let NAME, NAME = EXPR` (a tuple taken apart), `NAME = EXPR` (rebind existing), `return EXPR`, `return` alone, `do CALL(...)` (a call for its effect: a result is discarded, but `do` in front of a word that only gives an answer is `ERR 472`), `if/elif/else/end`, `while EXPR: ... end`, `for NAME in ITEMS: ... end`, `for PLACE, NAME in ITEMS: ... end`, `for NAME in START until STOP: ... end`, and inside a loop `break` and `continue`.
+- Infix arithmetic `+ - *` and all six comparisons `< <= > >= == !=` on `int` values, below zero too; `==` and `!=` also take two bools, two strings, two tuples or two records (§3, Comparing). `/ %` exist; a zero divisor ends the program with `herbert: line N: division by zero` (§3, Whole numbers). A minus sign goes in front of an int: `-x` is `0 - x`.
 - `for` and `while` loops (§3, Iteration), and self, non-tail and mutual (cross-function) recursion; see G2 for stack-use limits.
 - Tuples `(a, b, c)` as values and as `main`'s return; positional access `t.0 t.1 …` (chainable `t.2.0`).
+- Arrays and maps written out, `[e, e, ...]` and `[key: value, ...]`, with at least one item.
 - Records (`record NAME:`), shared by every name for one (§3).
-- Hosted builtins: `new_array` `add` `set` `count` `get` `length` `index` `slice` `concat` `extend` `shorten` `new_buffer` `append` `freeze` `flogger` `fwriter` `clogger` `stdin_read` `stderr_write` `process_exit`, and the byte-storage and Linux builtins `buffer_length` `buffer_get` `buffer_set` `buffer_copy` `buffer_fill` `buffer_address` `linux_syscall6` (§3). `decimal(n)` is a number written as a piece inside `concat` or `extend`, not a call of its own (§3, Text). `equal(a, b)` is the older way to write `a == b` for two strings, a builtin like the rest. Type syntax uses `int bool string buffer array`.
+- The words of section 1, and these: `new_array` `new_map` `new_buffer` `append` `extend` `concat` `shorten` `freeze` `stdin_read` `stderr_write` `process_exit` `fwriter` `clogger`, the byte-storage and Linux builtins `buffer_length` `buffer_get` `buffer_set` `buffer_copy` `buffer_fill` `buffer_address` `linux_syscall6` (§3), and the older `flogger` `length` `index` `equal` `decimal` (§1). Type syntax uses `int bool string buffer array map`.
 - `--` line comments, with a blank on each side of the dashes where they follow a value (`ERR 113` otherwise; §3).
 
-**Reserved builtin names.** Every builtin name is reserved as a function name: the hosted builtins above, and `decimal`. A `func` with one of those names is `ERR 429` (see below), and a `record` `ERR 447`. A local or parameter may still be named `stdin_read`.
+**Reserved names.** These cannot be the name of a function (`ERR 429`, see below) or a record (`ERR 447`): `new_array` `new_map` `new_buffer` `add` `set` `count` `get` `slice` `append` `extend` `concat` `shorten` `freeze` `stdin_read` `stderr_write` `process_exit` `fwriter` `clogger` `flogger` `length` `index` `equal` `decimal`, those that start with `buffer_` in the list above, and `linux_syscall6`. Any other word of section 1 may be. A local, a parameter or a field may have any of these names.
 
-**THE ERR-419 REJECT TRAP (the one newcomers hit first):** the native subset has **no list/cons/car/cdr primitives**. Any call to a name that is neither a user `func` you defined nor a recognized builtin is refused. This fires for `empty(x)`, `first(x)`, `rest(x)`, `plus(...)`, `map`, `head`, `nil`, etc. Exact message printed to **stderr**, with exit status **1**, empty stdout, and **no new `a.out`**:
+**A name that is no function (ERR 419).** There are **no list primitives** (`cons`, `first`, `rest`, `nil`, `map` over a list): an array and a `for` do their work. Any call of a name that is neither a function of the program nor a word of the language is refused, with the message on **stderr**, exit status **1**, empty stdout, and **no new `a.out`**:
 
 ```
 line 4: there is no function 'first'; write it yourself: func first(...): ... end (ERR 419)
@@ -41,9 +118,7 @@ line 4: there is no function 'first'; write it yourself: func first(...): ... en
                 ^^^^^
 ```
 
-Build sequences with `new_array(TYPE)` + `do add(a,x)` + `get(a,i)` + `count(a)` instead of list primitives. (User-defined functions ARE allowed and encouraged — ERR 419 means only "this name resolves to nothing.")
-
-**Native rejection examples:** wrong user-call or builtin arity `420` (for `concat` and `extend`, no piece or more than 64); `length`, `index` or `slice` given a buffer, or a buffer piece in `concat` or `extend`, `438`; an int or bool piece in `concat` or `extend`, or `decimal` of anything but an int, `430` (G13); `decimal` anywhere but directly inside `concat` or `extend`, or with a width that is not an int literal from 1 to 20, `449`; an `if` or `elif` condition, or an operand of `not`, `and` or `or`, that is not a bool `430` at its line; a function whose returns give different types `430` at the line of the return that differs; `==` or `!=` of anything but two ints, two bools or two strings `430` in words of its own (§3, Comparing); a function that can only call itself again `424` at its `func` line (§3, Calls that never come back); a user function calling `main` `421` at the call's line; `freeze/append/extend/shorten` on non-buffer `437`; `get/count/add/set` on non-array `435`; array element-type mismatch `436`; type mismatch e.g. `flogger` of a non-string `430`; a call that gives nothing used as a value `440` (§3, Giving nothing); tuple `.N` out-of-range/on-non-tuple, or a `let` with more or fewer names than the tuple has parts, `431`; `main` returning an array or a tuple containing an array, or exceeding the render-word cap `432`; a `for` loop's own name assigned `450`, a `for` through anything but an array, a string or a buffer `451`, a `let` or a `for` that makes a name which already has a value `452` (§3, Names); more than one input operation (`clogger`/`stdin_read` combined) `411`; nesting deeper than the compiler's limit of 2,000 levels `405`, reported at the first node past the limit (see G11); a function that gives a value on one path and nothing on another `406` (§3, Giving nothing). Code `429` is for the functions as a whole: one that has a builtin's name or is made twice, at its `func` line; `main` with parameters, at `main`'s line; and no `main` at all, for empty input too (when no other function-table rule broke first), the **program-level** `program: there is no func main(), where a program starts (ERR 429)`. Unknown variable names and assignment to an undefined name currently use `ERR 404`. For supported ordinary calls, argument count is checked before inspecting the arguments; `new_array` type syntax has its separate structural rules. These examples do not promise every malformed builtin invocation has a clean diagnostic or override earlier whole-program checks.
+**Native rejection examples:** a wrong number of values for a function or a word `420` (for a word that takes pieces, more than 64, or none but for `print`); a value of a wrong kind for a word: `470` a piece that has no text, or items that have no order or no `==`, `435` something else where an array, a map or a text belongs, `436` an item, `437` where `append`, `extend`, `freeze` or `shorten` wants a buffer, `438` a buffer given to `length`, `index` or `equal`, and `430` everywhere else; a map's key that is neither int nor string `471`; `decimal` anywhere but as a piece, or with a width that is not an int literal from 1 to 20, `449`; an `if` or `elif` condition, or an operand of `not`, `and` or `or`, that is not a bool `430` at its line; a function whose returns give different types `430` at the line of the return that differs; `==` or `!=` of two kinds, or of what holds an array, a map or a buffer, `430` in words of its own (§3, Comparing); a function that can only call itself again `424` at its `func` line (§3, Calls that never come back); a user function calling `main` `421` at the call's line; a call that gives nothing used as a value `440` (§3, Giving nothing); tuple `.N` out-of-range/on-non-tuple, or a `let` with more or fewer names than the tuple has parts, `431`; `main` giving back an array, a map, a buffer, a record or a tuple with one in it, or a tuple past the render-word cap, `432`, and any value when the program also prints `474` (§4(b)); a call that never comes back as a value of a word that only gives an answer `477` (§3, Calls that never come back); `do` in front of a word that only gives an answer, such as `do slice(a, 0, 1)`, `472`; in a loop through an array, a call that would move its items `475` (§3, Iteration); a `for` loop's own name assigned `450`, a `for` through anything but an array, a map, a string or a buffer, or through a map with one name, `451`, a `let` or a `for` that makes a name which already has a value `452` (§3, Names); more than one input operation (`clogger`/`stdin_read` combined) `411`; nesting deeper than the compiler's limit of 2,000 levels `405`, reported at the first node past the limit (see G11); a function that gives a value on one path and nothing on another `406` (§3, Giving nothing). Code `429` is for the functions as a whole: one that has a builtin's name or is made twice, at its `func` line; `main` with parameters, at `main`'s line; and no `main` at all, for empty input too (when no other function-table rule broke first), the **program-level** `program: there is no func main(), where a program starts (ERR 429)`. Unknown variable names and assignment to an undefined name currently use `ERR 404`. For supported ordinary calls, argument count is checked before inspecting the arguments; the types in `new_array` and `new_map` have structural rules of their own (`208`, `211`, `227`). These examples do not promise every malformed builtin invocation has a clean diagnostic or override earlier whole-program checks.
 
 **What a refusal looks like.** A program that is refused gets one refusal on **stderr**, an empty stdout, status **1** and no new `a.out` (an old one stays as it was; its being there is not success):
 
@@ -58,14 +133,14 @@ line 8: 'func' comes while it is still open
 
 The first line says what is wrong, what to do about it and the number of the rule. Under it stand line N of the source, set in by 4, and a mark under the place. When another place explains the first, one or two more such blocks follow, without a number. A mistake that is no line's starts `program: `. One mistake is told a run: the first that the compiler meets, which need not be the first in the source.
 
-- A name, a function, a field or a word that is not there is answered with the nearest that is, when at most three of its letters, and at most a third of them, differ; one that is read and that the function which makes the call has is said to be that function's own. Words and signs of other languages (`print`, `split`, `else if`, `+=`, `&&`, `[`) are answered with Herbert's or the library's, unless a function of the program is near the word.
+- A name, a function, a field or a word that is not there is answered with the nearest that is, when at most three of its letters, and at most a third of them, differ; one that is read and that the function which makes the call has is said to be that function's own. Words and signs of other languages (`println`, `split`, `else if`, `+=`, `&&`, `a[i]`) are answered with Herbert's or the library's, unless a function of the program is near the word.
 - A value of a wrong type is named with its own type and the one that belongs there. When it came in as a parameter, the call that gave it is what is marked, up through the calls to where the value comes from, and the line that uses it comes last. When the function called there only hands the value on, the line that does so stands between the two.
 - It is the other way round, the line that uses it first and the call second, when the function itself also uses that parameter as what it was given: a number that is compared with `> 10` and then joined to text, a text that a `for` goes through on a line above and that is then added to, a text that it hands to a function which compares it. Only what is certain counts: a `for` does not say whether an array or a text was meant, and what stands behind a `return` says nothing. It is so too when the function gives the parameter another value or has two of them the wrong way round in a call; and for what a value is asked for: `==`, a part it does not have (`t.0`, `p.x`), a `for` through it. A value that a call gave back mostly shows the `return` it came from second, also when it is a part of a tuple that a `let` gave a name (`result.1`) or took apart. Any other that was given another name first, or was taken out of an array or a loop, is marked where it is used.
 - Two `return`s that disagree show each other, a call that gives nothing shows where its function comes back without a value (one of the library's does not), a name made twice shows the first, a name that cannot take a value shows where it was made, and a mistake in a function called with several types shows the call that gave these.
 - A missing or extra `end` is found by how far the lines are indented. Nothing else reads that, and only once the program is refused: a program whose blocks match may be indented as you like. When it tells nothing, the innermost open block is named; and when the lines inside that block are not indented at all, the refusal says so.
 - In what is shown, a tab stays a tab, and of a line longer than 120 bytes, 120 are shown. A control byte is `?`, and so is each byte that is part of no UTF-8 character, and each character that cannot be seen or that turns the line round. Each character before the mark that is drawn two columns wide, as Chinese letters and emoji are, puts it a column too far left. In the words, what stands beside the mark is cut at 40 bytes and any other text of the program at 140. A place further than 65,534 bytes into a line is marked there, and a sign there is called `...` in the words.
 
-The numbers: `101`–`111` and `113` for characters, literals and comments (an unknown escape is `104`, and a `\x` without two hex digits after it `line N: \x needs two hex digits (ERR 111)`, G10); `201`–`219` and `311` for how a program is built (`203` a missing `end`, `215` a missing `:`); from `404` on for names, types and limits. The whole source is checked for the first kind, and for more than 3,000 open brackets and blocks (`405`, G11), then for the second, then for `442`, `405`, `429` and `447`, and last the functions that `main` reaches for the rest. Functions nothing calls and statements after a return are checked for how they are built, but do not receive uniform semantic checking. The refusal of an unknown `-- emit:` route is described in §8.
+The numbers: `101`–`111` and `113` for characters, literals and comments (an unknown escape is `104`, and a `\x` without two hex digits after it `line N: \x needs two hex digits (ERR 111)`, G10); `201`–`219`, `224`–`227`, `229` and `311` for how a program is built (`203` a missing `end`, `215` a missing `:`, `224` to `226` brackets that make no array and no map, `229` an `a[i]`); from `404` on for names, types and limits. The whole source is checked for the first kind, and for more than 3,000 open brackets and blocks (`405`, G11), then for the second, then for `442`, `405`, `429` and `447`, and last the functions that `main` reaches for the rest. Functions nothing calls and statements after a return are checked for how they are built, but do not receive uniform semantic checking. The refusal of an unknown `-- emit:` route is described in §8.
 
 Checked input failure prints `compiler: stdin read failed (errno N)\n`; output-publication failure prints `compiler: output publication failed\n`. Both use stderr, empty stdout and status 1, and preserve the previous output before publication.
 
@@ -75,7 +150,7 @@ This guide describes the production hosted compiler, not the separate older Klon
 
 ## 3. Grammar & primitives
 
-**The only function keyword is `func`. There is NO `fn`/`func` alternative; the loop keywords are `for` and `while` (no `loop`).** 22 reserved words: `func let return do if elif else end while for break continue and or not true false int bool string buffer array`. `record` is not reserved: it is recognized only as the first word of a top-level `record NAME:` declaration and is an ordinary name everywhere else. So are `in` and `until`, which mean something only in the header of a `for`.
+**The only function keyword is `func`; the loop keywords are `for` and `while`.** 22 reserved words: `func let return do if elif else end while for break continue and or not true false int bool string buffer array`. `record` is not reserved: it is recognized only as the first word of a top-level `record NAME:` declaration and is an ordinary name everywhere else. So are `in` and `until`, which mean something only in the header of a `for`, and `map`, only in a type.
 
 ```
 program := (func | record)*
@@ -88,10 +163,10 @@ stmt    := 'let' NAME '=' expr        -- a new name (one that has a value alread
          | NAME ('.' PART)* '.' FIELD '=' expr   -- change one field of a record (programs that declare records); PART is a field or a place in a tuple
          | 'return' expr             -- leave the function and give a value
          | 'return'                  -- leave it and give nothing: the last thing in its block
-         | 'do' call                 -- one call for its effect; any result is discarded
+         | 'do' call                 -- one call for its effect, a result is discarded (of a word that only gives an answer = ERR 472)
          | 'if' expr ':' body ('elif' expr ':' body)* ('else' ':' body)? 'end'
          | 'while' expr ':' body 'end'  -- repeat body while expr (a bool) is true; a let inside body ends with it
-         | 'for' NAME (',' NAME)? 'in' expr ':' body 'end'   -- body for each item; of two names the first is its place, from 0
+         | 'for' NAME (',' NAME)? 'in' expr ':' body 'end'   -- body for each item; of two names the first is its place, from 0, or a map's key
          | 'for' NAME 'in' expr 'until' expr ':' body 'end'  -- body for each int from the first up to, not including, the second
          | 'break' | 'continue'      -- inside a loop only: leave the innermost one, or go on with its next pass
 ```
@@ -107,30 +182,30 @@ func pair(n):
     return (n, n * n)
 end
 
-func show(n):
+func tell(n):
     if n < 0: return end
     let root, square = pair(n)
-    do flogger(concat(decimal(root), " times itself is ", decimal(square), "\n"))
+    do print(root, " times itself is ", square)
 end
 
 func main():
-    do show(-3)
-    do show(4)
+    do tell(-3)
+    do tell(4)
 end
 ```
 **stdout:** `4 times itself is 16\n`
 
 - A `return` alone is the last thing in its block, known by the `end`, `elif` or `else` after it (`ERR 204` when another statement follows).
-- Used as a value, a call that gives nothing is `line N: 'show' gives nothing back, so it cannot be used as a value; call it on a line of its own, do show(n), or let it give one with a return (ERR 440)`. The builtins under VOID below follow the same rule.
-- A `return` with something behind it wants a value too, in `main` as anywhere. `return f(x)` where `f` gives nothing is `line N: 'f' gives nothing back, so there is no value to return: let it give one, below, or write do f(x) and a return to leave here (ERR 440)`, with the line where `f` comes back shown under it: so a `return` that was forgotten there is found. `return add(a, x)` is refused as well.
-- A function gives a value on every path or on none: `line N: function 'f' gives a value on one path and nothing on another; give one on every path, or on none (ERR 406)`, at the `return` that does not go with the one before it, or at the function's `end` when a path comes to it.
+- Used as a value, a call that gives nothing is `line N: 'tell' gives nothing back, so it cannot be used as a value; call it on a line of its own, do tell(...), or let it give one with a return (ERR 440)`. The words under What gives nothing, below, follow the same rule.
+- A `return` with something behind it wants a value too, in `main` as anywhere. `return f(x)` where `f` gives nothing is `line N: 'f' gives nothing back, so there is no value to return: let it give one, below, or write do f(...) here, and the return on a line of its own (ERR 440)`, with the line where `f` comes back shown under it: so a `return` that was forgotten there is found. `return print(x)` and `return add(a, x)` are refused as well; `return stop(...)` may stand, for it never comes back (below).
+- A function gives a value on every path or on none: `line N: function 'f' gives a value on one path and nothing on another; give one on every path, or on none (ERR 406)`, at the `return` that does not go with the one before it, or at the function's `end` when a path comes to it. A value that is made of what the function itself gives is one here: `func sum(n): if n > 0: return n + sum(n - 1) end end` lacks a `return` at its end, and that is what is told, not `440`.
 - A `main` that gives nothing prints nothing, and the program ends with status 0.
 
-**What ends a path.** `return`, `break` and `continue`; `do process_exit(n)`; a call that never comes back (below), wherever in a statement it is worked out; and `while true:` with no `break` of its own, which goes on for ever or until a `return` (a `break` in a loop inside it is that loop's). An `if` with an `else` ends one when every arm does. Any other loop ends none, whatever its body does, since it may make no pass. What follows a `return`, a `break`, a `continue` or such a `while true:` in its block never runs and is not typed: `return x` followed by `let y = "a" + 2` compiles. A function nothing calls is not checked.
+**What ends a path.** `return`, `break` and `continue`; `do stop(...)` and `do process_exit(n)`; a call that never comes back (below), wherever in a statement it is worked out; and `while true:` with no `break` of its own, which goes on for ever or until a `return` (a `break` in a loop inside it is that loop's). An `if` with an `else` ends one when every arm does. Any other loop ends none, whatever its body does, since it may make no pass. What follows a `return`, a `break`, a `continue` or such a `while true:` in its block never runs and is not typed: `return x` followed by `let y = "a" + 2` compiles. A function nothing calls is not checked.
 
 **A local's class after an `if`.** Rebinding may move a local between `int` and `bool` (`let y = 5` then `y = c`), but when an `if` ends, the local must have one class on every path that reaches its `end`, including the path that skips an `if` with no `else`. An arm that ends in `return`, `break`, `continue` or a call that never comes back does not count, and an arm may change the class and change it back. Otherwise the program is refused with `line N: after this 'if' the name 'y' is a bool on one path and an int on another; keep one type (ERR 430)` at the `if` line, even when the local is never read again or is given an `int` again after the `end`; the conformance cases `c03-join-unused-after-join` and `c03-join-reset-before-use` pin those two refusals as intended. A `let` inside an arm makes a new local that ends with the arm and does not count. A loop has the same rule at its `end` (see Iteration).
 
-**Comparing.** `==` and `!=` take two ints, two bools or two strings and give a bool. Two strings are equal when they hold the same bytes. In a function called with different types, each call compares by its own:
+**Comparing.** `==` and `!=` take two ints, two bools or two strings, or two tuples or two records of one type, and give a bool. Two strings are equal when they hold the same bytes, two tuples and two records when all their parts are, each part compared so. In a function called with different types, each call compares by its own:
 
 ```herbert
 func same(a, b):
@@ -139,38 +214,33 @@ end
 
 func main():
     let word = concat("ne", "ws")
-    return (word == "news", word != "", (1 < 2) == true, same(3, 3), same("a", "b"))
+    return (word == "news", (1 < 2) == true, same(3, 3), same("a", "b"), same((1, word), (1, "news")))
 end
 ```
-**stdout:** `(true, true, true, true, false)`
+**stdout:** `(true, true, true, false, true)\n`
 
-Anything else is refused at its line, naming what stands on the two sides: `line N: == and != compare two of one kind; here string and int (a letter in single quotes, 'a', is an int) (ERR 430)`; once more than 60 bytes of a type stand there, its parts still to come are left out, and `...)` stands for them. Tuples, records, arrays and buffers have no `==`: compare their parts. `<`, `<=`, `>` and `>=` take ints only.
+Anything else is refused at its line, naming what stands on the two sides: `line N: == and != compare two of one kind; here string and int (a letter in single quotes, 'a', is an int) (ERR 430)`; once more than 60 bytes of a type stand there, its parts still to come are left out, and `...)` stands for them. Arrays, maps and buffers have no `==`, nor has a tuple or a record that holds one: compare what is in them. `<`, `<=`, `>` and `>=` take ints only; `rising` puts other things in order (§1).
 
-**Calls that never come back.** A function that ends the program, or goes on for ever, never comes back to its caller, so a call of it may stand wherever a value may, whatever type is wanted there (bound with `let`, behind `return`, as an argument or a condition, after `or`), and it may end a function or an arm where a `return` would.
+**Calls that never come back.** A function that ends the program, as `stop` does, or goes on for ever, never comes back to its caller, so a call of it may stand wherever a value may, whatever type is wanted there (bound with `let`, behind `return`, as an argument or a condition, after `or`), and it may end a function or an arm where a `return` would. One place is refused, a value of a word that only gives an answer (those that `do` refuses, `ERR 472`), as in `count(stop("x"))`: the word would never come to its answer, and `get` works out its third value though it needs none (`ERR 477`).
 
 ```herbert
-func stop(why):
-    do stderr_write(concat(why, "\n"))
-    do process_exit(1)
-end
-
 func word(n):
     if n == 1: return "one" end
     if n == 2: return "two" end
-    do stop("no word for that number")
+    do stop("no word for ", n)
 end
 
 func main():
     let n = 2
     let known = n < 9 or stop("that number is too big")
-    return (word(n), known)
+    do print(word(n), " ", known)
 end
 ```
-**stdout:** `("two", true)`
+**stdout:** `two true\n`
 
-- The compiler finds these functions by itself: a function never comes back when every way through it comes to a `process_exit`, to a `while true:` that nothing leaves, or to a call of another such function. `process_exit` itself is a statement of its own and no value (`ERR 440`). A `return` behind such a call is never reached and says nothing of what the function gives, and neither does one that needs its value, like `return 1 + stop("...")`. One that can only call itself again, like `func sum(n): return n + sum(n - 1) end`, is refused at its `func` line, even if the call is under an `if` that is never taken: `line N: function 'sum' can never return: every way through it makes a call that never ends; give it a return that makes no such call (ERR 424)`. To run for ever, write `while true:`. A raw system call that ends the program is not counted.
+- The compiler finds these functions by itself: a function never comes back when every way through it comes to a `stop` or a `process_exit`, to a `while true:` that nothing leaves, or to a call of another such function. `process_exit` itself is a statement of its own and no value (`ERR 440`). A `return` behind such a call is never reached and says nothing of what the function gives, and neither does one that needs its value, like `return 1 + stop("...")`. One that can only call itself again, like `func sum(n): return n + sum(n - 1) end`, is refused at its `func` line, even if the call is under an `if` that is never taken: `line N: function 'sum' can never return: every way through it makes a call that never ends; give it a return that makes no such call (ERR 424)`. To run for ever, write `while true:`. A raw system call that ends the program is not counted, and neither is a word that may stop it for a fault, as `get` does when nothing is there.
 - Such a call ends its path, as a `return` does. After `or` and `and` it may not be reached, so there it ends none. What follows it on its path is left out of the program, though text written there may stay in it, and so is a function called only from there.
-- What is left out is still checked: `do stop("x")` and then `return 1 + "a"` is refused (`ERR 430`). A loop there may leave a name of another type, since no pass of it comes to its end. Only what has no type cannot be: a name whose value comes from such a call, as in `c = stop("x")`, a function called only with a value that is never made, as in `f(stop("x"))`, and, after an `if` that no path comes out of, one of them ended by such a call, the names from before it.
+- What is left out is still checked: `do stop("x")` and then `return 1 + "a"` is refused (`ERR 430`). A loop there may leave a name of another type, since no pass of it comes to its end. Only what has no type cannot be: a name whose value comes from such a call, as in `c = stop("x")`, a function called only with a value that is never made, as in `f(stop("x"))`, a pair of a map that has one in it, as in `[true: stop("x")]`, and, after an `if` that no path comes out of, one of them ended by such a call, the names from before it. And two refusals wait for a path that comes there: `ERR 477`, and `ERR 473` for a letter that comes round a loop.
 - A function that can only read past the end of an empty array never comes back either, whatever `TYPE` is: its every `return` is `get(X, i)`, with `let X = new_array(TYPE)` at the top level of its body before that return and `X` named nowhere else in it, and no path comes to its `end`. A call of it stops the program with `get`'s message. `main` is not treated this way.
 
 **Comments:** `--` to end of line only. No block comments. After a value, any other name (the `in` and the `until` of a `for` are none), a `)` or a `return` on the same line the two dashes want a blank before them and one after (or the end of the line): `a--1` would be `a` and a comment, `i--` takes nothing away and `return --5` would give nothing, so all three are refused, the first with `line N: '--' starts a comment: put a blank on each side of it, or write 'a - -1' to take away a number below zero (ERR 113)`. With its blanks it is a comment, whatever was meant: `x -- 1` is `x`. A first line that starts `-- emit: ` is not a comment: it selects the compiler's `ast-dump` route or is refused (§8).
@@ -179,12 +249,12 @@ end
 `bitwise (& | ^ << >>)` < `or` < `and` < `cmp (== != < > <= >=)` < `add (+ -)` < `mul (* / %)` < `prefix (not, ~, -)` < `dot (.N, .FIELD)` < atom.
 - **Three signs stand in front of a value:** `not` (a bool), `~` (every bit of an int turned over) and `-` (`-x` is `0 - x`). They bind tighter than `*` and looser than `.`, so `-t.1 * 2` is `(-(t.1)) * 2`; `x - -3` and `- -x` need their blank, since `--` starts a comment.
 - **Bitwise/shift operands must be parenthesised/atomic and single-class.** Unparenthesised mixing like `a & b | c`, `a << 2 + 3`, `x & 1 == 0` is rejected `ERR 442`. Fully-parenthesised forms parse: `(a & b)`, `(x << 2)`.
-- **Atoms:** integer literal, char literal `'x'` (a byte value / int), string literal `"…"` (escapes: G10), `true`, `false`, a bare NAME, a call `NAME(args)`, or a parenthesised group/tuple.
+- **Atoms:** integer literal, char literal `'x'` (a byte value / int), string literal `"…"` (escapes: G10), `true`, `false`, a bare NAME, a call `NAME(args)`, a parenthesised group/tuple, or an array `[e, e]` or a map `[k: v, k: v]` written out (a new one each time it is worked out; each item where it stands, left to right).
 - **`and` and `or` stop once the answer is known.** The right side of `a and b` is not evaluated when `a` is false, nor the right side of `a or b` when `a` is true, so `i < n and buffer_get(b, i) == 1` is safe at `i == n`. Observed on the committed seed (2026-11-08) with probes whose right side reads past the end of a one-byte buffer at `i == n`: none faulted with the guard as the condition of an `if`, an `elif` and a `while`, bound with `let` (`and` and `or`), returned, passed as an argument, and nested as `(i < n and (n > 0 and buffer_get(b, i) == 1)) or false`; the same read with a guard that lets it through (`i <= n and …`) stopped with `herbert: line 6: get: position 1 out of range (count 1)`; and a right side that writes to stderr wrote only when its value was needed (`true and …`, `false or …`), never after `false and` or `true or`. The cases `flow-short-circuit-and-or-stack-join` and `flow-short-circuit-or-and-stack-join` in `checks/language.cases` hold it.
 
 **Whole numbers.** An `int` goes from -9223372036854775808 to 9223372036854775807: 64 bits, one of them the sign. There is no other kind of whole number. One written out past either end is refused: `line N: this number does not fit: an int goes from -9223372036854775808 to 9223372036854775807 (ERR 103)`. What `+`, `-` and `*` work out past an end goes round to the other end without a word: `9223372036854775807 + 1` is -9223372036854775808.
 
-**Below zero.** Comparisons, `decimal(n)`, `main`'s result and the messages of a stopped program all know the sign. Dividing keeps to one rule on both sides of 0:
+**Below zero.** Comparisons, `print`, `main`'s result and the messages of a stopped program all know the sign. Dividing keeps to one rule on both sides of 0:
 
 - **`/` rounds down**, to the next whole number below, and not toward 0: `7 / 2` is 3 and `-7 / 2` is -4.
 - **`%` is what is left over then**, so `a / b * b + a % b` is always `a`. For a divisor above 0 it is from 0 up to the divisor and never below 0: `-7 % 2` is 1, for -7 is 1 above -4 times 2. (For a divisor below 0 it is from 0 down: `7 % -2` is -1.)
@@ -194,8 +264,8 @@ That way the steps are as wide below 0 as above it, and `n % 7` is a day of the 
 ```herbert
 func main():
     let swing = 47 - 52
-    if swing < 0: do flogger(concat("down ", decimal(-swing), "\n")) end
-    return (swing, -7 / 2, -7 % 2, -1 % 7)
+    if swing < 0: do print("down ", -swing) end
+    do print((swing, -7 / 2, -7 % 2, -1 % 7))
 end
 ```
 **stdout:** `down 5\n(-5, -4, 1, 6)\n`
@@ -232,35 +302,35 @@ func main():
     let home = Spot(3, 4)
     let ship = Ship(home, "Ada")
     do move(ship, 10)
-    let ships = new_array(Ship)
-    do add(ships, ship)
+    let ships = [ship]
     for one in ships: one.name = "Bea" end
-    return (home.x, ship.name)
+    do print(home.x, " ", ship)
 end
 ```
-**stdout:** `(13, "Bea")`
+**stdout:** `13 Ship(at: Spot(x: 13, y: 4), name: "Bea")\n`
 
 - Field types use the TYPE syntax below plus record names, also of records declared later. A record has at least two fields, with distinct names (`ERR 213`, `ERR 447`); one value that is to be shared goes in an array of one item.
 - `Spot(e1, e2)` makes one, positionally, with exactly one argument per field (`ERR 420` otherwise) of the field's type (`ERR 430` otherwise). Two made alike are two. To have one like another, make it from the fields: `Spot(p.x, p.y)`.
 - `e.FIELD` reads a field and chains (`ship.at.x`, `get(ships, 0).name`). A record's fields are read by name: `p.0` is `ERR 445`. An unknown field is `ERR 444`; a field name on a value that is not a record is `ERR 446`.
 - `p.FIELD = e` changes the field, and so does `a.b.FIELD = e`, however deep, also through a place in a tuple (`t.0.x = 1`): a name first, then fields and places, last a field. The record is found first, then `e` is worked out. An item of an array gets a name first: `let p = get(a, i)`, then `p.x = e` (`get(a, i).x = e` is `ERR 212`).
-- Records are nominal: a `Spot` is not a `(int, int)` and not another record with the same fields (`ERR 430`, or `ERR 433` where the width differs). They have no `==`: compare their fields. A polymorphic function called with two different records compiles one copy for each.
-- `main` cannot give one back (`ERR 432`): give back its fields, `return (p.x, p.y)`, or write them out.
-- A record holds no other of its own kind, directly or through other records, since then none could ever be made; and one that holds an array of its own kind cannot be built yet (both `ERR 447`). Keep them all in one array, and in each the places of the others there: `inside: array(int)`.
+- Records are nominal: a `Spot` is not a `(int, int)` and not another record with the same fields (`ERR 430`, or `ERR 433` where the width differs). `==` asks whether all the fields are equal, not whether it is one record or two. A polymorphic function called with two different records compiles one copy for each.
+- `main` cannot give one back (`ERR 432`): write it out, `do print(p)`.
+- A record holds no other of its own kind, directly or through other records, since then none could ever be made; and one that holds an array or a map of its own kind cannot be built yet (both `ERR 447`). Keep them all in one array, and in each the places of the others there: `inside: array(int)`.
 - **What one costs:** each one made takes 24 bytes of the heap and 8 for each word of its fields (a string is 2 words, a tuple its parts together, anything else 1), and nothing is given back during a run: about 94 million records of two numbers fill the heap. So a loop that runs as long as the program does makes its records before it and changes their fields, and a small value made over and over in a calculation, a point or a pair, is better a tuple, which takes nothing. Handing a record on, reading a field and changing one take nothing.
 - A record and a function, two records, or a record and a builtin may not share a name (`ERR 447`, which names the problem); different records may reuse a field name. A malformed declaration is structural `ERR 213`, and so is `ref record NAME:`, the way a shared record was declared before all of them were. Making a record is not a statement: `do Spot(1, 2)` is `ERR 448`.
 - Field syntax and record type names are available only in a program that declares a record; elsewhere they stay `ERR 206`, `ERR 211` and `ERR 212`.
 
-**Arrays / buffers / strings (the growable collections):**
-- `new_array(TYPE)` — the type arg is mandatory (`new_array()` = ERR 208). Grow with `do add(a, v)`; read `get(a, i)`; size `count(a)`; replace an entry with `do set(a, i, v)`.
-- `do set(a, i, v)` replaces entry `i` of `a` with `v` in place: no growth and no allocation, and aliases see the change, as they see an `add`. `i` is an int (`ERR 430` otherwise) and `v` must be of the array's element type (`ERR 436`); like `add` it is void (`ERR 440` as a value) and takes exactly its three arguments (`ERR 420`). A position at or past `count(a)` ends the program as `get` does, with `herbert: line N: set: position P out of range (count C)`. Added 2026-10-31.
-- `new_buffer()` — a growable byte buffer, empty, with room (its capacity) for 2 bytes before it first grows. `do append(buf, byteVal)` appends one byte and `do extend(buf, …)` text (Text, below); `freeze(buf)` yields an **immutable string**.
-- Strings: `length(s)`, `index(s, i)` (returns the byte), `s1 == s2` (Comparing, above) and `slice(s, from, to)`, the bytes of `s` from `from` up to, but not including, `to`, as a string. A slice is a view: it shares its bytes with `s`, copies nothing, takes no heap, and stays good for the whole run, because strings never change. `slice(s, i, i)` is `""` for any `i` up to `length(s)`. It needs `from <= to <= length(s)`, checks `to` first, then `from`, and never shortens a cut to fit: `to` past the end stops the program with `herbert: line N: index: position TO out of range (length LEN)`, and `from` past `to` with `herbert: line N: index: position FROM out of range (length TO)`, where the length named is the cut's end. `s` must be a string (`ERR 438` for a buffer, `ERR 430` otherwise) and both positions ints (`ERR 430`).
-- Arrays, buffers and records are **shared**: a change made through one name is seen through every other. Numbers, bools, strings and tuples are copied; a tuple's parts that are shared stay so. The current hosted allocator does not reclaim discarded allocations during a run; bounded tail-call stack use does not imply bounded heap use. Avoid allocation-heavy unbounded loops. A program reserves the heap, one 3.5 GiB reservation made when it starts, only if its reachable code builds an array, a buffer or a record, calls `concat`, or reads input (`clogger`, `stdin_read`); the reservation is made whether or not that code runs. When the heap is used up, `clogger()` input larger than the heap left included, the program stops with `herbert: out of memory (the 3.5 GiB heap is used up)` on stderr and exit status 1; if the reservation itself fails (an address-space limit below 3.5 GiB), it stops with `herbert: cannot reserve the 3.5 GiB heap` and exit status 1, before `main` runs. Both messages are best effort, as in §4(a): with stderr closed the 1 is silent, and with stderr a pipe whose reader has gone the program is killed by SIGPIPE unless SIGPIPE is ignored or blocked.
-- Runtime `get`, `set`, `index`, `slice` and `shorten` check bounds; `append` checks the byte is in `0..255`. A violation terminates the generated program with a located diagnostic on stderr and exit status 1: `herbert: line N: get: position P out of range (count C)` (`set:` for an array's `set`; the buffer builtins, `shorten` among them, use the `get` wording), `herbert: line N: index: position P out of range (length L)` for a string (`slice` uses it too), and `herbert: line N: append: byte value V out of range 0..255`. A position or a byte below zero is out of range like any other, and is shown so: `position -1`. These runtime faults are separate from compile-time type/arity rejection.
-- **TYPE expressions** appear inside `new_array(...)` and in record fields: `int | bool | string | buffer | array(T) | (T, T, …)` or a declared record's name (tuple type needs ≥2 elems; `(int)` alone = ERR 211).
+**Arrays, maps, buffers and strings.** Section 1 has the words. What it leaves out:
 
-**Byte storage and the Linux interface.** These value builtins work in `main` or helpers. Each is a reserved name and, like any value call, can be used under `do` to discard its result.
+- An array, a map and a buffer grow as they need. `do set(a, i, v)`, like `do add(a, v)`, gives nothing; `v` must be of the array's type (`ERR 436`), `i` an int.
+- `new_buffer()` is a growable row of bytes, empty at first, with room (its capacity) for 2 before it first grows. `do append(b, byte)` adds one byte and `do extend(b, …)` text (Text, below); `freeze(b)` gives its bytes as a string.
+- A string never changes. `slice(s, from, to)` of one is a view: it shares its bytes with `s`, copies nothing, takes no heap, and stays good for the whole run. `slice(s, i, i)` is `""` for any `i` up to `count(s)`. A slice of an array is a new array. Both need `from <= to <= count(x)`, look at `to` first, and never shorten a cut to fit.
+- `do shorten(a, n)` works on an array and on a buffer, not on a string or a map; an `n` past the end stops the program in `get`'s words.
+- Arrays, maps, buffers and records are **shared**: a change made through one name is seen through every other. Numbers, bools, strings and tuples are copied; a tuple's parts that are shared stay so. The current hosted allocator does not reclaim discarded allocations during a run; bounded tail-call stack use does not imply bounded heap use. Avoid allocation-heavy unbounded loops. A program reserves the heap, one 3.5 GiB reservation made when it starts, only if its reachable code builds an array, a map, a buffer or a record, makes a text of pieces, or reads input (`clogger`, `stdin_read`); the reservation is made whether or not that code runs. When the heap is used up, `clogger()` input larger than the heap left included, the program stops with `herbert: out of memory (the 3.5 GiB heap is used up)` on stderr and exit status 1; if the reservation itself fails (an address-space limit below 3.5 GiB), it stops with `herbert: cannot reserve the 3.5 GiB heap` and exit status 1, before `main` runs. Both messages are best effort, as in §4(a): with stderr closed the 1 is silent, and with stderr a pipe whose reader has gone the program is killed by SIGPIPE unless SIGPIPE is ignored or blocked.
+- **A fault** ends the program with a line on stderr that names the word and the line of the call, and exit status 1: `herbert: line N: get: position P out of range (count C)`. So do `set`, `insert`, `remove` and `slice` of an array, `slice` of a text with `index: position P out of range (length L)`, and the buffer builtins, `shorten` among them, in `get`'s words. A `slice` of an array whose end is before its start says `slice: from P to Q goes backwards`. A key that is not there is `get: no key K in this map`, or `remove:`; `append` checks that its byte is in `0..255` (`append: byte value V out of range 0..255`), and `letter` too (`letter: V is no byte: they go from 0 to 255`); `rising(a, by)` that both are of one length. A position or a byte below zero is out of range like any other, and is shown so: `position -1`.
+- **TYPE expressions** appear inside `new_array(...)` and `new_map(...)` and in record fields: `int | bool | string | buffer | array(T) | map(K, T) | (T, T, …)` or a declared record's name (`K` is `int` or `string`; a tuple type needs ≥2 elems; `(int)` alone = ERR 211).
+
+**Byte storage and the Linux interface.** These value builtins work in `main` or helpers. Each is a reserved name. `buffer_length`, `buffer_get` and `buffer_address` only give an answer, so `do` in front of one is `ERR 472`.
 
 - `buffer_length(b)` returns the logical byte count without a copy.
 - `buffer_get(b, i)` reads an existing byte with bounds checking.
@@ -272,38 +342,35 @@ end
 
 Create a buffer and fill its full initialized capacity once (`buffer_fill`, or appends), then reuse those bytes: rewrite them in place with `buffer_set` and `buffer_copy`, or `shorten` the buffer and `extend` it again (Text, below). This gives repeated updates bounded storage; it does not introduce general garbage collection. `freeze` still copies and should not be used as a per-update view. The support library built on these builtins is described in [lib/README.md](../lib/README.md).
 
-**Text.** Strings are read and cut; buffers are written. Three builtins build text, and one piece writes a number.
+**Text.** Strings are read and cut; buffers are written. The pieces are those of section 1, 1 to 64 of them (`ERR 420`).
 
-- `concat(p1, …, pk)`, with 1 to 64 pieces, returns a new string: the pieces one after another. It takes exactly the result's length from the heap, once; an empty result takes 1 byte, as `freeze` does. `concat(s)` is the way to copy a string.
-- `extend(b, p1, …, pk)`, with 1 to 64 pieces, adds the pieces to the end of buffer `b` and returns its new length. It takes heap only when the new length passes `b`'s capacity, and then once: `max(2 * capacity, new length)` bytes, the old bytes moved over and the old storage left behind, as `buffer_fill` does, so `buffer_address(b)` changes. It never stops for want of room; storage past the heap ends the program with the out-of-memory message, as `append` does.
-- `shorten(b, n)` makes `b`'s length `n` and returns `n`; the next `extend` writes from there. The capacity stays and nothing is allocated. An `n` past `buffer_length(b)` stops the program with `herbert: line N: get: position n out of range (count L)`, `L` being the length; an `n` equal to it changes nothing.
-- A piece is a string (a literal, a name, a field, a `slice`, a call's result), or `decimal(n)` or `decimal(n, width)` written directly as the argument (parentheses around it are only grouping). `decimal(n)` writes `n`, which must be an int, in decimal with no zeros in front: `decimal(0)` is `0` and `decimal(-1)` is `-1`. `decimal(n, width)` puts zeros in front up to `width` digits and never cuts: `decimal(7, 3)` is `007` and `decimal(12345, 2)` is `12345`. A minus sign is no digit and comes on top of them: `decimal(-7, 3)` is `-007`. `width` is an int literal from 1 to 20.
+- `concat(p1, …, pk)` returns a new string: the pieces one after another. It takes exactly the result's length from the heap, once (1 byte for an empty one), and more only for a piece that is neither text nor a number. `concat(s)` is the way to copy a string.
+- `extend(b, p1, …, pk)` adds the pieces to the end of buffer `b` and returns its new length. It takes heap only when the new length passes `b`'s capacity, and then once: `max(2 * capacity, new length)` bytes, the old bytes moved over and the old storage left behind, as `buffer_fill` does, so `buffer_address(b)` changes. It never stops for want of room; storage past the heap ends the program with the out-of-memory message, as `append` does.
+- `shorten(b, n)` makes `b`'s length `n` and returns `n`; the next `extend` writes from there. The capacity stays and nothing is allocated. An `n` equal to the length changes nothing.
 - `b` and every piece are worked out once, left to right, before anything is written: a piece that itself extends `b` has done so by the time the pieces are added.
-- Refused: an int or bool piece, or `decimal` of anything but an int, `ERR 430` (G13); a buffer piece, `ERR 438` (`freeze` it, or add its bytes with `buffer_fill` then `buffer_copy`, as "One buffer, one style" below shows); `extend` or `shorten` given anything but a buffer, `ERR 437`; no piece, or more than 64, `ERR 420`; `decimal` anywhere else (bound with `let`, passed to any other call) or with any other width, `line N: decimal stands only directly inside concat or extend, as in concat(decimal(n)); a width is a number from 1 to 20 (ERR 449)`. In a call written over several lines, a wrong piece or buffer is reported at its own line, and a `decimal` with a wrong place, width or number of arguments at the line of the word `decimal`.
+- `zeros(n, width)` with a width written as a number from 1 to 20 costs no more than `n` as a piece; with any other width it makes a string first.
 
 **What takes heap.** Nothing is given back during a run.
 
 | kind | operations | heap |
 |---|---|---|
-| Look | `length`, `index`, `==`, `buffer_length`, `buffer_get`, lib `text_count`, `text_letters`, `text_begins`, `text_ends`, `text_number`, `text_place`, `text_is_whole`, `text_to_whole`, `text_rounded` and its readers of a buffer | never |
-| Cut | `slice`, lib `text_line`, `text_piece`, `text_nth`, `text_word`, `text_trim`, `text_trim_end`, `text_before`, `text_after`, `text_first` | never; a cut lives as long as its string, the whole run (strings only: part of a buffer stays the buffer and two positions) |
+| Look | `count`, `get`, `has`, `find`, `==`, `letter`, `buffer_length`, `buffer_get`, lib `text_count`, `text_letters`, `text_begins`, `text_ends`, `text_number`, `text_place`, `text_is_whole`, `text_to_whole`, `text_rounded` and its readers of a buffer | never |
+| Cut | `slice` of a string, lib `text_line`, `text_piece`, `text_nth`, `text_word`, `text_trim`, `text_trim_end`, `text_before`, `text_after`, `text_first` | never; a cut lives as long as its string, the whole run (strings only: part of a buffer stays the buffer and two positions) |
 | Write | `shorten` then `extend` into a buffer made once with room; `buffer_set`, `buffer_copy`, lib `text_put*`, `text_add*`, `linux_print` | never while the text fits; a buffer made too small grows to its peak, then never again |
-| Make | `concat`, `freeze`, `new_buffer`, `new_array`, a record, lib `text_string`, `text_upper`, the arrays and new texts of `text.herb`, and nearly all in the rest of the everyday library | every call: a record 24 bytes and its fields, `concat` exactly the result, `freeze` all of the buffer (at least 1 byte), `text_string` and `text_upper` 26 bytes and twice the text (from 4 bytes up) |
+| Make | `concat`, `print` and `write` (but for one text written out, and `write(s)`), `show`, `zeros` by itself, `join`, `freeze`, `new_buffer`, `new_array`, `new_map`, `[…]`, `slice` of an array, `keys`, `values`, `rising`, `falling`, a `for` over a map, a record, lib `text_string`, `text_upper`, the arrays and new texts of `text.herb`, and nearly all in the rest of the everyday library | every call: a record 24 bytes and its fields, `concat` exactly the result, `freeze` all of the buffer (at least 1 byte), `text_string` and `text_upper` 26 bytes and twice the text (from 4 bytes up) |
 | Read | `clogger`, `stdin_read` (one per program) | once, to hold the input |
-| Grow | `append`, `add`, `buffer_fill`, `extend` and lib `text_add*` past the capacity | on growth; the old storage is left behind |
+| Grow | `append`, `add`, `insert`, `set` of a new key, `buffer_fill`, `extend` and lib `text_add*` past the capacity | on growth; the old storage is left behind. A map that keeps its size while its keys change takes about as much again, once (up to three times as much when that size is a power of two), and then no more |
 | Kept text that changes | a buffer made once; its `buffer_length` is the text's own count, with no separate field | once, then as Write |
 
-A builtin not named here takes none, and neither does a tuple.
+A builtin not named here takes none, and neither does a tuple. An array takes 24 bytes and 8 to 32 for each word of its items (a string is 2), a map some 340 bytes, and for each key up to 160 and up to 32 for each word of the key and its value (224 from number to number, 288 from text to text). So a table of twelve months, `["Jan": 1, ...]`, is 2,760 bytes each time it is worked out: in a function that is called for every line, 1.4 million lines use up the heap.
 
-**The loop rule: read strings, write buffers.** Code that runs as long as the program does (a frame, a timer, a connection) makes its buffers before its loop: `let b = new_buffer()`, `do buffer_fill(b, N, 0)` with `N` the longest text `b` will hold, `do shorten(b, 0)`. In the loop it writes with `do shorten(b, 0)` then `do extend(b, …)`, whose pieces are literals, slices and `decimal`, or lib `text_add_left` and `text_add_right`, which set a string in a column, `text_add_number`, which sets a number in one, and `text_add_span`, which adds part of another buffer. It never calls `concat`, `freeze`, `new_buffer` or anything else under Make there: a time of day is `do extend(b, decimal(s / 3600, 2), ":", decimal(s / 60 % 60, 2), ":", decimal(s % 60, 2))`, and a length under an hour `do extend(b, decimal(s / 60), ":", decimal(s % 60, 2))`, with `if s < 0: do extend(b, "-") s = -s end` before it where `s` may be below zero (a show that runs over): -90 is `-1:30`, and would be `-2:30` without. [lib/README.md](../lib/README.md#textherb) has a whole program that reads a pipe for ever this way. The bytes go out by address and length, with no copy: lib `linux_print(b)` writes all of them to stdout, and ends the program with status 1 when it cannot, as `flogger` does. Without the library, `linux_syscall6(1, 1, buffer_address(b), buffer_length(b), 0, 0, 0)` writes them (Example 7), as lib `linux_write` does after a range check. Neither of those two ends the program when a write fails or stops short: each gives back the count written or an error, and under `do` nobody sees it, so compare the result with `buffer_length(b)` as Example 7 does. A program that runs once (a report, a tool, a message before it exits) uses `concat` freely for a line or a message, but not for a text that grows in a loop: each `concat` makes all of it again and nothing is given back, so 15,000 lines joined that way use up the heap. Such a text goes into a buffer, with `extend`, and out with `freeze(b)` or `linux_print(b)`.
+**The loop rule: read strings, write buffers.** Code that runs as long as the program does (a frame, a timer, a connection) makes its buffers before its loop: `let b = new_buffer()`, `do buffer_fill(b, N, 0)` with `N` the longest text `b` will hold, `do shorten(b, 0)`. In the loop it writes with `do shorten(b, 0)` then `do extend(b, …)`, whose pieces are texts, slices, numbers and `zeros`, or lib `text_add_left` and `text_add_right`, which set a string in a column, `text_add_number`, which sets a number in one, and `text_add_span`, which adds part of another buffer. It never calls `print`, `concat`, `freeze`, `new_buffer` or anything else under Make there: a time of day is `do extend(b, zeros(s / 3600, 2), ":", zeros(s / 60 % 60, 2), ":", zeros(s % 60, 2))`, and a length under an hour `do extend(b, s / 60, ":", zeros(s % 60, 2))`, with `if s < 0: do extend(b, "-") s = -s end` before it where `s` may be below zero (a show that runs over): -90 is `-1:30`, and would be `-2:30` without. [lib/README.md](../lib/README.md#textherb) has a whole program that reads a pipe for ever this way. The bytes go out by address and length, with no copy: lib `linux_print(b)` writes all of them to stdout, and ends the program with status 1 when it cannot, as `print` does. Without the library, `linux_syscall6(1, 1, buffer_address(b), buffer_length(b), 0, 0, 0)` writes them (Example 7), as lib `linux_write` does after a range check. Neither of those two ends the program when a write fails or stops short: each gives back the count written or an error, and under `do` nobody sees it, so compare the result with `buffer_length(b)` as Example 7 does. A program that runs once (a report, a tool, a message before it exits) uses `print` and `concat` freely for a line or a message, but not for a text that grows in a loop: each `concat` makes all of it again and nothing is given back, so 15,000 lines joined that way use up the heap. Such a text goes into a buffer, with `extend`, and out with `freeze(b)` or `linux_print(b)`.
 
 **One buffer, one style.** `buffer_set`, `buffer_copy` and the library's fixed-offset writers and readers (`text_put*`, `linux_read`) reach only the bytes below `buffer_length`: after `shorten(b, 0)` any of them that reaches a byte of `b` stops the program. So a buffer that is shortened is written at its end, with `extend`, `append` (one byte given as a number) or `buffer_fill` (a run of one byte, such as spaces up to a column), and in place only below its current length. To add another buffer's bytes, `buffer_fill(b, n, 0)` adds `n` bytes, then `buffer_copy(b, at, src, from, n)`, `at` being the length before the fill, fills them. A buffer written at fixed offsets (`text_put*`) or read into by system calls keeps its full length and is never shortened.
 
-**Builtins:**
-- **VALUE** (usable in expressions): `new_array(T)` `new_buffer()` `freeze(x)` `length(x)` `count(x)` `get(coll,i)` `index(str,i)` `slice(str,from,to)` `concat(p1,…,pk)` `extend(b,p1,…,pk)` `shorten(b,n)` `clogger()` `stdin_read()` `stderr_write(str)` `buffer_length(b)` `buffer_get(b,i)` `buffer_set(b,i,v)` `buffer_copy(dst,at,src,from,n)` `buffer_fill(b,n,v)` `buffer_address(b)` `linux_syscall6(n,a1,a2,a3,a4,a5,a6)`.
-- **VOID** (no value: `do CALL(...)` and nothing else): `add(arr,v)` `set(arr,i,v)` `append(buf,byte)` `flogger(str)` `fwriter(str)` `process_exit(status)`. Using one as a value = `ERR 440` (Giving nothing, above). A non-call expression after `do` is structural `ERR 205`.
+**What gives nothing:** `print` `write` `add` `insert` `reverse` `set` `append` `process_exit` (and `flogger`, `fwriter`): one of them as a value, or behind `return`, is `ERR 440` (Giving nothing, above). A non-call expression after `do` is structural `ERR 205`.
 
-**Statement calls.** `do` also takes any other call, of a user function or a value builtin, and discards its result, if it has one: `do push(b, 72)` runs `push` for its effect. It gets the diagnostics of a call that is a value: an unknown callee is `ERR 419`, a wrong argument count `ERR 420`, a type mismatch `ERR 430`. `do` must be followed by one call (`ERR 205` for `do f(1) + f(2)`), and a record construction is not a statement (`ERR 448`). `-- emit: ast-dump` shows the `do` as written. As the last thing that a function giving nothing does, `do f(x)` of another such function (or of itself) is a tail call, as `return f(x)` is where there is a value: a walk that ends in `do walk(n - 1)` takes no stack for each step (G2 has the conditions).
+**Statement calls.** `do` also takes any other call, and discards its result, if it has one: `do push(b, 72)` runs `push` for its effect, and `do remove(a, 0)` takes an item out that nobody wants. A word that changes nothing and only gives an answer is refused there: `line N: 'slice' changes nothing and gives the part; keep it, as in let part = slice(...) (ERR 472)`. It gets the diagnostics of a call that is a value: an unknown callee is `ERR 419`, a wrong argument count `ERR 420`, a type mismatch `ERR 430`. `do` must be followed by one call (`ERR 205` for `do f(1) + f(2)`), and a record construction is not a statement (`ERR 448`). `-- emit: ast-dump` shows the `do` as written. As the last thing that a function giving nothing does, `do f(x)` of another such function (or of itself) is a tail call, as `return f(x)` is where there is a value: a walk that ends in `do walk(n - 1)` takes no stack for each step (G2 has the conditions).
 
 **Order of arguments.** A call's arguments are worked out left to right, before the call itself, so in `slice(freeze(b), 0, f(b))` `freeze` copies `b` before `f` writes to it.
 
@@ -311,10 +378,8 @@ A builtin not named here takes none, and neither does a tuple.
 
 ```herbert
 func main():
-    let stories = new_array(string)
-    do add(stories, "cold open")
-    do add(stories, "weather")
-    for i, story in stories: do flogger(concat(decimal(i + 1), " ", story, "\n")) end
+    let stories = ["cold open", "weather"]
+    for i, story in stories: do print(i + 1, " ", story) end
     let spaces = 0
     for story in stories:
         for c in story:
@@ -325,15 +390,17 @@ func main():
     for n in 1 until 5: sum = sum + n end
     let left = 100
     while left > 5: left = left / 2 end
-    return (spaces, sum, left)
+    do print((spaces, sum, left))
 end
 ```
 **stdout:** `1 cold open\n2 weather\n(1, 10, 3)\n`
 
 - `for NAME in ITEMS` goes through an array's items in order, or the bytes of a string or a buffer (all of its
   `buffer_length`), each an int; `for PLACE, NAME in ITEMS` also gives each one's place, from 0. As text, the byte at
-  `i` is `slice(s, i, i + 1)`, and `do append(b, c)` adds the byte `c` to a buffer. Of two names the first is always the
+  `i` is `letter(c)`, and `do append(b, c)` adds the byte `c` to a buffer. Of two names the first is always the
   place: an item that is a tuple is taken apart inside, `for t in results: let name, votes = t`.
+- `for KEY, VALUE in MAP` goes through a map in its order, as it was when the loop began: what the body puts in, takes
+  out or changes, this loop does not see. A map takes two names (`ERR 451`); its keys alone are `for key in keys(m)`.
 - `for NAME in START until STOP` counts up by one from START and leaves STOP out; when STOP is not above START it makes
   no pass. Both may be below zero: `for i in -3 until 3` counts from -3 to 2, and `for i in 0 until count(a) - 1`, over
   the gaps between items, makes no pass for an empty array. To count down write `for i in 0 until 3` and use `(3 - i)`;
@@ -343,6 +410,11 @@ end
   without changing the loop. The items themselves are read as they are by then: one replaced with `set` ahead of the
   loop, or the new bytes of a buffer shortened and filled again. A pass whose place has been shortened away stops the
   program at the `for`'s line, in `get`'s words.
+- `remove`, `insert`, `reverse` or `shorten` on the very array that the loop goes through, or `shorten` on its buffer,
+  would move the items under it and is refused (`ERR 475`), unless the loop is left behind it with `break` or `return`,
+  whatever way the program takes from there. Collect what to keep in a new array, or go through a copy,
+  `for x in slice(a, 0, count(a))`. Only the name or the field that the `for` itself names is looked at, and not what a
+  function that is called does.
 - The names belong to the loop: they are new, end with it, and only the loop changes them. Assigning one is `ERR 450`.
   A record is the item itself, so `NAME.FIELD = e` changes it; put another item in its place with
   `do set(ITEMS, PLACE, …)`. A name that already has a value is `ERR 452` (Names, above). To keep a place found, make
@@ -353,8 +425,8 @@ end
   it too, for when nothing was found (`ERR 406`), but not after `while true:` with no `break` of its own. Outside a
   loop `break` and `continue` are `ERR 218`.
 - Refused too: a `for` header of any other form (`ERR 216`), one that lacks a value (`ERR 204`) or only the `:` at the
-  end of its line (`ERR 215`), `to` where `until` belongs on that line (`ERR 217`), items that are not an array, a
-  string or a buffer (`ERR 451`), a START or STOP that is not an int or a `while` condition that is not a bool
+  end of its line (`ERR 215`), `to` where `until` belongs on that line (`ERR 217`), items that are not an array, a map,
+  a string or a buffer (`ERR 451`), a START or STOP that is not an int or a `while` condition that is not a bool
   (`ERR 430`), and an empty body (`ERR 214`).
 - In every loop a `let` inside the body is not visible after `end`, and rebinding keeps a local's width (`ERR 433`). A
   local's class may change within a pass, but must be the entry class again at the body's `end` and at each `break` and
@@ -375,15 +447,15 @@ Tail-call optimization is **conditional**, not a general language guarantee yet.
 
 Normal result rendering, raw output, and explicit process termination:
 
-**(a) When `main()` returns normally, its value is auto-rendered to stdout, followed by a single `\n`.** To print an integer, just `return <int-expr>` from `main`. A `main` that gives nothing prints nothing here and ends with status 0. Explicit process termination in (d) bypasses this renderer. If writing the result fails (stdout closed, a full device, an I/O error), the program prints `herbert: cannot write output (error N)` on stderr, `N` being the Linux errno (9 for a closed stdout, 28 for a full device), and exits with status 1. A reader that has gone away still ends the program by SIGPIPE, as it ends standard tools; only with SIGPIPE ignored or blocked does the write fail, with error 32. The message is best effort: with stderr closed too the 1 is silent, and with stderr a pipe whose reader has gone the program is killed by SIGPIPE (status 141 in a shell) unless SIGPIPE is ignored or blocked; the division and heap messages behave the same way. A failed `flogger` write is not covered: it still ends the program with status 1 and no message.
+**(a) When `main()` returns normally, its value is auto-rendered to stdout, followed by a single `\n`.** To print an integer, just `return <int-expr>` from `main`. A `main` that gives nothing prints nothing here and ends with status 0. Explicit process termination in (d) bypasses this renderer. If writing the result fails (stdout closed, a full device, an I/O error), the program prints `herbert: cannot write output (error N)` on stderr, `N` being the Linux errno (9 for a closed stdout, 28 for a full device), and exits with status 1. A reader that has gone away still ends the program by SIGPIPE, as it ends standard tools; only with SIGPIPE ignored or blocked does the write fail, with error 32. The message is best effort: with stderr closed too the 1 is silent, and with stderr a pipe whose reader has gone the program is killed by SIGPIPE (status 141 in a shell) unless SIGPIPE is ignored or blocked; the division and heap messages behave the same way. A failed `print` or `write` is not covered: it still ends the program with status 1 and no message.
 - `int` → decimal, e.g. `42\n` or `-42\n`
 - `bool` → `true\n` / `false\n`
 - `string` → **with surrounding double-quotes**, e.g. `"hello"\n`
 - `tuple` → `(a, b, c)\n` with `", "` separators
-- `main` may **not** return an array, a buffer or a record (ERR 432).
+- `main` may **not** return an array, a map, a buffer or a record (ERR 432).
 - **Render-word cap:** an aggregate (tuple) return must flatten to **2..15 words** — `int`=1 word, `bool`=1, `string`=2, nested tuple = sum of children. `>15` → ERR 432 (15 ints OK; 16 ints or 8 strings → ERR 432).
 
-**(b) `do flogger("...")`** — a void statement taking exactly **one string** arg; writes the raw bytes to stdout with **no added newline**. What `main` gives back is still rendered afterward: `do flogger("hi")` then `return 7` prints `hi7\n`. Build a line from pieces with `concat`: `do flogger(concat("total ", decimal(n), "\n"))`. In a loop that runs as long as the program, `shorten` and `extend` a buffer made once instead (§3, Text; Example 7). Print part of a string as a `slice` of it, which copies nothing: `do flogger(slice(line, 0, 5))`.
+**(b) `do print(...)` and `do write(...)`** — the way to write anything (section 1). Each call is one write to stdout, made at once: nothing is kept back, so what a program wrote before it stopped is there, and one that writes millions of short lines goes faster when it collects them in a buffer. A program that uses them, in `main` or in anything `main` calls, may not also give a value back from `main`, for that would be printed after everything else (`ERR 474`): leave the `return` out, or end with `do process_exit(n)` where a status is wanted. In a loop that runs as long as the program, `shorten` and `extend` a buffer made once instead (§3, Text; Example 7).
 
 **(c) `stderr_write(bytes)`** — a value builtin taking one string; writes raw bytes to stderr, adding nothing. Returns integer zero after complete transfer, otherwise a positive Linux errno; the result is not a byte count. It retries interrupted writes (EINTR) and advances after partial writes. Empty input succeeds without a syscall; zero progress on nonempty input returns EIO (5). An error can occur after a partial transfer, so retrying the whole message may duplicate bytes. SIGPIPE handling is inherited and can terminate the process on a broken pipe instead of returning an error. Bind the result with `let` to see the status, or write `do stderr_write(...)` to discard it.
 
@@ -399,23 +471,13 @@ Use **at most one syntactic input operation in `main`**, then pass its string to
 func main():
     let input = stdin_read()
     if input.0 != 0:
-        do stderr_write("cannot read standard input\n")
-        do process_exit(1)
+        do stop("cannot read standard input")
     end
-    return length(input.1)
+    do print(count(input.1), " bytes")
 end
 ```
 
 **Files and the command line.** The language itself reads only standard input. The rest comes from the units in `lib/`, joined in front of a program ([BUILDING.md](BUILDING.md)). For a program that runs once and ends, take **the everyday library**, whole: `make program SOURCE=tally.herb OUTPUT=build/tally SUPPORT=everyday` makes `./build/tally`. Then `program_arguments()` is an array of what was typed after the program's name, `files_lines(path)` and `program_lines()` are arrays of the lines of a file and of standard input, `files_save(path, text)` writes a file whole or not at all, `csv_read(path)` is a spreadsheet's table and `json_read(path)` a feed, `clock_today()` is the date and `terminal_open()` takes the window over, and `text_split`, `text_to_whole`, `text_left` and `random_below` do what they say; a call that cannot do its work ends the program with a line that names the file or the text. [lib/README.md](../lib/README.md#the-everyday-library) has a whole program and every function, and Example 9 is another. Below it, `lib/linux.herb` has the environment and Linux's other services, which give their errors back instead, and `lib/text.herb` reads lines, fields, words and numbers out of a string without taking heap (Example 8), and out of a buffer for a program that must go on for weeks ([lib/README.md](../lib/README.md#textherb) has one).
-
-**Print a line and no more.** A `main` that gives nothing:
-
-```herbert
-func main():
-    do flogger("up 2 days\n")
-end
-```
-**stdout:** `up 2 days\n`, and status 0. To end the program from inside another function, `do process_exit(0)`, or with `lib/linux.herb` in front `do linux_done("up 2 days\n")`, which prints and ends.
 
 ## 5. THE COMPILE + RUN COMMAND
 
@@ -457,18 +519,18 @@ The compiler checks input errors before generating any output. The complete enve
 ## 6. GOTCHAS (front-loaded — newcomers WILL hit these)
 
 - **G1 — A range leaves its STOP out.** `for i in 1 until 11` counts from 1 to 10, and `for i in 0 until count(a)` visits every place of `a`. There is no `to`, and the loop's name cannot be read after its `end` (§3, Iteration).
-- **G2 — Tail form is necessary, not sufficient for bounded stack.** Non-tail recursion (`n + rest`, `n * fact(n-1)`) uses the hardware stack. So can mutual tail calls whose flattened argument widths differ: they are compiled as ordinary calls. Stack-overflow depth depends on program layout and host limits; there is no portable safe-depth number. Two measured points at the default 8 MiB stack (`ulimit -s 8192`): Example 2's `sum` ran 200,000 calls deep and died by 212,500 (about 40 bytes of stack a call), and two functions of three and four parameters tail-calling each other ran 100,000 steps and died by 125,000. An overflow kills the program with SIGSEGV (status 139 in a shell) and no message of its own: `main`'s result is not printed, and only what the program wrote before (with `flogger`, say) appears. For deep work, write a loop, which uses no stack per step; where recursion is the natural shape, use a tested equal-width tail-recursive form (`return f(...)`, or `do f(...)` as the last thing in a function that gives nothing), and avoid allocating on every iteration when the loop is unbounded.
-- **G3 — The empty/first/rest ERR-419 trap.** No list primitives exist. `empty/first/rest/plus/head/nil/map/cons` → `ERR 419`. Use arrays/buffers (see §2).
-- **G4 — The render cap (ERR 432).** `main` returns int/bool/string OR a tuple of ≥2 renderables flattening to 2..15 words. Arrays, buffers and records as the result or as any tuple element → ERR 432. Strings render **quoted** on normal return; `process_exit` terminates before rendering. The refusal names the type that `main` gives back; for a tuple it means one past 15 words, or one that holds an array, a buffer or a record.
+- **G2 — Tail form is necessary, not sufficient for bounded stack.** Non-tail recursion (`n + rest`, `n * fact(n-1)`) uses the hardware stack. So can mutual tail calls whose flattened argument widths differ: they are compiled as ordinary calls. Stack-overflow depth depends on program layout and host limits; there is no portable safe-depth number. Two measured points at the default 8 MiB stack (`ulimit -s 8192`): Example 2's `sum` ran 200,000 calls deep and died by 212,500 (about 40 bytes of stack a call), and two functions of three and four parameters tail-calling each other ran 100,000 steps and died by 125,000. An overflow kills the program with SIGSEGV (status 139 in a shell) and no message of its own: `main`'s result is not printed, and only what the program wrote before appears. For deep work, write a loop, which uses no stack per step; where recursion is the natural shape, use a tested equal-width tail-recursive form (`return f(...)`, or `do f(...)` as the last thing in a function that gives nothing), and avoid allocating on every iteration when the loop is unbounded.
+- **G3 — `rising`, `slice` and their like change nothing.** `a = rising(a)` puts `a` in order; `do rising(a)` would throw the new array away and is refused (`ERR 472`). `do reverse(a)`, `do insert(…)`, `do shorten(…)` and `remove(…)` change the array itself.
+- **G4 — The render cap (ERR 432).** `main` returns int/bool/string OR a tuple of ≥2 renderables flattening to 2..15 words. Arrays, maps, buffers and records as the result or as any tuple element → ERR 432: `do print(...)` writes them. Strings render **quoted** on normal return; `process_exit` terminates before rendering. The refusal names the type that `main` gives back; for a tuple it means one past 15 words, or one that holds an array, a buffer or a record.
 - **G5 — `/` rounds down, and an int has an end.** `-7 / 2` is -4 and `-7 % 2` is 1 (§3, Whole numbers). So `-1 / 10` is -1, and a loop that divides until 0 is left never ends for a number below zero: take its sign off first, and ask `while n > 0`, which ends for the smallest number too, whose opposite is itself. Past 9223372036854775807 comes -9223372036854775808, without a word: where a sum may get that large, ask before you add.
 - **G6 — Checked input belongs in `main`.** Bind `let input = stdin_read()`, handle `input.0`, then pass `input.1` to helpers. More than one input operation produces ERR 411; a reached helper containing one produces ERR 404.
-- **G7 — `do` is mandatory for void/mutating builtins.** `do append(buf, 65)`, `do add(arr, x)`, `do set(arr, i, x)`. `let x = add(a,1)` → ERR 440, as for any function that gives nothing. Value builtins (`freeze/count/get/length/index/slice/concat/extend/shorten/new_array/new_buffer`) are used normally in expressions; `extend` and `shorten` return a length, so write `do extend(b, …)` when it is not wanted. To call any function only for its effect, write `do f(x)` rather than binding a name you never read.
+- **G7 — `do` stands in front of a call on a line of its own.** `do print("x")`, `do add(a, x)`, `do set(a, i, x)`; without it the line is refused (`ERR 212`). `let x = add(a, 1)` → ERR 440, as for any function that gives nothing. `extend` and `shorten` give the new length back, `remove` what it took out: write `do extend(b, …)` when that is not wanted. To call any function only for its effect, write `do f(x)` rather than binding a name you never read.
 - **G8 — Tuple `.N` must be an in-range integer literal**, checked at compile time (`t.99` on a 3-tuple → ERR 431).
 - **G9 — Preserved old output.** A failed compilation leaves the previous `a.out` untouched. Check compiler status and its complete success envelope before executing the result; file existence alone cannot distinguish an old executable from a new one. A status 1 can also come after the new output is written, and then the new output stays: a hosted compile that cannot write its `0` marker (stdout closed, full or read-only, its reader gone, or any other write failure) says `compiler: output published, but the success marker could not be written` on stderr, best effort (with stderr closed or gone too, the 1 is silent), and leaves the new, complete `a.out`. A rejection, an input error or a publication failure always preserves the previous output.
 - **G10 — Syntax shape.** `func name(args):` … `end`; `if cond:` / `elif cond:` / `else:` … `end`; `let x = …`; entry point `func main():`. Char literals `'K'`, `'\n'` are int byte values. Strings and chars take the escapes `\n` `\t` `\r` `\0` `\\`, plus `\"` in a string and `\'` in a char, and `\x` followed by exactly two hex digits (`0`–`9`, `a`–`f`, `A`–`F`, either case), which is that byte: `"\xc3\xa9"` is the two bytes of é, `'\xff'` is 255, and `"\x5cn"` is a backslash and an `n` (a byte written this way escapes nothing). When the two bytes after `\x` are not both hex digits, whatever they are (a quote, a newline, the end of the source), the literal is refused with `line N: \x needs two hex digits (ERR 111)`; a capital `\X` is an unknown escape (ERR 104). `main`'s rendered string shows a tab, carriage return or NUL as the raw byte, and a newline, double quote or backslash as `\n`, `\"` or `\\`. Comments are `-- …`. Blank space is the space, tab, carriage return and newline bytes only. A name starts with a letter or `_` and goes on with letters, digits and `_`. The two-byte operators are `==` `!=` `<=` `>=` `<<` `>>`; any other operator followed by `=` or by itself is two operators.
-- **G11 — Known size limits of the compiler.** Nesting is counted in levels: a bare name or literal is level 1, and each operator, call, field or tuple access, tuple or record construction, `if`, `while` and `for` around it adds one (a type name, such as the `int` in `new_array(int)`, adds nothing). Every node is counted, including code in a function nothing calls and statements after a `return`. Past 2,000 levels the program is refused with `ERR 405` at the first node past the limit: a flat sum of 2,000 terms compiles and 2,001 terms does not, and 1,999 nested `if t:` around `return 7` compile where 2,000 do not (a comparison in the condition, or a deeper innermost statement, is a level more). The check runs before the function-table, record and type checks, so such a program gets `ERR 405` even when it has another fault as well. The `ast-dump` emit mode, which only prints the tree, does not apply this limit. The limit assumes the 8 MiB default stack: the compiler recurses once per level, and once for each function in a row of calls. The worst shape known needs about 7.3 MiB of it: 4,094 functions that each call the next, the first 1,000 from inside a `for` and the last from inside 1,996 of them, and then one with 1,996 nested `if`s after 3,500 statements. With 5,000 statements there it dies with a bare SIGSEGV, and with none it needs 5.5 MiB. Nested `for`s alone need 3.2 MiB, 1,999 nested `if`s 2.3, as many nested calls 2.0, and a chain of 4,090 functions that each call the next 2.4; on a smaller stack the compiler can still die with a bare SIGSEGV below the limit. The parser runs before the check and recurses too, for grouping and type brackets as well, which are no level: more than 3,000 brackets and blocks open at one place are refused with `ERR 405` there, in either mode (the deepest shape found, a call after an operator of every kind, takes 6.2 MiB of the parser's stack at 3,000). A flat sum does not nest that way: 1,000,000 terms are refused with `ERR 405`. Also not caught by a message yet: about 36,000 statements in one function body (assignments or `let`s; 36,000 `let`s compile, in 13 s and 1.1 GB of memory, and 36,500 do not; 10,000 of `let a, b = t` take 19 s), an `elif` chain of about 39,000 arms, or about 69,000 `not`s or minus signs in a row, kill the compiler with a bare SIGSEGV. For calls with many arguments nested deep with the nested call as the last argument (measured: eight arguments nested 1,999 deep, or 32 nested 1,000 deep; eight nested 1,500 deep compile, and so do the same calls nested as the first argument), the compiler uses up its own 3.5 GiB heap and stops with `herbert: out of memory (the 3.5 GiB heap is used up)` and exit status 1, leaving any previous `a.out` in place. One shape is slow: a row of names, each given a tuple that holds the one before (`let b = (a, 1)`, then `let c = (b, 1)`, and so on): 200 names take 4 s, and 400 more than a minute. A long row of calls is not, each of a new function and given what the one before gave (`x = f1(x)`, then `x = f2(x)`, and so on), outside a block or inside, nor is a chain of functions that each return a call of the next: 3,000 of either compile in under 0.2 s. With more than 100 blocks open around it, those that the calls leading to it stand in counted too, such a row is slow (3,000 steps take 4 s and 1.3 GB). A program may have at most 4,096 function instances, `main` and each copy of a polymorphic function counted: 4,096 compile, and 4,097 or more are refused with `ERR 441` at the call that makes the last, in words that name the limit. A type that a function is given may be nested at most 256 deep: a number, bool, string, buffer or any record is 1 deep, and a tuple or an array one deeper than its deepest part. A call that gives a deeper one is refused with the same `ERR 441` at that call's line. So a function that calls itself with a larger type each time (wrapping its argument in one more tuple, say) is refused too, in words that name the limit, when it comes to either: in under 0.01 s for that one, in 0.9 s for one of 26 lines with 89 calls of itself, and later the longer the function is. A row of calls that comes to an end within both compiles. A value that no function is given may be nested deeper. (Times are from one development machine.)
-- **G12 — `==` takes two of one kind.** `"3" == 3` is refused (`ERR 430`), and so are `t == u` for tuples, records, arrays and buffers: compare the parts, `t.0 == u.0 and t.1 == u.1`. A char is an int, so `index(s, 0) == 'n'` is right and `index(s, 0) == "n"` is refused.
-- **G13 — A number in text is `decimal(n)`.** A piece must be a string, so `concat("n=", n)` is refused with `line N: this is an int, and 'concat' takes a string here; a number goes into text as decimal(n) (ERR 430)`; write `concat("n=", decimal(n))`. `decimal` exists only directly inside `concat` or `extend`: `let s = decimal(n)` is `ERR 449`, and `concat(decimal(n))` is the number as a string. A value of the wrong kind given to a library function is marked in your call, and the lines of `lib/text.herb` that hand it on and use it come below; for some, such as `"|"` where the byte `'|'` belongs, it is the other way round ([lib/README.md](../lib/README.md#function-tables)).
+- **G11 — Known size limits of the compiler.** Nesting is counted in levels: a bare name or literal is level 1, and each operator, call, field or tuple access, tuple, array or record construction, `if`, `while` and `for` around it adds one (a type name, such as the `int` in `new_array(int)`, adds nothing; an item of a map written out stands three deeper than the map). Every node is counted, including code in a function nothing calls and statements after a `return`. Past 2,000 levels the program is refused with `ERR 405` at the first node past the limit: a flat sum of 2,000 terms compiles and 2,001 terms does not, and 1,999 nested `if t:` around `return 7` compile where 2,000 do not (a comparison in the condition, or a deeper innermost statement, is a level more). The check runs before the function-table, record and type checks, so such a program gets `ERR 405` even when it has another fault as well. The `ast-dump` emit mode, which only prints the tree, does not apply this limit. The limit assumes the 8 MiB default stack: the compiler recurses once per level, and once for each function in a row of calls. The worst shape known needs about 7.4 MiB of it: 4,094 functions that each call the next, the first 1,000 from inside a `for` and the last from inside 1,996 of them, and then one with 1,996 nested `if`s after 3,500 statements. With 5,000 statements there it dies with a bare SIGSEGV, and with none it needs 5.5 MiB. Nested `for`s alone need 3.2 MiB, 1,999 nested `if`s 2.3, as many nested calls 2.0, and a chain of 4,090 functions that each call the next 2.4; on a smaller stack the compiler can still die with a bare SIGSEGV below the limit. The parser runs before the check and recurses too, for grouping and type brackets as well, which are no level: more than 3,000 brackets, round or square, and blocks open at one place are refused with `ERR 405` there, in either mode (the deepest shape found, a call after an operator of every kind, takes 6.2 MiB of the parser's stack at 3,000). A flat sum does not nest that way: 1,000,000 terms are refused with `ERR 405`. Also not caught by a message yet: about 36,000 statements in one function body (assignments or `let`s; 36,000 `let`s compile, in 13 s and 1.1 GB of memory, and 36,500 do not; 10,000 of `let a, b = t` take 19 s), an `elif` chain of about 39,000 arms, about 69,000 `not`s or minus signs in a row, or an array written out with about 70,000 items, kill the compiler with a bare SIGSEGV. For calls with many arguments nested deep with the nested call as the last argument (measured: eight arguments nested 1,999 deep, or 32 nested 1,000 deep; eight nested 1,500 deep compile, and so do the same calls nested as the first argument), the compiler uses up its own 3.5 GiB heap and stops with `herbert: out of memory (the 3.5 GiB heap is used up)` and exit status 1, leaving any previous `a.out` in place. One shape is slow: a row of names, each given a tuple that holds the one before (`let b = (a, 1)`, then `let c = (b, 1)`, and so on): 200 names take 4 s, and 400 more than a minute. So are letters of a text that come round loops by the hundred: 200 names of one loop that hand one on, each to the name on the line above, take 0.15 s, and 800 take 8 s; 300 loops in each other, each with a name of its own for one, take 1 to 3 s, and 600 take 6 to 21 s. A long row of calls is not, each of a new function and given what the one before gave (`x = f1(x)`, then `x = f2(x)`, and so on), outside a block or inside, nor is a chain of functions that each return a call of the next: 3,000 of either compile in under 0.2 s. With more than 100 blocks open around it, those that the calls leading to it stand in counted too, such a row is slow (3,000 steps take 5 s and 1.3 GB). A program may have at most 4,096 function instances, `main` and each copy of a polymorphic function counted: 4,096 compile, and 4,097 or more are refused with `ERR 441` at the call that makes the last, in words that name the limit. A type that a function is given may be nested at most 256 deep: a number, bool, string, buffer or any record is 1 deep, and a tuple, an array or a map deeper than its deepest part, by one, a map by two. A call that gives a deeper one is refused with the same `ERR 441` at that call's line. So a function that calls itself with a larger type each time (wrapping its argument in one more tuple, say) is refused too, in words that name the limit, when it comes to either: in under 0.01 s for that one, in 1.2 s for one of 26 lines with 89 calls of itself, and later the longer the function is. A row of calls that comes to an end within both compiles. A value that no function is given may be nested deeper, but the words of section 1 are functions here: `print`, `==`, `rising` and a map written out refuse a type nested deeper than that. A tuple nested 254 deep is written by a program that takes 0.2 s to compile. (Times are from one development machine.)
+- **G12 — `==` takes two of one kind.** `"3" == 3` is refused (`ERR 430`), and so is `a == b` for arrays, maps and buffers, and for a tuple or a record with one in it. A char is an int, so `get(s, 0) == 'n'` is right and `get(s, 0) == "n"` is refused.
+- **G13 — A letter is a number.** `for c in s: do print(c) end` is refused (`ERR 473`), and so is `print('a')`: `letter(c)` is the letter, and text goes in double quotes (§1, Letters). `s + "x"` is refused too (`ERR 430`): `concat(s, "x")` joins texts. A value of the wrong kind given to a library function is marked in your call, and the lines of `lib/text.herb` that hand it on and use it come below; for some, such as `"|"` where the byte `'|'` belongs, it is the other way round ([lib/README.md](../lib/README.md#function-tables)).
 - **G14 — `do shorten(b, 0)` before rewriting a reused buffer.** `extend` adds to the end, so without it each pass keeps the text of the passes before: the buffer grows every time, and every earlier line shows again on the first repeat.
 - **G15 — A record in an array is the record itself, not how it was then.** After `do add(history, till)`, a line `till.cash = 0` changes the one in `history` too, for it is the same one. To keep how it was (an undo, yesterday's figures), add a new one made from its fields: `do add(history, Till(till.cash, till.sales))`.
 
@@ -508,20 +570,6 @@ end
 ```
 **stdout:** `1999000\n`  *(sum 0..1999)*
 
-### Example 3b — the same as tail recursion + accumulator (TCO-flat, scales)
-```herbert
-func loop(i, n, acc):
-    if i >= n:
-        return acc
-    end
-    return loop(i + 1, n, acc + i)
-end
-func main():
-    return loop(0, 2000, 0)
-end
-```
-**stdout:** `1999000\n`  *(sum 0..1999)*
-
 ### Example 4 — if/elif/else dispatch + tuple render
 ```herbert
 func classify(n):
@@ -548,54 +596,37 @@ end
 ```
 **stdout:** `(100, 200, 300, 400, 999)\n`
 
-### Example 5 — buffers, arrays, freeze, count, length, tuple field, `do`
+### Example 5 — a map of arrays, the `do` that makes one first
 ```herbert
-func payload(seed):
-    let buf = new_buffer()
-    do append(buf, 65)
-    do append(buf, 66)
-    do append(buf, 67)
-    do append(buf, 68)
-    let s = freeze(buf)
-    let arr = new_array(string)
-    do add(arr, s)
-    do add(arr, "fixed-literal-payload")
-    let t = (s, count(arr), seed)
-    return length(s) + t.1
-end
-func loop(i, n, acc):
-    if i >= n:
-        return acc
-    end
-    let r = payload(i)
-    return loop(i + 1, n, acc + r)
-end
 func main():
-    return loop(0, 10000, 0)
+    let shifts = [("Ann", "mon"), ("Bo", "mon"), ("Ann", "tue")]
+    let days = new_map(string, array(string))
+    for shift in shifts:
+        let name, day = shift
+        if not has(days, name): do set(days, name, new_array(string)) end
+        do add(get(days, name), day)
+    end
+    for name in rising(keys(days)): do print(name, ": ", join(get(days, name), ", ")) end
 end
 ```
-**stdout:** `60000\n`  *(each payload = length("ABCD")=4 + count(arr)=2 = 6; ×10000)*
+**stdout:** `Ann: mon, tue\nBo: mon\n`
 
 ### Example 6 — a rundown line cut into its stories with `slice`
 ```herbert
 func main():
     let rundown = "cold open|weather|sports"
     let from = 0
-    let i = 0
-    while i <= length(rundown):
-        if i == length(rundown) or index(rundown, i) == '|':
-            do flogger("- ")
-            do flogger(slice(rundown, from, i))
-            do flogger("\n")
+    for i in 0 until count(rundown) + 1:
+        if i == count(rundown) or get(rundown, i) == '|':
+            do print("- ", slice(rundown, from, i))
             from = i + 1
         end
-        i = i + 1
     end
 end
 ```
-**stdout:** `- cold open\n- weather\n- sports\n`  *(each story is a slice of the one string; nothing is copied)*
+**stdout:** `- cold open\n- weather\n- sports\n`  *(each story is a slice of the one string; the library's `text_split` gives an array of them)*
 
-### Example 7 — lines written into one buffer, and one `concat`
+### Example 7 — lines written into one buffer
 ```herbert
 func main():
     let rundown = "cold open|weather|sports"
@@ -604,21 +635,19 @@ func main():
     do shorten(line, 0)
     let stories = 0
     let from = 0
-    let i = 0
-    while i <= length(rundown):
-        if i == length(rundown) or index(rundown, i) == '|':
+    for i in 0 until count(rundown) + 1:
+        if i == count(rundown) or get(rundown, i) == '|':
             stories = stories + 1
             do shorten(line, 0)
-            do extend(line, decimal(stories, 2), " ", slice(rundown, from, i), "\n")
+            do extend(line, zeros(stories, 2), " ", slice(rundown, from, i), "\n")
             if linux_syscall6(1, 1, buffer_address(line), buffer_length(line), 0, 0, 0) != buffer_length(line): do process_exit(1) end
             from = i + 1
         end
-        i = i + 1
     end
-    do flogger(concat(decimal(stories), " stories in ", decimal(length(rundown)), " bytes\n"))
+    do print(stories, " stories in ", count(rundown), " bytes")
 end
 ```
-**stdout:** `01 cold open\n02 weather\n03 sports\n3 stories in 24 bytes\n`  *(the loop follows the loop rule: each line is written into the one buffer made before the loop and goes out by its address and length, with no copy, and a write that fails or stops short ends the program with status 1, as `flogger` would; the summary line is one `concat`, made once)*
+**stdout:** `01 cold open\n02 weather\n03 sports\n3 stories in 24 bytes\n`  *(the loop follows the loop rule: each line is written into the one buffer made before the loop and goes out by its address and length, with no copy, and a write that fails or stops short ends the program with status 1, as `print` would)*
 
 ### Example 8 — a news tool: how long each story reads
 Built with `make program SOURCE=readtime.herb SUPPORT="linux text clock"`. A line of the input is `slug|copy`, read at three words a second, rounded up.
@@ -626,7 +655,7 @@ Built with `make program SOURCE=readtime.herb SUPPORT="linux text clock"`. A lin
 func read_time(copy):
     let words = 0
     let word = text_word(copy, 0)
-    while length(word.0) > 0:
+    while count(word.0) > 0:
         words = words + 1
         word = text_word(copy, word.1)
     end
@@ -638,10 +667,10 @@ func main():
     let out = new_buffer()
     let total = 0
     let at = 0
-    while at < length(s):
+    while at < count(s):
         let line = text_line(s, at)
         at = line.1
-        if text_count(line.0, '|') != 1: do linux_die(concat("readtime: not slug|copy: ", line.0, "\n")) end
+        if text_count(line.0, '|') != 1: do stop("not slug|copy: ", line.0) end
         let seconds = read_time(text_nth(line.0, 1, '|'))
         total = total + seconds
         do text_add_left(out, text_upper(text_first(text_trim(text_nth(line.0, 0, '|')), 12)), 14)
@@ -670,22 +699,13 @@ func main():
     for line in program_lines():
         let slug = text_upper(text_first(text_trim(text_before(line, "|")), 12))
         let seconds = (count(text_words(text_after(line, "|"))) + 2) / 3
-        do flogger(concat(text_left(slug, 14), text_right(clock_duration_text(seconds), 5), "\n"))
+        do print(text_left(slug, 14), text_right(clock_duration_text(seconds), 5))
         total = total + seconds
     end
-    do flogger(concat(text_left("TOTAL", 14), text_right(clock_duration_text(total), 5), "\n"))
+    do print(text_left("TOTAL", 14), text_right(clock_duration_text(total), 5))
 end
 ```
 It prints what Example 8 prints. A line with no `|` stops it in words: `readtime: there is no "|" in "council vote"`.
-
-### Bonus — raw stdout via flogger (I/O idiom)
-```herbert
-func main():
-    do flogger("hi")
-    return 7
-end
-```
-**stdout:** `hi7\n`  *(flogger writes "hi" with no newline; then main's `7\n` is rendered)*
 
 ## 8. The `-- emit:` first line
 

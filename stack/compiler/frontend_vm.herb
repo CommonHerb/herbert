@@ -351,7 +351,7 @@ func tok_is_op_text(tokens, pos, text):
 end
 
 -- ====================================================================
--- TYPE EXPRESSIONS (only inside new_array(...))
+-- TYPE EXPRESSIONS (inside new_array(...) and new_map(...), and of a record's fields)
 -- ====================================================================
 
 func parse_type(tokens, pos, pool):
@@ -364,6 +364,12 @@ func parse_type(tokens, pos, pool):
             let r = parse_type(tokens, pos, pool)
             pos = r.1 + 1
             return (add_node(pool, "type-array", atoms0(), kids1(r.0), ln), pos)
+        end
+        if equal(t.1, "map") and tok_is_punct_text(tokens, pos + 1, "("):
+            -- map ( KEY , VALUE )
+            let key = parse_type(tokens, pos + 2, pool)
+            let value = parse_type(tokens, key.1 + 1, pool)
+            return (add_node(pool, "type-map", atoms0(), kids2(key.0, value.0), ln), value.1 + 1)
         end
         return (add_node(pool, "type", atoms1(t.1), kids0(), ln), pos + 1)
     end
@@ -758,8 +764,33 @@ func parse_atom(tokens, pos, pool):
         end
         return (add_node(pool, "name", atoms1(s), kids0(), ln), pos + 1)
     end
+    if equal(s, "["):
+        return parse_brackets(tokens, pos + 1, pool, ln)
+    end
     -- LPAREN: grouping or tuple
     return parse_group_or_tuple(tokens, pos + 1, pool, ln)
+end
+
+-- [e, e, ...] is ("array", [], [e, e, ...]), and [k: v, ...] a call of .written with the
+-- array [(k, v), ...] (core.herb).
+func parse_brackets(tokens, pos, pool, line):
+    let items = new_array(int)
+    pos = parse_args_loop(tokens, pos, pool, items)
+    if not tok_is_punct_text(tokens, pos, ":"):
+        return (add_node(pool, "array", atoms0(), items, line), pos + 1)
+    end
+    let key = (get(items, 0), pos)
+    let pairs = new_array(int)
+    while tok_is_punct_text(tokens, key.1, ":"):
+        let value = parse_expr(tokens, key.1 + 1, pool)
+        do add(pairs, add_node(pool, "tuple", atoms0(), kids2(key.0, value.0), get(tokens, key.1).2))
+        key = value
+        if tok_is_punct_text(tokens, value.1, ","):
+            key = parse_expr(tokens, value.1 + 1, pool)
+        end
+    end
+    let all = add_node(pool, "array", atoms0(), pairs, line)
+    return (add_node(pool, "call", atoms1(".written"), kids1(all), line), key.1 + 1)
 end
 
 func parse_call(tokens, pos, pool):
@@ -772,6 +803,9 @@ func parse_call(tokens, pos, pool):
         pos = r.1 + 1
         return (add_node(pool, "call", atoms1(name), kids1(r.0), ln), pos)
     end
+    if equal(name, "new_map"):
+        return parse_new_map(tokens, pos, pool, ln)
+    end
     let kids = new_array(int)
     if tok_is_punct_text(tokens, pos, ")"):
         return (add_node(pool, "call", atoms1(name), kids, ln), pos + 1)
@@ -779,6 +813,16 @@ func parse_call(tokens, pos, pool):
     pos = parse_args_loop(tokens, pos, pool, kids)
     pos = pos + 1
     return (add_node(pool, "call", atoms1(name), kids, ln), pos)
+end
+
+-- new_map(KEY, VALUE) is a call of new_map with two arrays, new_array(KEY) and
+-- new_array(VALUE).
+func parse_new_map(tokens, pos, pool, line):
+    let key = parse_type(tokens, pos, pool)
+    let keys = add_node(pool, "call", atoms1("new_array"), kids1(key.0), line)
+    let value = parse_type(tokens, key.1 + 1, pool)
+    let values = add_node(pool, "call", atoms1("new_array"), kids1(value.0), line)
+    return (add_node(pool, "call", atoms1("new_map"), kids2(keys, values), line), value.1 + 1)
 end
 
 func parse_args_loop(tokens, pos, pool, kids):
@@ -1456,7 +1500,7 @@ func op_new_array():
     return 28
 end
 
--- Records: add leaving the array on the stack, and a field store.
+-- Records, and an array written out: add leaving the array on the stack. A field store.
 func op_arr_add_keep():
     return 63
 end
@@ -1606,8 +1650,8 @@ end
 
 -- Text made of pieces (69-71). concat(p1, ..., pk) makes a new string,
 -- extend(b, p1, ..., pk) adds the pieces to buffer b and gives its new length;
--- both carry (k, mask), bit i of the mask set when piece i is a decimal(...).
--- shorten(b, n) makes b's length n, with get's fault wording.
+-- both carry (k, mask), bit i of the mask set when piece i is a number.
+-- shorten(b, n) makes b's length n, or the count of an array, with get's fault wording.
 func op_concat():
     return 69
 end
@@ -1951,35 +1995,124 @@ func emit_exprs(kids, i, n, env, ir, strings, nodes, prog_idx, type_pool, caller
     return ir
 end
 
--- decimal(n) and decimal(n, width) are syntax, not calls of their own: a piece
--- is a number only when it is written so, directly inside concat or extend.
+-- decimal(n) and decimal(n, width), the older way to write a number, are syntax and not
+-- calls of their own: they stand only as a piece.
 func nc_is_decimal_piece(node):
     return equal(node.0, "call") and equal(get(node.1, 0), "decimal")
 end
 
--- Lowers the pieces from kids[i] on, left to right, each to two words: a string
--- as it is (address, length), a decimal as n and its width (0 when it has
--- none). Returns the mask, bit 0 for the first piece.
-func emit_text_pieces(kids, i, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+-- Lowers the pieces of the call idx, its kids from i on, left to right, and then the
+-- text tail, each to two words: text as it is (address, length), a number as n and its
+-- width (0 when it has none). What each piece is in this copy inference has noted
+-- (nc_infer_pieces). Gives back how many there are and the mask, bit k for piece k, which
+-- says which are numbers. It has 64 bits, so where the tail would be one too many the
+-- pieces so far are made one.
+func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let kids = get(nodes, idx).2
+    let kinds = emit_piece_kinds(idx, nodes, caller_inst_idx, poly)
+    let k = 0
     let mask = 0
-    let bit = 1
     while i < count(kids):
         let piece = get(nodes, get(kids, i))
-        if nc_is_decimal_piece(piece):
-            ir = emit_expr(get(piece.2, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-            let width = 0
-            if count(piece.2) == 2:
-                width = parse_decimal(get(get(nodes, get(piece.2, 1)).1, 0))
+        let line = piece.3
+        if k == 63 and length(tail) > 0:
+            ir = emit_instr_line(ir, op_concat(), k, mask, line)
+            k = 1
+            mask = 0
+        end
+        let width = nc_zeros_width(nodes, piece)
+        if width > 0 or nc_is_decimal_piece(piece) or ((kinds.0 >> i) & 1) == 1:
+            if width > 0 or nc_is_decimal_piece(piece):
+                if count(piece.2) == 2:
+                    width = nc_width_literal(nodes, get(piece.2, 1))
+                end
+                ir = emit_expr(get(piece.2, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+            else:
+                ir = emit_expr(get(kids, i), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
             end
-            ir = emit_instr_line(ir, op_push_int(), width, 0, piece.3)
-            mask = mask + bit
+            ir = emit_instr_line(ir, op_push_int(), width, 0, line)
+            mask = (mask | (1 << k))
+        elif equal(piece.0, "str") and i + 1 == count(kids) and length(tail) > 0:
+            ir = emit_instr_line(ir, op_push_str(), intern_string(strings, concat(string_from_atoms(piece.1), tail)), 0, line)
+            tail = ""
         else:
             ir = emit_expr(get(kids, i), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+            if ((kinds.1 >> i) & 1) == 1:
+                ir = emit_user_call(nc_piece_key(get(kids, i)), 1, line, ir, get(poly, caller_inst_idx), poly)
+            end
         end
-        bit = bit * 2
+        k = k + 1
         i = i + 1
     end
-    return mask
+    if length(tail) > 0:
+        ir = emit_instr_line(ir, op_push_str(), intern_string(strings, tail), 0, get(nodes, idx).3)
+        k = k + 1
+    end
+    return (k, mask)
+end
+
+-- concat, and extend once its buffer is on the stack: the pieces from kid i on.
+func emit_text_op(op, idx, i, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let made = emit_pieces(idx, i, "", env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    return emit_instr_line(ir, op, made.0, made.1, get(nodes, idx).3)
+end
+
+-- The two masks that inference noted for the call idx: none when all its pieces are text.
+func emit_piece_kinds(idx, nodes, caller_inst_idx, poly):
+    if not nc_core_marked(get(nodes, idx)):
+        return (0, 0)
+    end
+    let note = lowered_note(poly, caller_inst_idx, idx)
+    return (note.1, note.2)
+end
+
+-- One text of all the pieces and the tail; a text that is alone is not copied.
+func emit_said(idx, tail, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let made = emit_pieces(idx, 0, tail, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    if made.0 == 1 and made.1 == 0:
+        return ir
+    end
+    return emit_instr_line(ir, op_concat(), made.0, made.1, get(nodes, idx).3)
+end
+
+-- The call idx of a word (nc_infer_word).
+func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let node = get(nodes, idx)
+    if equal(name, ".like"):
+        -- Its value is asked for its type alone.
+        return emit_new_array(idx, type_pool, caller_inst_idx, poly, node.3, ir)
+    end
+    if equal(name, ".show"):
+        return emit_said(idx, "", env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    end
+    if equal(name, ".stop"):
+        ir = emit_said(idx, "", env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_user_call(idx, 1, node.3, ir, get(poly, caller_inst_idx), poly)
+    end
+    let width = nc_zeros_width(nodes, node)
+    if width > 0:
+        ir = emit_expr(get(node.2, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_instr_line(ir, op_push_int(), width, 0, node.3)
+        return emit_instr_line(ir, op_concat(), 1, 1, node.3)
+    end
+    ir = emit_exprs(node.2, 0, count(node.2), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    return emit_user_call(idx, count(node.2), node.3, ir, get(poly, caller_inst_idx), poly)
+end
+
+-- A new array of the type noted for node idx.
+func emit_new_array(idx, type_pool, caller_inst_idx, poly, line, ir):
+    return emit_instr_meta(ir, op_new_array(), 0, 0, lowered_type(type_pool, poly, caller_inst_idx, idx), line)
+end
+
+-- [e, e, ...]: a new array, then each item worked out and added.
+func emit_array(idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let node = get(nodes, idx)
+    ir = emit_new_array(idx, type_pool, caller_inst_idx, poly, node.3, ir)
+    for item in node.2:
+        ir = emit_expr(item, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_instr_line(ir, op_arr_add_keep(), 0, 0, node.3)
+    end
+    return ir
 end
 
 func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
@@ -1992,15 +2125,19 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
         return emit_instr_meta(ir, op_new_array(), 0, 0, nc_type_intern_array(type_pool, nc_type_erase(type_pool, elem.1)), call_line)
     end
     if equal(name, "concat"):
-        let concat_mask = emit_text_pieces(kids, 0, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_concat(), count(kids), concat_mask, call_line)
+        return emit_text_op(op_concat(), call_node_idx, 0, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     if equal(name, "extend"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        let extend_mask = emit_text_pieces(kids, 1, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_extend(), count(kids) - 1, extend_mask, call_line)
+        return emit_text_op(op_extend(), call_node_idx, 1, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    end
+    if nc_core_is_word(name):
+        return emit_word(name, call_node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    if emits_core_call(call_node_idx, nodes, get(poly, caller_inst_idx)):
+        return emit_user_call(call_node_idx, count(kids), call_line, ir, get(poly, caller_inst_idx), poly)
+    end
     if equal(name, "linux_syscall6"):
         return emit_instr_line(ir, op_linux_syscall6(), 0, 0, call_line)
     end
@@ -2064,16 +2201,28 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
     return emit_user_call(call_node_idx, count(kids), call_line, ir, get(poly, caller_inst_idx), poly)
 end
 
+-- Whether the core answers this call of get, count, slice or set, or compares by parts, in
+-- this copy (nc_core_mark).
+func emits_core_call(node_idx, nodes, caller):
+    return nc_core_marked(get(nodes, node_idx)) and nc_note_find(caller.calls, node_idx) != 0 - 1
+end
+
 -- A call goes to the copy inference chose for it (nc_infer_call_to), and one
 -- that never comes back ends its path. A call that was given none waits for a
 -- value that is never made: drop_dead_code takes it out, and the copy it names
 -- here, one more than there are, is refused by the scan if it ever stayed (426).
+-- A copy with one parameter more than the call has values is the core's, and takes the
+-- line of the call last (nc_core_call).
 func emit_user_call(node_idx, argc, line, ir, caller, copies):
     let i = nc_note_find(caller.calls, node_idx)
     if i == 0 - 1:
         return emit_instr_line(ir, op_call(), count(copies), argc, line)
     end
     let target = get(caller.calls, i).1
+    if count(get(copies, target).params) > argc:
+        ir = emit_instr_line(ir, op_push_int(), place_line(line), 0, line)
+        argc = argc + 1
+    end
     ir = emit_instr_line(ir, op_call(), target, argc, line)
     if get(copies, target).returns == nc_type_unknown():
         ir = emit_instr_line(ir, op_ret(), 0, 0, line)
@@ -2145,16 +2294,21 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
     if equal(tag, "add") or equal(tag, "sub") or equal(tag, "mul") or equal(tag, "div") or equal(tag, "mod") or equal(tag, "eq") or equal(tag, "ne") or equal(tag, "lt") or equal(tag, "le") or equal(tag, "gt") or equal(tag, "ge") or equal(tag, "band") or equal(tag, "bor") or equal(tag, "bxor") or equal(tag, "shl") or equal(tag, "shr"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         ir = emit_expr(get(kids, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        if emits_core_call(node_idx, nodes, get(poly, caller_inst_idx)):
+            return emit_same(node_idx, tag, line, ir, get(poly, caller_inst_idx), poly)
+        end
         return emit_instr_line(ir, opcode_for_binop(tag), 0, 0, line)
     end
     if equal(tag, "tuple"):
         ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         return emit_instr_line(ir, op_make_tuple(), count(kids), 0, line)
     end
+    if equal(tag, "array"):
+        return emit_array(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    end
     if equal(tag, "record-new"):
         -- A record is an array with room for one item, the tuple of its fields.
-        let made = nc_record_type(type_pool, nodes, nc_record_decl_find(nodes, prog_idx, get(atoms, 0)), new_array(int)).1
-        ir = emit_instr_meta(ir, op_new_array(), 1, 0, nc_type_erase(type_pool, made), line)
+        ir = emit_instr_meta(ir, op_new_array(), 1, 0, record_new_type(node_idx, nodes, prog_idx, type_pool, caller_inst_idx, poly), line)
         ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         ir = emit_instr_line(ir, op_make_tuple(), count(kids), 0, line)
         return emit_instr_line(ir, op_arr_add_keep(), 0, 0, line)
@@ -2171,6 +2325,25 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         return emit_call_expr(get(atoms, 0), kids, node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     return fault("bad expression")
+end
+
+-- == or != of two tuples or records, both on the stack.
+func emit_same(node_idx, tag, line, ir, caller, copies):
+    ir = emit_user_call(node_idx, 2, line, ir, caller, copies)
+    if equal(tag, "ne"):
+        ir = emit_instr_line(ir, op_not(), 0, 0, line)
+    end
+    return ir
+end
+
+-- The type of the array that a record is: a map's is noted, since its declaration does
+-- not say of what it is (nc_infer_map_new).
+func record_new_type(node_idx, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let name = get(get(nodes, node_idx).1, 0)
+    if equal(name, ".map"):
+        return lowered_type(type_pool, poly, caller_inst_idx, node_idx)
+    end
+    return nc_type_erase(type_pool, nc_record_type(type_pool, nodes, nc_record_decl_find(nodes, prog_idx, name), new_array(int)).1)
 end
 
 func if_ends_return(kids, i, n, nodes):
@@ -2270,6 +2443,14 @@ func emit_do_call(call_idx, stmt_line, env, ir, strings, nodes, prog_idx, type_p
     end
     let name = get(node.1, 0)
     let kids = node.2
+    if equal(name, ".print"):
+        ir = emit_said(call_idx, "\n", env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_flogger(), 0, 0, stmt_line)
+    end
+    if equal(name, ".write"):
+        ir = emit_said(call_idx, "", env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_flogger(), 0, 0, stmt_line)
+    end
     if equal(name, "append"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         ir = emit_expr(get(kids, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -2299,6 +2480,14 @@ func emit_do_call(call_idx, stmt_line, env, ir, strings, nodes, prog_idx, type_p
         return emit_exit(ir, stmt_line)
     end
     return fault("bad do call")
+end
+
+-- set(m, key, v) of a map is a call, and the 0 it gives goes into a slot that nobody reads.
+func emit_set_key(idx, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    ir = emit_exprs(get(nodes, idx).2, 0, 3, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    ir = emit_user_call(idx, 3, get(nodes, idx).3, ir, get(poly, caller_inst_idx), poly)
+    ir = emit_store(ir, env.2, line)
+    return env_hidden(env)
 end
 
 -- process_exit never comes back: the RET behind it lets what follows be dropped.
@@ -2392,7 +2581,7 @@ end
 -- The header is worked out once, into slots no name stands for: the items, when
 -- it has any, next (the next item's place, or the range's next number) and stop.
 -- top: next < stop; br_if_false exit; PLACE = next; NAME = items[next], or next
--- for a range; next = next + 1; body; br top; exit.
+-- for a range; next = next + 1; body; br top; exit. For a map PLACE is keys[next].
 -- next steps before the body, so a continue may go straight to the top, and it
 -- never passes stop, so it cannot wrap.
 func emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
@@ -2406,6 +2595,9 @@ func emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool,
     ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if not is_range:
         items_type = lowered_note(poly, caller_inst_idx, stmt_idx).1
+        if nc_core_is_map(type_pool, items_type):
+            ir = emit_user_call(stmt_idx, 1, line, ir, get(poly, caller_inst_idx), poly)
+        end
         ir = emit_store(ir, items, line)
         env = env_hidden(env)
         ir = emit_instr_line(ir, op_push_int(), 0, 0, line)
@@ -2416,7 +2608,7 @@ func emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool,
     if is_range:
         ir = emit_expr(get(kids, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     else:
-        ir = emit_load(ir, items, line)
+        ir = emit_items(ir, items, 0, items_type, type_pool, line)
         ir = emit_instr_line(ir, items_count_op(items_type), 0, 0, line)
     end
     let stop = env.2
@@ -2430,16 +2622,18 @@ func emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool,
     ir = emit_instr_line(ir, op_lt(), 0, 0, line)
     ir = emit_target_instr(ir, op_br_if_false(), exit_label, line)
     if count(names) == 2:
-        ir = emit_load(ir, next, line)
+        if nc_core_is_map(type_pool, items_type):
+            ir = emit_item(ir, items, next, 0, items_type, type_pool, line)
+        else:
+            ir = emit_load(ir, next, line)
+        end
         ir = emit_store(ir, env.2, line)
         env = env_let(env, get(names, 0))
     end
     if is_range:
         ir = emit_load(ir, next, line)
     else:
-        ir = emit_load(ir, items, line)
-        ir = emit_load(ir, next, line)
-        ir = emit_instr_line(ir, items_get_op(items_type), 0, 0, line)
+        ir = emit_item(ir, items, next, 1, items_type, type_pool, line)
     end
     ir = emit_store(ir, env.2, line)
     env = env_let(env, get(names, count(names) - 1))
@@ -2448,6 +2642,22 @@ func emit_for_stmt(stmt_idx, stmt, env, ir, strings, nodes, prog_idx, type_pool,
     ir = emit_instr_line(ir, op_add(), 0, 0, line)
     ir = emit_store(ir, next, line)
     return emit_loop_body(get(kids, count(kids) - 1), top_label, exit_label, line, outer, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+end
+
+-- What the loop goes through, in slot items: for a map a tuple of its keys (part 0) and
+-- its values (part 1).
+func emit_items(ir, items, part, t, type_pool, line):
+    ir = emit_load(ir, items, line)
+    if nc_core_is_map(type_pool, t):
+        ir = emit_instr_line(ir, op_tuple_get(), part, 0, line)
+    end
+    return ir
+end
+
+func emit_item(ir, items, next, part, t, type_pool, line):
+    ir = emit_items(ir, items, part, t, type_pool, line)
+    ir = emit_load(ir, next, line)
+    return emit_instr_line(ir, items_get_op(t), 0, 0, line)
 end
 
 -- How many items there are, and the item at a position: a string's and a
@@ -2482,6 +2692,16 @@ func lowered_note(poly, caller_inst_idx, node_idx):
         return (node_idx, 0, 0)
     end
     return get(notes, i)
+end
+
+-- The type noted for a node that makes an array, as the later stages know it. One with
+-- no note is dead code too, but the scan wants an array type there.
+func lowered_type(type_pool, poly, caller_inst_idx, node_idx):
+    let t = lowered_note(poly, caller_inst_idx, node_idx).1
+    if t == nc_type_unknown():
+        return nc_type_intern_array(type_pool, nc_type_int())
+    end
+    return nc_type_erase(type_pool, t)
 end
 
 -- The record, then the value, as they are written; and the field's words go into the
@@ -2542,7 +2762,10 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         return env
     end
     if equal(tag, "do"):
-        ir = emit_do_call(get(kids, 0), stmt.3, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        if emits_core_call(get(kids, 0), nodes, get(poly, caller_inst_idx)):
+            return emit_set_key(get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        end
+        ir = emit_do_call(get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         return env
     end
     if equal(tag, "if"):
@@ -2628,7 +2851,7 @@ func err_refuse(cx, code, at):
 end
 
 func err_is_valid_punct(c):
-    return c == '(' or c == ')' or c == ',' or c == '.' or c == ':'
+    return c == '(' or c == ')' or c == '[' or c == ']' or c == ',' or c == '.' or c == ':'
 end
 
 -- ====================================================================
@@ -2754,10 +2977,10 @@ end
 
 -- One step of the count of brackets and blocks that are open.
 func lex_depth(depth, word):
-    if word == "(" or word == "if" or word == "while" or word == "for":
+    if word == "(" or word == "[" or word == "if" or word == "while" or word == "for":
         return depth + 1
     end
-    if depth > 0 and (word == ")" or word == "end"):
+    if depth > 0 and (word == ")" or word == "]" or word == "end"):
         return depth - 1
     end
     return depth
@@ -2792,7 +3015,7 @@ func err_ends_value(tokens, i):
     let t = get(tokens, i)
     let ends = t.0 != 5
     if t.0 == 0: ends = equal(t.1, "true") or equal(t.1, "false") or not err_is_reserved_word(t.1) end
-    if t.0 == 4: ends = equal(t.1, ")") end
+    if t.0 == 4: ends = equal(t.1, ")") or equal(t.1, "]") end
     return ends != taken
 end
 
@@ -2938,12 +3161,24 @@ func err_parse_type(cx, pos):
             pos = err_parse_type(cx, pos + 2)
             return err_want(cx, 1211, pos, ")")
         end
+        if equal(t.1, "map") and tok_is_punct_text(cx.tokens, pos + 1, "("):
+            return err_parse_map_types(cx, pos + 2, 2227)
+        end
         return err_refuse(cx, 211, pos)
     end
     if tok_is_punct_text(cx.tokens, pos, "("):
         return err_parse_type_tuple_tail(cx, err_parse_type(cx, pos + 1), pos)
     end
     return err_refuse(cx, 211, pos)
+end
+
+-- KEY , VALUE ) of a map's type and of new_map, and the number for one that lacks a type.
+func err_parse_map_types(cx, pos, code):
+    if tok_is_punct_text(cx.tokens, pos, ")"):
+        return err_refuse(cx, code, pos)
+    end
+    pos = err_parse_type(cx, err_want(cx, code, err_parse_type(cx, pos), ","))
+    return err_want(cx, 1227, pos, ")")
 end
 
 -- Token pos must be this punctuation: the place after it.
@@ -2989,9 +3224,6 @@ func err_parse_not(cx, pos):
         return (err_parse_not(cx, pos + 1).0, false)
     end
     let r = err_parse_atom(cx, pos)
-    if not tok_is_punct_text(cx.tokens, r.0, "."):
-        return r
-    end
     pos = r.0
     while tok_is_punct_text(cx.tokens, pos, "."):
         pos = pos + 1
@@ -3003,7 +3235,13 @@ func err_parse_not(cx, pos):
         end
         pos = pos + 1
     end
-    return (pos, false)
+    if tok_is_punct_text(cx.tokens, pos, "[") and say_goes_on(cx.tokens, pos):
+        -- Another language's a[i]: nothing starts with a [ behind a value. Of a longer one than
+        -- a name the words show no part: p.list[0] is no item of list.
+        if pos > r.0: return err_refuse(cx, 1229, pos) end
+        return err_refuse(cx, 229, pos)
+    end
+    return (pos, r.1 and pos == r.0)
 end
 
 func err_parse_atom(cx, pos):
@@ -3025,7 +3263,34 @@ func err_parse_atom(cx, pos):
     if equal(t.1, "("):
         return err_parse_group_or_tuple(cx, pos + 1)
     end
+    if equal(t.1, "["):
+        return err_parse_brackets(cx, pos + 1)
+    end
     return err_refuse(cx, 204, pos)
+end
+
+-- [e, e, ...] or [k: v, k: v, ...], from behind the [; at least one item.
+func err_parse_brackets(cx, pos):
+    if tok_is_punct_text(cx.tokens, pos, "]"):
+        return err_refuse(cx, 224, pos)
+    end
+    if tok_is_punct_text(cx.tokens, pos, ":"):
+        return err_refuse(cx, 1224, pos)
+    end
+    let first = err_parse_expr(cx, pos).0
+    let is_map = tok_is_punct_text(cx.tokens, first, ":")
+    if is_map:
+        first = err_parse_expr(cx, first + 1).0
+    end
+    while tok_is_punct_text(cx.tokens, first, ","):
+        first = err_parse_expr(cx, first + 1).0
+        if is_map:
+            first = err_parse_expr(cx, err_want(cx, 226, first, ":")).0
+        elif tok_is_punct_text(cx.tokens, first, ":"):
+            return err_refuse(cx, 1226, first)
+        end
+    end
+    return (err_want(cx, 225, first, "]"), false)
 end
 
 func err_parse_call(cx, at, name):
@@ -3035,6 +3300,12 @@ func err_parse_call(cx, at, name):
             return err_refuse(cx, 208, at)
         end
         return (err_want(cx, 208, err_parse_type(cx, pos), ")"), true)
+    end
+    if equal(name, "new_map"):
+        if tok_is_punct_text(cx.tokens, pos, ")"):
+            return err_refuse(cx, 1208, at)
+        end
+        return (err_parse_map_types(cx, pos, 227), true)
     end
     if not tok_is_punct_text(cx.tokens, pos, ")"):
         pos = err_parse_args_loop(cx, pos)
@@ -3138,6 +3409,10 @@ func err_parse_assign(cx, pos):
     end
     if err_is_valid_name_token(cx.tokens, last) and tok_is_op_text(cx.tokens, last + 1, "="):
         return err_parse_expr(cx, last + 2).0
+    end
+    if tok_is_punct_text(cx.tokens, last + 1, "[") and say_goes_on(cx.tokens, last + 1):
+        if last > pos: return err_refuse(cx, 1229, last + 1) end
+        return err_refuse(cx, 229, last + 1)
     end
     if last > pos + 2 and not say_goes_on(cx.tokens, pos):
         return err_refuse(cx, 6212, last + 1)
@@ -3373,7 +3648,7 @@ func err_is_builtin_name(name):
     if equal(name, "equal") or equal(name, "new_buffer") or equal(name, "freeze"):
         return true
     end
-    if equal(name, "new_array") or equal(name, "get") or equal(name, "count"):
+    if equal(name, "new_array") or equal(name, "new_map") or equal(name, "get") or equal(name, "count"):
         return true
     end
     if equal(name, "process_exit") or equal(name, "stderr_write") or equal(name, "stdin_read"):
@@ -3383,7 +3658,7 @@ func err_is_builtin_name(name):
 end
 
 func err_is_void_builtin(name):
-    return equal(name, "append") or equal(name, "add") or equal(name, "set") or equal(name, "flogger") or equal(name, "fwriter") or equal(name, "process_exit")
+    return equal(name, ".print") or equal(name, ".write") or equal(name, "append") or equal(name, "add") or equal(name, "set") or equal(name, "flogger") or equal(name, "fwriter") or equal(name, "process_exit")
 end
 
 func err_value_builtin_arity(name):
@@ -3432,7 +3707,7 @@ func err_value_builtin_arity(name):
     if equal(name, "freeze"):
         return 1
     end
-    if equal(name, "get"):
+    if equal(name, "new_map"):
         return 2
     end
     if equal(name, "count"):
@@ -3442,7 +3717,7 @@ func err_value_builtin_arity(name):
 end
 
 -- Whether a value builtin takes n arguments: concat 1 to 64 pieces, extend a
--- buffer and 1 to 64 pieces, any other exactly its one count. (64 is the width
+-- buffer and 1 to 64 pieces, get two or three, any other exactly its one count. (64 is the width
 -- of the piece mask.)
 func err_value_builtin_arity_ok(name, n):
     if equal(name, "concat"):
@@ -3450,6 +3725,9 @@ func err_value_builtin_arity_ok(name, n):
     end
     if equal(name, "extend"):
         return n >= 2 and n <= 65
+    end
+    if equal(name, "get"):
+        return n == 2 or n == 3
     end
     return n == err_value_builtin_arity(name)
 end

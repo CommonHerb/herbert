@@ -308,11 +308,11 @@ func main():
     for line in program_lines():
         let name = text_trim(text_before(line, ":"))
         let tickets = text_to_whole(text_trim(text_after(line, ":")))
-        do flogger(concat(text_left(name, 12), text_right(text_commas(tickets), 6), "\n"))
+        do print(text_left(name, 12), text_right(text_commas(tickets), 6))
         for i in 0 until tickets: do add(hat, name) end
     end
-    let chance = random_seeded(2026)
-    do flogger(concat(text_repeat("-", 18), "\n", random_pick(chance, hat), " wins\n"))
+    do print(text_repeat("-", 18))
+    do print(random_pick(random_seeded(2026), hat), " wins")
 end
 ```
 
@@ -340,8 +340,9 @@ instead:
   or `json_read(path)`.
 - **A stop.** A function here that cannot do its work ends the program with status 1 and one line on standard error,
   the program's own name in front: `raffle: cannot read tickets.txt: there is no such file or folder`, or
-  `raffle: there is no ":" in "Ann 3"`. A program says its own the same way, `do linux_fail("no tickets sold")`. That
-  never comes back, so nothing has to stand after it, also at the end of a function that gives a value:
+  `raffle: there is no ":" in "Ann 3"`. A program says its own the same way with the language's `do stop("no tickets
+  sold")`, or with `do linux_fail(...)`, which writes a tab or an escape code in a line of a file so that one can see it.
+  Neither comes back, so nothing has to stand after it, also at the end of a function that gives a value:
 
   ```herbert
   func owner(line):
@@ -351,16 +352,15 @@ instead:
   ```
 - **When the compiler shows a line of a file in `lib/`,** a call of yours gave the function there the wrong kind of
   value, or took what it gives back for another kind. The call is marked too, [first or second](#function-tables). Most
-  often a number went in where a text is wanted (`text_commas(n)` or `concat(decimal(n))` makes one), or a mark is
+  often a number went in where a text is wanted (`text_commas(n)` or `show(n)` makes one), or a mark is
   written the other way: a text, `","`, for `text_split`, `text_before` and `text_after`; one byte, `','`, for
   `text_count`, `text_piece` and `text_nth`.
 - **When the compiler asks `did you mean`,** the name it gives may be an internal step of the library. The functions to
   call are the ones in the tables below.
 - **When it stops at a line.** `herbert: line N: division by zero` counts the library's lines in front of yours too.
   `make program` says how many to take off.
-- **What a program prints** goes out with `flogger`, one text, its newline written; a page is built in a buffer with
-  `extend`, `text_add_left`, `text_add_right` and `text_add_number` and printed once with `linux_print`.
-  A `main` that gives nothing says nothing more, and the status is 0.
+- **What a program prints** goes out with `print`, a line at a time; a long page goes out faster when it is built in a
+  buffer with `extend`, `text_add_left`, `text_add_right` and `text_add_number` and printed once with `linux_print`.
 - **A text that grows** in a loop goes into a buffer. `concat` makes the whole text again each time round, which for
   15,000 lines uses up all the memory there is. So, to put the lines of a file back after a change:
 
@@ -381,15 +381,14 @@ instead:
   write it with its minus sign. `text_rounded` and `csv_rounded` read one. The readers of a whole number (`text_number`,
   `text_to_whole`, `csv_whole`) take none, for what is counted is not below 0; where one may stand all the same, a
   function of your own takes it off first:
-  `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, length(s))) end`. A width or a count worked out below zero
+  `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, count(s))) end`. A width or a count worked out below zero
   does no harm in this library ([the rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy` stop
-  the program. A place below zero is not the beginning: for the last 80 bytes of a text write `let at = length(s) - 80`
+  the program. A place below zero is not the beginning: for the last 80 bytes of a text write `let at = count(s) - 80`
   and then `if at < 0: at = 0 end`.
 - **Memory.** Nothing is given back during a run (3.5 GiB in all). A file read as text takes twice its size, and its
   lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
   A program that runs for days keeps to the calls that are not marked *allocates*; [text.herb](#textherb) shows one.
-- **Not here yet,** and coming to the language or to this library: order (a program sorts for itself, and `files_names`
-  and `files_under` give none), maps to count by name, `find` and `join` for arrays, and numbers with a point.
+- **Not here yet,** and coming to the language or to this library: numbers with a point.
 
 Programs written on it, to read or to start from: [election](../examples/election.md), [overdue](../examples/overdue.md)
 (a spreadsheet and dates), [feedsheet](../examples/feedsheet.md) and [weather](../examples/weather.md) (JSON),
@@ -418,7 +417,7 @@ knock refuses a limit below 1.)
 shows below it where the library uses it. For some functions it is the other way round, as when `"|"` is given
 to `text_count` for the byte `'|'`: a line of `lib/text.herb` first, and under it your call, `'text_count' was called
 here with (string, string)`. ERR 430 is a value of another kind than the one wanted: a number for a string, a string for
-a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer where a string is wanted.
+a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 or 435 a buffer where a string is wanted.
 
 ### linux.herb
 
@@ -457,9 +456,9 @@ a buffer. ERR 437 is something else where a buffer is wanted, ERR 438 a buffer w
 | `linux_read(fd, b, at, count)` | read(2) into `b` at `at`: the count read, 0 at the end, or -errno |
 | `linux_write(fd, b, at, count)` | write(2) from `b` at `at`: the count written, or -errno (`linux_write(1, b, 0, n)` prints `n` bytes) |
 | `linux_write_all(fd, b, at, count)` | 0 once all `count` bytes are written, going on after a part or an interruption, or -errno, when some may have been; a `count` of 0 is 0 and `at` is not looked at |
-| `linux_print(b)` | nothing: all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message, as `flogger`'s does |
+| `linux_print(b)` | nothing: all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message, as `print`'s does |
 | `linux_input(read, message)` | the text that was read: `linux_input(stdin_read(), message)` in `main`; a failed read ends the program as `linux_die(message)` does |
-| `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0, from any function; like `linux_die` it never comes back. A write that fails ends it with status 1 and no message, as `flogger`'s does |
+| `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0, from any function; like `linux_die` it never comes back. A write that fails ends it with status 1 and no message, as `print`'s does |
 | `linux_fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. Like `linux_die` it never comes back |
 | `linux_program_name()` | the name the program was started by, without its folders; *allocates* |
 | `linux_one_line(s)` | `s` with its newlines, tabs and escape codes written out (`\n`, `\x1b`), as `linux_fail` shows every message; *allocates* |
@@ -489,7 +488,7 @@ or an array of them. What `linux_read` fills is a *buffer*, and a span is a part
 | Function | Gives |
 | --- | --- |
 | `text_line(s, at)` | (line, next): the line of string `s` from `at`, without its newline and a carriage return just before it |
-| `text_piece(s, at, byte)` | (piece, next): `s` from `at` up to the next `byte` (`'\|'`) or the end; `next` is `length(s) + 1` after the last piece, so look at it before it goes into a `slice` |
+| `text_piece(s, at, byte)` | (piece, next): `s` from `at` up to the next `byte` (`'\|'`) or the end; `next` is `count(s) + 1` after the last piece, so look at it before it goes into a `slice` |
 | `text_nth(s, n, byte)` | piece `n` of `s`, from 0; `""` when there is none |
 | `text_count(s, byte)` | how many times `byte` is in `s`, one less than its pieces |
 | `text_word(s, at)` | (word, next): the next word; words are parted by any run of spaces, tabs, newlines and carriage returns; `""` when none is left |
@@ -519,7 +518,7 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_split(s, mark)` | an array of the pieces of `s` between the marks, empty ones kept, one more than there are marks: `"a,b,,"` at `","` is `a`, `b`, and two empty; `""` is one empty piece |
 | `text_lines(s)` | an array of the lines of `s`, as `text_line` reads them |
 | `text_words(s)` | an array of the words of `s`, as `text_word` reads them: `count(text_words(s))` is how many |
-| `text_place(s, mark, at)` | where `mark` first comes in `s` from `at` on, or `length(s)` when it does not: `text_place(s, mark, 0) < length(s)` is true when it is in `s` at all |
+| `text_place(s, mark, at)` | where `mark` first comes in `s` from `at` on, or `count(s)` when it does not; the language's `find(s, mark)` looks from the start, and `has(s, mark)` asks whether it is in `s` at all |
 | `text_before(s, mark)`, `text_after(s, mark)` | what stands before, after the first mark; stops when it is not in `s` |
 | `text_trim_end(s)` | `s` without the spaces and tabs at its end |
 | `text_is_whole(s)` | true when all of `s` is a whole number from 0 up and below 2^63, with commas at its thousands (`1,500`), where `text_commas` puts them, or with none |
@@ -567,17 +566,16 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_put_padded(b, at, n, width)` | the offset after `n` with zeros in front to `width` digits (`07`) |
 | `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3`, `-0.1` and never `-0.0` (`unit` 1 to 2^59; any other stops the program) |
 
-`text_gap`, `text_continues`, `text_letter_end`, `text_digits`, `text_columns`, `text_spaces`, `text_thousands`,
-`text_marked`, `text_read`, `text_grouped` and `text_kept` are its internal steps.
+`text_gap`, `text_continues`, `text_letter_end`, `text_digits`, `text_columns`, `text_spaces`, `text_zeros`, `text_thousands`, `text_marked`, `text_read`, `text_grouped` and `text_kept` are its internal steps.
 
 A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two) though a
 screen gives it two columns.
 
 `text_place` looks for a text inside a text. Whether `p` stands at `at` itself is
-`text_begins(slice(s, at, length(s)), p)`.
+`text_begins(slice(s, at, count(s)), p)`.
 
 A program that runs once has all lines, fields or words at once from `text_lines`, `text_split` and `text_words`. To
-step through them without taking heap, lines are walked with `while at < length(s)`, for a newline at the end starts no
+step through them without taking heap, lines are walked with `while at < count(s)`, for a newline at the end starts no
 line; fields with `<=`, or an empty last one is lost. This one prints each field of a line, cut to a column, and how many
 letters it has:
 
@@ -586,7 +584,7 @@ func main():
     let s = "A1|cold open| Dvořák at the museum |"
     let out = new_buffer()
     let at = 0
-    while at <= length(s):
+    while at <= count(s):
         let field = text_piece(s, at, '|')
         at = field.1
         do text_add_left(out, text_upper(text_first(text_trim(field.0), 12)), 14)
@@ -703,7 +701,7 @@ the name of a new file.
 | `files_save(path, s)` | nothing: the file is now `s`, whole or not at all: `s` goes into a new file in the same folder, onto the disk, and then takes the name in one step. What it keeps and where it stops is below |
 | `files_add_to(path, s)` | nothing: `s` at the end of the file, which is made when it is not there. `s` brings its own `\n`. Programs that add with this go one after another; where Linux gives no lock for that (some network disks), it stops and adds nothing. Stops at a link, a folder and a file this user may not write. When only a part of `s` fits, the stop says that a part is in the file: it stays there, since taking it out could take another program's text with it. A file it had to make stays too |
 | `files_there(path)` | true when a file or folder is there, false when nothing is; stops when Linux will not say |
-| `files_names(path)` | an array of the names in the folder, in no order: files, and folders and links too, which `files_read` or `files_save` may stop at. To work through files, take `files_under` |
+| `files_names(path)` | an array of the names in the folder, in no order (`rising` puts them in one): files, and folders and links too, which `files_read` or `files_save` may stop at. To work through files, take `files_under` |
 | `files_under(path)` | an array of `FilesFound` (`path`, `size` in bytes), one for each plain file in the folder and the folders inside it, in no order; links, and what goes away or becomes a link meanwhile, are left out, and only `path` itself may lead through a link. A folder it may not read stops it, and so does one too deep: each folder on the way down stays open, and Linux as a rule lets a program have 1,024 files open. A path of more than 4,095 bytes is given too, but nothing here opens a file by it |
 | `files_checksum(path)` | the file's SHA-256 checksum, 64 hex digits; needs `sha256.herb`; read in steps, so a file of any size (about 15 MB a second) |
 
@@ -771,10 +769,10 @@ func main():
     let votes = csv_column(t, "votes")
     let total = 0
     for i, row in t.rows:
-        do flogger(concat(text_left(get(row, county), 14), text_right(text_commas(csv_whole(t, i, votes)), 8), "\n"))
+        do print(text_left(get(row, county), 14), text_right(text_commas(csv_whole(t, i, votes)), 8))
         total = total + csv_whole(t, i, votes)
     end
-    do flogger(concat(text_left("Total", 14), text_right(text_commas(total), 8), "\n"))
+    do print(text_left("Total", 14), text_right(text_commas(total), 8))
 end
 ```
 
@@ -814,10 +812,7 @@ a file that is there, read it, add to `t.rows` and save it:
     do csv_save("checked.csv", t)
 
     let best = csv_table("county,votes")
-    let new = new_array(string)
-    do add(new, "Ashby")
-    do add(new, concat(decimal(5612)))
-    do add(best.rows, new)
+    do add(best.rows, ["Ashby", show(5612)])
     do csv_save("best.csv", best)
 ```
 
@@ -864,10 +859,10 @@ func main():
     let at = clock_time(get(given, 0))
     for line in lines: at = at - clock_duration(text_before(line, " ")) end
     for line in lines:
-        do flogger(concat(text_right(clock_time_text(at), 10), "  ", text_after(line, " "), "\n"))
+        do print(text_right(clock_time_text(at), 10), "  ", text_after(line, " "))
         at = at + clock_duration(text_before(line, " "))
     end
-    do flogger(concat(text_right(clock_time_text(at), 10), "  OFF THE AIR\n"))
+    do print(text_right(clock_time_text(at), 10), "  OFF THE AIR")
 end
 ```
 
@@ -885,7 +880,7 @@ Given `:20 COLD OPEN`, `2:10 MINE FIRE LATEST`, `3:15 WEATHER` and `:40 GOODNIGH
 All three are whole numbers, so `+`, `-` and `<` do the work:
 
 - **A date** is the number of a day. `date + 7` is a week on, and
-  `concat(decimal(clock_date("2027-05-11") - clock_today()), " days")` is how many are left.
+  `do print(clock_date("2027-05-11") - clock_today(), " days")` says how many are left.
 - **A time of day** is seconds after midnight. **A length of time** is seconds. `end - runs` is when to start, and if
   that is before midnight, or after the next, it still comes out as the clock shows it then. How long it is from one time
   to another that may be past midnight is `(end - start) % 86400`.
@@ -918,7 +913,7 @@ first; a program that knows turns it round:
 func us_date(s):
     let p = text_split(s, "/")
     if count(p) != 3: return s end
-    return concat(get(p, 2), "-", text_repeat("0", 2 - length(get(p, 0))), get(p, 0), "-", text_repeat("0", 2 - length(get(p, 1))), get(p, 1))
+    return concat(get(p, 2), "-", text_repeat("0", 2 - count(get(p, 0))), get(p, 0), "-", text_repeat("0", 2 - count(get(p, 1))), get(p, 1))
 end
 ```
 
@@ -975,12 +970,12 @@ func main():
         if key == "right" and x < screen.wide - 1: x = x + 1 end
     end
     do terminal_close(screen)
-    do flogger("Good-bye\n")
+    do print("Good-bye")
 end
 ```
 
 **While the window is taken over only `terminal_draw`, `terminal_ask` and `terminal_menu` show anything:** what is printed
-with `flogger` comes out when it has been given back. A page is ordinary text, with a newline after each line: put it
+with `print` comes out when it has been given back. A page is ordinary text, with a newline after each line: put it
 together with `concat`, or with `extend` in a buffer made once. There is no cursor to move and nothing to wipe; what the
 new page does not have is gone.
 
@@ -1023,8 +1018,8 @@ func main():
     let screen = terminal_open()
     let at = terminal_menu(screen, "Which one?", lines)
     do terminal_close(screen)
-    if at < 0: do linux_fail("nothing was picked") end
-    do flogger(concat(get(lines, at), "\n"))
+    if at < 0: do stop("nothing was picked") end
+    do print(get(lines, at))
 end
 ```
 
@@ -1038,7 +1033,7 @@ end
   `fg` lets it go on: it takes the window over again, and the next key is `"resize"`, for the page is gone. `kill -STOP`,
   which no program sees coming, leaves the window as it is; type `reset` then too.
 - **What is printed meanwhile,** by a stop too, comes out when the window has been given back. There is room for 1 MiB of
-  it and a little more: a `flogger` that does not fit ends the program with status 1, and a line says so. Output that
+  it and a little more: a `print` that does not fit ends the program with status 1, and a line says so. Output that
   goes to a file or another program goes there at once.
 - **Files and pipes.** Keys and page go by the terminal itself, so standard input and output are free for lists and
   results. Read what is piped in before `terminal_open`, or after it; but `program_ask` and `program_lines` stop when they
@@ -1068,11 +1063,11 @@ JSON, the format that feeds and web services speak. This prints the stories of a
 ```herbert
 func main():
     let feed = json_read("feed.json")
-    do flogger(concat(json_as_text(feed, "title"), "\n"))
+    do print(json_as_text(feed, "title"))
     for story in json_items(feed, "items"):
         let by = "staff"
         if json_there(story, "authors.0.name"): by = json_as_text(story, "authors.0.name") end
-        do flogger(concat(clock_duration_text(json_whole(story, "seconds")), "  ", json_as_text(story, "title"), " (", by, ")\n"))
+        do print(clock_duration_text(json_whole(story, "seconds")), "  ", json_as_text(story, "title"), " (", by, ")")
     end
 end
 ```
@@ -1128,7 +1123,7 @@ have no name, so theirs is `""`. This keeps every score of a game, and begins th
     do json_put_whole(new, "points", 40)
     do json_put(scores, "", new)
     do json_save("scores.json", scores)
-    do flogger(concat(decimal(count(json_items(scores, ""))), " scores so far\n"))
+    do print(count(json_items(scores, "")), " scores so far")
 ```
 
 - **What is there stays.** An object has each name once, so a second `json_put` of one stops the program. To change a
@@ -1180,8 +1175,7 @@ func main():
     if file.0 != 0: do linux_die("cannot read the file\n") end
     let s = sha256_new()
     do sha256_of(s, file.1, 0, file.2)
-    do flogger(sha256_hex(s))
-    do flogger("\n")
+    do print(sha256_hex(s))
 end
 ```
 

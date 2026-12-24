@@ -7,6 +7,8 @@ BUILD   := build
 SCANNER := $(BUILD)/scan
 TRACKED := $(BUILD)/tracked.txt
 scan_SOURCES := lib/linux.herb lib/text.herb tools/scan.herb
+# Makes what the compiler carries of stack/core.herb (the rule compiler-source, below).
+core-text_SOURCES := tools/core_text.herb
 # The scanner's own checks, written in Herbert (checks/scans.herb): it runs the
 # scanner on lists it makes, in a folder of its own under the one given here.
 scans_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb lib/child.herb checks/scans.herb
@@ -33,7 +35,7 @@ check: $(SCANNER) $(BUILD)/scans compiler-source-check
 # every case that is not refused, and its program must be the first's byte for
 # byte (run --same); with SAME unset, build/same is a copy of the seed that is
 # never run. VERIFYING.md says what a case is.
-ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/nothing.cases checks/messages.cases checks/libraries.cases checks/fragments.cases checks/planted.cases
+ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/nothing.cases checks/words.cases checks/messages.cases checks/libraries.cases checks/fragments.cases checks/planted.cases
 .PHONY: answers
 answers:
 	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/herbert-answers.XXXXXX") && mkdir "$$work/build" "$$work/run" && \
@@ -257,8 +259,9 @@ $(BUILD)/seed-stand-in: $(seed-stand-in_SOURCES)
 $(BUILD)/cli: $(cli_SOURCES)
 $(BUILD)/helper: $(helper_SOURCES)
 $(BUILD)/scans: $(scans_SOURCES)
+$(BUILD)/core-text: $(core-text_SOURCES)
 $(SCANNER): $(scan_SOURCES)
-$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/scans $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
+$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
 	@cd bootstrap/seed && sha256sum -c gen1.seed.sha256
 	@set -eu; \
 	  mkdir -p $@-work; \
@@ -276,6 +279,8 @@ $(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-
 # seed maker, make answers and make cli compile as the compiler's source.
 COMPILER_SOURCES := stack/compiler/frontend_vm.herb \
                     stack/compiler/types_and_inference.herb \
+                    stack/compiler/core.herb \
+                    stack/compiler/core_text.herb \
                     stack/compiler/metadata.herb \
                     stack/compiler/hosted_emitter.herb \
                     stack/compiler/routes.herb \
@@ -300,7 +305,9 @@ compiler-source-membership:
 	  done; \
 	  rm -- "$$work/declared" "$$work/present" "$$work/present.raw"; rmdir "$$work"
 
-compiler-source-check: compiler-source-membership
+compiler-source-check: compiler-source-membership $(BUILD)/core-text
+	@$(BUILD)/core-text < stack/core.herb > $(BUILD)/core_text.herb
+	@cmp $(BUILD)/core_text.herb stack/compiler/core_text.herb || { echo "stack/compiler/core_text.herb is not what stack/core.herb makes: run make compiler-source" >&2; exit 1; }
 	@set -eu; \
 	  combined=$$(mktemp /tmp/herbert-source-check.XXXXXXXX); \
 	  if ! cat $(COMPILER_SOURCES) > "$$combined"; then \
@@ -312,7 +319,9 @@ compiler-source-check: compiler-source-membership
 	  rm -- "$$combined"; \
 	  printf 'PASS: compiler source composition is byte-exact\n'
 
-compiler-source: compiler-source-membership
+compiler-source: compiler-source-membership $(BUILD)/core-text
+	@$(BUILD)/core-text < stack/core.herb > $(BUILD)/core_text.herb
+	@cp $(BUILD)/core_text.herb stack/compiler/core_text.herb
 	@set -eu; \
 	  work=$$(mktemp -d stack/.compiler-source.XXXXXXXX); \
 	  printf 'Compiler assembly work/evidence: %s\n' "$$work"; \

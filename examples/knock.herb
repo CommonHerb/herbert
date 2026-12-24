@@ -31,13 +31,13 @@ func knock_line(b, address, port, st):
     do shorten(b, 0)
     do extend(b, net_outcome_name(st.outcome), ": ")
     do net_add_address(b, address)
-    do extend(b, " port ", decimal(port), " in ", decimal(st.elapsed), " ms")
+    do extend(b, " port ", port, " in ", st.elapsed, " ms")
     if st.outcome == 3 or st.outcome == 4 or (st.outcome == 0 and st.error != 0):
         do extend(b, " (")
         if st.outcome == 0: do extend(b, "then ") end
         let name = net_error_name(st.error)
-        if length(name) > 0: do extend(b, name, ", ") end
-        do extend(b, "errno ", decimal(st.error), ")")
+        if name != "": do extend(b, name, ", ") end
+        do extend(b, "errno ", st.error, ")")
     end
     return extend(b, "\n")
 end
@@ -95,7 +95,7 @@ func knock_parse(target):
     let line = new_buffer()
     do extend(line, "address ")
     do net_add_address(line, target.0)
-    do knock_write(1, line, extend(line, " port ", decimal(target.1), " limit ", decimal(target.2), "\n"))
+    do knock_write(1, line, extend(line, " port ", target.1, " limit ", target.2, "\n"))
     do process_exit(0)
 end
 
@@ -112,9 +112,9 @@ end
 -- counts so far, from the five 64-bit counters in counts.
 func knock_report(line, round, counts):
     do shorten(line, 0)
-    do extend(line, "round ", decimal(round), " answered ", decimal(linux_u64(counts, 0)), " refused ", decimal(linux_u64(counts, 8)))
-    do extend(line, " no-answer ", decimal(linux_u64(counts, 16)), " unreachable ", decimal(linux_u64(counts, 24)))
-    return extend(line, " error ", decimal(linux_u64(counts, 32)), "\n")
+    do extend(line, "round ", round, " answered ", linux_u64(counts, 0), " refused ", linux_u64(counts, 8))
+    do extend(line, " no-answer ", linux_u64(counts, 16), " unreachable ", linux_u64(counts, 24))
+    return extend(line, " error ", linux_u64(counts, 32), "\n")
 end
 
 -- knock --rounds ROUNDS EVERY ADDRESS PORT MS [ADDRESS PORT MS ...]: for the
@@ -130,34 +130,25 @@ func knock_rounds(args, argc, split, usage):
     if not rounds.0 or not every.0:
         do knock_refuse(usage)
     end
-    let addresses = new_array(int)
-    let ports = new_array(int)
-    let limits = new_array(int)
+    let targets = new_array((int, int, int))
     let k = 4
     while k < argc:
-        let target = knock_target(linux_argument(args, k), linux_argument(args, k + 1), linux_argument(args, k + 2))
-        do add(addresses, target.0)
-        do add(ports, target.1)
-        do add(limits, target.2)
+        do add(targets, knock_target(linux_argument(args, k), linux_argument(args, k + 1), linux_argument(args, k + 2)))
         k = k + 3
     end
     let n = net_new()
     let counts = linux_buffer(40)
     let line = linux_buffer(256)
     let one = linux_buffer(1)
-    let round = 1
-    while round <= rounds.1:
-        let i = 0
-        while i < count(addresses):
-            let outcome = knock_one(n, split, get(addresses, i), get(ports, i), get(limits, i))
+    for round in 1 until rounds.1 + 1:
+        for target in targets:
+            let outcome = knock_one(n, split, target.0, target.1, target.2)
             do linux_put64(counts, outcome * 8, linux_u64(counts, outcome * 8) + 1)
-            i = i + 1
         end
         if round % every.1 == 0 or round == rounds.1:
             do knock_write(1, line, knock_report(line, round, counts))
             do knock_wait(one)
         end
-        round = round + 1
     end
     do process_exit(0)
 end
@@ -166,25 +157,25 @@ func main():
     let args = linux_arguments()
     let argc = linux_argument_count(args)
     let mode = linux_argument(args, 1)
-    if equal(mode, "--rounds"):
+    if mode == "--rounds":
         let usage = "knock: usage: knock --rounds ROUNDS EVERY ADDRESS PORT MS [ADDRESS PORT MS ...]\n"
         if argc >= 7 and (argc - 4) % 3 == 0: do knock_rounds(args, argc, false, usage) end
         do knock_refuse(usage)
     end
-    if equal(mode, "--split-rounds"):
+    if mode == "--split-rounds":
         let usage = "knock: usage: knock --split-rounds ROUNDS EVERY ADDRESS PORT MS [ADDRESS PORT MS ...]\n"
         if argc >= 7 and (argc - 4) % 3 == 0: do knock_rounds(args, argc, true, usage) end
         do knock_refuse(usage)
     end
     -- knock --split ADDRESS PORT [MILLISECONDS]: one knock, as above, through
     -- net_start and net_check (knock_split). For the tests.
-    if equal(mode, "--split"):
+    if mode == "--split":
         if argc != 4 and argc != 5: do knock_refuse("knock: usage: knock --split ADDRESS PORT [MILLISECONDS]\n") end
         let limit = "1000"
         if argc == 5: limit = linux_argument(args, 4) end
         do knock_once(knock_target(linux_argument(args, 2), linux_argument(args, 3), limit), true)
     end
-    if equal(mode, "--parse"):
+    if mode == "--parse":
         if argc != 4 and argc != 5: do knock_refuse("knock: usage: knock --parse ADDRESS PORT [MILLISECONDS]\n") end
         let limit = "1000"
         if argc == 5: limit = linux_argument(args, 4) end

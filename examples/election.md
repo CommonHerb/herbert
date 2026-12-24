@@ -72,10 +72,8 @@ stands further on, where two files were joined.
 
 ## How it is written
 
-`election.herb` is written in the language as it is today, on [the everyday
-library](../lib/README.md#the-everyday-library), and will get shorter: finding a race or a candidate by name, and
-putting the rows in order, are done by hand here, and maps and order are on their way to the language. For the same
-reason twice the precincts take about four times as long. 1,700 precincts, a small state, take a fifth of a second for
-two races of ten candidates (34,000 lines); 9,000 take two seconds for three races of five (135,000 lines) and twelve
-for ten races of three (270,000). The cases of `make answers` (`checks/first.cases`) hold its table and its refusals,
-and `make player` its files and its arguments.
+`election.herb` stands on [the everyday library](../lib/README.md#the-everyday-library), with a map of the races, and in
+each a map of its candidates and one of its precincts; `rising` puts the rows in order. 1,700 precincts, a small state,
+take a sixth of a second for two races of ten candidates (34,000 lines); 9,000 take under a second for three races of
+five (135,000 lines) and a second and a half for ten races of three (270,000). The cases of `make answers`
+(`checks/first.cases`) hold its table and its refusals, and `make player` its files and its arguments.

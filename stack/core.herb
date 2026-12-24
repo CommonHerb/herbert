@@ -1,0 +1,531 @@
+-- The core: the language's words for arrays, maps, order and text that need more
+-- than an instruction, written in the language itself. tools/core_text.herb makes
+-- stack/compiler/core_text.herb of it, the text that the compiler carries, without
+-- the comments; stack/compiler/core.herb says how a program comes to use it.
+--
+--   * A name that starts with core_ is the core's own. Six of them mean a function
+--     for the type of the value they are given: core_same, core_before, core_hash,
+--     core_put and core_text pick one of the functions below, or one that the
+--     compiler writes for a tuple or a record; core_like(a) is a new array of a's
+--     type.
+--   * No function is called core_ and then a word of the language (core_stop), or
+--     one is taken for the other.
+--   * A function that can stop the program takes the line of the call last, which
+--     the compiler adds. A line in here is never shown.
+
+-- --------------------------------------------------------------------
+-- Stopping the program
+-- --------------------------------------------------------------------
+
+func core_stop_head(b, line, word, what):
+    do extend(b, "herbert: line ", line, ": ", word, ": ", what)
+end
+
+func core_stop_out(b):
+    do extend(b, "\n")
+    do stderr_write(freeze(b))
+    do process_exit(1)
+end
+
+func core_stop_at(line, word, at, n):
+    let b = new_buffer()
+    do core_stop_head(b, line, word, "position ")
+    do extend(b, at, " out of range (count ", n, ")")
+    do core_stop_out(b)
+end
+
+func core_stop_back(line, from, to):
+    let b = new_buffer()
+    do core_stop_head(b, line, "slice", "from ")
+    do extend(b, from, " to ", to, " goes backwards")
+    do core_stop_out(b)
+end
+
+func core_stop_key(line, word, key):
+    let b = new_buffer()
+    do core_stop_head(b, line, word, "no key ")
+    do core_put(b, key)
+    do extend(b, " in this map")
+    do core_stop_out(b)
+end
+
+func core_stop_twice(line, key):
+    let b = new_buffer()
+    do core_stop_head(b, line, "map", "key ")
+    do core_put(b, key)
+    do extend(b, " is there twice")
+    do core_stop_out(b)
+end
+
+-- stop(...): the program's name, as it was started, and what it said.
+func core_stop_said(said):
+    let b = new_buffer()
+    do extend(b, "/proc/self/cmdline\0")
+    let file = linux_syscall6(2, buffer_address(b), 524288, 0, 0, 0, 0)
+    do shorten(b, 0)
+    do buffer_fill(b, 4096, 0)
+    if file >= 0: do linux_syscall6(0, file, buffer_address(b), 4096, 0, 0, 0) end
+    let from = 0
+    let to = 0
+    while to < 4096 and buffer_get(b, to) != 0:
+        to = to + 1
+        if buffer_get(b, to - 1) == '/': from = to end
+    end
+    let name = slice(freeze(b), from, to)
+    if from == to: name = "stopped" end
+    do stderr_write(concat(name, ": ", said, "\n"))
+    do process_exit(1)
+end
+
+-- --------------------------------------------------------------------
+-- Comparing
+-- --------------------------------------------------------------------
+
+func core_same_int(a, b): return a == b end
+
+func core_same_bool(a, b): return a == b end
+
+func core_same_text(a, b): return a == b end
+
+func core_before_int(a, b): return a < b end
+
+func core_before_bool(a, b): return b and not a end
+
+-- By their bytes, and a text comes before a longer one that starts with it.
+func core_before_text(a, b):
+    for i in 0 until core_least(count(a), count(b)):
+        if get(a, i) != get(b, i): return get(a, i) < get(b, i) end
+    end
+    return count(a) < count(b)
+end
+
+-- --------------------------------------------------------------------
+-- Arrays and text
+-- --------------------------------------------------------------------
+
+func core_find_item(a, x):
+    for i, item in a:
+        if core_same(item, x): return i end
+    end
+    return -1
+end
+
+func core_has_item(a, x): return core_find_item(a, x) >= 0 end
+
+func core_find_text(s, x):
+    let n = count(x)
+    if n == 0: return 0 end
+    for i in 0 until count(s) - n + 1:
+        if get(s, i) == get(x, 0) and slice(s, i, i + n) == x: return i end
+    end
+    return -1
+end
+
+func core_has_text(s, x): return core_find_text(s, x) >= 0 end
+
+func core_get_item_or(a, at, other):
+    if at >= 0 and at < count(a): return get(a, at) end
+    return other
+end
+
+func core_insert_item(a, at, x, line):
+    let i = count(a)
+    if at < 0 or at > i: do core_stop_at(line, "insert", at, i) end
+    do add(a, x)
+    while i > at:
+        do set(a, i, get(a, i - 1))
+        i = i - 1
+    end
+    do set(a, at, x)
+end
+
+func core_remove_item(a, at, line):
+    let n = count(a)
+    if at < 0 or at >= n: do core_stop_at(line, "remove", at, n) end
+    let x = get(a, at)
+    for i in at + 1 until n: do set(a, i - 1, get(a, i)) end
+    do shorten(a, n - 1)
+    return x
+end
+
+func core_reverse_items(a):
+    let n = count(a)
+    for i in 0 until n / 2:
+        let x = get(a, i)
+        do set(a, i, get(a, n - 1 - i))
+        do set(a, n - 1 - i, x)
+    end
+end
+
+func core_cut(a, from, to, line):
+    if to < 0 or to > count(a): do core_stop_at(line, "slice", to, count(a)) end
+    if from < 0: do core_stop_at(line, "slice", from, count(a)) end
+    if from > to: do core_stop_back(line, from, to) end
+    let out = core_like(a)
+    for i in from until to: do add(out, get(a, i)) end
+    return out
+end
+
+func core_all(a): return core_cut(a, 0, count(a), 0) end
+
+func core_join_texts(a, between):
+    let b = new_buffer()
+    for i, s in a:
+        if i > 0: do extend(b, between) end
+        do extend(b, s)
+    end
+    return freeze(b)
+end
+
+-- --------------------------------------------------------------------
+-- Order: a merge sort, which keeps equals in the order they had
+-- --------------------------------------------------------------------
+
+func core_rising_items(a): return core_sort(core_all(a), false) end
+
+func core_falling_items(a): return core_sort(core_all(a), true) end
+
+func core_rising_by(a, by, line): return core_by(a, by, false, "rising", line) end
+
+func core_falling_by(a, by, line): return core_by(a, by, true, "falling", line) end
+
+-- The items of a, put in order by those of by at the same places. When two of by are
+-- equal their places decide; falling, the places count from the end, so that the first
+-- is again the first.
+func core_by(a, by, down, word, line):
+    let n = count(a)
+    if count(by) != n:
+        let b = new_buffer()
+        do core_stop_head(b, line, word, "the two arrays differ in length, ")
+        do extend(b, n, " and ", count(by))
+        do core_stop_out(b)
+    end
+    let out = core_like(a)
+    if n == 0: return out end
+    let pairs = [(get(by, 0), 0)]
+    do shorten(pairs, 0)
+    for i, key in by:
+        if down: do add(pairs, (key, n - 1 - i)) else: do add(pairs, (key, i)) end
+    end
+    for pair in core_sort(pairs, down):
+        if down: do add(out, get(a, n - 1 - pair.1)) else: do add(out, get(a, pair.1)) end
+    end
+    return out
+end
+
+-- Whether x must stand before y.
+func core_ahead(x, y, down):
+    if down: return core_before(y, x) end
+    return core_before(x, y)
+end
+
+-- Puts eights in order by moving items, then merges them two by two into runs of
+-- 16, 32 and on, from one array to another and back. Gives back the one that has it
+-- all in the end, a or a new one.
+func core_sort(a, down):
+    let n = count(a)
+    let lo = 0
+    while lo < n:
+        for i in lo + 1 until core_least(lo + 8, n):
+            let x = get(a, i)
+            let j = i
+            while j > lo and core_ahead(x, get(a, j - 1), down):
+                do set(a, j, get(a, j - 1))
+                j = j - 1
+            end
+            do set(a, j, x)
+        end
+        lo = lo + 8
+    end
+    if n <= 8: return a end
+    let from = a
+    let to = core_all(a)
+    let run = 8
+    while run < n:
+        lo = 0
+        while lo < n:
+            let mid = core_least(lo + run, n)
+            do core_merge(from, to, lo, mid, core_least(mid + run, n), down)
+            lo = lo + run * 2
+        end
+        let done = to
+        to = from
+        from = done
+        run = run * 2
+    end
+    return from
+end
+
+func core_least(a, b):
+    if a < b: return a end
+    return b
+end
+
+-- The runs lo to mid and mid to hi of from, each in order, as one run of to. Of two
+-- equals the first run's goes first.
+func core_merge(from, to, lo, mid, hi, down):
+    if mid < hi and not core_ahead(get(from, mid), get(from, mid - 1), down): mid = hi end
+    let x = lo
+    let y = mid
+    for at in lo until hi:
+        if x < mid and (y == hi or not core_ahead(get(from, y), get(from, x), down)):
+            do set(to, at, get(from, x))
+            x = x + 1
+        else:
+            do set(to, at, get(from, y))
+            y = y + 1
+        end
+    end
+end
+
+-- --------------------------------------------------------------------
+-- Maps
+-- --------------------------------------------------------------------
+
+-- The keys and the values stand in two arrays in the order they came, with the mark
+-- of each key beside them: its hash, from 1 to 4294967295, or 0 once it is taken
+-- out. live is how many are not. slots, always a power of two long and never more
+-- than half full, finds a key: from the place that its hash names on, each slot
+-- holds 0 for none yet, 1 for one taken out, or a hash times 4294967296 plus the
+-- key's place counted from 1.
+record core_map:
+    slots: array(int)
+    marks: array(int)
+    keys: array(int)
+    values: array(int)
+    live: int
+end
+
+func core_slots(n):
+    let a = [0]
+    while count(a) < n: do add(a, 0) end
+    return a
+end
+
+func core_empty_map(keys, values): return core_map(core_slots(8), new_array(int), keys, values, 0) end
+
+-- [key: value, ...], given as an array of pairs.
+func core_map_of(pairs, line):
+    let first = get(pairs, 0)
+    let m = core_empty_map(core_like([first.0]), core_like([first.1]))
+    for pair in pairs:
+        if core_has_key(m, pair.0): do core_stop_twice(line, pair.0) end
+        do core_set_key(m, pair.0, pair.1)
+    end
+    return m
+end
+
+-- A slot is found by the lowest bits. For keys that are multiples of a large power of two
+-- those of the product are all 0, so the bits above are folded into them.
+func core_hash_int(n):
+    let h = ((n * -7046029254386353131) >> 32)
+    h = (h ^ (h >> 16))
+    if h == 0: return 1 end
+    return h
+end
+
+func core_hash_text(s):
+    let h = -3750763034362895579
+    for c in s: h = (h ^ c) * 1099511628211 end
+    h = ((h ^ (h >> 32)) & 4294967295)
+    if h == 0: return 1 end
+    return h
+end
+
+-- The slot that holds key, whose hash is h, or the empty one where looking for it ends.
+func core_slot(m, key, h):
+    let last = count(m.slots) - 1
+    let at = (h & last)
+    while true:
+        let slot = get(m.slots, at)
+        if slot == 0: return at end
+        if (slot >> 32) == h and core_same(get(m.keys, (slot & 4294967295) - 1), key): return at end
+        at = ((at + 1) & last)
+    end
+end
+
+-- The place of key among the keys, counted from 1, or 0 when it is not there.
+func core_entry(m, key, h): return (get(m.slots, core_slot(m, key, h)) & 4294967295) end
+
+-- Puts key number entry, whose hash is h, in the first slot that is free for it.
+func core_enter(slots, h, entry):
+    let last = count(slots) - 1
+    let at = (h & last)
+    while (get(slots, at) >> 32) != 0: at = ((at + 1) & last) end
+    do set(slots, at, (h << 32) + entry)
+end
+
+-- Closes the gaps that keys taken out have left, and enters every key again. The slots are
+-- used again too while they are enough, so a map that keeps its size takes about as much
+-- memory again, once (up to three times as much for a power of two), and then no more.
+func core_rebuild(m):
+    let to = 0
+    for i, mark in m.marks:
+        if mark != 0:
+            do set(m.marks, to, mark)
+            do set(m.keys, to, get(m.keys, i))
+            do set(m.values, to, get(m.values, i))
+            to = to + 1
+        end
+    end
+    do shorten(m.marks, to)
+    do shorten(m.keys, to)
+    do shorten(m.values, to)
+    if (to + 1) * 4 > count(m.slots):
+        m.slots = core_slots(count(m.slots) * 2)
+    else:
+        for i in 0 until count(m.slots): do set(m.slots, i, 0) end
+    end
+    for i, mark in m.marks: do core_enter(m.slots, mark, i + 1) end
+end
+
+func core_set_key(m, key, value):
+    let h = core_hash(key)
+    let i = core_entry(m, key, h)
+    if i > 0:
+        do set(m.values, i - 1, value)
+        return
+    end
+    if count(m.keys) * 2 >= count(m.slots): do core_rebuild(m) end
+    do add(m.keys, key)
+    do add(m.values, value)
+    do add(m.marks, h)
+    m.live = m.live + 1
+    do core_enter(m.slots, h, count(m.keys))
+end
+
+func core_count_keys(m): return m.live end
+
+func core_has_key(m, key): return core_entry(m, key, core_hash(key)) > 0 end
+
+func core_get_key(m, key, line):
+    let i = core_entry(m, key, core_hash(key))
+    if i == 0: do core_stop_key(line, "get", key) end
+    return get(m.values, i - 1)
+end
+
+func core_get_key_or(m, key, other):
+    let i = core_entry(m, key, core_hash(key))
+    if i == 0: return other end
+    return get(m.values, i - 1)
+end
+
+func core_remove_key(m, key, line):
+    let at = core_slot(m, key, core_hash(key))
+    let i = (get(m.slots, at) & 4294967295)
+    if i == 0: do core_stop_key(line, "remove", key) end
+    do set(m.slots, at, 1)
+    do set(m.marks, i - 1, 0)
+    m.live = m.live - 1
+    return get(m.values, i - 1)
+end
+
+-- What stands in a, the map's keys or its values, beside a key that is still there:
+-- a new array.
+func core_live(m, a):
+    let out = core_like(a)
+    for i, mark in m.marks:
+        if mark != 0: do add(out, get(a, i)) end
+    end
+    return out
+end
+
+func core_all_keys(m): return core_live(m, m.keys) end
+
+func core_all_values(m): return core_live(m, m.values) end
+
+-- What a for goes through.
+func core_pairs(m): return (core_live(m, m.keys), core_live(m, m.values)) end
+
+-- --------------------------------------------------------------------
+-- Values as text
+-- --------------------------------------------------------------------
+
+func core_text_bool(v):
+    if v: return "true" end
+    return "false"
+end
+
+func core_text_any(v):
+    let b = new_buffer()
+    do core_put(b, v)
+    return freeze(b)
+end
+
+func core_letter_of(c, line):
+    if c < 0 or c > 255:
+        let b = new_buffer()
+        do core_stop_head(b, line, "letter", "")
+        do extend(b, c, " is no byte: they go from 0 to 255")
+        do core_stop_out(b)
+    end
+    return slice("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff", c, c + 1)
+end
+
+-- zeros(n, width) where the compiler does not see a width from 1 to 20.
+func core_zeros_wide(n, width):
+    let digits = concat(n)
+    let b = new_buffer()
+    if n < 0:
+        do append(b, '-')
+        digits = slice(digits, 1, count(digits))
+    end
+    if width > count(digits): do buffer_fill(b, width - count(digits), '0') end
+    do extend(b, digits)
+    return freeze(b)
+end
+
+func core_put_int(b, n): do extend(b, n) end
+
+func core_put_bool(b, v): do extend(b, core_text_bool(v)) end
+
+-- Text inside another value stands between quotes, written as in a program.
+func core_put_text(b, s):
+    do append(b, '"')
+    let from = 0
+    for i, c in s:
+        if c < ' ' or c == '"' or c == '\\' or c == 127:
+            do extend(b, slice(s, from, i), "\\")
+            from = i + 1
+            if c == '\n':
+                do append(b, 'n')
+            elif c == '\t':
+                do append(b, 't')
+            elif c == '\r':
+                do append(b, 'r')
+            elif c == 0:
+                do append(b, '0')
+            elif c < ' ' or c == 127:
+                do extend(b, "x", slice("0123456789abcdef", c / 16, c / 16 + 1), slice("0123456789abcdef", c % 16, c % 16 + 1))
+            else:
+                do append(b, c)
+            end
+        end
+    end
+    do extend(b, slice(s, from, count(s)), "\"")
+end
+
+func core_put_array(b, a):
+    do append(b, '[')
+    for i, item in a:
+        if i > 0: do extend(b, ", ") end
+        do core_put(b, item)
+    end
+    do append(b, ']')
+end
+
+func core_put_map(b, m):
+    do append(b, '[')
+    if m.live == 0: do append(b, ':') end
+    let more = false
+    for i, mark in m.marks:
+        if mark != 0:
+            if more: do extend(b, ", ") end
+            more = true
+            do core_put(b, get(m.keys, i))
+            do extend(b, ": ")
+            do core_put(b, get(m.values, i))
+        end
+    end
+    do append(b, ']')
+end

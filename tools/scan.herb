@@ -36,7 +36,7 @@ func scan_read(path):
     end
     let b = linux_buffer(65536)
     let incoming = linux_read_file_loop(fd, b, 0, buffer_length(b) - 1)
-    while incoming.0 == 0 - 27:
+    while incoming.0 == -27:
         do buffer_fill(b, buffer_length(b), 0)
         incoming = linux_read_file_loop(fd, b, incoming.1, buffer_length(b) - 1)
     end
@@ -45,91 +45,31 @@ func scan_read(path):
 end
 
 func scan_fail(path, status):
-    do stderr_write(concat("scan: cannot read ", path, " (error ", decimal(0 - status), ")\n"))
+    do stderr_write(concat("scan: cannot read ", path, " (error ", -status, ")\n"))
     do process_exit(2)
 end
 
-func scan_min(a, b):
-    if a < b: return a end
-    return b
-end
-
--- Which of two paths comes first in byte order: 0 for a, 1 when they are the
--- same, 2 for b. A path that begins a longer one comes before it.
-func scan_order(a, b):
-    let i = 0
-    while i < length(a) and i < length(b) and index(a, i) == index(b, i): i = i + 1 end
-    if i == length(a) and i == length(b): return 1 end
-    if i == length(a) or (i < length(b) and index(a, i) < index(b, i)): return 0 end
-    return 2
-end
-
--- Merge the sorted runs [lo, mid) and [mid, hi) of `from` into `into`.
-func scan_merge(from, into, lo, mid, hi):
-    let x = lo
-    let y = mid
-    let k = lo
-    while k < hi:
-        if x < mid and (y >= hi or scan_order(get(from, x), get(from, y)) != 2):
-            do set(into, k, get(from, x))
-            x = x + 1
-        else:
-            do set(into, k, get(from, y))
-            y = y + 1
-        end
-        k = k + 1
-    end
-end
-
--- The paths in byte order: a bottom-up merge sort between two arrays.
-func scan_sorted(paths):
-    let n = count(paths)
-    let spare = new_array(string)
-    while count(spare) < n: do add(spare, "") end
-    let width = 1
-    while width < n:
-        let lo = 0
-        while lo < n:
-            let mid = scan_min(lo + width, n)
-            let hi = scan_min(lo + 2 * width, n)
-            do scan_merge(paths, spare, lo, mid, hi)
-            lo = hi
-        end
-        let done = paths
-        paths = spare
-        spare = done
-        width = width * 2
-    end
-    return paths
-end
-
--- The tracked paths that do not end in `.herb`, sorted.
+-- The tracked paths that do not end in `.herb`, in byte order.
 func scan_tracked(text):
     let paths = new_array(string)
-    let at = 0
-    while at < length(text):
-        let line = text_piece(text, at, '\n')
-        let path = text_piece(line.0, 0, '\0').0
-        while text_ends(path, "\r"): path = slice(path, 0, length(path) - 1) end
-        if length(path) != 0 and not text_ends(path, ".herb"): do add(paths, path) end
-        at = line.1
+    for line in text_split(text, "\n"):
+        let path = text_piece(line, 0, '\0').0
+        while text_ends(path, "\r"): path = slice(path, 0, count(path) - 1) end
+        if path != "" and not text_ends(path, ".herb"): do add(paths, path) end
     end
-    return scan_sorted(paths)
+    return rising(paths)
 end
 
--- The allowlist's paths, sorted.
+-- The allowlist's paths, in byte order.
 func scan_allowlist(text):
     let paths = new_array(string)
-    let at = 0
-    while at < length(text):
-        let line = text_piece(text, at, '\n')
-        let path = text_piece(line.0, 0, '\0').0
-        while text_ends(path, "\r") or text_ends(path, " ") or text_ends(path, "\t"): path = slice(path, 0, length(path) - 1) end
+    for line in text_split(text, "\n"):
+        let path = text_piece(line, 0, '\0').0
+        while text_ends(path, "\r") or text_ends(path, " ") or text_ends(path, "\t"): path = slice(path, 0, count(path) - 1) end
         path = text_trim(path)
-        if length(path) != 0 and not text_begins(path, "#"): do add(paths, path) end
-        at = line.1
+        if path != "" and not text_begins(path, "#"): do add(paths, path) end
     end
-    return scan_sorted(paths)
+    return rising(paths)
 end
 
 func main():
@@ -152,37 +92,20 @@ func main():
     end
     let tracked = scan_tracked(text_string(listed.1, 0, listed.2))
     let allowed = scan_allowlist(text_string(allowed_file.1, 0, allowed_file.2))
-    let n = count(tracked)
-    let m = count(allowed)
-    let unlisted = new_buffer()
-    let stale = new_buffer()
-    let i = 0
-    let j = 0
-    while i < n and j < m:
-        let c = scan_order(get(tracked, i), get(allowed, j))
-        if c == 1:
-            i = i + 1
-            j = j + 1
-        elif c == 0:
-            do extend(unlisted, "unlisted: ", get(tracked, i), "\n")
-            i = i + 1
-        else:
-            do extend(stale, "stale: ", get(allowed, j), "\n")
-            j = j + 1
-        end
+    -- How often each tracked path stands there, less the lines of the allowlist that name it.
+    let left = new_map(string, int)
+    for tracked_path in tracked: do set(left, tracked_path, get(left, tracked_path, 0) + 1) end
+    let stale = new_array(string)
+    for allowed_path in allowed:
+        let n = get(left, allowed_path, 0)
+        if n > 0: do set(left, allowed_path, n - 1) else: do add(stale, allowed_path) end
     end
-    while i < n:
-        do extend(unlisted, "unlisted: ", get(tracked, i), "\n")
-        i = i + 1
+    let fine = count(stale) == 0
+    for unlisted, n in left:
+        for i in 0 until n: do print("unlisted: ", unlisted) end
+        if n > 0: fine = false end
     end
-    while j < m:
-        do extend(stale, "stale: ", get(allowed, j), "\n")
-        j = j + 1
-    end
-    if buffer_length(unlisted) == 0 and buffer_length(stale) == 0:
-        do linux_done(concat("OK: ", decimal(n), " tracked non-.herb file(s) match BOOTSTRAP-ALLOWLIST\n"))
-    end
-    do linux_print(unlisted)
-    do linux_print(stale)
-    do process_exit(1)
+    for stale_path in stale: do print("stale: ", stale_path) end
+    if not fine: do process_exit(1) end
+    do print("OK: ", count(tracked), " tracked non-.herb file(s) match BOOTSTRAP-ALLOWLIST")
 end

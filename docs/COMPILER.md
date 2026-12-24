@@ -10,6 +10,8 @@ source composition, not a module system or a new bootstrap path.
 | --- | --- |
 | `frontend_vm.herb` | Lexer, checked parser, AST and bytecode machinery |
 | `types_and_inference.herb` | Types, signatures and inference |
+| `core.herb` | The words for arrays, maps, order and text (`print`, `rising`, `[1, 2]` and the rest): which are the language's in a program, and what a call of one is |
+| `core_text.herb` | The functions that do them, as text; made of `stack/core.herb` by `tools/core_text.herb`, never edited |
 | `metadata.herb` | Bytecode validation, typed stack analysis and per-instruction metadata |
 | `hosted_emitter.herb` | Hosted instruction layout, native runtime and ELF emission |
 | `routes.herb` | Top-level dispatch (`nc_drive`): the `ast-dump` route, the refusal of any other `-- emit:` route by name (ERR 443), and the hosted compile |
@@ -26,8 +28,8 @@ maintainable boundaries without claiming that the whole compiler is modular.
 
 ## Editing and qualification
 
-Edit the appropriate stage file, then run `make compiler-source` to refresh the
-assembled source. `make compiler-source-check` rejects any mismatch; `make check`
+Edit the appropriate stage file, or `stack/core.herb`, then run `make compiler-source`
+to refresh `core_text.herb` and the assembled source. `make compiler-source-check` rejects any mismatch; `make check`
 includes it. Membership checking also rejects missing, duplicate or unlisted
 `.herb` stage files and symlinks within the stage directory; declared units must
 be regular non-symlink files. Checks never silently regenerate the artifact and hide a stale or
@@ -41,8 +43,7 @@ composition, and so does the aggregate `make verify-local`.
 For a real compiler change, follow `VERIFYING.md`: qualify behavior and faults,
 run `make reseed` (which proves the self-hosting fixpoint and gives every
 case of `make answers`), then `make verify-local`; `make cli` holds the
-compiler's peak memory, time and stack on eleven shapes it was once too greedy on
-and one more. When a change should leave
+compiler's peak memory, time and stack on the shapes it was once too greedy on. When a change should leave
 the programs that do not use it byte for byte as they were, show that with
 `make answers COMPILER=/absolute/new SAME=/absolute/old` (the committed seed may
 be named as the old): its last line counts the programs both compilers built
@@ -99,8 +100,12 @@ To add a message:
    which blames the caller, or the function when it is certain that this uses the parameter as it was given
    (`say_uses`); what to do about it is a row numbered 6, held against the value's type (or what `say_what` calls the
    value), the word and the type that belongs there.
-3. Take out or mend every row your change makes false: search the table for the words you replace. A new builtin goes
-   into `say_builtins` too, written as it is called: near names and the refusals of a wrong call are read from there.
+3. Take out or mend every row your change makes false: search the table for the words you replace. A new builtin
+   or word goes into `say_builtins` too, written as it is called: near names and the refusals of a wrong call are read
+   from there. What a word takes, when more than one type will do, is a number of its own beside the types
+   (`nc_core_wants`), with its name and, in `say_kinds`, its kinds. For a word of the core that is not all:
+   `nc_core_takes` says how many values it takes, `nc_core_only_answers` whether it only gives an answer (left out there,
+   it escapes both 472 and 477 without a sign), and `say_takes` which kinds of value show that a mistake is the caller's.
 4. Show it by a case in `checks/messages.cases`, and read what comes out as someone who has never programmed.
 
 A good message says what is wrong, then what to do, and gives the text to write when it can. It uses the guide's words
@@ -114,13 +119,18 @@ type aside.
 
 `nc_verify_ast` types the parsed program (`types_and_inference.herb`, the part marked INFERENCE). A function is compiled
 once for each list of parameter types it is called with, a `Copy` each time. `nc_infer_visit` walks one copy's
-statements in order, starting with `main`. A statement that is the first to call a copy has it visited there and then,
-and is typed again (`nc_infer_own_stmt`), so what a call gives back is mostly known where it is needed.
+statements in order, starting with `main`. A statement that calls a copy nobody has visited has it visited there and
+then, and is typed again (`nc_infer_own_stmt`), so what a call gives back is mostly known where it is needed.
 
 **A function that gives nothing** has a result like any other, `nc_type_nothing`: a bare `return` gives it, and so does
 the end of the body when a path comes there (`nc_infer_gives`). No value may be of it: `nc_infer_value` refuses the call
-(440), behind a `return` too, and only `do` asks `nc_infer_call`, which may. To the later stages it is an int, and the int
-is 0, so they know nothing of it; a `main` that gives nothing ends in `process_exit` (`emit_ret`).
+(440), behind a `return` too, and only `do` asks `nc_infer_call`, which may. What stands behind such a call may show that
+the function does give a value elsewhere, and lacks a `return` (406). So the first such call is kept (`Infer.asks`), each
+counts from there on as one that comes back with a value nobody knows, and 440 is told when all is typed and nothing else
+was wrong. Until then a copy may also give some value (`nc_type_some`), or hand on what such a call gave
+(`nc_type_handed_on`), which is no value; no program that is compiled has either. And a function that is given what
+nobody knows is typed with an unknown parameter, for it may be one that never comes back. To the later stages nothing is
+an int, and the int is 0, so they know nothing of it; a `main` that gives nothing ends in `process_exit` (`emit_ret`).
 
 **A type comes only from what makes a value**: a literal, `new_array`, a record, a builtin, a parameter, or what a
 function gives back. A use only checks: `x + 1` wants an int, and says nothing about `x`. One thing alone can be
@@ -147,9 +157,38 @@ known to come out of, nothing is said of any local (`nc_infer_join`), and a `ret
 known to come to counts for nothing (`nc_infer_reached`).
 
 What is still unknown at the end waits for a call that never comes back (or reads an array that is always empty,
-`nc_func_traps`): the value is never made, and `drop_dead_code` takes out the code that would use it. It runs only for a
-copy marked `cut`, with such a call or a `process_exit` on one of its paths, and for one in which a last `do` was made a
-tail call. Which instruction `==` is, the metadata scan decides from the types on its own stack, which the code itself makes.
+`nc_func_traps`): the value is never made, and `drop_dead_code` takes out the code that would use it. It runs only for
+a copy marked `cut`, with such a call or a `process_exit` on one of its paths, and for one in which a last `do` was
+made a tail call. Which instruction `==` is, and that `get` and `count` of a text are `index` and `length`, the
+metadata scan decides from the types on its own stack, which the code itself makes.
+
+**The words of the core.** `print`, `find`, `keys` and most of the everyday words are not reserved, so a call of one is
+renamed `.find` before inference, when no function of the program has the name (`nc_core_retag`): no source can spell a
+full stop there. Few are instructions; the rest are functions in Herbert, `stack/core.herb`, which the compiler carries
+as text. The first call that needs one, or the first map, has that text parsed behind the program (`nc_core_open`), and
+from there on its functions are like any others: one copy for each list of types, and nothing of what is not called. So a
+program without them is the same bytes as if they were not there. Which function a word calls, its types say
+(`nc_core_pick`), in each copy anew; `same`, `before` and `put` for a tuple or a record are written as text on the spot,
+one for each type (`nc_core_shape`). A map is a record of the core's, of four arrays and a count, whose key and value
+types are put in where it is made. Two things follow for whoever changes this:
+
+- Nobody has seen the core's lines. A function of it that can stop the program takes the line of the call as one
+  parameter more, which lowering adds, and a refusal inside one is told at the call that led there (`say_own_place`).
+- The older words `get`, `count`, `slice` and `set`, and `==`, may be an instruction in one copy of a function
+  and the core's in another. Such a call is marked (`nc_core_mark`), and lowering looks in the copy.
+
+Which calls never come back is known only at the end, so there one is refused that is a value of a word which only gives an
+answer (477, `nc_core_never_answers`).
+
+The pieces of `print` and `concat` are typed one by one, and what each is in this copy, a text, a number or something
+that the core writes, is noted in two masks (`nc_infer_pieces`). Text and numbers are one instruction, so
+`print("n = ", n)` opens no core, and `print("hello")` takes no heap.
+
+**A byte of text** is an int, but for one use: as a piece it is refused (473). Only a name can be known to hold one
+(`nc_type_byte`, which no value has), and a call that a copy gives one (`Copy.byte`). A name that comes to hold a byte in
+a loop's body holds one in the next pass, so the body is typed again, and a `while`'s condition, the one case where that is
+needed. Which names those are is kept (`Infer.letters`): a loop inside another is typed again with it, and to find
+them anew each time would double the work with every loop around it.
 
 **The order of functions.** Inference meets the copies in an order of its own. They are numbered and emitted in call
 order (`nc_in_call_order`): `main`, then the copies `main` calls in the order the calls stand, then what those call. That
