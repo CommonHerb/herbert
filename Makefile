@@ -102,10 +102,12 @@ seeds: $(BUILD)/seeds $(BUILD)/reseed $(BUILD)/run $(BUILD)/seed-stand-in
 # folder that is one, and install no lib/herbert that no such link leads to.
 PREFIX ?= $(HOME)/.local
 LIBRARY := $(sort $(wildcard lib/*.herb))
-# In PREFIX/lib/herbert: the files of the list that are as it says; and all else that is there.
+# In PREFIX/lib/herbert: the files of the list that are as it says; and all else that is there, which
+# neither goes on without: when a folder there cannot be listed, find says why, and nothing is changed.
 ours = if test -f installed; then grep -xE '[0-9a-f]{64}  lib/[A-Za-z0-9_]+\.herb' installed | LC_ALL=C sha256sum -c 2>/dev/null | sed -n 's/: OK$$//p'; fi
-others = { find . -mindepth 1 -maxdepth 1 ! -name lib ! -name herbert ! -name compiler ! -name installed; find ./lib -mindepth 1 -maxdepth 1; } | sed 's|^\./||' | grep -vxF -e "$$($(ours))" | LC_ALL=C sort
+others = all=$$(find . -mindepth 1 -maxdepth 1 ! -name lib ! -name herbert ! -name compiler ! -name installed && { test ! -d lib || find ./lib -mindepth 1 -maxdepth 1; }) && printf '%s\n' "$$all" | sed 's|^\./||' | grep -vxF -e "$$($(ours))" | LC_ALL=C sort
 unlist = $(ours) | while read -r file; do rm -f -- "$$file"; done
+cannot_list = { printf '%s: what is in %s cannot be listed; nothing is changed\n' $(1) "$$home" >&2; exit 1; }
 named = while IFS= read -r file; do printf '  %s/%s\n' "$$home" "$$file"; done
 .PHONY: herbert install uninstall
 herbert: $(BUILD)/herbert
@@ -120,13 +122,13 @@ install: herbert
 	  if { test ! -h "$$command" && test -e "$$home"; } || test -h "$$home" || test -h "$$home/lib"; then \
 	    printf 'install: %s is there already, and is not what make install puts there; nothing is changed. Look in that folder, and delete it when nothing in it is yours\n' "$$home" >&2; exit 1; \
 	  fi; \
-	  mkdir -p "$(PREFIX)/bin" "$$home/lib"; \
-	  own=$$(cd "$$home" && $(others)); \
+	  own=$$(test ! -e "$$home" || { cd "$$home" && $(others); }) || $(call cannot_list,install); \
 	  taken=$$(printf '%s\n' $(LIBRARY) | grep -xF -e "$$own" || :); \
 	  if test -n "$$taken"; then \
 	    { printf 'install: nothing is changed. These have the name of a file of the library, and are not as make install puts them there; move each to another place, and type make install again:\n'; \
 	      printf '%s\n' "$$taken" | $(named); } >&2; exit 1; \
 	  fi; \
+	  mkdir -p "$(PREFIX)/bin" "$$home/lib"; \
 	  (cd "$$home" && $(unlist)); \
 	  sha256sum $(LIBRARY) > "$$home/installed"; \
 	  install -m 755 $(BUILD)/herbert $(BUILD)/compiler "$$home"; \
@@ -145,6 +147,7 @@ uninstall:
 	  if test "$$(readlink "$$command")" != ../lib/herbert/herbert || test -h "$$home" || test -h "$$home/lib"; then \
 	    printf 'uninstall: %s is not a herbert that make install put there; nothing is changed\n' "$$command" >&2; exit 1; \
 	  fi; \
+	  own=$$(cd "$$home" && $(others)) || $(call cannot_list,uninstall); \
 	  (cd "$$home" && { $(unlist); rm -f -- herbert compiler installed; }); \
 	  rm -f -- "$$command"; \
 	  rmdir -- "$$home/lib" "$$home" 2>/dev/null || :; \

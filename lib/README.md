@@ -1181,10 +1181,11 @@ have no name, so theirs is `""`. This keeps every score of a game, and begins th
   UTF-8 stops the program at the byte.
 - **Memory.** 50 MB of stories take some 150 MB of the 3.5 GiB and half a second, a list of 25 million bare numbers 1
   GB, and `json_items` 56 to 72 bytes more for each value it gives. Asking for one number, for `true`, or whether a
-  value is there takes none, `json_at` 40 bytes, and a text only when it is written with a backslash in it. A document
-  may be nested as deep as it likes. Looking a name up, or putting one in, goes through the names of its object: to
-  visit all of a large object use `json_names` and `json_items`. When more has been put into a document, the next
-  question reads all of it again: ask first and put afterwards, not in turns by the thousand.
+  value is there takes none, `json_at` 40 bytes, and a text only when it is written with a backslash in it. (Where names
+  of an object on the way are written so, up to four times the longest of them comes on top, once.) A document may be
+  nested as deep as it likes. Looking a name up, or putting one in, goes through the names of its object: to visit all
+  of a large object use `json_names` and `json_items`. When more has been put into a document, the next question reads
+  all of it again: ask first and put afterwards, not in turns by the thousand.
 
 Its internal steps are the names not in the table.
 

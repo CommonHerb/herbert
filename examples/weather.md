@@ -20,8 +20,8 @@ The first file is a station's latest observation, the second a place's forecast,
 in this folder are made up in that form, and no file of the service itself has been tried. What the station did not
 measure is `null` there and is left out of the sentence, and so is an empty word for the sky. The observation is in
 Celsius, 8.9 here, and is turned into whole degrees Fahrenheit in one rounding, a half going up: 2.4999999 is 36.49999982
-and so 36. That holds for a number with up to 16 places behind its point; one with more is first rounded to 16. More than 922
-degrees, above zero or below, is no weather and stops the program.
+and so 36. That holds for a number with up to 16 places behind its point; one with more is first rounded to 16. At 922.3373
+degrees and more, above zero or below, it is no weather and stops the program.
 
 `weather.herb` is 27 lines of code on [the everyday library](../lib/README.md#the-everyday-library). `make player` holds it
-to the page above, to one without a word for the sky, and to degrees close under a half.
+to the page above, to one without a word for the sky, to degrees close under a half, and to that limit.

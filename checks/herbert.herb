@@ -269,7 +269,7 @@ func check_judge(c, status, output, errors, made):
     if count(files_names(concat(c.work, "/tmp"))) != c.kept: return "it left something in TMPDIR" end
     let now = check_state(c.folder)
     for name in made:
-        if get(now, name, "") == get(c.left, name, ""): return "the files in its folder are not those expected" end
+        if not has(now, name) or get(now, name) == get(c.left, name, ""): return "the files in its folder are not those expected" end
     end
     for name, what in c.left:
         if not has(made, name) and get(now, name, "") != what: return concat("it did something to ", name) end
@@ -616,7 +616,11 @@ func check_building(c):
             do check_tally(c, concat("a program in the place of ", old, ", ", where), why, "")
         end
     end
-    do check_one(c, "a folder to build in that is not for this person", ["a.herb", hello], ["build", "a.herb", "to", "/herbert-checks"], 2, "", "herbert: cannot make a folder to work in, in /: you may not make files in its folder\n", none)
+    do check_stage(c, ["a.herb", hello, "sub/", ""])
+    do check_permit(concat(c.folder, "/sub"), 320)
+    do check_start(c, ["build", "a.herb", "to", "sub/a"])
+    do check_tally(c, "a folder to build in that is not for this person", check_judge(c, 2, "", "herbert: cannot make a folder to work in, in sub: you may not make files in its folder\n", none), "")
+    do check_permit(concat(c.folder, "/sub"), 448)
     do check_one(c, "a folder to build in that is not there", ["a.herb", hello], ["build", "a.herb", "to", "sub/a"], 2, "", "herbert: cannot make a folder to work in, in sub: the folder it should go in is not there\n", none)
 end
 
@@ -661,14 +665,15 @@ func check_failing(c):
     do check_start(c, ["build", "a.herb"])
     do check_tally(c, "nor a file that it uses", check_judge(c, 2, "", "herbert: a.herb line 1 uses b, and b.herb cannot be read: the disk gave an error\n", none), "")
     -- The command and the compiler as they are, with less than they need. Behind each: what is said, and "" for
-    -- one that only must end with status 2 and leave nothing, since its words cannot be written.
+    -- one that only must end with status 2 and leave nothing, since its words cannot be written. (111 bytes are
+    -- the first line of what the compiler says of wrong, to its end, and not what it shows under that.)
     let long = concat(hello, text_repeat("-- a line that says nothing\n", 100))
     let wrong = "func main(): return nope end\n"
     let no_room = "herbert: cannot write in ./.herbert-N: it would be larger than is allowed here\n"
     let no_start = "herbert: Linux gives no process for the compiler, or no files for it in ./.herbert-N; is the disk full, or is too much open?\n"
     let stays = ", in which herbert worked, cannot be deleted: the disk can only be read\n"
     let cases = [
-        ("size", "0", hello, ""), ("size", "20", hello, ""), ("size", "1000", long, no_room), ("size", "2000", hello, full), ("size", "4095", hello, full),
+        ("size", "0", hello, ""), ("size", "20", hello, ""), ("size", "111", wrong, ""), ("size", "1000", long, no_room), ("size", "2000", hello, full), ("size", "4095", hello, full),
         ("files", "3", hello, "herbert: cannot read /proc/self/cmdline: too many files are open\n"),
         ("files", "4", hello, "herbert: cannot write in ./.herbert-N: too many files are open\n"),
         ("files", "5", hello, no_start), ("files", "6", hello, no_start),
@@ -729,7 +734,7 @@ func check_failing(c):
                 do linux_close(fd)
             end
             let why = check_judge(c, status, output, said, made)
-            if why == "" and check_known(left) != ".herbert-N": why = "the folder that it names is not there" end
+            if why == "" and not has(files_read(concat(c.work, "/err")), concat("/", left, ", in which herbert worked")): why = "the folder that it names is not there" end
             do check_tally(c, concat("a folder that cannot be deleted is told, by ", verb, " ", count(source)), why, "")
         end
     end
@@ -738,10 +743,15 @@ func check_failing(c):
     do check_under(c, "fails", "263:30")
     do check_start(c, ["check", "a.herb"])
     let fd = linux_open(linux_cstring(concat(c.work, "/tmp")), 589824, 0)
-    for name in files_names(concat(c.work, "/tmp")): do folder_remove(fd, linux_cstring(name)) end
+    let where = ""
+    for name in files_names(concat(c.work, "/tmp")):
+        if folder_remove(fd, linux_cstring(name)) == 0: where = concat(where, c.work, "/tmp/", name) end
+    end
     do linux_close(fd)
-    let where = concat(c.work, "/tmp/.herbert-N")
-    do check_tally(c, "a folder that cannot be deleted is told behind what else is wrong", check_judge(c, 2, "", concat("herbert: the compiler could not read or write in ", where, "; is the disk full?; and the folder ", where, stays), none), "")
+    let said = concat("herbert: the compiler could not read or write in ", where, "; is the disk full?; and the folder ", where, stays)
+    let why = check_judge(c, 2, "", check_known(said), none)
+    if why == "" and files_read(concat(c.work, "/err")) != said: why = "the folder that it names is not there" end
+    do check_tally(c, "a folder that cannot be deleted is told behind what else is wrong", why, "")
     do check_stage(c, ["a.herb", hello])
     do check_under(c, "fails", "2:24:1:524288")
     do check_start(c, ["run", "a.herb"])
@@ -831,7 +841,9 @@ func check_installing(c, root, maker):
     let why = check_judge(c, 0, said, "", none)
     if why == "": why = check_installed(root, mine, none) end
     do check_tally(c, "make install", why, "")
-    -- As if the library had had one file more, called dropped, when that ran, and another text in one.
+    -- As if the library had had one file more, called dropped, when that ran, and another text in one. This stands for an
+    -- older make install of the same kind, whose list has checksums. A list without them was only ever written between
+    -- two published versions, and what it names is taken for somebody's own.
     let listed = files_read(concat(mine, "/installed"))
     do files_save(concat(mine, "/lib/dropped.herb"), "an older library's")
     do files_save(concat(mine, "/lib/clock.herb"), "an older clock")
@@ -864,11 +876,23 @@ func check_installing(c, root, maker):
         if not text_ends(line, "  lib/text.herb"): without = concat(without, line, "\n") end
     end
     do files_save(concat(mine, "/installed"), without)
+    do check_permit(concat(mine, "/lib"), 493)
     let before = show(check_state(mine))
     do check_start(c, install)
     why = check_judge(c, 2, "", concat("install: nothing is changed. These have the name of a file of the library, and are not as make install puts them there; move each to another place, and type make install again:\n  ", mine, "/lib/json.herb\n  ", mine, "/lib/text.herb\n", check_stopped(files_read(concat(c.work, "/err")))), none)
     if why == "" and before != show(check_state(mine)): why = "it changed something" end
     do check_tally(c, "make install changes nothing where a file of somebody's own has the name of one of the library", why, "")
+    -- Nor where the folder cannot be listed: a file in it can be written over by its name all the same.
+    for verb in ["install", "uninstall"]:
+        do check_permit(concat(mine, "/lib"), 192)
+        do check_start(c, ["-s", "-C", root, verb, concat("PREFIX=", place)])
+        do check_permit(concat(mine, "/lib"), 493)
+        let errors = files_read(concat(c.work, "/err"))
+        why = check_judge(c, 2, "", concat(get(text_lines(errors), 0, ""), "\n", verb, ": what is in ", mine, " cannot be listed; nothing is changed\n", check_stopped(errors)), none)
+        if why == "" and not text_begins(errors, "find: "): why = "it does not say why" end
+        if why == "" and before != show(check_state(mine)): why = "it changed something" end
+        do check_tally(c, concat("nor where what is there cannot be listed, by make ", verb), why, "")
+    end
     for name in ["text", "json"]: do linux_syscall6(87, buffer_address(linux_cstring(concat(mine, "/lib/", name, ".herb"))), 0, 0, 0, 0, 0) end
     do check_start(c, install)
     why = check_installed(root, mine, own)
@@ -997,6 +1021,9 @@ func check_planted(c):
     do linux_syscall6(87, buffer_address(beside), 0, 0, 0, 0, 0)
     do check_link("a.herb", concat(c.folder, "/c"))
     do check_tally(c, "planted: a link that leads elsewhere now", check_judge(c, 0, "hello\n", "", none), "it did something to c")
+    c.left = check_state(c.folder)
+    do linux_syscall6(87, buffer_address(old), 0, 0, 0, 0, 0)
+    do check_tally(c, "planted: a file that should be written over, and is gone", check_judge(c, 0, "hello\n", "", ["b"]), "the files in its folder are not those expected")
 end
 
 func main():

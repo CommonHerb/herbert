@@ -16,7 +16,8 @@ what it put there. In `lib/herbert`, the files `herbert`, `compiler` and `instal
 new ones in their place, and `make uninstall` deletes them, whatever is in them by then. `installed` lists the files of
 the library, and any other file there that is not in the list, or that you have changed since, is yours: it stays, and
 both name it. When one of yours has the name of a file of the library, `make install` changes nothing, and names it for
-you to move. The folders `bin` and `lib` stay too, empty or not. Neither touches a `herbert` that is somebody else's.
+you to move; and when what is there cannot be listed, both change nothing and say so. The folders `bin` and `lib` stay
+too, empty or not. Neither touches a `herbert` that is somebody else's.
 
 - **The files of a program.** The command reads `show.herb` and every file that `use` lines lead to
   ([the language guide](LANGUAGE.md), section 1, More than one file). `use deck` is `deck.herb` in the folder of the file that says so,
