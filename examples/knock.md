@@ -49,7 +49,7 @@ answer that came just in time is never missed, and never before the limit.
 - What comes back for a computer that is off depends on the network between: `no answer`, or `unreachable` when a
   router, or this computer's own network, reports that nobody has that address.
 - The library, `lib/net.herb`, makes everything a knock needs once, so knocking every few seconds for weeks does not
-  grow. Herbert never gives memory back, so this rests on a knock allocating nothing; the check below holds it to that.
+  grow: a knock takes no memory, and the check below holds it to that.
 
 ## Knocking without waiting
 

@@ -6,7 +6,7 @@ call adds nothing to it. The functions of each start with its name, `text_split`
 it, and a program calls them as they stand. A
 refusal, and a program that stops, name the file and the line in it, a unit's or your own.
 
-For a program that runs once and ends (a report, a sorter, a small game) start with [the everyday
+For most programs (a report, a sorter, a clock, a small game) start with [the everyday
 library](#the-everyday-library): its arguments, files, text, tables, dates and times, JSON, the terminal's window and
 chance, in calls that stop by themselves and say why.
 
@@ -21,8 +21,8 @@ chance, in calls that stop by themselves and say why.
   by words, or whole as a number; trimmed, cut to its first letters, made capitals; columns filled by
   letters or with a number; a span of a buffer read for a byte, a field or a number
   with the 2^63 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
-  from the heap, the writers nothing while the buffer has room, and what makes a new string (`text_string`,
-  `text_upper`) takes heap every call. And, for [the everyday
+  from the heap, the writers nothing while the buffer has room, and `text_string` and `text_upper` make a new string at
+  every call. And, for [the everyday
   library](#the-everyday-library), text looked for in a text, taken apart into arrays of pieces, lines or words, parted
   into lines that fit a width, and made in columns, small letters or with commas; and numbers with a point, held without
   it. Requires `linux.herb`. Used by the everyday programs, knock, Scope and Scope's helper, by the `herbert` command, the
@@ -232,8 +232,8 @@ provide general reusable memory and the Linux x86-64 boundary:
 | `buffer_get(b, i)` | Byte at `i`; fails with a located bounds diagnostic outside the logical length. |
 | `buffer_set(b, i, byte)` | Replace an existing byte; validates index and 0..255 value, returns the byte; does not grow or allocate. Aliases see the change. |
 | `buffer_copy(dst, at, src, from, n)` | Move `n` bytes from `src[from..)` to `dst[at..)`, returning `n`; both spans are checked against the initialized lengths before any byte moves (destination first; a located bounds diagnostic names the first position outside the buffer); overlap-safe in both directions; does not grow or allocate. |
-| `buffer_fill(b, n, v)` | Append `n` copies of the byte `v` (what `n` appends would leave), returning `n`; the value is checked first (0..255, the located append diagnostic); one allocation sized to the need when the capacity is exceeded, so a fresh buffer filled once takes exactly its size. |
-| `buffer_address(b)` | **Unsafe borrowed address** of its backing storage. Appending can relocate it; reacquire after growth. An empty buffer gives no permission to dereference. |
+| `buffer_fill(b, n, v)` | Append `n` copies of the byte `v` (what `n` appends would leave), returning `n`; the value is checked first (0..255, the located append diagnostic); one allocation sized to the need when the capacity is exceeded, so a fresh buffer filled once with 4 bytes or more takes its size once. |
+| `buffer_address(b)` | **Unsafe address** of its bytes. A buffer that has grown has them elsewhere: take it again. Straight in a call of `linux_syscall6` it is good for that call; put anywhere else it keeps those bytes for the whole run ([the guide](../docs/LANGUAGE.md)). An empty buffer's leads to nothing. |
 | `linux_syscall6(n, a1, a2, a3, a4, a5, a6)` | **Unsafe** raw Linux/x86-64 system call, all arguments and the result are ints, 64 bits each. Unused arguments are normally zero. |
 
 All seven names are reserved builtin function names. They are value expressions;
@@ -251,9 +251,8 @@ Raw calls and addresses can violate memory safety, terminate the process or
 alter files; they are an explicit low-level escape hatch, not checked resource
 handles. Higher-level helpers check the spans they expose to Linux.
 
-No new memory collector is claimed. `linux_buffer(n)` creates an initialized
-fixed-size byte buffer; the app and its I/O routines reuse those buffers. File
-and environment helpers allocate at startup. `linux_copy` moves its span with
+`linux_buffer(n)` creates an initialized fixed-size byte buffer; the app and its
+I/O routines reuse those buffers. `linux_copy` moves its span with
 `buffer_copy`, so overlapping ranges are safe in either direction.
 
 The hosted implementation owns the compiler, emitted runtime, these source
@@ -285,7 +284,7 @@ while typing. Drawing requests flush bounded batches into the retained pixmap;
 
 ## The everyday library
 
-For a program that runs once and ends: `files`, `program`, `text`, `random`, `csv`, `clock`, `terminal` and `json`. A
+For most programs: `files`, `program`, `text`, `random`, `csv`, `clock`, `terminal` and `json`. A
 program names those that it calls, in a `use` line at its top: what they need themselves is found, and what is not called
 adds nothing. This one, `raffle.herb`, reads a line for each person, `name: tickets`, prints the tickets in columns and
 draws a winner. It is started with `herbert run raffle.herb < tickets.txt`:
@@ -351,9 +350,9 @@ instead, with `use files` as well:
   library's that was given something it cannot work with.
 - **What a program prints** goes out with `print`, a line at a time; a long page goes out faster when it is built in a
   buffer with `extend`, `text_add_left`, `text_add_right` and `text_add_number` and printed once with `linux_print`.
-- **A text that grows** in a loop goes into a buffer. `concat` makes the whole text again each time round, and 10,000
-  lines of 80 letters joined that way use up all the memory there is. So, to put the lines of a file back after a change,
-  each with a plain `\n` at its end, whatever ended it before:
+- **A text that grows** in a loop goes into a buffer. `concat` makes the whole text again each time round, which for
+  many thousand lines takes seconds. So, to put the lines of a file back after a change, each
+  with a plain `\n` at its end, whatever ended it before:
 
   ```herbert
   let page = new_buffer()
@@ -376,11 +375,11 @@ instead, with `use files` as well:
   does no harm in this library ([the rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy` stop
   the program. A place below zero is not the beginning: for the last 80 bytes of a text write `let at = count(s) - 80`
   and then `if at < 0: at = 0 end`.
-- **Memory.** Nothing is given back during a run (3.5 GiB in all). A file read as text takes twice its size, and its
-  lines 16 bytes and more for each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not.
-  A program that runs for days keeps to the calls that are not marked *allocates*, as [the one that reads for
-  ever](#textherb) does. In [clock.herb](#clockherb) and [json.herb](#jsonherb) a line of its own, *Memory*, says which
-  take some, and in [terminal.herb](#terminalherb) the last paragraph.
+- **Memory** that a program can no longer reach is used again, and there is nothing to write for it; what it can reach
+  has 3.5 GiB in all. A file read as text takes twice its size while it is read, and its lines 16 bytes and more for
+  each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not. A line, a piece or a word is
+  a cut of its text and keeps no more of it than itself, but it stays where it is, and what is free around it can be too
+  small for the next file: to keep a few of each of many files for long, copy them, `concat(line)`.
 - **Not here yet,** and coming to the language or to this library: numbers with a point.
 
 Programs written on it, to read or to start from: [election](../examples/election.md), [overdue](../examples/overdue.md)
@@ -393,8 +392,8 @@ window).
 Results in parentheses are tuples, read with `.0`, `.1`, ... or given names, `let ok, value = text_number(s)`; a function
 that gives *nothing* is called with `do`. "-errno" is Linux's raw error, which `linux_error` tells from a result. A
 *span* is the buffer `b` from `at` up to `stop`, `stop` not included. A *path* is a NUL-terminated buffer
-(`linux_cstring(s)` makes one). Functions marked *allocates* make new storage each call: call them at startup or in
-output made once, never in a loop that runs for ever.
+(`linux_cstring(s)` makes one). Functions marked *allocates* make something new at each call. Its memory
+is used again once the program lets go of it; at every frame, a buffer that was made once is faster.
 
 **Below zero, in every unit:** a count or a width counts as 0, so `text_first(s, -1)` and `text_repeat(s, -1)` are
 empty, and in a column of width -1 a text stands as it is. A place or a piece is one that is not there, as one past the
@@ -503,7 +502,7 @@ Times and lengths of time are read and written by [clock.herb](#clockherb).
 | `text_string(b, from, stop)` | the bytes of buffer `b` from `from` to `stop` as a string |
 | `text_upper(s)` | `s` in capitals, a to z and à to þ; the rest stays, so `Dvořák` is `DVOřÁK`. It has as many bytes as `s`, so a place found in the one is the same place in the other |
 
-**Taking a string apart and making one to show**, for a program that runs once ([the everyday
+**Taking a string apart and making one to show** ([the everyday
 library](#the-everyday-library)). A *mark* is a string of one letter or more (`", "`), where a *byte* above is one byte
 (`','`); an empty mark stops the program. Those that give an array or a new string *allocate*.
 
@@ -568,7 +567,7 @@ screen gives it two columns.
 `text_place` looks for a text inside a text. Whether `p` stands at `at` itself is
 `text_begins(slice(s, at, count(s)), p)`.
 
-A program that runs once has all lines, fields or words at once from `text_lines`, `text_split` and `text_words`. To
+All lines, fields or words at once come from `text_lines`, `text_split` and `text_words`. To
 step through them without taking heap, lines are walked with `while at < count(s)`, for a newline at the end starts no
 line; fields with `<=`, or an empty last one is lost. This one prints each field of a line, cut to a column, and how many
 letters it has:
@@ -598,10 +597,9 @@ DVOřÁK AT TH    22
                  0
 ```
 
-**A program that reads for ever** (a pipe, a socket) keeps what it reads in one buffer and goes over it by positions.
-A line made a string costs `text_string` every time, 26 bytes of heap and twice its length: 186 for a line of 80
-bytes, so some 20 million lines use the heap up. This one reads lines `name|number` from standard input for as long as
-they come and takes nothing from the heap after it has started:
+**A program that reads for ever** (a pipe, a socket) keeps what it reads in one buffer. A line made a string with
+`text_string` is the plain way to go on; the fast one is to go over the buffer by positions. This one reads lines
+`name|number` from standard input for as long as they come and takes nothing from the heap after it has started:
 
 ```herbert
 use linux, text
@@ -952,10 +950,6 @@ end
   that is skipped (2:30 in March) comes an hour later.
 - **Where "here" is:** what the variable `TZ` says (`TZ=Europe/London herbert run rundown.herb`), or else the computer's own zone.
   A `TZ` that names no zone ends the program.
-- **Memory.** `clock_now`, `clock_today`, `clock_stamp` and `clock_at` take 350 to 800 bytes each time, so asked once a
-  second they take 30 to 70 MB a day; `clock_wait_until` takes three or four times as much. `clock_milliseconds`,
-  `clock_moment_now`, `clock_wait` and what reads a time of day or a moment take 40 to 90, and what gives a text takes
-  about its length. Dates and lengths are read, and dates taken apart, without any.
 
 Its internal steps are the names not in the table.
 
@@ -1074,12 +1068,10 @@ as `\n`), and one half of it may be the name of another file.
 - **Keys not told** (F1, Ctrl with a letter, Alt, the mouse) are passed over whole. Shift or Ctrl held with an arrow
   changes nothing.
 
-A page drawn again and a wait for a key take nothing from the heap, a letter that is pressed some 30 bytes, a line asked
-for and a menu some hundreds and more as they get longer. `terminal_paint` takes its result every time, so a program that
-runs for weeks paints what it can once, before its loop.
-`terminal_take`, `terminal_is`, `terminal_control`, `terminal_place`, `terminal_split`, `terminal_give_back`,
-`terminal_least`, `terminal_measure`, `terminal_send`, `terminal_byte`, `terminal_name`, `terminal_escape`,
-`terminal_fill`, `terminal_lay`, `terminal_one_line`, `terminal_no_style` and `terminal_colour` are its internal steps.
+A page drawn again takes nothing from the heap; `terminal_paint` makes a new text every time. `terminal_take`,
+`terminal_is`, `terminal_control`, `terminal_place`, `terminal_split`, `terminal_give_back`, `terminal_least`,
+`terminal_measure`, `terminal_send`, `terminal_byte`, `terminal_name`, `terminal_escape`, `terminal_fill`,
+`terminal_lay`, `terminal_one_line`, `terminal_no_style` and `terminal_colour` are its internal steps.
 
 ### json.herb
 
@@ -1232,7 +1224,7 @@ end
 | --- | --- |
 | `child_new()` | a `Child`: the room Linux answers in. `c.none` is the empty path, for a folder or a file not given; `c.peak` is the last program's peak memory in KiB as Linux reports it, which is for holding a program to a ceiling of tens of MiB or more: it is often 0 for a very small program; *allocates* |
 | `child_arguments(count)` | room for `count` arguments, the program's own name the first; *allocates* |
-| `child_argument(argv, i, value)` | nothing: makes the path `value` argument `i` of `argv` (`value` must not be appended to afterwards); an `i` that `argv` has no room for stops the program |
+| `child_argument(argv, i, value)` | nothing: makes the path `value` argument `i` of `argv` (what is appended to `value` afterwards is not seen); an `i` that `argv` has no room for stops the program |
 | `child_run(c, folder, path, argv, input, output, errors, seconds)` | (how, value) once the program at `path` has ended: (0, its exit status), (1, the signal that ended it; 14 is the time limit of `seconds`, 0 or below for none), (2, 0) when it could not be started, (3, 0) when its folder could not be entered or a file opened, (4, 0) when Linux made no new process. `folder`, `input`, `output` and `errors` are paths or `c.none`; `folder` is entered first, so the others are looked up from there. The caller's own standard input, output and error may be closed |
 
 `child_point` and `child_high` are its internal steps.

@@ -13,6 +13,7 @@ source composition; the compiler's own source has no part lines and no `use`.
 | `types_and_inference.herb` | Types, signatures and inference |
 | `core.herb` | The words for arrays, maps, order and text (`print`, `rising`, `[1, 2]` and the rest): which are the language's in a program, and what a call of one is |
 | `core_text.herb` | The functions that do them, as text; made of `stack/core.herb` by `tools/core_text.herb`, never edited |
+| `heap_text.herb` | The collector, as text; made by the same tool of `stack/heap.herb` and `stack/heap_pace.herb`, never edited |
 | `metadata.herb` | Bytecode validation, typed stack analysis and per-instruction metadata |
 | `hosted_emitter.herb` | Hosted instruction layout, native runtime and ELF emission |
 | `routes.herb` | Top-level dispatch (`nc_drive`): the `ast-dump` route, the refusal of any other `-- emit:` route by name (ERR 443), and the hosted compile |
@@ -29,8 +30,8 @@ maintainable boundaries without claiming that the whole compiler is modular.
 
 ## Editing and qualification
 
-Edit the appropriate stage file, or `stack/core.herb`, then run `make compiler-source`
-to refresh `core_text.herb` and the assembled source. `make compiler-source-check` rejects any mismatch; `make check`
+Edit the appropriate stage file, `stack/core.herb` or `stack/heap.herb`, then run `make compiler-source`
+to refresh `core_text.herb`, `heap_text.herb` and the assembled source. `make compiler-source-check` rejects any mismatch; `make check`
 includes it. Membership checking also rejects missing, duplicate or unlisted
 `.herb` stage files and symlinks within the stage directory; declared units must
 be regular non-symlink files. Checks never silently regenerate the artifact and hide a stale or
@@ -43,8 +44,10 @@ composition, and so does the aggregate `make verify-local`.
 
 For a real compiler change, follow `VERIFYING.md`: qualify behavior and faults,
 run `make reseed` (which proves the self-hosting fixpoint and gives every
-case of `make answers`), then `make verify-local`; `make cli` holds the
-compiler's peak memory, time and stack on the shapes it was once too greedy on. When a change should leave
+case of `make answers`), then `make verify-local`, and then `make stress`, a quarter of an hour,
+which every change to the compiler or the collector needs and `make verify-local` runs only a part
+of; `make cli` holds the compiler's peak memory, time and stack on the shapes it was once too greedy
+on. When a change should leave
 the programs that do not use it byte for byte as they were, show that with
 `make answers COMPILER=/absolute/new SAME=/absolute/old` (the committed seed may
 be named as the old): its last line counts the programs both compilers built
@@ -90,7 +93,8 @@ one, and the bytecode keeps lines alone. In a source made of files the file's nu
 times it in a line, 2^48 times in a place (32 bits are left for a line). So two lines are the same
 only in one file, and only what counts or shows a line takes the file off (`line_file`, `line_number`): `say_line` and
 `say_block`, which find the file's text and its path in the source itself. The later stages refuse only what the compiler
-itself did wrong (`nc_fail`): they have no source to show, and so name no file.
+itself did wrong: `nc_fail` has no source to show, and so names no file; `nc_fail_at`, for what has a place, names it and
+shows the line.
 
 A name that another file makes is written `PART`, a byte 1 and `NAME` in the texts too, as it is in the tree (below); the
 words then have `PART.NAME`, or `NAME` when the line they are about is in that file (`say_spoken`). A record of the
@@ -168,9 +172,10 @@ an int, and the int is 0, so they know nothing of it; a `main` that gives nothin
 **A type is built once and found again by its number.** A record's type is built when its declaration is checked, and
 with it those of the records it names; `nc_type_deep_limit` bounds how deep that may go through all of them (405), for
 what builds a type from its text calls itself for every level. What else goes through the whole of a type takes the
-types in the order they were entered, parts first, and keeps the answer by entry (`nc_type_width`, `nc_type_deep`,
-`nc_type_can`, `nc_type_erase`): inference may make one of any depth, and a function that called itself for each part
-would take the stack.
+types in the order they were entered, parts first, and keeps the answer by entry (`nc_type_width`, `nc_type_refs`,
+`nc_type_deep`, `nc_type_can`, `nc_type_erase`), or has a list of the parts still to come (`nc_roots_add`,
+`nc_heap_items`): inference may make one of any depth, and a function that called itself for each part would take the
+stack.
 
 **A type comes only from what makes a value**: a literal, `new_array`, a record, a builtin, a parameter, or what a
 function gives back. A use only checks: `x + 1` wants an int, and says nothing about `x`. One thing alone can be
@@ -242,6 +247,41 @@ them anew each time would double the work with every loop around it.
 order (`nc_in_call_order`): `main`, then the copies `main` calls in the order the calls stand, then what those call. That
 order comes from the program alone, so a change to inference moves no byte of a program it types as before.
 
+## How memory is handed back
+
+A program that takes heap carries a collector, `stack/heap.herb`, ordinary Herbert that the compiler compiles behind the
+program's own functions (`nc_heap_join`). An instruction that takes heap moves r14 up to at most r15. When there is no
+room it calls the **doorway** (`nc_emit_heap_doorway`), which calls `heap_need`: a hole among what is free, or more of the
+heap, or a collection first. Nothing moves and no value carries anything for it. A program that takes less than 128 MiB
+never collects; its cost is some 15 KB in its file, the collector and the table below.
+
+What the program can still reach is found from its **roots**, the words of the open functions' frames that refer to the
+heap. The metadata scan knows the type of each word at each instruction, so it notes them at each place where a
+collection can begin (`Roots`): an instruction that takes heap, or a call. A place is noted as the instruction finds the
+stack, so what an instruction works on stays on the stack until it has its room. The emitter gives each place that can
+lead to a collection a row in a table behind the program's texts, under the address that the call there comes back to
+(`nc_heap_places`, `nc_heap_table`; the layout is at the top of `stack/heap.herb`).
+
+For whoever changes this:
+
+- **A new instruction that takes heap** joins `op_takes_heap` (`frontend_vm.herb`) and gets its room from
+  `nc_emit_heap_alloc`. One that is not in the list has no place, and the compiler ends itself on the first program that
+  uses it (`ERR 498`) rather than write one that loses what it holds. Which functions can lead to a collection is worked
+  out from the places, so there is no second list.
+- **A new slot for a value no name stands for** needs nothing more than the store that fills it: the scan types it as it
+  types any other. A slot gets its first value at one place in the code; where two paths meet, the roots they share rest
+  on that, and a second first value is `ERR 498` too. When its block ends it is no root any more (`op_forget`,
+  `nc_roots_forget`).
+- **An address is no root.** `buffer_address` straight in a call of `linux_syscall6` is good for the call: where a value
+  behind it can collect, a slot of its own holds the bytes (`emit_syscall`). Anywhere else it pins the bytes for the whole
+  run (`heap_pin`), and so does growing a buffer whose address was given out: the old bytes stay where they were.
+- **Input** is read into what was never handed out, so it never collects (`heap_rest`).
+- **A program that ends out of memory** names the line that asked: the table has the line of each place, and `heap_line`
+  goes up the frames to the first that is not in the core's own text (`nc_emit_heap_full`).
+- `make stress` builds a compiler with `checks/heap_stress.herb` in place of `stack/heap_pace.herb`: its programs collect at
+  every request while little is in use, and overwrite what they free. It is the check that finds a root left out. There no
+  block leaves room for the next, so a second one, with `checks/heap_tight.herb`, holds what becomes of a room.
+
 ## Metadata stage contract
 
 `nc_analyze_program(pool, prog, sig)` consumes emitted bytecode and the copies'
@@ -261,8 +301,8 @@ successful instruction contributes exactly one entry to each of `tuple_meta`,
 `call_meta` and `heap_meta`, including a default entry when that
 opcode does not use that stream. Consumers index by instruction position.
 A call or tuple operation must never shift later entries. Never rebuild an
-instruction-count array merely to change one entry: the runtime's bump allocator
-keeps every discarded copy for the compiler process's lifetime.
+instruction-count array merely to change one entry: that is work that grows with the
+square of the function.
 
 Control-flow edges go forward, but for a loop's unconditional branches back to
 its top (its body's end and each `continue`): merging the state that arrives there
@@ -319,7 +359,7 @@ The fields of a successful function's `FunctionMeta` record, in layout order, ar
 | `pwords`, `ret`, `retw` | Flattened parameter words, return type, return words |
 | `bases`, `widths`, `local_words` | Local bases, local widths, total local words |
 | `sret_word`, `scratch_base`, `max_sret` | Hidden return-pointer slot, call-result scratch base, maximum result scratch words |
-| `stacks` | Legacy empty stack array (not a per-instruction snapshot stream) |
+| `roots` | What the collector must know: the places where a collection can begin, and the roots at each (How memory is handed back) |
 | `tuple_meta` | Per-instruction tuple metadata |
 | `call_meta` | Per-instruction call metadata |
 | `max_stack` | Maximum operand-stack words |
@@ -331,8 +371,11 @@ Dense stream indices are bytecode instruction positions, never source-token or
 machine-code byte offsets. Tuple entries are `(wholeTupleWords, selectedStartWord,
 selectedWords)` with default `(0 - 1, 0 - 1, 0 - 1)` (each word is all 64 bits set). Call entries are `(argWords, retWords,
 kind)`, where kind 0/1 means scalar/hidden-return-pointer call and 2/3 the respective
-tail-call forms; their default is zero. Heap entries are `(kind, elemWords,
-elemType)`, with kinds 1 array creation, 2 get, 3 add and 4 buffer creation;
+tail-call forms; their default is zero. A program's call of a word of the core is
+never one of the last two: such a word may end the program for want of memory, and
+the line of the call stands in the table for this function's frame alone. Heap
+entries are `(kind, elemWords, elemType)`, with kinds 1 array creation, 2 get, 3 add
+and 4 buffer creation;
 buffer creation is `(4,0,0)` and the default is zero. There is no later patching.
 Stream construction is linear in instruction count. The pre-existing tail-call
 check separately scans the function body for each candidate; this does not claim

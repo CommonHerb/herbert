@@ -80,8 +80,7 @@ controls, save games or general game engine in this example.
 Drawing, movement and restarts reuse buffers allocated at startup. The loaded
 map stays unchanged while a second tile buffer tracks collected dots. The
 parser's bounded scratch storage remains allocated for this process's lifetime.
-This avoids cumulative allocation during play; it does not add general memory
-reclamation to Herbert. Updates aim for one frame every 16 milliseconds and
+So play takes no new memory. Updates aim for one frame every 16 milliseconds and
 take eight frames per tile; movement slows if the host cannot maintain that
 rate. The displayed step counter wraps after 999999.
 

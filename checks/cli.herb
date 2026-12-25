@@ -49,7 +49,8 @@
 --     in the text written there, make one program;
 --   - a program's functions stand in it in the order of the calls;
 --   - a file that a program names and needs nothing of leaves nothing in it; as many
---     files as a program may be made of, and one more, refused; a line further into its
+--     files as a program may be made of, and one more, refused; what the 512th of a program's
+--     files stops with, named with that file; a line further into its
 --     file than a program can name, refused; a mistake on line 5,000 of a file;
 --   - as many function instances as there may be, and one more, refused; one more
 --     block open than there may be, refused, and more blocks than that one after
@@ -68,7 +69,9 @@
 --     inside 2,900 brackets, the first one first or the last, refused in words on a stack
 --     of 8 MiB; a chain of 3,001 records that each hold the next, compiled, and one of
 --     3,002, refused, in either order; and an array 120,000 deep that 4,000 functions make,
---     each around what the one before gave, compiled within 256 MiB on that stack;
+--     each around what the one before gave, compiled within 256 MiB on that stack, and one
+--     50,000 deep that the program does make and keep, within 384; and eight functions
+--     that do so with 1,900 brackets each, within 256;
 --   - the check runner itself: given a stand-in compiler that breaks the
 --     compiler's contract one way at a time, it must find each (see below);
 --     and given a second compiler (run --same), it must find a program that
@@ -1062,16 +1065,17 @@ func cli_records(n, brackets, last_first):
     return freeze(b)
 end
 
--- 4,000 functions, each of which gives what the one before gave, in 30 brackets more. What
--- main does with the last stands behind its exit: the type is made and used all the same, and
--- the program is small.
-func cli_arrays():
+-- n functions, each of which gives what the one before gave, in so many brackets more, and
+-- main, which takes what the last gives as a. Where that stands behind its exit the type is
+-- made and used all the same, and the program is small; where main keeps a, the program
+-- carries what each of the arrays holds, for the collector.
+func cli_arrays(n, brackets, main):
     let b = new_buffer()
-    let open = cli_times("[", 30)
-    let close = cli_times("]", 30)
+    let open = cli_times("[", brackets)
+    let close = cli_times("]", brackets)
     do extend(b, "func f0(): return ", open, "1", close, " end\n")
-    for i in 1 until 4000: do extend(b, "func f", i, "(): return ", open, "f", i - 1, "()", close, " end\n") end
-    do extend(b, "func main():\ndo print(7)\ndo process_exit(0)\nlet a = [f3999()]\nend\n")
+    for i in 1 until n: do extend(b, "func f", i, "(): return ", open, "f", i - 1, "()", close, " end\n") end
+    do extend(b, "func main():\n", main, "let a = f", n - 1, "()\ndo print(count(a) + 6)\nend\n")
     return freeze(b)
 end
 
@@ -1149,6 +1153,19 @@ func cli_files(n):
     let b = new_buffer()
     for i in 1 until n: do extend(b, "-- part: f", i, ".herb\nfunc f(): return ", i, " end\n") end
     do extend(b, "-- part: last.herb\nuse f", n - 1, "\nfunc main():\nreturn f", n - 1, ".f()\nend\n")
+    return freeze(b)
+end
+
+-- A program made of 513 files, all of which are compiled, for each calls the next, but for the
+-- last: that stops, for want of memory, at an item that is not there and in a word of the
+-- language, each time in a program of its own (57 is fork). 33 is dup2: what is said of it
+-- goes where the answer does.
+func cli_stops_far():
+    let b = new_buffer()
+    for i in 1 until 512: do extend(b, "-- part: f", i, ".herb\nuse f", i + 1, "\nfunc go(how): return f", i + 1, ".go(how) end\n") end
+    do extend(b, "-- part: f512.herb\nfunc go(how):\nif how == 0: return zeros(7, 5000000000) end\nlet a = [\"\"]\nif how == 1: return get(a, how) end\ndo remove(a, how)\nreturn \"\"\nend\n")
+    do extend(b, "-- part: last.herb\nuse f1\nfunc main():\ndo linux_syscall6(33, 1, 2, 0, 0, 0, 0)\nfor how in 0 until 3:\nlet child = linux_syscall6(57, 0, 0, 0, 0, 0, 0)\n")
+    do extend(b, "if child == 0: do stop(f1.go(how)) end\ndo linux_syscall6(61, child, 0, 0, 0, 0, 0)\nend\nend\n")
     return freeze(b)
 end
 
@@ -1590,6 +1607,7 @@ func main():
     let alone = "-- part: show.herb\n\nfunc main():\n    return 6 / 3\nend\n"
     do cli_tally(k, "a file that a program names and needs nothing of leaves nothing in it, not even its name", cli_same_program(k, concat("-- part: big.herb\nconstant word = \"nobody reads this\"\nfunc f(x): return concat(word, 1 / x) end\n", used), alone), "")
     do cli_tally(k, "a program of 1,023 files compiles within 64 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_files(1023), 65536, "1022"), "")
+    do cli_tally(k, "one of 513, all of them compiled, compiles within 64 MiB, and its last file is named with the line where it stops, in three ways, within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_stops_far(), 65536, "herbert: f512.herb line 2: out of memory (no room in the 3.5 GiB heap)\nherbert: f512.herb line 4: get: position 1 out of range (count 1)\nherbert: f512.herb line 5: remove: position 2 out of range (count 1)"), "")
     do cli_tally(k, "one of 1,024 is refused, and leaves an old a.out as it was", cli_refusal(k, cli_files(1024), "program: this program is made of more than 1023 files, the compiler's limit (ERR 483)\n"), "")
     do cli_tally(k, "a function on line 2,097,151 of its file, the last that a program made of files can name, compiles within 64 MiB, under a 4 GiB address-space limit", cli_ceiling(k, concat("-- part: a.herb\n", cli_times("\n", 2097150), "func f(): return 1 end\n-- part: b.herb\nfunc main(): return f() end\n"), 65536, "1"), "")
     do cli_tally(k, "a function on line 2,097,152 of its file, one more than a program made of files can name, is refused, and leaves an old a.out as it was", cli_refusal(k, concat("-- part: a.herb\n", cli_times("\n", 2097151), "  func f(): return 1 end\n-- part: b.herb\nfunc main(): return f() end\n"), "a.herb line 2097152: this line stands behind line 2097151 of its file, the last that a program made of files can name; make two files of it (ERR 405)\n      func f(): return 1 end\n      ^^^^\n"), "")
@@ -1604,7 +1622,9 @@ func main():
         do cli_tally(k, concat("a chain of 3,001 records that each hold the next, ", way, ", compiles within 160 MiB and 5 seconds of processor time on a stack of 8 MiB, under a 4 GiB address-space limit"), cli_within(k, cli_records(3001, 0, last_first), 5, 163840, "7"), "")
         do cli_tally(k, concat("and one of 3,002, ", way, ", is refused at the one that holds all the others"), cli_refused_within(k, cli_records(3002, 0, last_first), 5, 163840, concat("line ", at, ": record 'R0' is nested more than 3000 deep, counting what its records hold, the compiler's limit; keep those in an array, and their places here (ERR 405)\n    record R0:\n    ^^^^^^\n")), "")
     end
-    do cli_tally(k, "an array 120,000 deep that 4,000 functions make compiles within 256 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arrays(), 262144, "7"), "")
+    do cli_tally(k, "an array 120,000 deep that 4,000 functions make compiles within 256 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arrays(4000, 30, "do print(7)\ndo process_exit(0)\n"), 262144, "7"), "")
+    do cli_tally(k, "one 50,000 deep that the program makes and keeps compiles within 384 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arrays(100, 500, ""), 393216, "7"), "")
+    do cli_tally(k, "one that eight functions make, each in 1,900 brackets, compiles within 256 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arrays(8, 1900, ""), 262144, "7"), "")
     do cli_tally(k, "a mistake on the last of a file's 5,000 lines is refused there, and leaves an old a.out as it was", cli_refusal(k, concat("-- part: lib/big.herb\n", cli_times("-- a line\n", 4999), "func last(x): return x + \"a\" end\n-- part: show.herb\nuse big\nfunc main(): return big.last(1) end\n"), "lib/big.herb line 5000: this is a string, and '+' takes an int here; concat(a, b) joins texts, text_to_whole(s) reads a number from one (ERR 430)\n    func last(x): return x + \"a\" end\n                             ^^^\n"), "")
     let blanks = cli_times(" ", 70000)
     do cli_tally(k, "a mistake whose sign stands past the 65,534th byte of its line is refused without naming another word, 120 bytes of the line shown", cli_refusal(k, concat("func main():\n    return \"a\"", blanks, "+ 1\nend\n"), concat("line 2: this is a string, and '...' takes an int here; text_to_whole(s) reads a number from text (with use text) (ERR 430)\n        return \"a\"", slice(blanks, 0, 106), "\n               ^^^\n")), "")
@@ -1729,7 +1749,7 @@ func main():
         let u = cli_wait(k, cli_start(k, concat(k.work, "/stops"), k.runner, cli_same_argv(k, s_flag, s_other, r_stand, t_work, r_root, new_buffer()), cli_reading(k, "/dev/null"), cli_writing(k, concat(k.work, "/stops/out")), cli_writing(k, concat(k.work, "/stops/err")), 18, 0, 0, 0, 120))
         if u.0 != 0 or u.1 != 2: why = "the runner did not stop with status 2 when given no CASES" end
         if length(why) == 0 and not cli_holds(concat(k.work, "/stops/out"), ""): why = "the runner wrote to standard output when given no CASES" end
-        if length(why) == 0 and not cli_holds(concat(k.work, "/stops/err"), "check runner: usage: run [--same OTHER] COMPILER WORK ROOT CASES... (absolute paths)\n"): why = "the runner did not give its usage line when given no CASES" end
+        if length(why) == 0 and not cli_holds(concat(k.work, "/stops/err"), "check runner: usage: run [--same OTHER] [--stress] COMPILER WORK ROOT CASES... (absolute paths)\n"): why = "the runner did not give its usage line when given no CASES" end
     end
     if length(why) == 0:
         -- One case, refused, so that no case asks OTHER for a program: the

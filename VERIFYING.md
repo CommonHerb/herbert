@@ -1,8 +1,9 @@
 # Verifying Herbert
 
 A claim about Herbert counts when a run shows it, and each command proves only what it runs. `make verify-local` runs
-every check below, and so does CI. Each check is a Herbert program the committed seed builds, and **the comment at the
-top of its source says what it holds and how**; the cases say it in their names:
+every check below but `make stress`; CI runs them all, `make stress` beside the others. Each check is a Herbert program
+the committed seed builds, and **the comment at the top of its source says what it holds and how**; the cases say it in
+their names:
 `grep -a '^case ' checks/language.cases` (`-a`, since the files hold raw bytes). This page says which to run, and what
 none of them would notice.
 
@@ -10,6 +11,7 @@ none of them would notice.
 | --- | --- | --- |
 | `make check` | every tracked file that is not `.herb` is in `BOOTSTRAP-ALLOWLIST`, and the reverse; the assembled compiler source is exactly its stage files | `checks/scans.herb`, the Makefile |
 | `make answers` | the compiler rebuilds the seed byte for byte; every case, a program with its right answer or its exact refusal | `checks/run.herb` |
+| `make stress` | the cases again, by two compilers whose own runs and whose programs overwrite what they free: one collects at every request for memory while little is in use; the other, over the files that make most, fills rooms as any program does. What the collector gives up too early. No part of `make verify-local`, for it takes a quarter of an hour; `make stress-part`, a minute, is, over `checks/memory.cases` alone | `checks/heap_stress.herb`, `checks/heap_tight.herb`, the Makefile |
 | `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves; that `make program` builds the everyday library's first program, which names your own file and its line when it stops | `checks/cli.herb` |
 | `make command` | the `herbert` command: what it gives a program, what it says of each thing that is wrong, that it writes over nothing but a program of its own, also when something appears there meanwhile, and leaves nothing behind when the disk, Linux or the compiler fails it; that every example builds by its name alone, and that the compiler knows the files of the library; `make install` and `make uninstall` | `checks/herbert.herb` |
 | `make hands` | Notes, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
@@ -22,8 +24,13 @@ none of them would notice.
 - **A program or a library:** `make answers`, and the checks whose programs are built from it (the `_SOURCES` lines of
   the Makefile, each of which names every file that a `use` line leads to: the compiler refuses one that does not). `lib/linux.herb` and `lib/text.herb` are in nearly all: run `make verify-local`.
 - **The language or the compiler:** the cases first, then the change ([docs/COMPILER.md](docs/COMPILER.md)), then
-  `make reseed` and `make verify-local`. To try a compiler before that: `make answers COMPILER=/absolute/path`, and
-  `make cli` the same way. Once the compiler's source has changed, the rebuild case fails until the reseed.
+  `make reseed`, `make verify-local` and `make stress`. To try a compiler before that: `make answers
+  COMPILER=/absolute/path`, and `make cli` the same way. Once the compiler's source has changed, the rebuild case fails
+  until the reseed.
+- **The collector** (`stack/heap.herb`, `stack/heap_pace.herb`), too, needs `make stress`, a quarter of an hour, and up
+  to twice that on a busy computer. A program that passes `make answers` collects only once 128 MiB have gone by, so a
+  value lost to it can stay unseen: a new instruction that takes memory, or a value that no name holds, above all.
+  `make stress-part` (a minute, in `make verify-local`) finds most of what it finds, not all.
 - **A compiler change that should leave other programs alone:** also `SAME`, below.
 - **A file that is not `.herb`, added, renamed or removed:** its allowlist row in the same commit, and `make check`.
 - **A file of `lib/` added, renamed or removed:** its name in `say_library` (`stack/compiler/explain.herb`), from which the
@@ -44,15 +51,18 @@ first's program, which lies in the same folder, passes: this finds mistakes, not
 - Write it before the code it holds, its answer from [the language guide](docs/LANGUAGE.md) or the library's
   documented contract, **never from what the compiler gives**.
 - The format is at the top of `checks/run.herb`. Basics and example programs go in `first`, the language in `language`,
-  `loops`, `types`, `numbers`, `nothing`, `words` (arrays, maps, order, `print`) and `parts` (constants, and programs made
-  of several files), what a refusal says in `messages`,
-  `lib/` in `libraries`, the older interpreters in `stack/` and the compiler's lexer in `fragments`, failures the runner
-  must find in `planted`. Each file ends with its count of cases, without which the runner stops.
+  `loops`, `types`, `numbers`, `nothing`, `words` (arrays, maps, order, `print`), `parts` (constants, and programs made
+  of several files), and `memory` (what the collector keeps and hands out again; a case that takes more than some 5
+  seconds under `make stress` in `memory_long`), what a refusal says in `messages`, `lib/` in `libraries`, the older
+  interpreters in `stack/` and the compiler's lexer in `fragments`, failures the runner must find in `planted`. Each file
+  ends with its count of cases, without which the runner stops.
 - The words of a refusal may be copied from the compiler; then read them as the person who made that mistake would. The
   runner holds the line shown under them to the source, so a case has the words alone, or the whole refusal where the
   place of the mark matters. Words that name no line start `program: `, or the runner fails them.
 - Show that it fails, on a one-line fault planted in the code it holds.
 - All cases run in one folder, not emptied between them: use names of the case's own.
+- A program whose answer depends on where in the heap things lie, the distance of two addresses, a heap that is full
+  or the time it takes, says so in a last line, `exact WHAT`: `make stress` leaves it out.
 - A `memory` ceiling counts what the runner itself holds, about 16 MiB more for each file read before it, so put one
   only in the first file.
 - A new file of cases joins `ANSWERS` in the Makefile. A new check is written in Herbert, no Python or shell, carries
@@ -66,6 +76,8 @@ passed, 1 when something failed, and 2, with a line on standard error, when it c
 Make itself then ends with 2; the check's status is in its `Error` line (`make answers`: always 1). A passing run
 removes its folder, named `herbert-` and the check, under `$TMPDIR` or `/tmp`; a failing one leaves it and says where.
 There each case of `make answers` has written over the last one's source and output; `make player` has no folder.
+`make stress` works in `build/stress`, and `make stress-part` in `build/stress-part`; both stay until `make clean`,
+passed or not.
 
 ## What the checks need
 
@@ -118,10 +130,13 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   why it wants to be the only writer.
 - **The compiler:** where on its line the mark under a refusal stands, but for the cases that hold the mark; its ERR
   439 guards but for a missing array type (`metadata.herb`); that a refusal which says the compiler broke a rule of its
-  own names a line and not its file; the line a fault names in a call written over several
-  lines; on the `ast-dump` route, line numbers and the middle of a large tree. The older lexer's probe has no shift, the
-  older emitter's no slice, unconditional jump or string escape. That a `concat` past 4 GiB with a number in it is out of
-  memory, and not a crash.
+  own names a line, and which of them name its file too (`nc_fail_at` does, `nc_fail` does not); the line a fault names in
+  a call written over several lines; on the `ast-dump` route, line numbers and the middle of a large tree. The older
+  lexer's probe has no shift, the older emitter's no slice, unconditional jump or string escape. That a `concat` past 4
+  GiB with a number in it is out of memory, and not a crash.
+- **The collector:** how long one pause lasts, and a program that runs for days. `make stress` holds what is kept; cases
+  hold that what is dropped stays below 256 MiB, and two of `make answers` that many values of one long text, and many
+  blocks in one large hole, do not hold a program up.
 - **The words for arrays, maps and order:** how long a map (but for one whose keys differ only in their highest bits, one
   that lost nearly all its keys, and one that was large and stays small), a sort or a compile with them takes, and, but
   for one map that keeps its size and one that is emptied and filled again, the heap they use. How long `find` and `has`
@@ -146,5 +161,6 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
 ## CI
 
 `.github/workflows/check.yml` runs all of `verify-local` on every push and pull request, a step for each check, so the
-job page shows how long each takes. It logs the versions it used, and keeps what a failed check leaves for a while as
-`hosted-application-evidence`.
+job page shows how long each takes; and `make stress` in a job of its own beside it. It logs the versions it used, and
+keeps what a failed check leaves for a while as `hosted-application-evidence`, and what a failed `make stress` leaves as
+`stress-evidence`.

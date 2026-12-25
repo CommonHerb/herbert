@@ -1,0 +1,372 @@
+-- The collector: what a program runs when the room it takes memory from is used up. It
+-- finds what the program can still reach, and hands the rest out again. Nothing moves, and
+-- a value carries nothing for it. tools/core_text.herb makes stack/compiler/heap_text.herb
+-- of this file and stack/heap_pace.herb, the text that the compiler carries and compiles
+-- behind every program that takes heap (nc_heap_join).
+--
+-- mem is all of memory as an array of ints: the entry code makes a header that says so,
+-- so get(mem, a / 8) is the word at address a. s is the place in it of the first word of
+-- the reservation. No function here takes heap itself.
+--
+-- The heap is 3.5 GiB in granules of 16 bytes, counted from its start. The reservation, by
+-- the words from s on:
+--          0  the state, below
+--    524,288  marks: a bit for each granule in which something can still be reached
+--  4,194,304  seen: one for each in which a header starts that has been marked
+--  8,388,608  pins: one for each that is never handed out again (heap_pin)
+-- 12,582,912  the heap
+--
+-- The state: 0 to 2 are mem's header. 3 is where the next small block goes and 4 where the
+-- room for them ends, two addresses that the program holds in r14 and r15. 5 is the top,
+-- above which nothing was ever handed out; 8 the top as it was at the last collection: the
+-- holes are below it. 9 is how many granules were handed out since, 10 how many may be before
+-- the next. 11 is the address of the table, 12 the first header still to be looked through, 13
+-- how many collections in a row were for want of room and did not pay (heap_need). From 32 on
+-- stands where the search for a hole goes on: for blocks of one granule, of two or three, of
+-- four to seven and so on, so that a large block does not lose the small holes it passes. From
+-- 1,024 on there is a bit for each 4,096 granules, set when they are all marked.
+--
+-- The table (nc_heap_table) says what the program's names and unfinished work refer to at
+-- each place where a collection can begin. Word 0 is how many places; then a word for each,
+-- in order: the address a call there comes back to, times 2^32, plus its first root. Then the
+-- line of each, two to a word, for heap_line. A root is two words: how many words below the
+-- frame it stands, times 2^32, plus its kind; and the next root, or 0. Kind 1 is a text, 2 a
+-- buffer; any other is the place in the table where an array's items are described: the words
+-- of one, plus 2^32 for each that refers to the heap, and then for each of these its place in
+-- the item, times 2^32, plus its kind.
+
+-- Sets the bits of granules from up to, not including, to.
+func heap_mark(mem, bits, from, to):
+    let w = bits + (from >> 6)
+    let last = bits + (to >> 6)
+    if w == last:
+        do set(mem, w, (get(mem, w) | (((1 << (to - from)) - 1) << (from & 63))))
+        return
+    end
+    do set(mem, w, (get(mem, w) | (-1 << (from & 63))))
+    for i in w + 1 until last: do set(mem, i, -1) end
+    if (to & 63) != 0: do set(mem, last, (get(mem, last) | ~(-1 << (to & 63)))) end
+end
+
+-- A text, or the bytes of anything else: size of them from the address first on. Any number of
+-- values can hold one long text, or parts of it, so what is all marked is passed over.
+func heap_reach_bytes(mem, s, first, size):
+    let at = first - s * 8 - 100663296
+    if size <= 0 or at < 0 or at >= 3758096384: return end
+    let marks = s + 524288
+    let from = at >> 4
+    let to = ((at + size + 15) >> 4)
+    let block = ((from + 4095) >> 12)
+    let last = to >> 12
+    if block >= last:
+        do heap_mark(mem, marks, from, to)
+        return
+    end
+    do heap_mark(mem, marks, from, block << 12)
+    do heap_mark(mem, marks, last << 12, to)
+    while block < last:
+        let whole = get(mem, s + 1024 + (block >> 6))
+        if (block & 63) == 0 and whole == -1:
+            block = block + 64
+        else:
+            if ((whole >> (block & 63)) & 1) == 0:
+                do set(mem, s + 1024 + (block >> 6), (whole | (1 << (block & 63))))
+                for i in marks + block * 64 until marks + block * 64 + 64: do set(mem, i, -1) end
+            end
+            block = block + 1
+        end
+    end
+end
+
+-- Marks the header at the address first and its bytes, which stand right behind it until
+-- they have to grow. When its items refer to the heap it joins those still to be looked
+-- through. Lengths and capacities are below 2^32, so the upper halves of its first two words
+-- are free for that: the next header, by its words from the heap's start plus 1, and the kind.
+func heap_reach(mem, s, first, kind):
+    let at = first - s * 8 - 100663296
+    let bits = s + 4194304 + (at >> 10)
+    let bit = (1 << ((at >> 4) & 63))
+    let seen = get(mem, bits)
+    if (seen & bit) != 0: return end
+    do set(mem, bits, (seen | bit))
+    let h = first >> 3
+    let size = get(mem, h + 1)
+    if kind != 2:
+        let items = get(mem, (get(mem, s + 11) >> 3) + kind)
+        let long = get(mem, h)
+        if (items >> 32) != 0 and long != 0:
+            do set(mem, h, (long | (get(mem, s + 12) << 32)))
+            do set(mem, h + 1, (size | (kind << 32)))
+            do set(mem, s + 12, h - s - 12582911)
+        end
+        size = size * (items & 4294967295) * 8
+    end
+    if get(mem, h + 2) == first + 24:
+        do heap_mark(mem, s + 524288, (at >> 4), ((at + size + 39) >> 4))
+    else:
+        do heap_mark(mem, s + 524288, (at >> 4), ((at + 39) >> 4))
+        do heap_reach_bytes(mem, s, get(mem, h + 2), size)
+    end
+end
+
+-- Goes through the items of every header that is waiting, and of those that they reach.
+func heap_reach_all(mem, s):
+    let table = get(mem, s + 11) >> 3
+    while get(mem, s + 12) != 0:
+        let h = s + 12582911 + get(mem, s + 12)
+        let long = get(mem, h)
+        do set(mem, s + 12, (long >> 32))
+        do set(mem, h, (long & 4294967295))
+        let room = get(mem, h + 1)
+        do set(mem, h + 1, (room & 4294967295))
+        let shape = table + (room >> 32)
+        let wide = (get(mem, shape) & 4294967295)
+        let last = shape + (get(mem, shape) >> 32)
+        let item = get(mem, h + 2) >> 3
+        for i in 0 until (long & 4294967295):
+            for k in shape + 1 until last + 1:
+                let part = get(mem, k)
+                let w = item + (part >> 32)
+                let kind = (part & 4294967295)
+                if kind == 1:
+                    do heap_reach_bytes(mem, s, get(mem, w), get(mem, w + 1))
+                else:
+                    do heap_reach(mem, s, get(mem, w), kind)
+                end
+            end
+            item = item + wide
+        end
+    end
+end
+
+-- Which place of the table, from 1 on, a call comes back to at address. Every one that can lead
+-- here is there; one that is not is a fault of the compiler, and nothing is guessed.
+func heap_place(mem, table, address):
+    let low = 1
+    let high = get(mem, table) + 1
+    while low + 1 < high:
+        let mid = (low + high) / 2
+        if (get(mem, table + mid) >> 32) <= address: low = mid else: high = mid end
+    end
+    if (get(mem, table + low) >> 32) != address:
+        do stderr_write("herbert: the collector met a call it has no map of\n")
+        do process_exit(1)
+    end
+    return low
+end
+
+-- The line that asks for memory where a call comes back to site in the function whose frame is
+-- frame. The language's own text has none that is shown (0): there it is the line that led to it.
+func heap_line(mem, s, site, frame):
+    let table = get(mem, s + 11) >> 3
+    let lines = table + get(mem, table) + 1
+    let line = 0
+    while line == 0 and frame != 0:
+        let place = heap_place(mem, table, site) - 1
+        line = ((get(mem, lines + place / 2) >> ((place & 1) * 32)) & 4294967295)
+        site = get(mem, (frame >> 3) + 1)
+        frame = get(mem, frame >> 3)
+    end
+    return line
+end
+
+-- How many bits of x are 1.
+func heap_ones(x):
+    x = x - ((x >> 1) & 6148914691236517205)
+    x = (x & 3689348814741910323) + ((x >> 2) & 3689348814741910323)
+    x = ((x + (x >> 4)) & 1085102592571150095)
+    return ((x * 72340172838076673) >> 56)
+end
+
+-- Marks what can still be reached from the function whose call comes back to site and whose
+-- frame is frame, and from those that called it. What is left unmarked is free. Gives back how
+-- many granules are not.
+func heap_collect(mem, s, site, frame):
+    let top = get(mem, s + 5)
+    for w in s until s + (top >> 6) + 1:
+        do set(mem, w + 524288, get(mem, w + 8388608))
+        do set(mem, w + 4194304, 0)
+    end
+    for w in s + 1024 until s + 1025 + (top >> 18): do set(mem, w, 0) end
+    let table = get(mem, s + 11) >> 3
+    let known = 0
+    let first = 0
+    while frame != 0:
+        -- A function that calls itself comes back to one place many times over.
+        if site != known: first = (get(mem, table + heap_place(mem, table, site)) & 4294967295) end
+        known = site
+        let root = first
+        while root != 0:
+            let w = (frame >> 3) - (get(mem, table + root) >> 32)
+            let kind = (get(mem, table + root) & 4294967295)
+            if kind == 1:
+                -- The stack grows down: the length lies below the address.
+                do heap_reach_bytes(mem, s, get(mem, w), get(mem, w - 1))
+            else:
+                do heap_reach(mem, s, get(mem, w), kind)
+            end
+            root = get(mem, table + root + 1)
+        end
+        site = get(mem, (frame >> 3) + 1)
+        frame = get(mem, frame >> 3)
+    end
+    do heap_reach_all(mem, s)
+    let live = 0
+    for w in s + 524288 until s + 524288 + (top >> 6) + 1:
+        let bits = get(mem, w)
+        if bits == -1: live = live + 64 elif bits != 0: live = live + heap_ones(bits) end
+    end
+    for w in s + 32 until s + 60: do set(mem, w, 0) end
+    do set(mem, s + 8, top)
+    do set(mem, s + 9, 0)
+    do set(mem, s + 10, heap_pace(live, top))
+    do heap_swept(mem, s, top)
+    return live
+end
+
+-- How many bits of x, which is not 0, are 0 below its lowest 1.
+func heap_zeros(x): return heap_ones((x & -x) - 1) end
+
+-- The first run of at least want free granules from granule g on, below limit, and no more than
+-- most of it: its first and the one behind its last, or two zeros.
+func heap_hole(mem, s, g, limit, want, most):
+    let marks = s + 524288
+    -- In a word where a run of 15 or more begins a whole byte is 0, or the run goes on to the
+    -- word's end; for one of 7 or more it is half a byte. Whether there is one, these two
+    -- numbers find in one step.
+    let ones = 72340172838076673
+    let tops = -9187201950435737472
+    if want < 15:
+        ones = 1229782938247303441
+        tops = -8608480567731124088
+    end
+    while g < limit:
+        -- The word of marks that g is in, as if all before g were marked.
+        let word = (g & -64)
+        let bits = (get(mem, marks + (g >> 6)) | ((1 << (g & 63)) - 1))
+        let from = word + 64
+        if want > 6 and ((bits - ones) & ~bits & tops) == 0:
+            -- None: so only the run at the word's end, if its last bits are 0.
+            while ((bits >> (from - word - 1)) & 1) == 0: from = from - 1 end
+        elif bits != -1:
+            from = word + heap_zeros(~bits)
+        end
+        let to = word + 64
+        if from < to:
+            let stop = from + most
+            if stop > limit: stop = limit end
+            if (bits >> (from - word)) != 0:
+                to = from + heap_zeros((bits >> (from - word)))
+            else:
+                while to < stop and get(mem, marks + (to >> 6)) == 0: to = to + 64 end
+                if to < stop: to = to + heap_zeros(get(mem, marks + (to >> 6))) end
+            end
+            if to > stop: to = stop end
+            if to - from >= want: return (from, to) end
+        end
+        g = to
+    end
+    return (0, 0)
+end
+
+-- Room for a block of want granules among the holes, and as much behind it as there is, up to
+-- most in all.
+func heap_used_room(mem, s, want, most):
+    let search = s + 32
+    let size = want
+    while size > 1:
+        search = search + 1
+        size = size >> 1
+    end
+    let from, to = heap_hole(mem, s, get(mem, search), get(mem, s + 8), want, most)
+    if to == 0:
+        -- None: nobody looks here again before the next collection.
+        do set(mem, search, get(mem, s + 8))
+        return (0, 0)
+    end
+    do heap_mark(mem, s + 524288, from, to)
+    do set(mem, search, to)
+    return (from, to)
+end
+
+-- The same above the top.
+func heap_new_room(mem, s, want, most):
+    let top = get(mem, s + 5)
+    if want > 234881024 - top: return (0, 0) end
+    if most > 234881024 - top: most = 234881024 - top end
+    do set(mem, s + 5, top + most)
+    return (top, top + most)
+end
+
+-- What was read of the input lies above the top, and old is behind it: it counts as handed out.
+func heap_after_input(mem, s, old):
+    let more = ((old - s * 8 - 100663296 + 15) >> 4) - get(mem, s + 5)
+    if old == 0 or more <= 0: return end
+    do set(mem, s + 5, get(mem, s + 5) + more)
+    do set(mem, s + 9, get(mem, s + 9) + more)
+end
+
+-- A block of size bytes, for the code that a call comes back to at site, in the function
+-- whose frame is frame: its address, or, when there is no room for it, the line that asks for it,
+-- below zero. old and stop are what is left of the room for small blocks. Where the next one goes
+-- is left in the state.
+func heap_need(mem, s, size, old, stop, site, frame):
+    let heap = s * 8 + 100663296
+    if size < 0 or size > 3758096384: return -heap_line(mem, s, site, frame) end
+    if get(mem, s + 10) == 0: do set(mem, s + 10, heap_pace(0, 0)) end
+    do heap_after_input(mem, s, old)
+    -- A block takes room for those that come after it too: one of more than 32 KiB does not, nor
+    -- does one of more than 512 bytes above the top, for small ones may go on in the holes.
+    let want = ((size + 15) >> 4)
+    let most = want
+    let new = want
+    if want <= 2048: most = heap_room(want) end
+    if want <= 32: new = most end
+    let handed = get(mem, s + 9)
+    let short = handed < get(mem, s + 10)
+    let room = (0, 0)
+    if short: room = heap_used_room(mem, s, want, most) end
+    if short and room.1 == 0: room = heap_new_room(mem, s, want, new) end
+    if room.1 == 0:
+        let live = heap_collect(mem, s, site, frame)
+        let few = 0
+        if short and handed < live / 64: few = get(mem, s + 13) + 1 end
+        do set(mem, s + 13, few)
+        -- For want of room, and all but a 64th of the heap is live; or for the 17th time in a row
+        -- after less than a 64th of what is live was handed out. A program must not spend its
+        -- life collecting.
+        if (short and live > 231211008) or few > 16: return -heap_line(mem, s, site, frame) end
+        old = 0
+        stop = 0
+        room = heap_used_room(mem, s, want, most)
+        if room.1 == 0: room = heap_new_room(mem, s, want, new) end
+        if room.1 == 0: return -heap_line(mem, s, site, frame) end
+    end
+    do set(mem, s + 9, get(mem, s + 9) + room.1 - room.0)
+    let block = heap + room.0 * 16
+    if room.1 - room.0 > want:
+        old = block + size
+        stop = heap + room.1 * 16
+    end
+    do set(mem, s + 3, old)
+    do set(mem, s + 4, stop)
+    return block
+end
+
+-- Before an input operation: the room for the next block is all that was never handed out.
+func heap_rest(mem, s, old):
+    do heap_after_input(mem, s, old)
+    do set(mem, s + 3, s * 8 + 100663296 + get(mem, s + 5) * 16)
+    do set(mem, s + 4, s * 8 + 3858759680)
+end
+
+-- An address that the program keeps: the room bytes at data are never handed out again. It
+-- gives data back. A granule can be shared with a neighbour, but not the second of three.
+func heap_pin(mem, s, data, room):
+    let at = data - s * 8 - 100663296
+    let from = at >> 4
+    let to = (at + room + 15) >> 4
+    let pins = s + 8388608
+    if to - from < 3 or ((get(mem, pins + ((from + 1) >> 6)) >> ((from + 1) & 63)) & 1) == 0: do heap_mark(mem, pins, from, to) end
+    return data
+end

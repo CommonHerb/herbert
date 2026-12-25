@@ -4,12 +4,16 @@
 --
 --   run COMPILER WORK ROOT CASES...
 --   run --same OTHER COMPILER WORK ROOT CASES...
+--   run --stress COMPILER WORK ROOT CASES...
 --
 -- COMPILER is the compiler to check, ROOT the checkout the cases name files in
 -- and each CASES a file of cases; WORK is an empty folder the runner may fill.
 -- With --same, OTHER is a second compiler: a case that is not refused, once
 -- COMPILER's program has passed the checks made before it runs, is compiled
 -- by OTHER too, and the two programs must be the same, byte for byte (below).
+-- With --stress, COMPILER is one whose programs collect at nearly every request
+-- (make stress): the cases marked exact are left out, and each program may run
+-- ten times as long.
 -- All are absolute paths. Exit status 0 when every case gave its answer, 1
 -- when one did not, 2 when the runner could not do its own work: a cases file
 -- it cannot read or follow, a file a case names that is not there, a compiler
@@ -35,6 +39,9 @@
 --   memory KIB          optional: the compiler may use at most this much
 --                       memory at its peak while compiling the case
 --   limit SECONDS       optional: how long the program may run (default 20)
+--   exact WHAT          optional: the answer depends on where in the heap things
+--                       lie, on its being full or on how long it takes, for a
+--                       compiler as it is; WHAT says which
 --   end
 -- A counted field (source, stdin, refused, stdout, stderr) can also be written
 -- without its count, for cases written by hand:
@@ -94,7 +101,8 @@ use linux, text
 -- soft and hard) and pipe two descriptors.
 -- stat is where Linux describes a name in WORK (its struct stat).
 -- same is true for --same, other is then OTHER, and compared and differed
--- count the programs compared and those that differed.
+-- count the programs compared and those that differed. stress is true for
+-- --stress, and left counts the cases it left out.
 -- The nine paths are NUL-terminated names inside WORK; p_first is where
 -- COMPILER's program waits while OTHER compiles.
 record Check:
@@ -103,6 +111,8 @@ record Check:
     other: buffer
     compared: int
     differed: int
+    stress: bool
+    left: int
     root: string
     data: buffer
     size: int
@@ -744,14 +754,20 @@ func check_case(c, at):
     let seconds = 20
     if limit.0: seconds = check_number(c, limit) end
     if seconds == 0 or seconds > 86400: do check_die("cases file: a limit is 1 to 86400 seconds") end
+    if c.stress: seconds = seconds * 10 end
+    let exact = check_line(c, limit.3, "exact ")
     let ceiling = 0
     if memory.0: ceiling = check_number(c, memory) end
-    let stop = text_until(c.data, limit.3, c.size, '\n')
-    if not text_is(c.data, limit.3, stop, "end"): do check_die("cases file: 'end' expected, or a field out of order") end
+    let stop = text_until(c.data, exact.3, c.size, '\n')
+    if not text_is(c.data, exact.3, stop, "end"): do check_die("cases file: 'end' expected, or a field out of order") end
     if refused.0 and refused.2 == 0: do check_die("cases file: a refusal is never without words") end
-    if refused.0 and (input.0 or out.0 or err.0 or wanted.0 or builds.0 or memory.0 or limit.0): do check_die("cases file: a refused case names its source and the refusal, nothing else") end
+    if refused.0 and (input.0 or out.0 or err.0 or wanted.0 or builds.0 or memory.0 or limit.0 or exact.0): do check_die("cases file: a refused case names its source and the refusal, nothing else") end
     if not refused.0 and not out.0 and not builds.0: do check_die("cases file: a case needs refused, stdout or builds") end
-    if not out.0 and (input.0 or err.0 or wanted.0 or limit.0): do check_die("cases file: stdin, stderr, status and limit need stdout") end
+    if not out.0 and (input.0 or err.0 or wanted.0 or limit.0 or exact.0): do check_die("cases file: stdin, stderr, status, limit and exact need stdout") end
+    if c.stress and exact.0:
+        c.left = c.left + 1
+        return stop + 1
+    end
     let why = check_judge(c, libs, file.0, from, count, input, refused, out, err, status, builds, memory.0, ceiling, seconds)
     if planted.0 and check_is(c.data, planted.1, planted.2, why):
         c.passed = c.passed + 1
@@ -796,20 +812,24 @@ end
 -- An argument that must be an absolute path.
 func check_path(args, k):
     let s = linux_argument(args, k)
-    if length(s) == 0 or index(s, 0) != 47: do check_die("usage: run [--same OTHER] COMPILER WORK ROOT CASES... (absolute paths)") end
+    if length(s) == 0 or index(s, 0) != 47: do check_die("usage: run [--same OTHER] [--stress] COMPILER WORK ROOT CASES... (absolute paths)") end
     return s
 end
 
 func main():
     let args = linux_arguments()
     let given = linux_argument_count(args)
-    -- first is where COMPILER is among the arguments: 3 after --same OTHER.
+    -- first is where COMPILER is among the arguments: 3 after --same OTHER, and one
+    -- further behind --stress.
     let first = 1
     if equal(linux_argument(args, 1), "--same"): first = 3 end
-    if given < first + 4: do check_die("usage: run [--same OTHER] COMPILER WORK ROOT CASES... (absolute paths)") end
+    let stress = equal(linux_argument(args, first), "--stress")
+    if stress: first = first + 1 end
+    if given < first + 4: do check_die("usage: run [--same OTHER] [--stress] COMPILER WORK ROOT CASES... (absolute paths)") end
     let other = new_buffer()
-    if first == 3: other = linux_cstring(check_path(args, 2)) end
-    let c = Check(linux_cstring(check_path(args, first)), first == 3, other, 0, 0, check_path(args, first + 2), new_buffer(), 0,
+    let same = first > 2
+    if same: other = linux_cstring(check_path(args, 2)) end
+    let c = Check(linux_cstring(check_path(args, first)), same, other, 0, 0, stress, 0, check_path(args, first + 2), new_buffer(), 0,
                   linux_buffer(65536), linux_buffer(65536), 65536, linux_buffer(400), 0, false,
                   linux_buffer(16), linux_buffer(8), linux_buffer(144), linux_buffer(16), linux_buffer(8), linux_buffer(144), 0, 0, 0,
                   linux_cstring("in.herb"), linux_cstring("compile.out"), linux_cstring("compile.err"),
@@ -834,6 +854,7 @@ func main():
     end
     let rest = "\n"
     if c.failed != 0: rest = concat(", ", c.failed, " did not\n") end
+    if c.stress: rest = concat(rest, c.left, " more are marked exact and were left out\n") end
     if c.same: rest = concat(rest, c.compared, " programs compared with the other compiler's, ", c.differed, " differed\n") end
     do flogger(concat(c.passed + c.failed, " cases, ", c.passed, " gave their answers", rest))
     if c.failed != 0: do process_exit(1) end

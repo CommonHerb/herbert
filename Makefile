@@ -7,7 +7,8 @@ BUILD   := build
 SCANNER := $(BUILD)/scan
 TRACKED := $(BUILD)/tracked.txt
 scan_SOURCES := lib/linux.herb lib/text.herb tools/scan.herb
-# Makes what the compiler carries of stack/core.herb (the rule compiler-source, below).
+# Makes what the compiler carries of stack/core.herb and of the collector (the rule
+# compiler-source, below).
 core-text_SOURCES := tools/core_text.herb
 # The scanner's own checks, written in Herbert (checks/scans.herb): it runs the
 # scanner on lists it makes, in a folder of its own under the one given here.
@@ -38,7 +39,7 @@ check: $(SCANNER) $(BUILD)/scans compiler-source-check
 # every case that is not refused, and its program must be the first's byte for
 # byte (run --same); with SAME unset, build/same is a copy of the seed that is
 # never run. VERIFYING.md says what a case is.
-ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/nothing.cases checks/words.cases checks/parts.cases checks/messages.cases checks/libraries.cases checks/fragments.cases checks/planted.cases
+ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/nothing.cases checks/words.cases checks/parts.cases checks/messages.cases checks/libraries.cases checks/fragments.cases checks/memory.cases checks/memory_long.cases checks/planted.cases
 .PHONY: answers
 answers:
 	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/herbert-answers.XXXXXX") && mkdir "$$work/build" "$$work/run" && \
@@ -49,6 +50,41 @@ answers:
 	  (cd "$$work/build" && ./seed < run.herb > marker 2> errors) && chmod u+x "$$work/build/a.out" && \
 	  "$$work/build/a.out" $${SAME:+--same "$$work/build/same"} "$${COMPILER:-$$work/build/seed}" "$$work/run" "$(CURDIR)" $(addprefix $(CURDIR)/,$(ANSWERS)) && \
 	  rm -rf "$${work:?}" || { echo "answers: FAILED; what it left is in $$work" >&2; exit 1; }
+
+# The stress compilers: this checkout's compiler with checks/heap_stress.herb in place of
+# stack/heap_pace.herb, so that its programs collect at every request for memory while they
+# are small and overwrite what they free; and one with checks/heap_tight.herb, whose blocks
+# follow one another in a room as in any program. For each, the committed seed builds the first
+# compiler; that one builds the second, whose own run is under the same pace then; the second
+# must rebuild itself byte for byte and give the cases their answers, but for those marked
+# exact (run --stress); the second pace goes over the six files that make most. A value that
+# the collector gives up too early shows here, and nowhere else for certain. A quarter of an
+# hour, and up to twice that on a busy computer: so it is no part of verify-local, and a job of
+# its own in CI. stress-part, about a minute, is: the same two compilers over the cases that
+# were written for the collector, but for the long ones. All of it stays in build/stress or
+# build/stress-part, the runner's folders too, until make clean.
+.PHONY: stress stress-part
+stress: heap_stress_CASES := $(filter-out checks/rebuild.cases,$(ANSWERS))
+stress: heap_tight_CASES := $(addprefix checks/,memory.cases memory_long.cases words.cases types.cases nothing.cases loops.cases)
+stress-part: heap_stress_CASES := checks/memory.cases
+stress-part: heap_tight_CASES := checks/memory.cases
+stress stress-part: compiler-source-check $(BUILD)/run
+	@set -eu; for pace in heap_stress heap_tight; do \
+	  dir=$(BUILD)/$@/$$pace; mkdir -p $$dir; \
+	  cat stack/heap.herb checks/$$pace.herb | $(BUILD)/core-text > $$dir/heap_text.herb; \
+	  cat $(patsubst %/heap_text.herb,$$dir/heap_text.herb,$(COMPILER_SOURCES)) > $$dir/source.herb; \
+	  cp bootstrap/seed/gen1.seed $$dir/compiler0; \
+	  (cd $$dir; for n in 0 1 2; do \
+	    chmod u+x compiler$$n; ./compiler$$n < source.herb > marker; mv a.out compiler$$((n + 1)); \
+	  done; cmp compiler2 compiler3); \
+	  case $$pace in \
+	    heap_stress) cases="$(addprefix $(CURDIR)/,$(heap_stress_CASES))";; \
+	    *) cases="$(addprefix $(CURDIR)/,$(heap_tight_CASES))";; \
+	  esac; \
+	  work=$$(mktemp -d "$(CURDIR)/$$dir/work.XXXXXX"); \
+	  $(BUILD)/run --stress "$(CURDIR)/$$dir/compiler2" "$$work" "$(CURDIR)" $$cases || \
+	    { echo "$@: FAILED with checks/$$pace.herb; what it left is in $$work" >&2; exit 1; }; \
+	done
 
 # The window checks, written in Herbert (checks/hands.herb). The committed seed
 # builds Notes, Scope, Maze, First steps, the check and its stand-in; the check
@@ -345,6 +381,7 @@ COMPILER_SOURCES := stack/compiler/frontend_vm.herb \
                     stack/compiler/core_text.herb \
                     stack/compiler/metadata.herb \
                     stack/compiler/hosted_emitter.herb \
+                    stack/compiler/heap_text.herb \
                     stack/compiler/routes.herb \
                     stack/compiler/explain.herb \
                     stack/compiler/driver.herb
@@ -370,6 +407,8 @@ compiler-source-membership:
 compiler-source-check: compiler-source-membership $(BUILD)/core-text
 	@$(BUILD)/core-text < stack/core.herb > $(BUILD)/core_text.herb
 	@cmp $(BUILD)/core_text.herb stack/compiler/core_text.herb || { echo "stack/compiler/core_text.herb is not what stack/core.herb makes: run make compiler-source" >&2; exit 1; }
+	@cat stack/heap.herb stack/heap_pace.herb | $(BUILD)/core-text > $(BUILD)/heap_text.herb
+	@cmp $(BUILD)/heap_text.herb stack/compiler/heap_text.herb || { echo "stack/compiler/heap_text.herb is not what stack/heap.herb and stack/heap_pace.herb make: run make compiler-source" >&2; exit 1; }
 	@set -eu; \
 	  combined=$$(mktemp /tmp/herbert-source-check.XXXXXXXX); \
 	  if ! cat $(COMPILER_SOURCES) > "$$combined"; then \
@@ -384,6 +423,8 @@ compiler-source-check: compiler-source-membership $(BUILD)/core-text
 compiler-source: compiler-source-membership $(BUILD)/core-text
 	@$(BUILD)/core-text < stack/core.herb > $(BUILD)/core_text.herb
 	@cp $(BUILD)/core_text.herb stack/compiler/core_text.herb
+	@cat stack/heap.herb stack/heap_pace.herb | $(BUILD)/core-text > $(BUILD)/heap_text.herb
+	@cp $(BUILD)/heap_text.herb stack/compiler/heap_text.herb
 	@set -eu; \
 	  work=$$(mktemp -d stack/.compiler-source.XXXXXXXX); \
 	  printf 'Compiler assembly work/evidence: %s\n' "$$work"; \
@@ -414,8 +455,8 @@ compiler-source: compiler-source-membership $(BUILD)/core-text
 reseed: compiler-source-check $(BUILD)/reseed $(BUILD)/run
 	@$(BUILD)/reseed "$(CURDIR)" "$(CURDIR)/$(BUILD)/run" "$${TMPDIR:-/tmp}" $(addprefix $(CURDIR)/,$(filter-out checks/rebuild.cases,$(ANSWERS)))
 
-# Every check, all written in Herbert; VERIFYING.md says what each holds.
-verify-local: check answers cli command hands seeds helper player
+# Every check but make stress, all written in Herbert; VERIFYING.md says what each holds.
+verify-local: check answers stress-part cli command hands seeds helper player
 
 clean:
 	rm -rf $(BUILD)

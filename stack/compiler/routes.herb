@@ -29,6 +29,48 @@ func nc_publish_marker():
     do process_exit(1)
 end
 
+-- The collector behind a program that takes heap: compiled from its own text as a program of
+-- its own, so that no name of it meets one of the program's, and then its functions, but
+-- for its main, put behind the program's, with their calls and texts numbered anew. Then
+-- heap knows which functions can lead to a collection, and which of these the program calls.
+func nc_heap_join(prog, metas, heap):
+    let source = nc_heap_text()
+    let files = files_read(source)
+    let nodes = pool_new()
+    let program = files_parse(files, nodes)
+    let pool = nc_type_pool_new(source, files, program)
+    do names_settle(pool, nodes)
+    let typed = nc_verify_ast(retag_do_calls(nodes), program, pool)
+    let unit = lower_program_poly(nodes, program, pool, typed.0)
+    let unit_metas = nc_analyze_program(pool, unit, typed.1).1
+    let calls = count(prog.0) - 1
+    let texts = count(prog.1)
+    for text in unit.1: do add(prog.1, text) end
+    for i in 1 until count(unit.0):
+        let code = get(unit.0, i).4
+        for k, instr in code:
+            if instr.0 == op_call(): do set(code, k, (instr.0, instr.1 + calls, instr.2)) end
+            if instr.0 == op_push_str(): do set(code, k, (instr.0, instr.1 + texts, instr.2)) end
+        end
+        do add(prog.0, get(unit.0, i))
+        do add(metas, get(unit_metas, i))
+    end
+    heap.may = nc_heap_may(prog.0, metas)
+    for i in calls + 1 until count(prog.0):
+        -- The collector takes no heap itself.
+        if get(heap.may, i): do nc_fail(498, 0, get(prog.0, i).0) end
+    end
+    return calls + 1
+end
+
+-- The place in the code of the collector's function name, one of those from from on.
+func nc_heap_find(prog, layouts, name, from):
+    for i in from until count(prog.0):
+        if equal(get(prog.0, i).0, name): return get(layouts, i).0 end
+    end
+    return nc_fail(498, 0, name)
+end
+
 func nc_drive(source):
     if nc_is_ast_dump(source):
         do nc_emit_ast_dump_program(source)
@@ -52,6 +94,19 @@ func nc_drive(source):
     nodes = retag_do_calls(retag_record_calls(nodes, program))
     let typed = nc_verify_ast(nodes, program, type_pool)
     let prog = lower_program_poly(nodes, program, type_pool, typed.0)
+    let analyzed = nc_analyze_program(type_pool, prog, typed.1)
+    if analyzed.0 != 0:
+        do nc_fail(analyzed.0, 0, "")
+    end
+    do run_lines(type_pool, prog.0)
+    let metas = analyzed.1
+    let heap = nc_heap_maps_new(type_pool)
+    let own = 0
+    if analyzed.3 != 0:
+        own = nc_heap_join(prog, metas, heap)
+    else:
+        heap.may = nc_heap_may(prog.0, metas)
+    end
     let has_faultable = nc_prog_has_faultable(prog)
     if names_has_files(type_pool):
         has_faultable = 3
@@ -62,12 +117,6 @@ func nc_drive(source):
     if has_faultable >= 2:
         do nc_append_set_fault_rodata(prog.1)
     end
-    let analyzed = nc_analyze_program(type_pool, prog, typed.1)
-    if analyzed.0 != 0:
-        do nc_fail(analyzed.0, 0, "")
-    end
-    do run_lines(type_pool, prog.0)
-    let metas = analyzed.1
     let main_ret = get(metas, prog.2).ret
     -- link11/link12: if main returns a renderable AGGREGATE (int/bool/string/tuple,
     -- recursively; width 2..15), linearize it into a render plan carried through the
@@ -84,12 +133,23 @@ func nc_drive(source):
     if has_faultable != 0:
         diag_base = nc_fault_helper_start(analyzed.3, has_faultable, main_ret, main_rplan)
     end
+    -- The table stands behind the code and the texts, on a word.
+    let ro_len = nc_rodata_len(prog.1)
+    let table_gap = (120 - pass1.2 - ro_len) % 8
+    if analyzed.3 != 0:
+        heap.doorway = nc_entry_layout(analyzed.3, has_faultable, main_ret, main_rplan).7
+        heap.full = heap.doorway + 69
+        heap.need = nc_heap_find(prog, layouts, "heap_need", own)
+        heap.rest = nc_heap_find(prog, layouts, "heap_rest", own)
+        heap.pin = nc_heap_find(prog, layouts, "heap_pin", own)
+        heap.table = pass1.2 + ro_len + table_gap
+    end
     let cbuf = new_buffer()
-    let entry = nc_emit_entry_stub(cbuf, main_layout.0, analyzed.2, analyzed.3, has_faultable, main_ret, pass1.2, prog.1, main_rplan)
+    let entry = nc_emit_entry_stub(cbuf, main_layout.0, analyzed.2, analyzed.3, has_faultable, main_ret, pass1.2, prog.1, main_rplan, heap)
     if entry.0 != 0:
         return 0
     end
-    let emitted = nc_emit_functions_loop(entry.1, funcs, metas, layouts, prog.1, pass1.2, diag_base, 0, count(funcs))
+    let emitted = nc_emit_functions_loop(entry.1, funcs, metas, layouts, prog.1, pass1.2, diag_base, 0, count(funcs), heap)
     if emitted.0 != 0:
         return 0
     end
@@ -98,9 +158,13 @@ func nc_drive(source):
     if code_len != pass1.2:
         do nc_fail(418, 0, "program-length")
     end
-    let ro_len = nc_rodata_len(prog.1)
-    let img = nc_roundup_page(120 + code_len + ro_len)
-    let pad = img - 120 - code_len - ro_len
+    let table = new_buffer()
+    if analyzed.3 != 0:
+        do buffer_fill(table, table_gap, 0)
+        for word in nc_heap_table(type_pool, heap): table = nc_append_le64(table, word) end
+    end
+    let used = 120 + code_len + ro_len + buffer_length(table)
+    let img = nc_roundup_page(used)
     let align_hi = 0
     if not nc_funcs_have_call(funcs):
         align_hi = 129
@@ -110,7 +174,8 @@ func nc_drive(source):
     buf = nc_emit_phdr(buf, img, align_hi)
     buf = append_str(buf, frozen_code)
     buf = nc_emit_rodata(buf, prog.1)
-    buf = nc_emit_zeroes_loop(buf, pad)
+    buf = append_str(buf, freeze(table))
+    buf = nc_emit_zeroes_loop(buf, img - used)
     do fwriter(freeze(buf))
     return nc_publish_marker()
 end

@@ -180,7 +180,7 @@ as before.
   startup; only its first 64 KiB and one byte more are ever read.
 - Everything Scope uses is made once when it starts and reused for every frame and every knock, so it does not grow
   while it runs; the check below holds it to that at a hundred times its normal rate of readings and 250 times its
-  rate of knocks. Herbert still never gives memory back, so this rests on Scope allocating nothing after it starts.
+  rate of knocks.
 
 ## Test modes
 

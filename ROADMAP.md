@@ -11,7 +11,6 @@ thin, and an everyday job takes many times the lines it would elsewhere. This st
 - decimals;
 - real text: joining, cutting, comparing and formatting without building it a byte at a time;
 - function values, so one function can be handed to another;
-- memory handed back while a program runs;
 - errors that point at the right line.
 
 The yardstick is an ordinary small tool costing about what it would in Python. Each addition earns its place by making

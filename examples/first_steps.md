@@ -59,9 +59,8 @@ no X11/XWayland connection is not supported by this checkpoint.
   partial transfers, retry interrupted calls and bound exact transfers to five
   seconds. Startup file reads assume ordinary local files or procfs.
 
-Steady-state frames reuse byte buffers and a server pixmap. This does not add
-general garbage collection to Herbert. Its hosted runtime still reserves a
-3.5 GiB virtual arena; reservation is not physical memory consumption. The
+Steady-state frames reuse byte buffers and a server pixmap. The program
+reserves a heap of 3.5 GiB of address space, which is not physical memory. The
 raw system-call and buffer-address interfaces are deliberately unsafe; the
 library checks its buffer spans before passing pointers to Linux.
 

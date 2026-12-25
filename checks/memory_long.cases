@@ -1,0 +1,351 @@
+case memory: 6 GiB go through the 3.5 GiB heap, a block dropped at each pass
+source until ----
+record Line:
+    a: int
+    b: int
+end
+
+func main():
+    let sum = 0
+    for i in 0 until 6000:
+        let b = new_buffer()
+        do buffer_fill(b, 1048576, i % 256)
+        let lines = [Line(i, 1)]
+        sum = sum + buffer_get(b, 1048575) + get(lines, 0).a
+    end
+    do print(sum)
+end
+----
+stdout until ----
+18753936
+----
+end
+case memory: 2 GiB of records, arrays, texts and maps are made and dropped, and at no time are more than 256 MiB in use
+libs linux text
+source until ----
+record Story:
+    name: string
+    words: array(string)
+    counts: map(string, int)
+end
+
+func story(i):
+    let words = new_array(string)
+    let counts = new_map(string, int)
+    for k in 0 until 10:
+        do add(words, concat("word ", i, " ", k))
+        do set(counts, get(words, k), k)
+    end
+    return Story(concat("story ", i), words, counts)
+end
+
+-- The most memory this program ever had, in KiB.
+func peak():
+    let fd = linux_open(linux_cstring("/proc/self/status"), 0, 0)
+    let b = linux_buffer(4096)
+    let n = linux_read(fd, b, 0, 4096)
+    let s = slice(freeze(b), 0, n)
+    let line = text_line(s, text_place(s, "VmHWM:", 0)).0
+    return text_to_whole(text_word(line, 6).0)
+end
+
+func main():
+    let seconds = 0
+    for i in 0 until 700000:
+        let s = story(i)
+        seconds = seconds + get(s.counts, get(s.words, i % 10))
+    end
+    do print(seconds, " ", peak() < 262144)
+end
+----
+stdout until ----
+3150000 true
+----
+limit 60
+end
+case memory: small texts that are kept and large blocks that are dropped do not get into one another's room
+source until ----
+func main():
+    let kept = new_array(string)
+    let sum = 0
+    for i in 0 until 3000:
+        for k in 0 until 20: do add(kept, concat("text ", i, " ", k)) end
+        let b = new_buffer()
+        do buffer_fill(b, 40000 + i * 100, 200)
+        sum = sum + buffer_get(b, 39999)
+    end
+    let bad = 0
+    for at, s in kept:
+        if s != concat("text ", at / 20, " ", at % 20): bad = bad + 1 end
+    end
+    do print(count(kept), " ", bad, " ", sum)
+end
+----
+stdout until ----
+60000 0 600000
+----
+end
+case memory: a part of a text stays, and the text it was cut from is used again: 4 GiB of texts, a part of each kept
+source until ----
+func main():
+    let kept = new_array(string)
+    let b = new_buffer()
+    do buffer_fill(b, 262144, 'A')
+    let bad = 0
+    for i in 0 until 16000:
+        do buffer_set(b, 262143 - i, 'B')
+        do add(kept, slice(freeze(b), 262143 - i, 262144))
+        do buffer_set(b, 262143 - i, 'A')
+        if count(kept) == 100:
+            for s in kept:
+                if get(s, 0) != 'B' or find(s, "BA") > 0: bad = bad + 1 end
+            end
+            kept = [concat(get(kept, 99))]
+        end
+    end
+    do print(count(kept), " ", count(get(kept, 0)), " ", bad)
+end
+----
+stdout until ----
+61 15940 0
+----
+limit 60
+end
+case memory: a walk that ends in a call of itself keeps what it hands on, 4 million times
+source until ----
+func walk(n, last, all):
+    if n == 0:
+        do print(last, " ", count(all), " ", get(all, 0))
+        return
+    end
+    if n % 400000 == 0: do add(all, last) end
+    do walk(n - 1, concat("step ", n), all)
+end
+
+func main():
+    do walk(4000000, concat("the ", "start"), new_array(string))
+end
+----
+stdout until ----
+step 1 10 the start
+----
+end
+case memory: what a loop went through is let go when it ends, however it ends, and so is the tuple that a let took apart
+source until ----
+-- A buffer of n letters whose memory Linux has back (28, madvise), but for its ends, so that the
+-- program needs little of this computer's: the first of Linux's own pages behind the first 4,096
+-- bytes is looked for. The address stands in the call, so it holds nothing.
+func big(n):
+    let b = new_buffer()
+    do buffer_fill(b, n, 'x')
+    let at = 4096
+    while linux_syscall6(28, buffer_address(b) + at, n / 4096 * 4096 - 12288, 4, 0, 0, 0) != 0: at = at + 8 end
+    return b
+end
+
+func small():
+    let b = new_buffer()
+    do append(b, 'b')
+    return b
+end
+
+func pair(): return (big(1300000000), 1) end
+
+func main():
+    let n = 0
+    for b in [big(1300000000), small()]: n = n + buffer_length(b) end
+    for i, b in [big(1300000000), small()]:
+        n = n + buffer_length(b)
+        if i == 0: break end
+    end
+    while true:
+        let b = big(1300000000)
+        n = n + buffer_length(b)
+        if n > 0: break end
+    end
+    if n > 0:
+        let b = big(1300000000)
+        n = n + buffer_length(b)
+    else:
+        do stop("no")
+    end
+    let one, more = pair()
+    n = n + buffer_length(one) + more
+    one = new_buffer()
+    let two, again = pair()
+    n = n + buffer_length(two) + again
+    two = new_buffer()
+    let three, last = pair()
+    do print(n + buffer_length(three) + last)
+end
+----
+stdout until ----
+9100000004
+----
+limit 60
+end
+case memory: a function that only calls one that takes heap keeps what it holds, and so does the one that calls it
+source until ----
+func main():
+    let sum = 0
+    for i in 0 until 9000000: sum = sum + middle(i) end
+    do print(sum)
+end
+
+func middle(i):
+    let s = make(i)
+    return count(s)
+end
+
+func make(i): return concat("number ", i) end
+----
+stdout until ----
+124888890
+----
+end
+case memory: a call whose number stands in a name keeps the bytes for itself alone, a thousand times 4 MiB
+source until ----
+func main():
+    let number = 218
+    for i in 0 until 1000:
+        let b = new_buffer()
+        do buffer_fill(b, 4194304, 1)
+        do linux_syscall6(number, buffer_address(b), 0, 0, 0, 0, 0)
+    end
+    do print("done")
+end
+----
+stdout until ----
+done
+----
+end
+case memory: a late part of a long text stays whole beside an early one that ends anywhere in it, sixteen times
+source until ----
+func made():
+    let b = new_buffer()
+    do buffer_fill(b, 24000000, 'k')
+    return freeze(b)
+end
+
+func dropped():
+    for i in 0 until 500: do buffer_fill(new_buffer(), 300000, 'X') end
+end
+
+func wrong(s):
+    let n = 0
+    for i in 0 until count(s) / 1000: if index(s, i * 1000) != 'k': n = n + 1 end end
+    return n
+end
+
+func main():
+    let bad = 0
+    for k in 0 until 16:
+        let whole = made()
+        let late = slice(whole, 6000000 + k / 8 * 2000000, 24000000)
+        let early = slice(whole, 0, 11000000 + k % 8 * 524288)
+        whole = ""
+        do dropped()
+        bad = bad + wrong(late) + wrong(early)
+    end
+    do print(bad)
+end
+----
+stdout until ----
+0
+----
+end
+case memory: what an else held is let go behind it, one name or two, when the other arm returns
+source until ----
+-- A buffer of n letters whose memory Linux has back (28, madvise), but for its ends, so that the
+-- program needs little of this computer's: the first of Linux's own pages behind the first 4,096
+-- bytes is looked for. The address stands in the call, so it holds nothing.
+func big(n):
+    let b = new_buffer()
+    do buffer_fill(b, n, 'x')
+    let at = 4096
+    while linux_syscall6(28, buffer_address(b) + at, n / 4096 * 4096 - 12288, 4, 0, 0, 0) != 0: at = at + 8 end
+    return b
+end
+
+func one(n):
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        n = n + buffer_get(a, n)
+    end
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        n = n + buffer_get(a, n)
+    end
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        n = n + buffer_get(a, n)
+    end
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        n = n + buffer_get(a, n)
+    end
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        n = n + buffer_get(a, n)
+    end
+    return n
+end
+
+func two(n):
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        let kept = concat("round ", n)
+        n = n + count(kept) + buffer_get(a, n)
+    end
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        let kept = concat("round ", n)
+        n = n + count(kept) + buffer_get(a, n)
+    end
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        let kept = concat("round ", n)
+        n = n + count(kept) + buffer_get(a, n)
+    end
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        let kept = concat("round ", n)
+        n = n + count(kept) + buffer_get(a, n)
+    end
+    if n < 0:
+        return 0
+    else:
+        let a = big(900000000)
+        let kept = concat("round ", n)
+        n = n + count(kept) + buffer_get(a, n)
+    end
+    return n
+end
+
+-- 'x' is 120, and "round 1" 7 letters, "round 128" and the three after it 9.
+func main(): do print(one(1), " ", two(1)) end
+----
+stdout until ----
+601 644
+----
+limit 60
+end
+cases 10

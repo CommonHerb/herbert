@@ -45,9 +45,10 @@ too, empty or not. Neither touches a `herbert` that is somebody else's.
   works: for build, beside the program. You may delete it, but look at the `a.out` in it first: for the instant in which a
   file of yours that appeared meanwhile is looked at, it lies there.
 - **Status.** What the compiler refuses is shown in its words, with status 1. Status 2 is the command's own: a file that is
-  not there, words it does not understand, a disk that is full or gives an error, too much open or running, or standard
-  output that cannot be written to; then the program that build made is there all the same, and it says so. Its own
-  folder is gone after each of these; when that cannot be deleted, it says where it is.
+  not there, words it does not understand, a program that is too large for the compiler, a disk that is full or gives an
+  error, too much open or running, or standard output that cannot be written to; then the program that build made is
+  there all the same, and it says so. Its own folder is gone after each of these; when that cannot be deleted, it says
+  where it is.
 
 ## Without the command
 

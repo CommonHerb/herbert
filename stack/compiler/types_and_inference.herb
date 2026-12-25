@@ -67,6 +67,7 @@ record Pool:
     erased: array(int)               -- by entry: the type as the later stages know it (nc_type_erase)
     deeps: array(int)                -- by entry: how deep it goes (nc_type_deep)
     widths: array(int)               -- by entry (nc_type_width)
+    refs: array(int)                 -- by entry: how many of its words refer to the heap (nc_type_refs)
     index: array(int)                -- what a type is found by (nc_type_intern)
     can: array(int)                  -- by entry: what a value may be used for (nc_type_can)
     source: string
@@ -84,7 +85,7 @@ func nc_type_pool_new(source, files, program):
     while count(index) < nc_type_index_size():
         do add(index, 0)
     end
-    return Pool(new_array((int, array(int))), new_array(int), new_array(int), new_array(int), index, new_array(int), source, names_new(files), program, 0, 0, 0)
+    return Pool(new_array((int, array(int))), new_array(int), new_array(int), new_array(int), new_array(int), index, new_array(int), source, names_new(files), program, 0, 0, 0)
 end
 
 func nc_type_index_size():
@@ -343,7 +344,25 @@ func nc_type_width(pool, t):
     return get(pool.widths, i)
 end
 
--- Widths by pool entry, filled in pool order up to and including entry upto.
+-- Puts parts on top of those that wait for their turn, so that the first of them is the next.
+func nc_wait(waiting, parts):
+    for i in 1 until count(parts) + 1: do add(waiting, get(parts, count(parts) - i)) end
+end
+
+-- How many of the words of a value of type t refer to the heap: a string is one, though two
+-- words, and so is a buffer, an array or a record.
+func nc_type_refs(pool, t):
+    if t == nc_type_string() or t == nc_type_buffer() or nc_type_is_array(pool, t) or nc_type_is_record(pool, t):
+        return 1
+    end
+    if t < nc_type_struct_base():
+        return 0
+    end
+    do nc_type_width(pool, t)
+    return get(pool.refs, t - nc_type_struct_base())
+end
+
+-- Widths and references by pool entry, filled in pool order up to and including entry upto.
 -- A struct's children are interned before it, so each entry's width needs only
 -- entries already filled. A tuple shared by many paths is otherwise walked once
 -- per path, which is exponential in its depth.
@@ -351,11 +370,15 @@ func nc_type_width_fill(pool, upto):
     while count(pool.widths) <= upto:
         let t = count(pool.widths) + nc_type_struct_base()
         let w = 1
+        let refs = 1
         if nc_type_is_tuple(pool, t):
             let kids = nc_type_tuple_children(pool, t)
             w = nc_type_width_tuple(pool, kids, 0, count(kids), 0)
+            refs = 0
+            for kid in kids: refs = refs + nc_type_refs(pool, kid) end
         end
         do add(pool.widths, w)
+        do add(pool.refs, refs)
     end
 end
 
@@ -1364,7 +1387,7 @@ end
 
 -- Types kids in order, and gives back whether every type is known. They are left in
 -- cx.parts, from cx.used on, until the next kids are typed: a call is typed many
--- times over, and memory is not given back.
+-- times over, and an array for each would be work for nothing.
 func nc_infer_parts(cx, env, kids):
     let from = cx.used
     let known = true

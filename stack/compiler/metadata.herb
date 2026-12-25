@@ -33,18 +33,6 @@ func nc_is_tail_call(code, i, n):
     return not nc_code_branches_to(code, i + 1)
 end
 
-func nc_make_stacks_loop(i, n, out):
-    while i < n:
-        do add(out, new_array(int))
-        i = i + 1
-    end
-    return out
-end
-
-func nc_make_stacks(n):
-    return nc_make_stacks_loop(0, n, new_array(array(int)))
-end
-
 func nc_stack_prefix_loop(stack, i, n, out):
     while i < n:
         do add(out, get(stack, i))
@@ -249,6 +237,110 @@ func nc_meta_pop_hosted_memory(stack, remaining, is_buffer, two_buffers, line):
     return (0, stack)
 end
 
+-- What the collector must know of a function: at each place where a collection may begin,
+-- the words of its frame that refer to the heap, its roots. A root is (slot, word, type, the
+-- root before it): a word of a local, or with slot -1 of the operand stack, counted from its
+-- bottom; the type is a string's, a buffer's or an array's. So the roots of a place are one
+-- number, the last of them, and two places share those they have in common. Number 0 is none.
+-- A place is an instruction and its last root; in entered stand the slots with a root. laid has
+-- each value of the operand stack at the last place, (type, first word, last root in it or below
+-- it), and under them the last root of the locals: the next place goes on from what is the same.
+record Roots:
+    nodes: array((int, int, int, int))
+    places: array((int, int))
+    entered: array(bool)
+    laid: array((int, int, int))
+end
+
+func nc_roots_new(slots):
+    let entered = new_array(bool)
+    for i in 0 until slots: do add(entered, false) end
+    return Roots([(0, 0, 0, 0)], new_array((int, int)), entered, [(0, 0, 0)])
+end
+
+-- Adds the roots in a value of type t, whose first word is word of slot, behind root last. The
+-- parts of a tuple wait in a list for their turn, the first of them on top: inference may make
+-- a tuple of any depth.
+func nc_roots_add(pool, roots, t, slot, word, last):
+    if nc_type_refs(pool, t) == 0:
+        return last
+    end
+    if not nc_type_is_tuple(pool, t):
+        do add(roots.nodes, (slot, word, t, last))
+        return count(roots.nodes) - 1
+    end
+    let waiting = [t]
+    while count(waiting) > 0:
+        let part = get(waiting, count(waiting) - 1)
+        do shorten(waiting, count(waiting) - 1)
+        if nc_type_refs(pool, part) > 0 and nc_type_is_tuple(pool, part):
+            do nc_wait(waiting, nc_type_tuple_children(pool, part))
+        else:
+            if nc_type_refs(pool, part) > 0:
+                do add(roots.nodes, (slot, word, part, last))
+                last = count(roots.nodes) - 1
+            end
+            word = word + nc_type_width(pool, part)
+        end
+    end
+    return last
+end
+
+-- The store that gives local slot its first value, of type t. Each slot has one such store
+-- (a let, a for, a held address), and the scan passes it once: so where two paths meet, the
+-- slots known on both are those that were known before the paths parted (nc_roots_meet).
+func nc_roots_enter(pool, roots, t, slot, last, line):
+    if t == nc_type_unknown():
+        return last
+    end
+    if get(roots.entered, slot):
+        do nc_fail(498, line, "slot")
+    end
+    do set(roots.entered, slot, true)
+    return nc_roots_add(pool, roots, t, slot, 0, last)
+end
+
+-- The roots of a path that has left a block: without those of the slots from slot on, which are
+-- the last it entered. A held address among them goes too: Linux has had it.
+func nc_roots_forget(roots, last, slot):
+    while last != 0 and get(roots.nodes, last).0 >= slot: last = get(roots.nodes, last).3 end
+    return last
+end
+
+-- The roots that a and b have in common: a root's number is above that of the one before it.
+func nc_roots_meet(roots, a, b):
+    while a != b:
+        if a > b:
+            a = get(roots.nodes, a).3
+        else:
+            b = get(roots.nodes, b).3
+        end
+    end
+    return a
+end
+
+-- Instruction i is a place where a collection may begin, with these values on the stack.
+func nc_roots_place(pool, roots, i, stack, last):
+    let laid = roots.laid
+    let same = 0
+    if get(laid, 0).2 == last:
+        same = 1
+        while same < count(laid) and same <= count(stack) and get(laid, same).0 == get(stack, same - 1): same = same + 1 end
+    end
+    do shorten(laid, same)
+    if same == 0:
+        do add(laid, (0, 0, last))
+    end
+    for at in count(laid) - 1 until count(stack):
+        let below, word, root = get(laid, at)
+        let t = get(stack, at)
+        word = word + nc_type_width(pool, below)
+        do add(laid, (t, word, nc_roots_add(pool, roots, t, 0 - 1, word, root)))
+    end
+    do add(roots.places, (i, get(laid, count(laid) - 1).2))
+    return 0
+end
+
 -- Lowered branches are forward-only, but for a loop's branches back to its top
 -- (nc_meta_back_edge_ok). Keep immutable stack/local states only on forward
 -- branch edges, then merge them when their target is visited. A return or BR has
@@ -256,7 +348,7 @@ end
 -- including slots declared in returning arms that never reach a later join.
 func nc_meta_incoming_loop(i, n, out):
     while i < n:
-        do add(out, new_array((array(int), array(array(int)))))
+        do add(out, new_array((array(int), array(array(int)), int)))
         i = i + 1
     end
     return out
@@ -397,23 +489,25 @@ func nc_meta_back_edge_ok(tops, target, stack, local_types, line):
     return nc_meta_locals_same_loop(merged, top.2, 0, nc_pcount(top.2), line)
 end
 
-func nc_meta_enter_flow(incoming, i, n, stack, local_types, live, line):
+func nc_meta_enter_flow(incoming, i, n, stack, local_types, last, roots, live, line):
     while i < n:
         let edge = get(incoming, i)
         if not live:
             stack = edge.0
             local_types = edge.1
+            last = edge.2
             live = true
         else:
             if count(stack) != count(edge.0) or nc_pcount(local_types) != nc_pcount(edge.1):
-                return (nc_fail(416, line, ""), stack, local_types, live)
+                return (nc_fail(416, line, ""), stack, local_types, live, last)
             end
             stack = nc_meta_merge_stacks(stack, edge.0, 0, count(stack), new_array(int), line)
             local_types = nc_meta_merge_locals(local_types, edge.1, 0, nc_pcount(local_types), local_types, line)
+            last = nc_roots_meet(roots, last, edge.2)
         end
         i = i + 1
     end
-    return (0, stack, local_types, live)
+    return (0, stack, local_types, live, last)
 end
 
 -- The scan's result: a status (0 or an error) and what it gathered. Error
@@ -421,7 +515,7 @@ end
 record MetaScan:
     status: int
     layout_types: array(int)
-    stacks: array(array(int))
+    roots: Roots
     tuple_meta: array((int, int, int))
     call_meta: array((int, int, int))
     max_stack: int
@@ -444,26 +538,27 @@ func nc_meta_of_text(stack, instr):
     return instr
 end
 
-func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, code, new_array_meta, lines, i, n, stack, local_types, stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap, flow):
+func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, code, new_array_meta, lines, i, n, stack, local_types, last, roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap, flow):
     while i < n:
         let line = get(lines, i)
         let incoming = get(flow.0, i)
-        let enter = nc_meta_enter_flow(incoming, 0, count(incoming), stack, local_types, flow.1, line)
+        let enter = nc_meta_enter_flow(incoming, 0, count(incoming), stack, local_types, last, roots, flow.1, line)
         if enter.0 != 0:
-            return MetaScan(enter.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+            return MetaScan(enter.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
         end
         if not enter.3:
-            return MetaScan(nc_fail(416, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+            return MetaScan(nc_fail(416, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
         end
         stack = enter.1
         local_types = enter.2
+        last = enter.4
         flow = (flow.0, true, flow.2, flow.3, flow.4)
         if nc_int_array_has(flow.3, 0, count(flow.3), i):
             do add(flow.4, (i, stack, local_types))
         end
         -- The pass visits each instruction once, in increasing index order. Build
         -- dense metadata streams alongside it; copying an n-entry array for each
-        -- CALL/projection/heap operation made both work and arena use quadratic.
+        -- CALL/projection/heap operation made the work quadratic.
         -- Errors return partial streams, which nc_analyze_program_loop discards.
         let tuple_entry = (0 - 1, 0 - 1, 0 - 1)
         let call_entry = (0, 0, 0)
@@ -476,57 +571,62 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
         let op = instr.0
         if op == 17 or op == 18 or op == 19:
             if instr.1 <= i or instr.1 >= n:
-                return MetaScan(nc_fail(415, line, int_to_str(instr.1)), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(415, line, int_to_str(instr.1)), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
         end
         if op == 16:
             if instr.1 >= n:
-                return MetaScan(nc_fail(415, line, int_to_str(instr.1)), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(415, line, int_to_str(instr.1)), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
         end
         let na_type = get(new_array_meta, i)
         if op == 28:
             if na_type == 0:
-                return MetaScan(nc_fail(439, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(439, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
         elif na_type != 0:
-            return MetaScan(nc_fail(439, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
-        end
-        if (op >= 26 and op <= 32) or (op >= 67 and op <= 70):
-            has_heap = 1
+            return MetaScan(nc_fail(439, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
         end
         max_stack = nc_max_i(max_stack, nc_stack_word_depth(pool, stack))
+        if op_takes_heap(op):
+            has_heap = 1
+            -- What it works on stays on the stack until it has its room.
+            do nc_roots_place(pool, roots, i, stack, last)
+        end
         if op == 0:
             stack = nc_stack_push(stack, nc_type_int())
         elif op == 1:
             if instr.1 != 0 and instr.1 != 1:
-                return MetaScan(nc_fail(417, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(417, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(stack, nc_type_bool())
         elif op == 2:
             if instr.1 >= strings_count:
-                return MetaScan(nc_fail(428, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(428, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(stack, nc_type_string())
         elif op == 3:
             if instr.1 >= nc_pcount(local_types):
-                return MetaScan(nc_fail(416, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(416, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let lt = nc_pget(local_types, instr.1)
             if lt == nc_type_unknown():
-                return MetaScan(nc_fail(424, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(424, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(stack, lt)
         elif op == 4:
             let p = nc_stack_pop(stack, line)
             if p.0 != 0:
-                return MetaScan(p.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(p.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let st = nc_meta_store_local_type(pool, local_types, instr.1, p.2, line)
             if st.0 != 0:
-                return MetaScan(st.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(st.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = p.1
+            if nc_pget(local_types, instr.1) == nc_type_unknown() and instr.2 == 0:
+                last = nc_roots_enter(pool, roots, p.2, instr.1, last, line)
+            end
             local_types = st.1
             do add(get(flow.2, instr.1), p.2)
         elif op == 5 or op == 6 or op == 36 or op == 37 or op == 38 or op == 39 or op == 40 or op == 42 or op == 43 or op == 44:
@@ -535,18 +635,18 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             -- identical stack discipline.
             let r = nc_meta_pop_expect(stack, nc_type_int(), line)
             if r.0 != 0:
-                return MetaScan(r.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(r.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let l = nc_meta_pop_expect(r.1, nc_type_int(), line)
             if l.0 != 0:
-                return MetaScan(l.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(l.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(l.1, nc_type_int())
         elif op == 41:
             -- bnot: pop one int, push one int (the int-typed counterpart of op 13).
             let p = nc_meta_pop_expect(stack, nc_type_int(), line)
             if p.0 != 0:
-                return MetaScan(p.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(p.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(p.1, nc_type_int())
         elif op == 11 or op == 12:
@@ -558,37 +658,37 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             -- ask whether they are one and the same (core_one).
             let r = nc_stack_pop(stack, line)
             if r.0 != 0:
-                return MetaScan(r.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(r.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let l = nc_meta_pop_expect(r.1, r.2, line)
             if l.0 != 0:
-                return MetaScan(l.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(l.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if r.2 == nc_type_string():
                 do set(code, i, (25, op - 11, 0))
             elif not nc_type_is_int_bool(r.2) and not nc_type_is_array(pool, r.2):
-                return MetaScan(nc_fail(430, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(430, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(l.1, nc_type_bool())
         elif op == 7 or op == 8 or op == 9 or op == 10:
             let r = nc_meta_pop_expect(stack, nc_type_int(), line)
             if r.0 != 0:
-                return MetaScan(r.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(r.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let l = nc_meta_pop_expect(r.1, nc_type_int(), line)
             if l.0 != 0:
-                return MetaScan(l.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(l.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(l.1, nc_type_bool())
         elif op == 13:
             let p = nc_meta_pop_expect(stack, nc_type_bool(), line)
             if p.0 != 0:
-                return MetaScan(p.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(p.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(p.1, nc_type_bool())
         elif op == 14:
             if count(stack) < instr.1:
-                return MetaScan(nc_fail(416, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(416, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let from = count(stack) - instr.1
             let kids = nc_meta_tuple_children_from_stack(stack, from, 0, instr.1, new_array(int))
@@ -597,14 +697,14 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
         elif op == 15:
             let p = nc_stack_pop(stack, line)
             if p.0 != 0:
-                return MetaScan(p.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(p.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if not nc_type_is_tuple(pool, p.2):
-                return MetaScan(nc_fail(431, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(431, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let kids = nc_type_tuple_children(pool, p.2)
             if instr.1 >= count(kids):
-                return MetaScan(nc_fail(431, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(431, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let elem_t = get(kids, instr.1)
             let tw = nc_type_width(pool, p.2)
@@ -616,41 +716,41 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             if instr.1 <= i:
                 let back = nc_meta_back_edge_ok(flow.4, instr.1, stack, local_types, line)
                 if back != 0:
-                    return MetaScan(back, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                    return MetaScan(back, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
                 end
             else:
-                do add(get(flow.0, instr.1), (stack, local_types))
+                do add(get(flow.0, instr.1), (stack, local_types, last))
             end
             flow = (flow.0, false, flow.2, flow.3, flow.4)
         elif op == 17:
             let p = nc_meta_pop_expect(stack, nc_type_bool(), line)
             if p.0 != 0:
-                return MetaScan(p.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(p.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = p.1
-            do add(get(flow.0, instr.1), (stack, local_types))
+            do add(get(flow.0, instr.1), (stack, local_types, last))
         elif op == 18 or op == 19:
             let p = nc_meta_pop_expect(stack, nc_type_bool(), line)
             if p.0 != 0:
-                return MetaScan(p.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(p.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             -- Short-circuit edges retain their bool; only the RHS path pops it.
-            do add(get(flow.0, instr.1), (stack, local_types))
+            do add(get(flow.0, instr.1), (stack, local_types, last))
             stack = p.1
         elif op == 20:
             if instr.1 >= count(funcs):
-                return MetaScan(nc_fail(426, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(426, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if instr.1 == main_idx:
-                return MetaScan(nc_fail(421, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(421, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let callee = get(funcs, instr.1)
             if instr.2 != callee.2:
-                return MetaScan(nc_fail(426, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(426, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let popped = nc_meta_pop_call_args(sig, instr.1, stack, instr.2 - 1, line)
             if popped.0 != 0:
-                return MetaScan(popped.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(popped.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let my_ret = nc_sig_get_ret(sig, fn_idx)
             let my_rw = nc_type_width(pool, my_ret)
@@ -669,7 +769,10 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             if rw > 1:
                 kind = 1
             end
-            if nc_is_tail_call(code, i, n):
+            -- A word of the core is no tail call, but in the core itself: it may end the program
+            -- for want of memory, at the line of the call, and only this function's frame leads there.
+            let to_core = index(get(funcs, instr.1).0, 0) == '.' and index(get(funcs, fn_idx).0, 0) != '.'
+            if nc_is_tail_call(code, i, n) and not to_core:
                 let my_aw = nc_meta_call_arg_words(pool, funcs, sig, fn_idx)
                 if aw == my_aw and nc_type_width(pool, gives) == my_rw:
                     if rw > 1:
@@ -683,41 +786,44 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             if kind == 1 and rw > max_sret:
                 max_sret = rw
             end
+            if kind < 2:
+                do nc_roots_place(pool, roots, i, below, last)
+            end
             stack = nc_stack_push(below, ret)
         elif op == 21:
             if count(stack) != 1:
-                return MetaScan(nc_fail(416, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(416, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let ret = nc_sig_get_ret(sig, fn_idx)
             if ret != nc_type_unknown() and get(stack, 0) != ret:
-                return MetaScan(nc_fail(430, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(430, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = new_array(int)
             flow = (flow.0, false, flow.2, flow.3, flow.4)
         elif op == 22:
             let p = nc_meta_pop_expect(stack, nc_type_string(), line)
             if p.0 != 0:
-                return MetaScan(p.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(p.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(p.1, nc_type_int())
         elif op == 23:
             let idx = nc_meta_pop_expect(stack, nc_type_int(), line)
             if idx.0 != 0:
-                return MetaScan(idx.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(idx.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let strv = nc_meta_pop_expect(idx.1, nc_type_string(), line)
             if strv.0 != 0:
-                return MetaScan(strv.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(strv.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(strv.1, nc_type_int())
         elif op == 25:
             let r = nc_meta_pop_expect(stack, nc_type_string(), line)
             if r.0 != 0:
-                return MetaScan(r.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(r.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let l = nc_meta_pop_expect(r.1, nc_type_string(), line)
             if l.0 != 0:
-                return MetaScan(l.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(l.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(l.1, nc_type_bool())
         elif op == 24:
@@ -725,15 +831,15 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             -- that shares the bytes. It takes no heap (not on the heap list).
             let cut_to = nc_meta_pop_expect(stack, nc_type_int(), line)
             if cut_to.0 != 0:
-                return MetaScan(cut_to.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(cut_to.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let cut_from = nc_meta_pop_expect(cut_to.1, nc_type_int(), line)
             if cut_from.0 != 0:
-                return MetaScan(cut_from.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(cut_from.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let cut_s = nc_meta_pop_expect(cut_from.1, nc_type_string(), line)
             if cut_s.0 != 0:
-                return MetaScan(cut_s.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(cut_s.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(cut_s.1, nc_type_string())
         elif op == 69 or op == 70:
@@ -741,14 +847,14 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             -- Pushes the new string, or the buffer's new length.
             let pieces = nc_meta_pop_text_pieces(stack, instr.1, instr.2, line)
             if pieces.0 != 0:
-                return MetaScan(pieces.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(pieces.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if op == 69:
                 stack = nc_stack_push(pieces.1, nc_type_string())
             else:
                 let into = nc_meta_pop_expect(pieces.1, nc_type_buffer(), line)
                 if into.0 != 0:
-                    return MetaScan(nc_fail(437, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                    return MetaScan(nc_fail(437, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
                 end
                 stack = nc_stack_push(into.1, nc_type_int())
             end
@@ -758,31 +864,31 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
         elif op == 27:
             let p = nc_meta_pop_expect(stack, nc_type_buffer(), line)
             if p.0 != 0:
-                return MetaScan(nc_fail(437, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(437, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(p.1, nc_type_string())
         elif op == 28:
             if not nc_type_is_array(pool, na_type):
-                return MetaScan(nc_fail(439, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(439, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let elem_t = nc_type_array_elem(pool, na_type)
             let elem_w = nc_type_width(pool, elem_t)
             if elem_w <= 0:
-                return MetaScan(nc_fail(438, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(438, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             heap_entry = (1, elem_w, elem_t)
             stack = nc_stack_push(stack, na_type)
         elif op == 29:
             let idx = nc_meta_pop_expect(stack, nc_type_int(), line)
             if idx.0 != 0:
-                return MetaScan(idx.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(idx.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let arr = nc_stack_pop(idx.1, line)
             if arr.0 != 0:
-                return MetaScan(arr.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(arr.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if not nc_type_is_array(pool, arr.2):
-                return MetaScan(nc_fail(435, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(435, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let elem_t = nc_type_array_elem(pool, arr.2)
             let elem_w = nc_type_width(pool, elem_t)
@@ -791,39 +897,39 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
         elif op == 30:
             let arr = nc_stack_pop(stack, line)
             if arr.0 != 0:
-                return MetaScan(arr.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(arr.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if not nc_type_is_array(pool, arr.2):
-                return MetaScan(nc_fail(435, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(435, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(arr.1, nc_type_int())
         elif op == 31:
             let val = nc_meta_pop_expect(stack, nc_type_int(), line)
             if val.0 != 0:
-                return MetaScan(val.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(val.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let bufv = nc_meta_pop_expect(val.1, nc_type_buffer(), line)
             if bufv.0 != 0:
-                return MetaScan(nc_fail(437, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(437, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = bufv.1
         elif op == 32:
             let val = nc_stack_pop(stack, line)
             if val.0 != 0:
-                return MetaScan(val.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(val.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let arr = nc_stack_pop(val.1, line)
             if arr.0 != 0:
-                return MetaScan(arr.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(arr.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if not nc_type_is_array(pool, arr.2):
-                return MetaScan(nc_fail(435, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(435, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let elem_t = nc_type_array_elem(pool, arr.2)
             let elem_w = nc_type_width(pool, elem_t)
             let ok = nc_expect_array_elem(val.2, elem_t, line)
             if ok != 0:
-                return MetaScan(ok, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(ok, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             heap_entry = (3, elem_w, elem_t)
             stack = arr.1
@@ -832,24 +938,24 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             -- element's width for the emitter, as GET and ARR_ADD do.
             let val = nc_stack_pop(stack, line)
             if val.0 != 0:
-                return MetaScan(val.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(val.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let idx = nc_meta_pop_expect(val.1, nc_type_int(), line)
             if idx.0 != 0:
-                return MetaScan(idx.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(idx.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let arr = nc_stack_pop(idx.1, line)
             if arr.0 != 0:
-                return MetaScan(arr.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(arr.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if not nc_type_is_array(pool, arr.2):
-                return MetaScan(nc_fail(435, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(435, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let elem_t = nc_type_array_elem(pool, arr.2)
             let elem_w = nc_type_width(pool, elem_t)
             let ok = nc_expect_array_elem(val.2, elem_t, line)
             if ok != 0:
-                return MetaScan(ok, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(ok, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             heap_entry = (5, elem_w, elem_t)
             stack = arr.1
@@ -857,20 +963,20 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             -- ARR_ADD_KEEP: add, leaving the array (a record, or one written out) on the stack.
             let val = nc_stack_pop(stack, line)
             if val.0 != 0:
-                return MetaScan(val.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(val.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let arr = nc_stack_pop(val.1, line)
             if arr.0 != 0:
-                return MetaScan(arr.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(arr.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if not nc_type_is_array(pool, arr.2):
-                return MetaScan(nc_fail(435, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(435, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let elem_t = nc_type_array_elem(pool, arr.2)
             let elem_w = nc_type_width(pool, elem_t)
             let ok = nc_expect_array_elem(val.2, elem_t, line)
             if ok != 0:
-                return MetaScan(ok, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(ok, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             heap_entry = (3, elem_w, elem_t)
             stack = nc_stack_push(arr.1, arr.2)
@@ -880,18 +986,18 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             -- TUPLE_GET does. Not faultable: the one element exists by construction.
             let arr = nc_stack_pop(stack, line)
             if arr.0 != 0:
-                return MetaScan(arr.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(arr.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if not nc_type_is_array(pool, arr.2):
-                return MetaScan(nc_fail(435, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(435, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let rec_t = nc_type_array_elem(pool, arr.2)
             if not nc_type_is_tuple(pool, rec_t):
-                return MetaScan(nc_fail(431, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(431, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let kids = nc_type_tuple_children(pool, rec_t)
             if instr.1 >= count(kids):
-                return MetaScan(nc_fail(431, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(431, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let field_t = get(kids, instr.1)
             tuple_entry = (nc_type_width(pool, rec_t), nc_type_width_tuple(pool, kids, 0, instr.1, 0), nc_type_width(pool, field_t))
@@ -900,30 +1006,30 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             -- SET_FIELD (offset, width): a record's field written in place.
             let val = nc_stack_pop(stack, line)
             if val.0 != 0:
-                return MetaScan(val.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(val.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             let arr = nc_stack_pop(val.1, line)
             if arr.0 != 0:
-                return MetaScan(arr.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(arr.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if not nc_type_is_array(pool, arr.2):
-                return MetaScan(nc_fail(435, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(435, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             -- Inference has checked the value's type; this guards the words written.
             if nc_type_width(pool, val.2) != instr.2:
-                return MetaScan(nc_fail(433, line, ""), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(433, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = arr.1
         elif op == 33:
             if fn_idx != main_idx:
-                return MetaScan(nc_fail(408, line, "CLOGGER"), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(408, line, "CLOGGER"), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if has_clogger != 0:
                 let payload = ""
                 if has_clogger == 2:
                     payload = "stdin_read"
                 end
-                return MetaScan(nc_fail(411, line, payload), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(411, line, payload), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             has_clogger = 1
             has_heap = 1
@@ -931,28 +1037,30 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
         elif op == 34:
             let p = nc_meta_pop_expect(stack, nc_type_string(), line)
             if p.0 != 0:
-                return MetaScan(p.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(p.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = p.1
         elif op == 35:
             let pf = nc_meta_pop_expect(stack, nc_type_string(), line)
             if pf.0 != 0:
-                return MetaScan(pf.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(pf.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = pf.1
         elif op == 54:
             let pe = nc_meta_pop_expect(stack, nc_type_int(), line)
             if pe.0 != 0:
-                return MetaScan(pe.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(pe.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             -- As a call that never comes back: lowering put a RET behind it.
             stack = nc_stack_push(new_array(int), nc_sig_get_ret(sig, fn_idx))
         elif op == 55:
             let sw = nc_meta_pop_expect(stack, nc_type_string(), line)
             if sw.0 != 0:
-                return MetaScan(sw.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(sw.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(sw.1, nc_type_int())
+        elif op == op_forget():
+            last = nc_roots_forget(roots, last, instr.1)
         elif op == 71:
             -- SHORTEN: pops n and a buffer or an array, both of which start their
             -- header with their length; pushes n.
@@ -980,15 +1088,21 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             end
             let hm = nc_meta_pop_hosted_memory(stack, arity, op != 58, op == 66, line)
             if hm.0 != 0:
-                return MetaScan(hm.0, new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(hm.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+            end
+            if op == 59 and instr.2 == address_held():
+                -- Where the bytes are and how many they may be: a text to the collector.
+                last = nc_roots_enter(pool, roots, nc_type_string(), instr.1, last, line)
+                local_types = nc_pset_int(local_types, instr.1, nc_type_string())
+                do add(get(flow.2, instr.1), nc_type_string())
             end
             stack = nc_stack_push(hm.1, nc_type_int())
         elif op == 56:
             if fn_idx != main_idx:
-                return MetaScan(nc_fail(408, line, "STDIN_READ"), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(408, line, "STDIN_READ"), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             if has_clogger != 0:
-                return MetaScan(nc_fail(411, line, "stdin_read"), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+                return MetaScan(nc_fail(411, line, "stdin_read"), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             -- Historical flag name; 1=legacy input, 2=checked input. Consumers
             -- outside this function only test nonzero, not the input's type.
@@ -996,7 +1110,7 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             has_heap = 1
             stack = nc_stack_push(stack, nc_type_stdin_result(pool))
         else:
-            return MetaScan(nc_fail(408, line, int_to_str(op)), new_array(int), stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+            return MetaScan(nc_fail(408, line, int_to_str(op)), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
         end
         max_stack = nc_max_i(max_stack, nc_stack_word_depth(pool, stack))
         do add(tuple_meta, tuple_entry)
@@ -1005,7 +1119,7 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
         i = i + 1
     end
     let layout_types = nc_meta_layout_collect(flow.2, 0, count(flow.2), new_array(int))
-    return MetaScan(0, layout_types, stacks, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+    return MetaScan(0, layout_types, roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
 end
 
 func nc_build_local_layout_loop(pool, local_types, i, n, bases, widths, base):
@@ -1031,7 +1145,7 @@ record FunctionMeta:
     sret_word: int
     scratch_base: int
     max_sret: int
-    stacks: array(array(int))
+    roots: Roots
     tuple_meta: array((int, int, int))
     call_meta: array((int, int, int))
     max_stack: int
@@ -1052,26 +1166,28 @@ func nc_build_one_meta(pool, prog, sig, fn_idx):
     end
     -- The last instruction is a RET, or the branch back of an endless loop.
     if n == 0 or (get(code, n - 1).0 != 21 and get(code, n - 1).0 != 16):
-        return (nc_fail(416, end_line, ""), FunctionMeta(0, 0, 0, new_array(int), new_array(int), 0, 0, 0, 0, new_array(array(int)), new_array((int, int, int)), new_array((int, int, int)), 0, 0, heap_meta0, 0))
+        return (nc_fail(416, end_line, ""), FunctionMeta(0, 0, 0, new_array(int), new_array(int), 0, 0, 0, 0, nc_roots_new(0), new_array((int, int, int)), new_array((int, int, int)), 0, 0, heap_meta0, 0))
     end
     if count(fn.5) != n:
-        return (nc_fail(439, 0, ""), FunctionMeta(0, 0, 0, new_array(int), new_array(int), 0, 0, 0, 0, new_array(array(int)), new_array((int, int, int)), new_array((int, int, int)), 0, 0, heap_meta0, 0))
+        return (nc_fail(439, 0, ""), FunctionMeta(0, 0, 0, new_array(int), new_array(int), 0, 0, 0, 0, nc_roots_new(0), new_array((int, int, int)), new_array((int, int, int)), 0, 0, heap_meta0, 0))
     end
     if count(fn.6) != n:
-        return (nc_fail(439, 0, ""), FunctionMeta(0, 0, 0, new_array(int), new_array(int), 0, 0, 0, 0, new_array(array(int)), new_array((int, int, int)), new_array((int, int, int)), 0, 0, heap_meta0, 0))
+        return (nc_fail(439, 0, ""), FunctionMeta(0, 0, 0, new_array(int), new_array(int), 0, 0, 0, 0, nc_roots_new(0), new_array((int, int, int)), new_array((int, int, int)), 0, 0, heap_meta0, 0))
     end
     let local_types = nc_init_local_types(fn, sig, fn_idx)
-    let stacks = nc_make_stacks(0)
     let tuple_meta = new_array((int, int, int))
     let call_meta = new_array((int, int, int))
-    let incoming = nc_meta_incoming_loop(0, n, new_array(array((array(int), array(array(int))))))
+    let incoming = nc_meta_incoming_loop(0, n, new_array(array((array(int), array(array(int)), int))))
+    let roots = nc_roots_new(fn.3)
+    let last = 0
+    for i in 0 until fn.2: last = nc_roots_enter(pool, roots, nc_pget(local_types, i), i, last, end_line) end
     let layout_types = nc_meta_layout_types_loop(local_types, 0, nc_pcount(local_types), new_array(array(int)))
     let back_targets = nc_meta_back_targets(code, 0, n, new_array(int))
     let tops = new_array((int, array(int), array(array(int))))
     let flow = (incoming, true, layout_types, back_targets, tops)
-    let p = nc_meta_process_loop(pool, funcs, sig, fn_idx, prog.2, count(prog.1), code, fn.5, fn.6, 0, n, new_array(int), local_types, stacks, tuple_meta, call_meta, 0, 0, 0, heap_meta0, 0, flow)
+    let p = nc_meta_process_loop(pool, funcs, sig, fn_idx, prog.2, count(prog.1), code, fn.5, fn.6, 0, n, new_array(int), local_types, last, roots, tuple_meta, call_meta, 0, 0, 0, heap_meta0, 0, flow)
     if p.status != 0:
-        return (p.status, FunctionMeta(0, 0, 0, new_array(int), new_array(int), 0, 0, 0, 0, stacks, tuple_meta, call_meta, 0, 0, p.heap_meta, p.has_heap))
+        return (p.status, FunctionMeta(0, 0, 0, new_array(int), new_array(int), 0, 0, 0, 0, roots, tuple_meta, call_meta, 0, 0, p.heap_meta, p.has_heap))
     end
     let lay = nc_build_local_layout_loop(pool, p.layout_types, 0, count(p.layout_types), new_array(int), new_array(int), 0)
     let ret = nc_sig_get_ret(sig, fn_idx)
@@ -1087,7 +1203,7 @@ func nc_build_one_meta(pool, prog, sig, fn_idx):
     if p.max_sret > 0:
         scratch_base = lay.2 + hidden
     end
-    return (0, FunctionMeta(pwords, ret, retw, lay.0, lay.1, lay.2, sret_word, scratch_base, p.max_sret, p.stacks, p.tuple_meta, p.call_meta, p.max_stack, p.input_kind, p.heap_meta, p.has_heap))
+    return (0, FunctionMeta(pwords, ret, retw, lay.0, lay.1, lay.2, sret_word, scratch_base, p.max_sret, p.roots, p.tuple_meta, p.call_meta, p.max_stack, p.input_kind, p.heap_meta, p.has_heap))
 end
 
 func nc_analyze_program_loop(pool, prog, sig, i, n, metas, has_clogger, has_heap):

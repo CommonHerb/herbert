@@ -28,10 +28,8 @@ its counters in place, so the scan uses no stack per byte. It creates no per-byt
 a closed input descriptor and 3 MiB through a pipe are held for input in general.
 
 The program reads the entire input into memory before scanning. It is not a
-streaming implementation: memory grows with input size, and the native arena
-currently reserves 3.5 GiB. Input exceeding the available capacity produces the
+streaming implementation: memory grows with input size, up to the heap of 3.5
+GiB. Input that does not fit produces the
 same input-error message and status 1; the program does not print numeric errno.
-General heap reclamation and tail calls between
-functions with unequal argument widths remain open language work. This
-program demonstrates sustained processing within those limits; it does not
-close those debts.
+Tail calls between functions with unequal argument widths remain open language
+work.
