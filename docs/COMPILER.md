@@ -169,13 +169,16 @@ was wrong. Until then a copy may also give some value (`nc_type_some`), or hand 
 nobody knows is typed with an unknown parameter, for it may be one that never comes back. To the later stages nothing is
 an int, and the int is 0, so they know nothing of it; a `main` that gives nothing ends in `process_exit` (`emit_ret`).
 
-**A type is built once and found again by its number.** A record's type is built when its declaration is checked, and
-with it those of the records it names; `nc_type_deep_limit` bounds how deep that may go through all of them (405), for
-what builds a type from its text calls itself for every level. What else goes through the whole of a type takes the
-types in the order they were entered, parts first, and keeps the answer by entry (`nc_type_width`, `nc_type_refs`,
-`nc_type_deep`, `nc_type_can`, `nc_type_erase`), or has a list of the parts still to come (`nc_roots_add`,
-`nc_heap_items`): inference may make one of any depth, and a function that called itself for each part would take the
-stack.
+**A type is built once and found again by its number.** A record's type is entered as soon as another type names it,
+and gets its fields' types when its own declaration is checked (`nc_records_check`), for one of them may be an array of
+it. So what builds a type from its text calls itself for the brackets that stand there and no further, and those are
+3,000 at most. The array that the later stages know a record as is entered before its item too (`nc_type_erase_new`).
+What goes through the whole of a type must end on one that leads back to itself, and never calls itself, for records may
+hold one another in a long row, and inference may make a type of any depth. It takes the types in the order they were
+entered and keeps the answer by entry (`nc_type_width`, `nc_type_refs`, `nc_type_can`, `nc_type_erase`): the parts of an
+array or a tuple are entered before it, and only a record may hold what comes later. Or it has a list of the parts still
+to come (`nc_type_reached`, `nc_roots_add`, `nc_heap_items`). Whether a record would hold one of its own kind whole (447)
+is asked of the declarations alone (`nc_record_whole`), so the answer does not turn on the order of the fields.
 
 **A type comes only from what makes a value**: a literal, `new_array`, a record, a builtin, a parameter, or what a
 function gives back. A use only checks: `x + 1` wants an int, and says nothing about `x`. One thing alone can be
@@ -222,8 +225,11 @@ from there on its functions are like any others: one copy for each list of types
 program without them is the same bytes as if they were not there. Which function a word calls, its types say
 (`nc_core_pick`), in each copy anew; `same`, `before` and `put` for a tuple or a record are written as text on the spot,
 one for each type (`nc_core_shape`); `same` for a record asks first whether the two are one and the same (`core_one`, a
-word of the core's own that is one comparison of two words). A map is a record of the core's, of four arrays and a count, whose key and value
-types are put in where it is made. Two things follow for whoever changes this:
+word of the core's own that is one comparison of two words). A map is a record of the core's, of four arrays and a
+count, whose key and value types are put in where it is made. A record that can hold others of its own kind would have
+`put` call itself as deep as the tree goes, so there it only notes the record and where in the text it belongs, and one
+loop with a list of its own on the heap writes them out, and stops at one that comes again inside itself
+(`nc_core_put_kin`, `core_walk`). Two things follow for whoever changes this:
 
 - Nobody has seen the core's lines. A function of it that can stop the program takes the line of the call as one
   parameter more, which lowering adds, and a refusal inside one is told at the call that led there (`say_own_place`).

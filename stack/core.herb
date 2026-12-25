@@ -3,12 +3,12 @@
 -- stack/compiler/core_text.herb of it, the text that the compiler carries, without
 -- the comments; stack/compiler/core.herb says how a program comes to use it.
 --
---   * A name that starts with core_ is the core's own. Some of them mean a function
+--   * A name that starts with core_ is the core's own. Nine of them mean a function
 --     for the type of the value they are given: core_same, core_before, core_hash,
---     core_put and core_text pick one of the functions below, or one that the
---     compiler writes for a tuple or a record; core_like(a) is a new array of a's
---     type, core_files() the names of the files that the program is made of, a
---     line for each, and core_one(a, b) whether two records are one and the same.
+--     core_put, core_lay, core_open and core_text pick one of the functions below, or
+--     one that the compiler writes for a tuple or a record; core_like(a) is a new array
+--     of a's type; core_one(a, b) asks whether two records are one and the same; and
+--     core_files() is the names of the files that the program is made of, a line for each.
 --   * No function is called core_ and then a word of the language (core_stop), or
 --     one is taken for the other.
 --   * A function that can stop the program takes the line of the call last, which
@@ -45,7 +45,7 @@ end
 func core_stop_key(line, word, key):
     let b = new_buffer()
     do core_stop_head(b, line, word, "no key ")
-    do core_put(b, key)
+    do core_put((b, line), key)
     do extend(b, " in this map")
     do core_stop_out(b)
 end
@@ -53,7 +53,7 @@ end
 func core_stop_twice(line, key):
     let b = new_buffer()
     do core_stop_head(b, line, "map", "key ")
-    do core_put(b, key)
+    do core_put((b, line), key)
     do extend(b, " is there twice")
     do core_stop_out(b)
 end
@@ -449,9 +449,9 @@ func core_text_bool(v):
     return "false"
 end
 
-func core_text_any(v):
+func core_text_any(v, line):
     let b = new_buffer()
-    do core_put(b, v)
+    do core_put((b, line), v)
     return freeze(b)
 end
 
@@ -478,12 +478,15 @@ func core_zeros_wide(n, width):
     return freeze(b)
 end
 
-func core_put_int(b, n): do extend(b, n) end
+-- core_put(to, v) writes v to the buffer to.0. to.1 is the line of the call, and what else
+-- to has is core_walk's.
+func core_put_int(to, n): do extend(to.0, n) end
 
-func core_put_bool(b, v): do extend(b, core_text_bool(v)) end
+func core_put_bool(to, v): do extend(to.0, core_text_bool(v)) end
 
 -- Text inside another value stands between quotes, written as in a program.
-func core_put_text(b, s):
+func core_put_text(to, s):
+    let b = to.0
     do append(b, '"')
     let from = 0
     for i, c in s:
@@ -508,29 +511,80 @@ func core_put_text(b, s):
     do extend(b, slice(s, from, count(s)), "\"")
 end
 
-func core_put_array(b, a):
-    do append(b, '[')
+func core_put_array(to, a):
+    do append(to.0, '[')
     for i, item in a:
-        if i > 0: do extend(b, ", ") end
-        do core_put(b, item)
+        if i > 0: do extend(to.0, ", ") end
+        do core_put(to, item)
     end
-    do append(b, ']')
+    do append(to.0, ']')
 end
 
-func core_put_map(b, m):
-    do append(b, '[')
-    if m.live == 0: do append(b, ':') end
+func core_put_map(to, m):
+    do append(to.0, '[')
+    if m.live == 0: do append(to.0, ':') end
     let more = false
     for i, mark in m.marks:
         if mark != 0:
-            if more: do extend(b, ", ") end
+            if more: do extend(to.0, ", ") end
             more = true
-            do core_put(b, get(m.keys, i))
-            do extend(b, ": ")
-            do core_put(b, get(m.values, i))
+            do core_put(to, get(m.keys, i))
+            do extend(to.0, ": ")
+            do core_put(to, get(m.values, i))
         end
     end
-    do append(b, ']')
+    do append(to.0, ']')
+end
+
+-- Records that can hold others of their own kind, however deep they lie in one another: no
+-- function calls itself for them, so a tree a hundred thousand deep takes no more of the
+-- stack than one leaf. later is what core_open lays them down in: a buffer for the text
+-- of those that are begun; the line; the places in that text where another one
+-- belongs, each with the part of later that has it and which one it is there; and
+-- those parts, an array for each kind (nc_core_put_kin). open has the ones that are begun:
+-- where the text of each starts and its first place, and how far both are written out.
+-- mark is one of those, number deep of them, and moves on to the last whenever twice as many
+-- are begun. In a ring the same ones come again and again, so one comes that is the mark.
+func core_walk(to, later):
+    let open = [(0, 0, 0, 0)]
+    let mark = (0, 0)
+    let deep = 1
+    while count(open) > 0:
+        let text, place, done, next = get(open, count(open) - 1)
+        if next < count(later.2):
+            let at, part, which = get(later.2, next)
+            do core_copy(to.0, later.0, done, at)
+            do set(open, count(open) - 1, (text, place, at, next + 1))
+            let from = buffer_length(later.0)
+            do add(open, (from, count(later.2), from, count(later.2)))
+            if core_open(later, part, which, mark): do core_stop_ring(to.1) end
+            if count(open) >= deep * 2:
+                mark = (part, which)
+                deep = count(open)
+            end
+        else:
+            do core_copy(to.0, later.0, done, buffer_length(later.0))
+            do shorten(later.0, text)
+            do shorten(later.2, place)
+            do shorten(open, count(open) - 1)
+            if count(open) < deep:
+                mark = (0, 0)
+                deep = 1
+            end
+        end
+    end
+end
+
+func core_copy(to, from, at, stop):
+    let n = buffer_length(to)
+    do buffer_fill(to, stop - at, 0)
+    do buffer_copy(to, n, from, at, stop - at)
+end
+
+func core_stop_ring(line):
+    let b = new_buffer()
+    do core_stop_head(b, line, "show", "a record in it leads back to itself, so writing it would never end; write out its fields instead")
+    do core_stop_out(b)
 end
 
 -- --------------------------------------------------------------------

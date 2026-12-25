@@ -46,7 +46,7 @@ end
 
 -- Words of the core's own text, and .written, which the parser makes of [key: value].
 func nc_core_own_word(name):
-    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".text") or equal(name, ".like") or equal(name, ".files") or equal(name, ".one") or equal(name, ".written")
+    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".lay") or equal(name, ".open") or equal(name, ".text") or equal(name, ".like") or equal(name, ".one") or equal(name, ".files") or equal(name, ".written")
 end
 
 func nc_core_is_word(name):
@@ -96,7 +96,8 @@ func nc_core_open(pool, nodes):
     end
 end
 
--- Parses functions given as text into the program, core_x becoming .x. In a program made
+-- Parses functions given as text into the program, core_x becoming .x, and a type core_5
+-- the record that node 5 declares, whatever file has it (nc_core_put_kin). In a program made
 -- of files what stops it names one (core_stop_in_file).
 func nc_core_parse(pool, nodes, text):
     let prog = get(nodes, pool.program)
@@ -104,6 +105,10 @@ func nc_core_parse(pool, nodes, text):
     do parse_funcs(lex_source(text), 0, nodes, prog.2, prog.1)
     for i in from until count(nodes):
         let node = get(nodes, i)
+        if equal(node.0, "type") and nc_marker_match(get(node.1, 0), "core_"):
+            let decl = parse_decimal(slice(get(node.1, 0), 5, length(get(node.1, 0))))
+            do set(node.1, 0, get(get(nodes, decl).1, 0))
+        end
         if (equal(node.0, "func") or equal(node.0, "call") or equal(node.0, "record")) and nc_marker_match(get(node.1, 0), "core_"):
             let name = slice(get(node.1, 0), 4, length(get(node.1, 0)))
             if equal(name, "_stop_head") and equal(node.0, "call") and names_has_files(pool):
@@ -185,7 +190,7 @@ func nc_core_fit(cx, code, idx, k, want):
     end
 end
 
--- The function that does same, before, hash, put or text for type t.
+-- The function that does same, before, hash, put, lay, open or text for type t.
 func nc_core_for_type(cx, word, t):
     if t == nc_type_bool():
         return concat(word, "_bool")
@@ -205,32 +210,45 @@ func nc_core_for_type(cx, word, t):
     if nc_core_is_map(cx.pool, t):
         return concat(word, "_map")
     end
+    if equal(word, ".open"):
+        return nc_core_open_places(cx, t)
+    end
+    if equal(word, ".put") and nc_type_is_record(cx.pool, t):
+        let kin = nc_core_put_kin(cx, t)
+        if length(kin) > 0:
+            return kin
+        end
+    end
     return nc_core_shape(cx, slice(word, 1, length(word)), t)
 end
 
--- The function that does same, before or put for one tuple or record type is written
--- here as Herbert text, once for each type, from the type's own parts. As put for a
--- Spot(x: int, y: int):
+-- A function that is written here as Herbert text, once: core_ and name, and the rest of it.
+func nc_core_written(cx, name, rest):
+    if nc_core_lookup(cx, concat(".", name)).0 == 0:
+        do nc_core_parse(cx.pool, cx.nodes, concat("func core_", name, rest))
+    end
+    return concat(".", name)
+end
+
+-- The function that does same, before, put or lay for one tuple or record type, from the type's own
+-- parts. As put for a Spot(x: int, y: int):
 --   func core_put_9(a, b):
---   do extend(a, "Spot(x: ") do core_put(a, b.x)
---   do extend(a, ", y: ") do core_put(a, b.y)
---   do extend(a, ")") end
+--   do extend(a.0, "Spot(x: ") do core_put(a, b.x)
+--   do extend(a.0, ", y: ") do core_put(a, b.y)
+--   do extend(a.0, ")") end
 -- same for a record asks first whether the two are one and the same record (core_one),
 -- and then goes through no field: a record that is reached by two ways and compared with
 -- itself would otherwise be gone through twice, and what it holds four times.
 func nc_core_shape(cx, word, t):
-    let name = concat(word, "_", t)
-    if nc_core_lookup(cx, concat(".", name)).0 != 0:
-        return concat(".", name)
-    end
     let fields = new_array(string)
     let before = "("
     if nc_type_is_record(cx.pool, t):
         fields = get(cx.nodes, nc_type_record_decl(cx.pool, t)).1
         before = concat(name_plain(get(fields, 0)), "(")
     end
+    let writes = equal(word, "put") or equal(word, "lay")
     let b = new_buffer()
-    do extend(b, "func core_", name, "(a, b):\n")
+    do extend(b, "(a, b):\n")
     if equal(word, "same") and count(fields) > 0:
         do extend(b, "if core_one(a, b): return true end\n")
     end
@@ -240,8 +258,8 @@ func nc_core_shape(cx, word, t):
             part = get(fields, i + 1)
             before = concat(before, part, ": ")
         end
-        if equal(word, "put"):
-            do extend(b, "do extend(a, \"", before, "\") do core_put(a, b.", part, ")\n")
+        if writes:
+            do extend(b, "do extend(a.0, \"", before, "\") do core_put(a, b.", part, ")\n")
         elif equal(word, "same"):
             do extend(b, "if not core_same(a.", part, ", b.", part, "): return false end\n")
         else:
@@ -249,22 +267,90 @@ func nc_core_shape(cx, word, t):
         end
         before = ", "
     end
-    if equal(word, "put"):
-        do extend(b, "do extend(a, \")\") end\n")
+    if writes:
+        do extend(b, "do extend(a.0, \")\") end\n")
     elif equal(word, "same"):
         do extend(b, "return true end\n")
     else:
         do extend(b, "return false end\n")
     end
-    do nc_core_parse(cx.pool, cx.nodes, freeze(b))
-    return concat(".", name)
+    return nc_core_written(cx, concat(word, "_", t), freeze(b))
+end
+
+-- The records that a record of type t can hold and that can hold it, t among them: none
+-- when it can hold none of its own kind. Which types lead to t is found from those that do so
+-- at once, back through reached, what t leads to, until a round finds no more.
+func nc_core_kin(pool, t):
+    let kin = new_array(int)
+    let reached = nc_type_reached(pool, t)
+    if not nc_int_array_has(reached, 0, count(reached), t):
+        return kin
+    end
+    let leads = new_array(bool)
+    for i in 0 until count(pool.parts): do add(leads, i == t - nc_type_struct_base()) end
+    let more = true
+    while more:
+        more = false
+        for i in 0 until count(reached):
+            let u = get(reached, count(reached) - 1 - i) - nc_type_struct_base()
+            for part in get(pool.parts, u).1:
+                if part >= nc_type_struct_base() and not get(leads, u) and get(leads, part - nc_type_struct_base()):
+                    do set(leads, u, true)
+                    more = true
+                end
+            end
+        end
+    end
+    for u in reached:
+        if get(leads, u - nc_type_struct_base()) and nc_type_is_record(pool, u) and not nc_core_is_map(pool, u): do add(kin, u) end
+    end
+    return kin
+end
+
+-- put for a record that can hold others of its own kind, without a call for each that lies in
+-- another: core_walk writes them one after the other. What it has them write to is a tuple with
+-- an array for each of the kin behind its first three parts; there put only notes the
+-- record and the place in the text where it belongs. As put for a Folder that holds
+-- Folders, node 5 being the one that declares it, and what it calls for each of these:
+--   func core_put_9(a, b): let later = (new_buffer(), a.1, new_array((int, int, int)), new_array(core_5))
+--   do core_put(later, b) do core_walk(a, later) end
+--   func core_put_9_3(a, b): do add(a.2, (buffer_length(a.0), 3, count(a.3))) do add(a.3, b) end
+func nc_core_put_kin(cx, t):
+    let of_kin = nc_type_intern_array(cx.pool, t)
+    for k, part in nc_type_children(cx.pool, nc_core_arg(cx, 0)):
+        if part == of_kin:
+            return nc_core_written(cx, concat("put_", t, "_", k), concat("(a, b): do add(a.2, (buffer_length(a.0), ", k, ", count(a.", k, "))) do add(a.", k, ", b) end\n"))
+        end
+    end
+    let kin = nc_core_kin(cx.pool, t)
+    if count(kin) == 0:
+        return ""
+    end
+    let b = new_buffer()
+    do extend(b, "(a, b): let later = (new_buffer(), a.1, new_array((int, int, int))")
+    for u in kin: do extend(b, ", new_array(core_", nc_type_record_decl(cx.pool, u), ")") end
+    do extend(b, ")\ndo core_put(later, b) do core_walk(a, later) end\n")
+    return nc_core_written(cx, concat("put_", t), freeze(b))
+end
+
+-- open for the tuple type t that core_walk works on: writes item at of its part k, unless
+-- that is the one it has marked, and gives back whether it is.
+func nc_core_open_places(cx, t):
+    let b = new_buffer()
+    do extend(b, "(a, k, at, mark):\n")
+    for k in 3 until count(nc_type_children(cx.pool, t)):
+        do extend(b, "if k == ", k, ":\nif mark.0 == k and core_one(get(a.", k, ", at), get(a.", k, ", mark.1)): return true end\n")
+        do extend(b, "do core_lay(a, get(a.", k, ", at)) end\n")
+    end
+    do extend(b, "return false end\n")
+    return nc_core_written(cx, concat("open_", t), freeze(b))
 end
 
 -- The function that the call idx of a word calls, by the types it is given, all known.
 func nc_core_pick(cx, idx, name):
     let t = nc_core_arg(cx, 0)
     if nc_core_own_word(name) and not equal(name, ".written"):
-        if equal(name, ".put"):
+        if equal(name, ".put") or equal(name, ".lay"):
             t = nc_core_arg(cx, 1)
         end
         return nc_core_for_type(cx, name, t)
