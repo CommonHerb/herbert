@@ -1,6 +1,5 @@
 -- A folder a program makes for its own work, and the removing of it. Requires
--- lib/linux.herb; no main. For work done once (a check, a build): each call
--- allocates.
+-- lib/linux.herb; no main.
 
 use linux
 
@@ -52,9 +51,11 @@ func folder_dots(b, at):
     return buffer_get(b, at + 1) == 46 and buffer_get(b, at + 2) == 0
 end
 
--- folder_remove's work. name is the address of a NUL-terminated name inside
--- the open folder dirfd, and device the number of the file system dirfd is
--- on. Linux is first asked to remove it as a file; only when Linux answers
+-- folder_remove's work. The name of what goes, inside the open folder dirfd,
+-- starts at at in b and ends with a NUL, and device is the number of the file
+-- system dirfd is on. (Its address stands in the calls of Linux alone: handed
+-- on, it would keep the names of every folder for the whole run.)
+-- Linux is first asked to remove it as a file; only when Linux answers
 -- that it is a folder (-EISDIR, 21) is it opened, without following a link,
 -- and then, unless something is mounted there, emptied name by name through
 -- its own descriptor and removed. Something is mounted there when the folder
@@ -63,14 +64,14 @@ end
 -- file system mounted a second time). Removing names while reading them can
 -- make Linux pass one over, so a folder that turns out not to be empty is
 -- read again, eight times at most.
-func folder_remove_at(dirfd, name, device, depth):
-    let r = linux_syscall6(263, dirfd, name, 0, 0, 0, 0)
+func folder_remove_at(dirfd, b, at, device, depth):
+    let r = linux_syscall6(263, dirfd, buffer_address(b) + at, 0, 0, 0, 0)
     if r != 0 - 21: return r end
     if depth >= 100: return 0 - 40 end
     -- An empty one goes without being opened, which may be what Linux refuses: too many files
     -- are open, or nobody may look in it.
-    if linux_syscall6(263, dirfd, name, 512, 0, 0, 0) == 0: return 0 end
-    let fd = linux_syscall6(257, dirfd, name, 720896, 0, 0, 0)
+    if linux_syscall6(263, dirfd, buffer_address(b) + at, 512, 0, 0, 0) == 0: return 0 end
+    let fd = linux_syscall6(257, dirfd, buffer_address(b) + at, 720896, 0, 0, 0)
     if linux_error(fd): return fd end
     let entries = linux_buffer(32768)
     -- The folder's own status, read into the room its names will be read into:
@@ -104,16 +105,16 @@ func folder_remove_at(dirfd, name, device, depth):
             elif n == 0:
                 more = false
             else:
-                let at = 0
-                while at < n and result == 0:
-                    if not folder_dots(entries, at + 19): result = folder_remove_at(fd, buffer_address(entries) + at + 19, device, depth + 1) end
-                    at = at + linux_u16(entries, at + 16)
+                let next = 0
+                while next < n and result == 0:
+                    if not folder_dots(entries, next + 19): result = folder_remove_at(fd, entries, next + 19, device, depth + 1) end
+                    next = next + linux_u16(entries, next + 16)
                 end
                 if result != 0: more = false end
             end
         end
         if result == 0:
-            result = linux_syscall6(263, dirfd, name, 512, 0, 0, 0)
+            result = linux_syscall6(263, dirfd, buffer_address(b) + at, 512, 0, 0, 0)
             if result == 0 - 39 and passes < 8:
                 passes = passes + 1
                 result = 0
@@ -155,5 +156,5 @@ func folder_remove(dirfd, name):
         if buffer_get(name, i) == 47: return 0 - 22 end
         i = i + 1
     end
-    return folder_remove_at(dirfd, buffer_address(name), linux_u64(status, 0), 0)
+    return folder_remove_at(dirfd, name, 0, linux_u64(status, 0), 0)
 end

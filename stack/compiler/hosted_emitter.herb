@@ -656,7 +656,7 @@ func nc_group_single_len(op):
     if op == 71:
         return 27
     end
-    if op == 72:
+    if op == 72 or op == 74:
         return 0
     end
     -- Bitwise / shift (36-41). LOAD-BEARING for branch-displacement layout:
@@ -930,6 +930,9 @@ func nc_group(code, i, n, fn, funcs, meta, metas):
     end
     if op == 59:
         return (nc_buffer_address_len(meta, instr), i + 1)
+    end
+    if op == 73:
+        return (instr.2 + instr.2, i + 1)
     end
     if op == 64:
         return (nc_set_field_len(instr.1, instr.2), i + 1)
@@ -2618,8 +2621,17 @@ end
 -- The address of a buffer's bytes; the header stays private. For a call of linux_syscall6
 -- alone: pop rax; mov rax,[rax+16]; push rax. One that is held there (emit_syscall): pop
 -- rcx; the capacity, [rcx+8], and the address, [rcx+16], by way of rax into the slot, as a
--- text has them; push rax. Any other: pop rax; heap_pin(mem, s, address, capacity), which
--- gives the address back; push rax.
+-- text has them; push rax. Any other keeps its bytes for the whole run (heap_pin), and one
+-- whose bytes are kept already costs two tests and no call. With g the granule of the heap
+-- that the bytes start in and t the one behind their last, both counted from rbx, where the
+-- heap begins at granule 0x600000 and the pins at byte 0x4000000: the pin of the last
+-- granule is looked at, and that of the first, or of the second when there are three or more,
+-- which no neighbour shares, so it is set only when the whole was pinned.
+--   pop r8; mov rax,[r8+16]; mov rdx,rax; sub rdx,rbx; mov rcx,rdx; add rcx,[r8+8];
+--   add rcx,15; shr rcx,4; shr rdx,4; lea rsi,[rcx-0x600001]; bt [rbx+0x4000000],rsi;
+--   jnc call; sub rcx,rdx; cmp rcx,3; sbb rdx,-1; lea rdx,[rdx-0x600000];
+--   bt [rbx+0x4000000],rdx; jc done; call: heap_pin(mem, s, address, capacity), which gives
+--   the address back; done: push rax. 100 bytes.
 func nc_emit_buffer_address(buf, meta, instr, heap):
     if instr.2 == address_for_linux():
         do append_str(buf, "\x58\x48\x8b\x40\x10\x50")
@@ -2634,11 +2646,23 @@ func nc_emit_buffer_address(buf, meta, instr, heap):
         do append(buf, 80)
         return buf
     end
-    do append(buf, 88)
+    do append_str(buf, "\x41\x58\x49\x8b\x40\x10\x48\x89\xc2\x48\x29\xda\x48\x89\xd1\x49\x03\x48\x08")
+    do append_str(buf, "\x48\x83\xc1\x0f\x48\xc1\xe9\x04\x48\xc1\xea\x04\x48\x8d\xb1\xff\xff\x9f\xff")
+    do append_str(buf, "\x48\x0f\xa3\xb3\x00\x00\x00\x04\x73\x1c\x48\x29\xd1\x48\x83\xf9\x03\x48\x83\xda\xff")
+    do append_str(buf, "\x48\x8d\x92\x00\x00\xa0\xff\x48\x0f\xa3\x93\x00\x00\x00\x04\x72\x17")
     buf = nc_emit_heap_state(buf)
-    do append_str(buf, "\xff\x70\x10\xff\x70\x08")
+    do append_str(buf, "\x50\x41\xff\x70\x08")
     buf = nc_emit_call_abs(buf, heap.pin)
     do append_str(buf, "\x48\x83\xc4\x20\x50")
+    return buf
+end
+
+-- A value that holds nothing (op_blank): push 0 for each of its words, 2 bytes a word.
+func nc_emit_blank(buf, words):
+    while words > 0:
+        do append_str(buf, "\x6a\x00")
+        words = words - 1
+    end
     return buf
 end
 
@@ -2650,7 +2674,7 @@ func nc_buffer_address_len(meta, instr):
         let slot = get(meta.bases, instr.1)
         return 10 + nc_disp_len_rbp(1, nc_local_mag(slot)) + nc_disp_len_rbp(1, nc_local_mag(slot + 1))
     end
-    return 26
+    return 100
 end
 
 func nc_emit_buffer_get(buf, line, diag_get_off, instr_off):
@@ -3472,6 +3496,8 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
             buf = nc_emit_extend(buf, a, instr.2, heap)
         elif op == 71:
             buf = nc_emit_shorten(buf, get(fn.6, i), diag_base + nc_fault_diag_get_rel(), instr_off)
+        elif op == 73:
+            buf = nc_emit_blank(buf, instr.2)
         end
         do nc_heap_places(heap, meta, i)
         if buffer_length(buf) != instr_off + g.0:

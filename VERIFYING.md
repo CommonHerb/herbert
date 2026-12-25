@@ -28,9 +28,9 @@ none of them would notice.
   COMPILER=/absolute/path`, and `make cli` the same way. Once the compiler's source has changed, the rebuild case fails
   until the reseed.
 - **The collector** (`stack/heap.herb`, `stack/heap_pace.herb`), too, needs `make stress`, a quarter of an hour, and up
-  to twice that on a busy computer. A program that passes `make answers` collects only once 128 MiB have gone by, so a
-  value lost to it can stay unseen: a new instruction that takes memory, or a value that no name holds, above all.
-  `make stress-part` (a minute, in `make verify-local`) finds most of what it finds, not all.
+  to twice that on a busy computer. A program that passes `make answers` collects only once 128 MiB have been handed
+  out, so a value lost to it can stay unseen: a new instruction that takes memory, or a value that no name holds, above
+  all. `make stress-part` (a minute, in `make verify-local`) finds most of what it finds, not all.
 - **A compiler change that should leave other programs alone:** also `SAME`, below.
 - **A file that is not `.herb`, added, renamed or removed:** its allowlist row in the same commit, and `make check`.
 - **A file of `lib/` added, renamed or removed:** its name in `say_library` (`stack/compiler/explain.herb`), from which the
@@ -134,12 +134,13 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   a call written over several lines; on the `ast-dump` route, line numbers and the middle of a large tree. The older
   lexer's probe has no shift, the older emitter's no slice, unconditional jump or string escape. That a `concat` past 4
   GiB with a number in it is out of memory, and not a crash.
-- **The collector:** how long one pause lasts, and a program that runs for days. `make stress` holds what is kept; cases
-  hold that what is dropped stays below 256 MiB, and two of `make answers` that many values of one long text, and many
-  blocks in one large hole, do not hold a program up.
+- **The collector:** how long one pause lasts, or any other time or size that the guide gives (Memory), and a program
+  that runs for days. `make stress` holds what is kept; cases hold that what is dropped stays below 256 MiB, and six of
+  `make answers` that many cuts of long texts, one text of gigabytes, many blocks in one large hole, and an address taken
+  again and again do not hold a program up.
 - **The words for arrays, maps and order:** how long a map (but for one whose keys differ only in their highest bits, one
   that lost nearly all its keys, and one that was large and stays small), a sort or a compile with them takes, and, but
-  for one map that keeps its size and one that is emptied and filled again, the heap they use. How long `find` and `has`
+  for one map that keeps its size and one that lost nearly all its keys, the heap they use. How long `find` and `has`
   take in a text. That a `print` of many pieces goes out in one write. What `stop` calls a program that lies in the root
   folder.
 - **Numbers below zero in the older interpreters** (`stack/`) but for klondike, whose case holds how it compares and prints

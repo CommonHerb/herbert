@@ -21,10 +21,15 @@
 -- above which nothing was ever handed out; 8 the top as it was at the last collection: the
 -- holes are below it. 9 is how many granules were handed out since, 10 how many may be before
 -- the next. 11 is the address of the table, 12 the first header still to be looked through, 13
--- how many collections in a row were for want of room and did not pay (heap_need). From 32 on
--- stands where the search for a hole goes on: for blocks of one granule, of two or three, of
--- four to seven and so on, so that a large block does not lose the small holes it passes. From
--- 1,024 on there is a bit for each 4,096 granules, set when they are all marked.
+-- how many collections in a row were for want of room and did not pay (heap_need). 14 and 15 are
+-- the long stretch that was marked last, its first granule and the one behind its last
+-- (heap_reach_bytes). From 32 on stands where the search for a hole goes on: for blocks of one
+-- granule, of two or three, of four to seven and so on, so that a large block does not lose the
+-- small holes it passes.
+--
+-- The rows (heap_fill): the marks are row 0, and the state has four more, from 65,536, 8,192,
+-- 1,024 and 128 on. A bit of one stands for a word of the row before, and is set only when all
+-- of that word is.
 --
 -- The table (nc_heap_table) says what the program's names and unfinished work refer to at
 -- each place where a collection can begin. Word 0 is how many places; then a word for each,
@@ -34,6 +39,9 @@
 -- buffer; any other is the place in the table where an array's items are described: the words
 -- of one, plus 2^32 for each that refers to the heap, and then for each of these its place in
 -- the item, times 2^32, plus its kind.
+--
+-- A word that refers to nothing is 0: the place in a map that a key was taken out of holds
+-- such a key and such a value (core_blank), and they are passed over.
 
 -- Sets the bits of granules from up to, not including, to.
 func heap_mark(mem, bits, from, to):
@@ -49,32 +57,64 @@ func heap_mark(mem, bits, from, to):
 end
 
 -- A text, or the bytes of anything else: size of them from the address first on. Any number of
--- values can hold one long text, or parts of it, so what is all marked is passed over.
+-- values can hold one long text, or parts of it. They mostly stand together, so what lies in the
+-- long stretch that was marked last is done with at once; and any other of 16 KiB or more goes
+-- by way of the rows, where what is marked already is passed over.
 func heap_reach_bytes(mem, s, first, size):
     let at = first - s * 8 - 100663296
     if size <= 0 or at < 0 or at >= 3758096384: return end
-    let marks = s + 524288
     let from = at >> 4
     let to = ((at + size + 15) >> 4)
-    let block = ((from + 4095) >> 12)
-    let last = to >> 12
-    if block >= last:
-        do heap_mark(mem, marks, from, to)
-        return
+    if from >= get(mem, s + 14) and to <= get(mem, s + 15): return end
+    if to - from < 1024:
+        do heap_mark(mem, s + 524288, from, to)
+    else:
+        do heap_fill(mem, s, from, to)
+        do set(mem, s + 14, from)
+        do set(mem, s + 15, to)
     end
-    do heap_mark(mem, marks, from, block << 12)
-    do heap_mark(mem, marks, last << 12, to)
-    while block < last:
-        let whole = get(mem, s + 1024 + (block >> 6))
-        if (block & 63) == 0 and whole == -1:
-            block = block + 64
-        else:
-            if ((whole >> (block & 63)) & 1) == 0:
-                do set(mem, s + 1024 + (block >> 6), (whole | (1 << (block & 63))))
-                for i in marks + block * 64 until marks + block * 64 + 64: do set(mem, i, -1) end
-            end
-            block = block + 1
+end
+
+-- Marks the granules from up to, not including, to. Of each row only the words at the two ends
+-- are looked at, and those between them are left to the next row, where each is one bit: so what
+-- is marked already takes a few steps, however long it is.
+func heap_fill(mem, s, from, to):
+    let row = 0
+    while from < to:
+        let first = from >> 6
+        let last = (to - 1) >> 6
+        let bits = (-1 << (from & 63))
+        if first < last:
+            do heap_fill_word(mem, s, row, first, bits)
+            bits = -1
         end
+        do heap_fill_word(mem, s, row, last, (bits & ~(-2 << ((to - 1) & 63))))
+        from = first + 1
+        to = last
+        row = row + 1
+    end
+end
+
+-- Sets these bits of word w of a row, and for each that was not set yet all of the word that it
+-- stands for in the row before: a word of the marks at once, for a long text has one in every
+-- 1,024 bytes, and a word of another row in this same way.
+func heap_fill_word(mem, s, row, w, bits):
+    let at = s + (524288 >> (row * 3)) + w
+    let had = get(mem, at)
+    let new = (bits & ~had)
+    if new == 0: return end
+    do set(mem, at, (had | bits))
+    if row == 1:
+        let mark = s + 524288 + w * 64
+        while new != 0:
+            if (new & 1) != 0: do set(mem, mark, -1) end
+            new = (new >> 1)
+            mark = mark + 1
+        end
+    end
+    while row > 1 and new != 0:
+        do heap_fill_word(mem, s, row - 1, w * 64 + heap_zeros(new), -1)
+        new = (new & (new - 1))
     end
 end
 
@@ -83,6 +123,7 @@ end
 -- through. Lengths and capacities are below 2^32, so the upper halves of its first two words
 -- are free for that: the next header, by its words from the heap's start plus 1, and the kind.
 func heap_reach(mem, s, first, kind):
+    if first == 0: return end
     let at = first - s * 8 - 100663296
     let bits = s + 4194304 + (at >> 10)
     let bit = (1 << ((at >> 4) & 63))
@@ -183,11 +224,16 @@ end
 -- many granules are not.
 func heap_collect(mem, s, site, frame):
     let top = get(mem, s + 5)
-    for w in s until s + (top >> 6) + 1:
+    for w in s until s + ((top + 63) >> 6):
         do set(mem, w + 524288, get(mem, w + 8388608))
         do set(mem, w + 4194304, 0)
     end
-    for w in s + 1024 until s + 1025 + (top >> 18): do set(mem, w, 0) end
+    for row in 1 until 5:
+        let start = s + (524288 >> (row * 3))
+        for w in start until start + (top >> (row * 6 + 6)) + 1: do set(mem, w, 0) end
+    end
+    do set(mem, s + 14, 0)
+    do set(mem, s + 15, 0)
     let table = get(mem, s + 11) >> 3
     let known = 0
     let first = 0
@@ -212,7 +258,7 @@ func heap_collect(mem, s, site, frame):
     end
     do heap_reach_all(mem, s)
     let live = 0
-    for w in s + 524288 until s + 524288 + (top >> 6) + 1:
+    for w in s + 524288 until s + 524288 + ((top + 63) >> 6):
         let bits = get(mem, w)
         if bits == -1: live = live + 64 elif bits != 0: live = live + heap_ones(bits) end
     end

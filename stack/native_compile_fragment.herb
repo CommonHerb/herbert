@@ -1205,8 +1205,10 @@ end
 
 -- A statement call: `do CALL(...)` whose callee is not a void builtin means
 -- `let NAME = CALL(...)` with a NAME no source can spell, a blank and a number,
--- so the result is discarded and every later stage sees an ordinary let. Runs
--- after retag_record_calls, so a record construction stays "record-new" (448).
+-- so the result is discarded and every later stage sees an ordinary let, but for
+-- the collector: nobody can name the result again, so its slot is no root
+-- (emit_stmt). Runs after retag_record_calls, so a record construction stays
+-- "record-new" (448).
 func do_call_needs_let(nodes, node):
     if not equal(node.0, "do"):
         return false
@@ -1726,10 +1728,30 @@ func op_shorten():
 end
 
 -- Behind a block: the slots from the first operand on, its names and what its loop went through,
--- are not looked at again, so nothing stays on their account. It is there for the scan
+-- are not looked at again, so nothing stays on their account. Behind a call of Linux: the
+-- addresses that were held for it (emit_syscall), and until they have their slots the first
+-- operand is where the call's values begin and the second says so. It is there for the scan
 -- alone (nc_roots_forget), and no code comes of it.
 func op_forget():
     return 72
+end
+
+func forget_held():
+    return 1
+end
+
+-- Two for the core's own text. core_blank(a) is a value of the type of a's items that holds
+-- nothing: every word of it is 0, the type is the first operand and how many words it has the
+-- second. It stands only where nobody reads it again, in a map behind a key that was taken out,
+-- and the collector passes it over. core_place(r) is where the record r lies, as a number:
+-- nothing moves, so two records are one exactly when theirs are the same. No code comes of it,
+-- for that is the word a record is.
+func op_blank():
+    return 73
+end
+
+func op_place():
+    return 74
 end
 
 -- The instructions that take heap and so may have to collect first (nc_roots_place). Input is
@@ -2076,6 +2098,7 @@ end
 -- says which are numbers. It has 64 bits, so where the tail would be one too many the
 -- pieces so far are made one.
 func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let call_line = get(nodes, idx).3
     let kids = get(nodes, idx).2
     let kinds = emit_piece_kinds(idx, nodes, caller_inst_idx, poly)
     let k = 0
@@ -2084,7 +2107,7 @@ func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, cal
         let piece = get(nodes, get(kids, i))
         let line = piece.3
         if k == 63 and length(tail) > 0:
-            ir = emit_instr_line(ir, op_concat(), k, mask, line)
+            ir = emit_instr_line(ir, op_concat(), k, mask, call_line)
             k = 1
             mask = 0
         end
@@ -2103,14 +2126,14 @@ func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, cal
         else:
             ir = emit_expr(get(kids, i), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
             if ((kinds.1 >> i) & 1) == 1:
-                ir = emit_user_call(nc_piece_key(get(kids, i)), 1, line, ir, type_pool, get(poly, caller_inst_idx), poly)
+                ir = emit_user_call(nc_piece_key(get(kids, i)), 1, call_line, ir, type_pool, get(poly, caller_inst_idx), poly)
             end
         end
         k = k + 1
         i = i + 1
     end
     if length(tail) > 0:
-        ir = emit_instr_line(ir, op_push_str(), intern_string(strings, tail), 0, get(nodes, idx).3)
+        ir = emit_instr_line(ir, op_push_str(), intern_string(strings, tail), 0, call_line)
         k = k + 1
     end
     return (k, mask)
@@ -2147,6 +2170,11 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
         -- Its value is asked for its type alone.
         return emit_new_array(idx, type_pool, caller_inst_idx, poly, node.3, ir)
     end
+    if equal(name, ".blank"):
+        -- Its value too is asked for its type alone: that of its items.
+        let item = nc_type_array_elem(type_pool, lowered_type(type_pool, poly, caller_inst_idx, idx))
+        return emit_instr_line(ir, op_blank(), item, nc_type_width(type_pool, item), node.3)
+    end
     if equal(name, ".files"):
         return emit_instr_line(ir, op_push_str(), 0, 0, node.3)
     end
@@ -2164,9 +2192,8 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
         return emit_instr_line(ir, op_concat(), 1, 1, node.3)
     end
     ir = emit_exprs(node.2, 0, count(node.2), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-    if equal(name, ".one"):
-        -- Whether two records are one and the same: a record is one word, where it lies.
-        return emit_instr_line(ir, op_eq(), 0, 0, node.3)
+    if equal(name, ".place"):
+        return emit_instr_line(ir, op_place(), 0, 0, node.3)
     end
     return emit_user_call(idx, count(node.2), node.3, ir, type_pool, get(poly, caller_inst_idx), poly)
 end
@@ -2190,26 +2217,41 @@ end
 -- The seven values of a call of linux_syscall6. An address taken for it, alone or in a sum
 -- or a difference, is Linux's for this call alone. Where a value behind it calls a function or
 -- takes heap itself, a collection can come before Linux does, so the address goes into a slot
--- that no name stands for (number_held_addresses): the bytes stay until the function comes
--- back or takes that address again. In a call that Linux goes on with after it came back, an
--- address is one like any other, and its bytes stay for good.
-func emit_syscall(kids, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
-    let from = count(ir)
+-- that no name stands for (number_held_addresses): the bytes stay until Linux has come back,
+-- and no longer, for behind the call itself a forget stands, which names the place where the
+-- call's values begin: the slots held from there on are the call's own, and those of a call
+-- among its values. In a call that Linux goes on with after it came back, an address is one
+-- like any other, and its bytes stay for good.
+func emit_syscall(kids, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     if linux_goes_on(get(nodes, get(kids, 0))):
-        return emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_linux_syscall6(), 0, 0, line)
     end
+    let begin = make_label("linux", count(ir))
+    ir = emit_label(ir, begin)
+    let from = count(ir)
     for kid in kids:
-        ir = emit_syscall_value(kid, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_syscall_value(kid, from, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     let later = false
+    let held = false
     let i = count(ir)
     while i > from:
         i = i - 1
         let item = get(ir, i)
-        if item.0 == 0 and item.1 == op_buffer_address() and item.3 == address_for_linux() and later:
-            do set(ir, i, (0, op_buffer_address(), 0, address_held(), 0, "", item.6))
+        if item.0 == 0 and item.1 == op_buffer_address() and item.2 == from:
+            let kind = address_for_linux()
+            if later:
+                kind = address_held()
+                held = true
+            end
+            do set(ir, i, (0, op_buffer_address(), 0, kind, 0, "", item.6))
         end
         later = later or (item.0 == 0 and (item.1 == op_call() or op_takes_heap(item.1)))
+    end
+    ir = emit_instr_line(ir, op_linux_syscall6(), 0, 0, line)
+    if held:
+        do add(ir, (0, op_forget(), 0, forget_held(), 0, begin, line))
     end
     return ir
 end
@@ -2225,27 +2267,37 @@ func linux_goes_on(number):
     return n == 9 or n == 25 or n == 56 or n == 218 or n == 273 or n == 334 or n == 427
 end
 
-func emit_syscall_value(idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+func emit_syscall_value(idx, call, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let node = get(nodes, idx)
     if equal(node.0, "add") or equal(node.0, "sub"):
         for kid in node.2:
-            ir = emit_syscall_value(kid, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+            ir = emit_syscall_value(kid, call, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         end
         return emit_instr_line(ir, opcode_for_binop(node.0), 0, 0, node.3)
     end
     ir = emit_expr(idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if equal(node.0, "call") and equal(get(node.1, 0), "buffer_address"):
-        do set(ir, count(ir) - 1, (0, op_buffer_address(), 0, address_for_linux(), 0, "", node.3))
+        do set(ir, count(ir) - 1, (0, op_buffer_address(), call, address_for_linux(), 0, "", node.3))
     end
     return ir
 end
 
--- Gives each address that is held a slot of its own behind the others.
+-- Gives each address that is held a slot of its own behind the others, and the forget behind
+-- its call the first of the slots that were given since the call's values began: the code as
+-- it is by now is counted, without what was dropped as never reached (drop_dead_code).
 func number_held_addresses(code, slot):
     for i, instr in code:
         if instr.0 == op_buffer_address() and instr.2 == address_held():
             do set(code, i, (instr.0, slot, instr.2))
             slot = slot + 1
+        elif instr.0 == op_forget() and instr.2 == forget_held():
+            let first = slot
+            for k in instr.1 until i:
+                if get(code, k).0 == op_buffer_address() and get(code, k).2 == address_held():
+                    first = first - 1
+                end
+            end
+            do set(code, i, (instr.0, first, 0))
         end
     end
     return slot
@@ -2271,8 +2323,7 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
         return emit_word(name, call_node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     if equal(name, "linux_syscall6"):
-        ir = emit_syscall(kids, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_linux_syscall6(), 0, 0, call_line)
+        return emit_syscall(kids, call_line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if emits_core_call(call_node_idx, nodes, get(poly, caller_inst_idx)):
@@ -2882,7 +2933,13 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
             return emit_let_parts(atoms, get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         end
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        ir = emit_instr_line(ir, op_store_local(), env.2, 0, line)
+        -- What a do threw away has a name with a blank in front (retag_do_calls): its slot is
+        -- no root, the store's second operand, or the value would stay until its block ends.
+        let thrown = 0
+        if index(get(atoms, 0), 0) == ' ':
+            thrown = 1
+        end
+        ir = emit_instr_line(ir, op_store_local(), env.2, thrown, line)
         return env_let(env, get(atoms, 0))
     end
     if equal(tag, "assign"):
@@ -7984,7 +8041,7 @@ end
 
 -- Words of the core's own text, and .written, which the parser makes of [key: value].
 func nc_core_own_word(name):
-    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".lay") or equal(name, ".open") or equal(name, ".text") or equal(name, ".like") or equal(name, ".one") or equal(name, ".files") or equal(name, ".written")
+    return equal(name, ".same") or equal(name, ".before") or equal(name, ".hash") or equal(name, ".put") or equal(name, ".lay") or equal(name, ".open") or equal(name, ".text") or equal(name, ".like") or equal(name, ".blank") or equal(name, ".place") or equal(name, ".files") or equal(name, ".written")
 end
 
 func nc_core_is_word(name):
@@ -8174,7 +8231,7 @@ end
 --   do extend(a.0, "Spot(x: ") do core_put(a, b.x)
 --   do extend(a.0, ", y: ") do core_put(a, b.y)
 --   do extend(a.0, ")") end
--- same for a record asks first whether the two are one and the same record (core_one),
+-- same for a record asks first whether the two are one and the same record (core_place),
 -- and then goes through no field: a record that is reached by two ways and compared with
 -- itself would otherwise be gone through twice, and what it holds four times.
 func nc_core_shape(cx, word, t):
@@ -8188,7 +8245,7 @@ func nc_core_shape(cx, word, t):
     let b = new_buffer()
     do extend(b, "(a, b):\n")
     if equal(word, "same") and count(fields) > 0:
-        do extend(b, "if core_one(a, b): return true end\n")
+        do extend(b, "if core_place(a) == core_place(b): return true end\n")
     end
     for i in 0 until count(nc_type_children(cx.pool, t)):
         let part = concat(i)
@@ -8271,16 +8328,15 @@ func nc_core_put_kin(cx, t):
     return nc_core_written(cx, concat("put_", t), freeze(b))
 end
 
--- open for the tuple type t that core_walk works on: writes item at of its part k, unless
--- that is the one it has marked, and gives back whether it is.
+-- open for the tuple type t that core_walk works on: seats item at of its part k first, so
+-- a ring is stopped before its record is written out again, and then lays the record down.
 func nc_core_open_places(cx, t):
     let b = new_buffer()
-    do extend(b, "(a, k, at, mark):\n")
+    do extend(b, "(a, seats, k, at):\n")
     for k in 3 until count(nc_type_children(cx.pool, t)):
-        do extend(b, "if k == ", k, ":\nif mark.0 == k and core_one(get(a.", k, ", at), get(a.", k, ", mark.1)): return true end\n")
-        do extend(b, "do core_lay(a, get(a.", k, ", at)) end\n")
+        do extend(b, "if k == ", k, ":\nlet r = get(a.", k, ", at)\nlet seat = core_take_seat(seats, core_place(r), a.1)\ndo core_lay(a, r)\nreturn seat end\n")
     end
-    do extend(b, "return false end\n")
+    do extend(b, "return 0 end\n")
     return nc_core_written(cx, concat("open_", t), freeze(b))
 end
 
@@ -8569,11 +8625,18 @@ func nc_infer_word(cx, env, idx):
         do nc_note(cx, idx, nc_core_arg(cx, 0), 0)
         return nc_core_arg(cx, 0)
     end
+    if equal(name, ".blank"):
+        if nc_core_arg(cx, 0) == nc_type_unknown():
+            return nc_type_unknown()
+        end
+        do nc_note(cx, idx, nc_core_arg(cx, 0), 0)
+        return nc_type_array_elem(cx.pool, nc_core_arg(cx, 0))
+    end
     if equal(name, ".files"):
         return nc_type_string()
     end
-    if equal(name, ".one"):
-        return nc_type_bool()
+    if equal(name, ".place"):
+        return nc_type_int()
     end
     if equal(name, ".insert") or equal(name, ".reverse") or equal(name, ".remove"):
         do nc_core_kept(cx, idx)
@@ -9221,6 +9284,15 @@ func nc_core_text():
         "do set(slots, at, (h << 32) + entry)\n",
         "end\n",
         "func core_rebuild(m):\n",
+        "let want = count(m.slots)\n",
+        "if (m.live + 1) * 4 > want: want = want * 2 end\n",
+        "while want > 8 and (m.live + 1) * 8 <= want: want = want / 2 end\n",
+        "if want < count(m.slots):\n",
+        "m.keys = core_live(m, m.keys)\n",
+        "m.values = core_live(m, m.values)\n",
+        "m.marks = core_live(m, m.marks)\n",
+        "m.slots = core_slots(want)\n",
+        "else:\n",
         "let to = 0\n",
         "for i, mark in m.marks:\n",
         "if mark != 0:\n",
@@ -9233,17 +9305,15 @@ func nc_core_text():
         "do shorten(m.marks, to)\n",
         "do shorten(m.keys, to)\n",
         "do shorten(m.values, to)\n",
-        "let want = count(m.slots)\n",
-        "if (to + 1) * 4 > want: want = want * 2 end\n",
-        "while want > 8 and (to + 1) * 8 <= want: want = want / 2 end\n",
-        "if want < count(m.slots): do shorten(m.slots, want) end\n",
-        "do core_clear(m.slots, want)\n",
+        "end\n")
+    do extend(b,
+        "for i in 0 until count(m.slots): do set(m.slots, i, 0) end\n",
+        "while count(m.slots) < want: do add(m.slots, 0) end\n",
         "for i, mark in m.marks: do core_enter(m.slots, mark, i + 1) end\n",
         "end\n",
         "func core_set_key(m, key, value):\n",
         "let h = core_hash(key)\n",
-        "let i = core_entry(m, key, h)\n")
-    do extend(b,
+        "let i = core_entry(m, key, h)\n",
         "if i > 0:\n",
         "do set(m.values, i - 1, value)\n",
         "return\n",
@@ -9271,10 +9341,15 @@ func nc_core_text():
         "let at = core_slot(m, key, core_hash(key))\n",
         "let i = (get(m.slots, at) & 4294967295)\n",
         "if i == 0: do core_stop_key(line, \"remove\", key) end\n",
+        "let value = get(m.values, i - 1)\n",
         "do set(m.slots, at, 1)\n",
         "do set(m.marks, i - 1, 0)\n",
-        "m.live = m.live - 1\n",
-        "return core_taken(m, get(m.values, i - 1))\n",
+        "do set(m.keys, i - 1, core_blank(m.keys))\n",
+        "do set(m.values, i - 1, core_blank(m.values))\n",
+        "m.live = m.live - 1\n")
+    do extend(b,
+        "if count(m.keys) > 16 and m.live * 4 < count(m.keys): do core_rebuild(m) end\n",
+        "return value\n",
         "end\n",
         "func core_live(m, a):\n",
         "let out = core_like(a)\n",
@@ -9283,8 +9358,7 @@ func nc_core_text():
         "end\n",
         "return out\n",
         "end\n",
-        "func core_all_keys(m): return core_live(m, m.keys) end\n")
-    do extend(b,
+        "func core_all_keys(m): return core_live(m, m.keys) end\n",
         "func core_all_values(m): return core_live(m, m.values) end\n",
         "func core_pairs(m): return (core_live(m, m.keys), core_live(m, m.values)) end\n",
         "func core_text_bool(v):\n",
@@ -9313,7 +9387,8 @@ func nc_core_text():
         "digits = slice(digits, 1, count(digits))\n",
         "end\n",
         "if width > count(digits): do buffer_fill(b, width - count(digits), '0') end\n",
-        "do extend(b, digits)\n",
+        "do extend(b, digits)\n")
+    do extend(b,
         "return freeze(b)\n",
         "end\n",
         "func core_put_int(to, n): do extend(to.0, n) end\n",
@@ -9324,8 +9399,7 @@ func nc_core_text():
         "let from = 0\n",
         "for i, c in s:\n",
         "if c < ' ' or c == '\"' or c == '\\\\' or c == 127:\n",
-        "do extend(b, slice(s, from, i), \"\\\\\")\n")
-    do extend(b,
+        "do extend(b, slice(s, from, i), \"\\\\\")\n",
         "from = i + 1\n",
         "if c == '\\n':\n",
         "do append(b, 'n')\n",
@@ -9354,7 +9428,8 @@ func nc_core_text():
         "end\n",
         "func core_put_map(to, m):\n",
         "do append(to.0, '[')\n",
-        "if m.live == 0: do append(to.0, ':') end\n",
+        "if m.live == 0: do append(to.0, ':') end\n")
+    do extend(b,
         "let more = false\n",
         "for i, mark in m.marks:\n",
         "if mark != 0:\n",
@@ -9365,37 +9440,55 @@ func nc_core_text():
         "do core_put(to, get(m.values, i))\n",
         "end\n",
         "end\n",
-        "do append(to.0, ']')\n")
-    do extend(b,
+        "do append(to.0, ']')\n",
         "end\n",
         "func core_walk(to, later):\n",
-        "let open = [(0, 0, 0, 0)]\n",
-        "let mark = (0, 0)\n",
-        "let deep = 1\n",
+        "let open = [(0, 0, 0, 0, -1)]\n",
+        "let seats = core_slots(8)\n",
         "while count(open) > 0:\n",
-        "let text, place, done, next = get(open, count(open) - 1)\n",
+        "let text, place, done, next, seat = get(open, count(open) - 1)\n",
         "if next < count(later.2):\n",
         "let at, part, which = get(later.2, next)\n",
         "do core_copy(to.0, later.0, done, at)\n",
-        "do set(open, count(open) - 1, (text, place, at, next + 1))\n",
+        "do set(open, count(open) - 1, (text, place, at, next + 1, seat))\n",
+        "if count(open) * 2 >= count(seats): seats = core_more_seats(open, seats) end\n",
         "let from = buffer_length(later.0)\n",
-        "do add(open, (from, count(later.2), from, count(later.2)))\n",
-        "if core_open(later, part, which, mark): do core_stop_ring(to.1) end\n",
-        "if count(open) >= deep * 2:\n",
-        "mark = (part, which)\n",
-        "deep = count(open)\n",
-        "end\n",
+        "let first = count(later.2)\n",
+        "let free = core_open(later, seats, part, which)\n",
+        "do add(open, (from, first, from, first, free))\n",
         "else:\n",
         "do core_copy(to.0, later.0, done, buffer_length(later.0))\n",
         "do shorten(later.0, text)\n",
         "do shorten(later.2, place)\n",
         "do shorten(open, count(open) - 1)\n",
-        "if count(open) < deep:\n",
-        "mark = (0, 0)\n",
-        "deep = 1\n",
+        "if seat >= 0: do set(seats, seat, 0) end\n",
         "end\n",
         "end\n",
         "end\n",
+        "func core_take_seat(seats, lies, line):\n",
+        "let free = core_seat(seats, lies)\n",
+        "if get(seats, free) != 0: do core_stop_ring(line) end\n",
+        "do set(seats, free, lies)\n",
+        "return free\n")
+    do extend(b,
+        "end\n",
+        "func core_seat(seats, lies):\n",
+        "let last = count(seats) - 1\n",
+        "let at = (((lies * -7046029254386353131) >> 32) & last)\n",
+        "while get(seats, at) != 0 and get(seats, at) != lies: at = ((at + 1) & last) end\n",
+        "return at\n",
+        "end\n",
+        "func core_more_seats(open, seats):\n",
+        "let more = core_slots(count(seats) * 2)\n",
+        "for i, one in open:\n",
+        "if one.4 >= 0:\n",
+        "let lies = get(seats, one.4)\n",
+        "let seat = core_seat(more, lies)\n",
+        "do set(more, seat, lies)\n",
+        "do set(open, i, (one.0, one.1, one.2, one.3, seat))\n",
+        "end\n",
+        "end\n",
+        "return more\n",
         "end\n",
         "func core_copy(to, from, at, stop):\n",
         "let n = buffer_length(to)\n",
@@ -9406,8 +9499,7 @@ func nc_core_text():
         "let b = new_buffer()\n",
         "do core_stop_head(b, line, \"show\", \"a record in it leads back to itself, so writing it would never end; write out its fields instead\")\n",
         "do core_stop_out(b)\n",
-        "end\n")
-    do extend(b,
+        "end\n",
         "func core_stop_in_file(b, line, word, what):\n",
         "let names = core_files()\n",
         "let at = 0\n",
@@ -9418,17 +9510,10 @@ func nc_core_text():
         "do extend(b, \"herbert: \")\n",
         "while get(names, at) != '\\n':\n",
         "do append(b, get(names, at))\n",
-        "at = at + 1\n",
+        "at = at + 1\n")
+    do extend(b,
         "end\n",
         "do extend(b, \" line \", line % 2097152, \": \", word, \": \", what)\n",
-        "end\n",
-        "func core_clear(slots, want):\n",
-        "for i in 0 until count(slots): do set(slots, i, 0) end\n",
-        "while count(slots) < want: do add(slots, 0) end\n",
-        "end\n",
-        "func core_taken(m, value):\n",
-        "if count(m.keys) > 16 and m.live * 4 < count(m.keys): do core_rebuild(m) end\n",
-        "return value\n",
         "end\n")
     return freeze(b)
 end
@@ -9734,8 +9819,8 @@ func nc_roots_enter(pool, roots, t, slot, last, line):
     return nc_roots_add(pool, roots, t, slot, 0, last)
 end
 
--- The roots of a path that has left a block: without those of the slots from slot on, which are
--- the last it entered. A held address among them goes too: Linux has had it.
+-- The roots of a path that has left a block, or a call of Linux that addresses were held for:
+-- without those of the slots from slot on, which are the last it entered.
 func nc_roots_forget(roots, last, slot):
     while last != 0 and get(roots.nodes, last).0 >= slot: last = get(roots.nodes, last).3 end
     return last
@@ -10087,9 +10172,7 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             -- == and !=, of two ints, two bools or two strings. An int and a bool
             -- are a word each and share the instruction; for strings it becomes
             -- EQUAL (25), with 1 for !=. The types here are those the code itself
-            -- makes, so the choice rests on no guess. Two records, each an array
-            -- here and a word, are held against each other by the core alone, to
-            -- ask whether they are one and the same (core_one).
+            -- makes, so the choice rests on no guess.
             let r = nc_stack_pop(stack, line)
             if r.0 != 0:
                 return MetaScan(r.0, new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
@@ -10100,7 +10183,7 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             end
             if r.2 == nc_type_string():
                 do set(code, i, (25, op - 11, 0))
-            elif not nc_type_is_int_bool(r.2) and not nc_type_is_array(pool, r.2):
+            elif not nc_type_is_int_bool(r.2):
                 return MetaScan(nc_fail(430, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
             end
             stack = nc_stack_push(l.1, nc_type_bool())
@@ -10495,6 +10578,19 @@ func nc_meta_process_loop(pool, funcs, sig, fn_idx, main_idx, strings_count, cod
             stack = nc_stack_push(sw.1, nc_type_int())
         elif op == op_forget():
             last = nc_roots_forget(roots, last, instr.1)
+        elif op == op_blank():
+            -- A value that holds nothing, of the type and the width that lowering names.
+            if instr.2 <= 0 or nc_type_width(pool, instr.1) != instr.2:
+                return MetaScan(nc_fail(438, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+            end
+            stack = nc_stack_push(stack, instr.1)
+        elif op == op_place():
+            -- Where a record lies: the word it is, a number from here on.
+            let kept = nc_stack_pop(stack, line)
+            if kept.0 != 0 or not nc_type_is_array(pool, kept.2):
+                return MetaScan(nc_fail(437, line, ""), new_array(int), roots, tuple_meta, call_meta, max_stack, max_sret, has_clogger, heap_meta, has_heap)
+            end
+            stack = nc_stack_push(kept.1, nc_type_int())
         elif op == 71:
             -- SHORTEN: pops n and a buffer or an array, both of which start their
             -- header with their length; pushes n.
@@ -11319,7 +11415,7 @@ func nc_group_single_len(op):
     if op == 71:
         return 27
     end
-    if op == 72:
+    if op == 72 or op == 74:
         return 0
     end
     -- Bitwise / shift (36-41). LOAD-BEARING for branch-displacement layout:
@@ -11593,6 +11689,9 @@ func nc_group(code, i, n, fn, funcs, meta, metas):
     end
     if op == 59:
         return (nc_buffer_address_len(meta, instr), i + 1)
+    end
+    if op == 73:
+        return (instr.2 + instr.2, i + 1)
     end
     if op == 64:
         return (nc_set_field_len(instr.1, instr.2), i + 1)
@@ -13281,8 +13380,17 @@ end
 -- The address of a buffer's bytes; the header stays private. For a call of linux_syscall6
 -- alone: pop rax; mov rax,[rax+16]; push rax. One that is held there (emit_syscall): pop
 -- rcx; the capacity, [rcx+8], and the address, [rcx+16], by way of rax into the slot, as a
--- text has them; push rax. Any other: pop rax; heap_pin(mem, s, address, capacity), which
--- gives the address back; push rax.
+-- text has them; push rax. Any other keeps its bytes for the whole run (heap_pin), and one
+-- whose bytes are kept already costs two tests and no call. With g the granule of the heap
+-- that the bytes start in and t the one behind their last, both counted from rbx, where the
+-- heap begins at granule 0x600000 and the pins at byte 0x4000000: the pin of the last
+-- granule is looked at, and that of the first, or of the second when there are three or more,
+-- which no neighbour shares, so it is set only when the whole was pinned.
+--   pop r8; mov rax,[r8+16]; mov rdx,rax; sub rdx,rbx; mov rcx,rdx; add rcx,[r8+8];
+--   add rcx,15; shr rcx,4; shr rdx,4; lea rsi,[rcx-0x600001]; bt [rbx+0x4000000],rsi;
+--   jnc call; sub rcx,rdx; cmp rcx,3; sbb rdx,-1; lea rdx,[rdx-0x600000];
+--   bt [rbx+0x4000000],rdx; jc done; call: heap_pin(mem, s, address, capacity), which gives
+--   the address back; done: push rax. 100 bytes.
 func nc_emit_buffer_address(buf, meta, instr, heap):
     if instr.2 == address_for_linux():
         do append_str(buf, "\x58\x48\x8b\x40\x10\x50")
@@ -13297,11 +13405,23 @@ func nc_emit_buffer_address(buf, meta, instr, heap):
         do append(buf, 80)
         return buf
     end
-    do append(buf, 88)
+    do append_str(buf, "\x41\x58\x49\x8b\x40\x10\x48\x89\xc2\x48\x29\xda\x48\x89\xd1\x49\x03\x48\x08")
+    do append_str(buf, "\x48\x83\xc1\x0f\x48\xc1\xe9\x04\x48\xc1\xea\x04\x48\x8d\xb1\xff\xff\x9f\xff")
+    do append_str(buf, "\x48\x0f\xa3\xb3\x00\x00\x00\x04\x73\x1c\x48\x29\xd1\x48\x83\xf9\x03\x48\x83\xda\xff")
+    do append_str(buf, "\x48\x8d\x92\x00\x00\xa0\xff\x48\x0f\xa3\x93\x00\x00\x00\x04\x72\x17")
     buf = nc_emit_heap_state(buf)
-    do append_str(buf, "\xff\x70\x10\xff\x70\x08")
+    do append_str(buf, "\x50\x41\xff\x70\x08")
     buf = nc_emit_call_abs(buf, heap.pin)
     do append_str(buf, "\x48\x83\xc4\x20\x50")
+    return buf
+end
+
+-- A value that holds nothing (op_blank): push 0 for each of its words, 2 bytes a word.
+func nc_emit_blank(buf, words):
+    while words > 0:
+        do append_str(buf, "\x6a\x00")
+        words = words - 1
+    end
     return buf
 end
 
@@ -13313,7 +13433,7 @@ func nc_buffer_address_len(meta, instr):
         let slot = get(meta.bases, instr.1)
         return 10 + nc_disp_len_rbp(1, nc_local_mag(slot)) + nc_disp_len_rbp(1, nc_local_mag(slot + 1))
     end
-    return 26
+    return 100
 end
 
 func nc_emit_buffer_get(buf, line, diag_get_off, instr_off):
@@ -14135,6 +14255,8 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
             buf = nc_emit_extend(buf, a, instr.2, heap)
         elif op == 71:
             buf = nc_emit_shorten(buf, get(fn.6, i), diag_base + nc_fault_diag_get_rel(), instr_off)
+        elif op == 73:
+            buf = nc_emit_blank(buf, instr.2)
         end
         do nc_heap_places(heap, meta, i)
         if buffer_length(buf) != instr_off + g.0:
@@ -14232,33 +14354,56 @@ func nc_heap_text():
         "func heap_reach_bytes(mem, s, first, size):\n",
         "let at = first - s * 8 - 100663296\n",
         "if size <= 0 or at < 0 or at >= 3758096384: return end\n",
-        "let marks = s + 524288\n",
         "let from = at >> 4\n",
         "let to = ((at + size + 15) >> 4)\n",
-        "let block = ((from + 4095) >> 12)\n",
-        "let last = to >> 12\n",
-        "if block >= last:\n",
-        "do heap_mark(mem, marks, from, to)\n",
-        "return\n",
-        "end\n",
-        "do heap_mark(mem, marks, from, block << 12)\n",
-        "do heap_mark(mem, marks, last << 12, to)\n",
-        "while block < last:\n",
-        "let whole = get(mem, s + 1024 + (block >> 6))\n",
-        "if (block & 63) == 0 and whole == -1:\n",
-        "block = block + 64\n",
+        "if from >= get(mem, s + 14) and to <= get(mem, s + 15): return end\n",
+        "if to - from < 1024:\n",
+        "do heap_mark(mem, s + 524288, from, to)\n",
         "else:\n",
-        "if ((whole >> (block & 63)) & 1) == 0:\n",
-        "do set(mem, s + 1024 + (block >> 6), (whole | (1 << (block & 63))))\n",
-        "for i in marks + block * 64 until marks + block * 64 + 64: do set(mem, i, -1) end\n",
+        "do heap_fill(mem, s, from, to)\n",
+        "do set(mem, s + 14, from)\n",
+        "do set(mem, s + 15, to)\n",
         "end\n",
-        "block = block + 1\n",
         "end\n",
+        "func heap_fill(mem, s, from, to):\n",
+        "let row = 0\n",
+        "while from < to:\n",
+        "let first = from >> 6\n",
+        "let last = (to - 1) >> 6\n",
+        "let bits = (-1 << (from & 63))\n",
+        "if first < last:\n",
+        "do heap_fill_word(mem, s, row, first, bits)\n",
+        "bits = -1\n",
+        "end\n",
+        "do heap_fill_word(mem, s, row, last, (bits & ~(-2 << ((to - 1) & 63))))\n",
+        "from = first + 1\n",
+        "to = last\n",
+        "row = row + 1\n",
+        "end\n")
+    do extend(b,
+        "end\n",
+        "func heap_fill_word(mem, s, row, w, bits):\n",
+        "let at = s + (524288 >> (row * 3)) + w\n",
+        "let had = get(mem, at)\n",
+        "let new = (bits & ~had)\n",
+        "if new == 0: return end\n",
+        "do set(mem, at, (had | bits))\n",
+        "if row == 1:\n",
+        "let mark = s + 524288 + w * 64\n",
+        "while new != 0:\n",
+        "if (new & 1) != 0: do set(mem, mark, -1) end\n",
+        "new = (new >> 1)\n",
+        "mark = mark + 1\n",
+        "end\n",
+        "end\n",
+        "while row > 1 and new != 0:\n",
+        "do heap_fill_word(mem, s, row - 1, w * 64 + heap_zeros(new), -1)\n",
+        "new = (new & (new - 1))\n",
         "end\n",
         "end\n",
         "func heap_reach(mem, s, first, kind):\n",
-        "let at = first - s * 8 - 100663296\n")
-    do extend(b,
+        "if first == 0: return end\n",
+        "let at = first - s * 8 - 100663296\n",
         "let bits = s + 4194304 + (at >> 10)\n",
         "let bit = (1 << ((at >> 4) & 63))\n",
         "let seen = get(mem, bits)\n",
@@ -14275,7 +14420,8 @@ func nc_heap_text():
         "do set(mem, s + 12, h - s - 12582911)\n",
         "end\n",
         "size = size * (items & 4294967295) * 8\n",
-        "end\n",
+        "end\n")
+    do extend(b,
         "if get(mem, h + 2) == first + 24:\n",
         "do heap_mark(mem, s + 524288, (at >> 4), ((at + size + 39) >> 4))\n",
         "else:\n",
@@ -14298,8 +14444,7 @@ func nc_heap_text():
         "let item = get(mem, h + 2) >> 3\n",
         "for i in 0 until (long & 4294967295):\n",
         "for k in shape + 1 until last + 1:\n",
-        "let part = get(mem, k)\n")
-    do extend(b,
+        "let part = get(mem, k)\n",
         "let w = item + (part >> 32)\n",
         "let kind = (part & 4294967295)\n",
         "if kind == 1:\n",
@@ -14316,7 +14461,8 @@ func nc_heap_text():
         "let low = 1\n",
         "let high = get(mem, table) + 1\n",
         "while low + 1 < high:\n",
-        "let mid = (low + high) / 2\n",
+        "let mid = (low + high) / 2\n")
+    do extend(b,
         "if (get(mem, table + mid) >> 32) <= address: low = mid else: high = mid end\n",
         "end\n",
         "if (get(mem, table + low) >> 32) != address:\n",
@@ -14339,20 +14485,25 @@ func nc_heap_text():
         "end\n",
         "func heap_ones(x):\n",
         "x = x - ((x >> 1) & 6148914691236517205)\n",
-        "x = (x & 3689348814741910323) + ((x >> 2) & 3689348814741910323)\n")
-    do extend(b,
+        "x = (x & 3689348814741910323) + ((x >> 2) & 3689348814741910323)\n",
         "x = ((x + (x >> 4)) & 1085102592571150095)\n",
         "return ((x * 72340172838076673) >> 56)\n",
         "end\n",
         "func heap_collect(mem, s, site, frame):\n",
         "let top = get(mem, s + 5)\n",
-        "for w in s until s + (top >> 6) + 1:\n",
+        "for w in s until s + ((top + 63) >> 6):\n",
         "do set(mem, w + 524288, get(mem, w + 8388608))\n",
         "do set(mem, w + 4194304, 0)\n",
         "end\n",
-        "for w in s + 1024 until s + 1025 + (top >> 18): do set(mem, w, 0) end\n",
+        "for row in 1 until 5:\n",
+        "let start = s + (524288 >> (row * 3))\n",
+        "for w in start until start + (top >> (row * 6 + 6)) + 1: do set(mem, w, 0) end\n",
+        "end\n",
+        "do set(mem, s + 14, 0)\n",
+        "do set(mem, s + 15, 0)\n",
         "let table = get(mem, s + 11) >> 3\n",
-        "let known = 0\n",
+        "let known = 0\n")
+    do extend(b,
         "let first = 0\n",
         "while frame != 0:\n",
         "if site != known: first = (get(mem, table + heap_place(mem, table, site)) & 4294967295) end\n",
@@ -14373,15 +14524,14 @@ func nc_heap_text():
         "end\n",
         "do heap_reach_all(mem, s)\n",
         "let live = 0\n",
-        "for w in s + 524288 until s + 524288 + (top >> 6) + 1:\n",
+        "for w in s + 524288 until s + 524288 + ((top + 63) >> 6):\n",
         "let bits = get(mem, w)\n",
         "if bits == -1: live = live + 64 elif bits != 0: live = live + heap_ones(bits) end\n",
         "end\n",
         "for w in s + 32 until s + 60: do set(mem, w, 0) end\n",
         "do set(mem, s + 8, top)\n",
         "do set(mem, s + 9, 0)\n",
-        "do set(mem, s + 10, heap_pace(live, top))\n")
-    do extend(b,
+        "do set(mem, s + 10, heap_pace(live, top))\n",
         "do heap_swept(mem, s, top)\n",
         "return live\n",
         "end\n",
@@ -14393,7 +14543,8 @@ func nc_heap_text():
         "if want < 15:\n",
         "ones = 1229782938247303441\n",
         "tops = -8608480567731124088\n",
-        "end\n",
+        "end\n")
+    do extend(b,
         "while g < limit:\n",
         "let word = (g & -64)\n",
         "let bits = (get(mem, marks + (g >> 6)) | ((1 << (g & 63)) - 1))\n",
@@ -14421,8 +14572,7 @@ func nc_heap_text():
         "return (0, 0)\n",
         "end\n",
         "func heap_used_room(mem, s, want, most):\n",
-        "let search = s + 32\n")
-    do extend(b,
+        "let search = s + 32\n",
         "let size = want\n",
         "while size > 1:\n",
         "search = search + 1\n",
@@ -14434,7 +14584,8 @@ func nc_heap_text():
         "return (0, 0)\n",
         "end\n",
         "do heap_mark(mem, s + 524288, from, to)\n",
-        "do set(mem, search, to)\n",
+        "do set(mem, search, to)\n")
+    do extend(b,
         "return (from, to)\n",
         "end\n",
         "func heap_new_room(mem, s, want, most):\n",
@@ -14462,8 +14613,7 @@ func nc_heap_text():
         "if want <= 32: new = most end\n",
         "let handed = get(mem, s + 9)\n",
         "let short = handed < get(mem, s + 10)\n",
-        "let room = (0, 0)\n")
-    do extend(b,
+        "let room = (0, 0)\n",
         "if short: room = heap_used_room(mem, s, want, most) end\n",
         "if short and room.1 == 0: room = heap_new_room(mem, s, want, new) end\n",
         "if room.1 == 0:\n",
@@ -14475,7 +14625,8 @@ func nc_heap_text():
         "old = 0\n",
         "stop = 0\n",
         "room = heap_used_room(mem, s, want, most)\n",
-        "if room.1 == 0: room = heap_new_room(mem, s, want, new) end\n",
+        "if room.1 == 0: room = heap_new_room(mem, s, want, new) end\n")
+    do extend(b,
         "if room.1 == 0: return -heap_line(mem, s, site, frame) end\n",
         "end\n",
         "do set(mem, s + 9, get(mem, s + 9) + room.1 - room.0)\n",
@@ -14503,8 +14654,7 @@ func nc_heap_text():
         "end\n",
         "func heap_pace(live, top):\n",
         "let pace = 8388608\n",
-        "if live * 2 > pace: pace = live * 2 end\n")
-    do extend(b,
+        "if live * 2 > pace: pace = live * 2 end\n",
         "if top / 8 > pace: pace = top / 8 end\n",
         "return pace\n",
         "end\n",

@@ -1205,8 +1205,10 @@ end
 
 -- A statement call: `do CALL(...)` whose callee is not a void builtin means
 -- `let NAME = CALL(...)` with a NAME no source can spell, a blank and a number,
--- so the result is discarded and every later stage sees an ordinary let. Runs
--- after retag_record_calls, so a record construction stays "record-new" (448).
+-- so the result is discarded and every later stage sees an ordinary let, but for
+-- the collector: nobody can name the result again, so its slot is no root
+-- (emit_stmt). Runs after retag_record_calls, so a record construction stays
+-- "record-new" (448).
 func do_call_needs_let(nodes, node):
     if not equal(node.0, "do"):
         return false
@@ -1726,10 +1728,30 @@ func op_shorten():
 end
 
 -- Behind a block: the slots from the first operand on, its names and what its loop went through,
--- are not looked at again, so nothing stays on their account. It is there for the scan
+-- are not looked at again, so nothing stays on their account. Behind a call of Linux: the
+-- addresses that were held for it (emit_syscall), and until they have their slots the first
+-- operand is where the call's values begin and the second says so. It is there for the scan
 -- alone (nc_roots_forget), and no code comes of it.
 func op_forget():
     return 72
+end
+
+func forget_held():
+    return 1
+end
+
+-- Two for the core's own text. core_blank(a) is a value of the type of a's items that holds
+-- nothing: every word of it is 0, the type is the first operand and how many words it has the
+-- second. It stands only where nobody reads it again, in a map behind a key that was taken out,
+-- and the collector passes it over. core_place(r) is where the record r lies, as a number:
+-- nothing moves, so two records are one exactly when theirs are the same. No code comes of it,
+-- for that is the word a record is.
+func op_blank():
+    return 73
+end
+
+func op_place():
+    return 74
 end
 
 -- The instructions that take heap and so may have to collect first (nc_roots_place). Input is
@@ -2076,6 +2098,7 @@ end
 -- says which are numbers. It has 64 bits, so where the tail would be one too many the
 -- pieces so far are made one.
 func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let call_line = get(nodes, idx).3
     let kids = get(nodes, idx).2
     let kinds = emit_piece_kinds(idx, nodes, caller_inst_idx, poly)
     let k = 0
@@ -2084,7 +2107,7 @@ func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, cal
         let piece = get(nodes, get(kids, i))
         let line = piece.3
         if k == 63 and length(tail) > 0:
-            ir = emit_instr_line(ir, op_concat(), k, mask, line)
+            ir = emit_instr_line(ir, op_concat(), k, mask, call_line)
             k = 1
             mask = 0
         end
@@ -2103,14 +2126,14 @@ func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, cal
         else:
             ir = emit_expr(get(kids, i), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
             if ((kinds.1 >> i) & 1) == 1:
-                ir = emit_user_call(nc_piece_key(get(kids, i)), 1, line, ir, type_pool, get(poly, caller_inst_idx), poly)
+                ir = emit_user_call(nc_piece_key(get(kids, i)), 1, call_line, ir, type_pool, get(poly, caller_inst_idx), poly)
             end
         end
         k = k + 1
         i = i + 1
     end
     if length(tail) > 0:
-        ir = emit_instr_line(ir, op_push_str(), intern_string(strings, tail), 0, get(nodes, idx).3)
+        ir = emit_instr_line(ir, op_push_str(), intern_string(strings, tail), 0, call_line)
         k = k + 1
     end
     return (k, mask)
@@ -2147,6 +2170,11 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
         -- Its value is asked for its type alone.
         return emit_new_array(idx, type_pool, caller_inst_idx, poly, node.3, ir)
     end
+    if equal(name, ".blank"):
+        -- Its value too is asked for its type alone: that of its items.
+        let item = nc_type_array_elem(type_pool, lowered_type(type_pool, poly, caller_inst_idx, idx))
+        return emit_instr_line(ir, op_blank(), item, nc_type_width(type_pool, item), node.3)
+    end
     if equal(name, ".files"):
         return emit_instr_line(ir, op_push_str(), 0, 0, node.3)
     end
@@ -2164,9 +2192,8 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
         return emit_instr_line(ir, op_concat(), 1, 1, node.3)
     end
     ir = emit_exprs(node.2, 0, count(node.2), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-    if equal(name, ".one"):
-        -- Whether two records are one and the same: a record is one word, where it lies.
-        return emit_instr_line(ir, op_eq(), 0, 0, node.3)
+    if equal(name, ".place"):
+        return emit_instr_line(ir, op_place(), 0, 0, node.3)
     end
     return emit_user_call(idx, count(node.2), node.3, ir, type_pool, get(poly, caller_inst_idx), poly)
 end
@@ -2190,26 +2217,41 @@ end
 -- The seven values of a call of linux_syscall6. An address taken for it, alone or in a sum
 -- or a difference, is Linux's for this call alone. Where a value behind it calls a function or
 -- takes heap itself, a collection can come before Linux does, so the address goes into a slot
--- that no name stands for (number_held_addresses): the bytes stay until the function comes
--- back or takes that address again. In a call that Linux goes on with after it came back, an
--- address is one like any other, and its bytes stay for good.
-func emit_syscall(kids, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
-    let from = count(ir)
+-- that no name stands for (number_held_addresses): the bytes stay until Linux has come back,
+-- and no longer, for behind the call itself a forget stands, which names the place where the
+-- call's values begin: the slots held from there on are the call's own, and those of a call
+-- among its values. In a call that Linux goes on with after it came back, an address is one
+-- like any other, and its bytes stay for good.
+func emit_syscall(kids, line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     if linux_goes_on(get(nodes, get(kids, 0))):
-        return emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        return emit_instr_line(ir, op_linux_syscall6(), 0, 0, line)
     end
+    let begin = make_label("linux", count(ir))
+    ir = emit_label(ir, begin)
+    let from = count(ir)
     for kid in kids:
-        ir = emit_syscall_value(kid, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_syscall_value(kid, from, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     let later = false
+    let held = false
     let i = count(ir)
     while i > from:
         i = i - 1
         let item = get(ir, i)
-        if item.0 == 0 and item.1 == op_buffer_address() and item.3 == address_for_linux() and later:
-            do set(ir, i, (0, op_buffer_address(), 0, address_held(), 0, "", item.6))
+        if item.0 == 0 and item.1 == op_buffer_address() and item.2 == from:
+            let kind = address_for_linux()
+            if later:
+                kind = address_held()
+                held = true
+            end
+            do set(ir, i, (0, op_buffer_address(), 0, kind, 0, "", item.6))
         end
         later = later or (item.0 == 0 and (item.1 == op_call() or op_takes_heap(item.1)))
+    end
+    ir = emit_instr_line(ir, op_linux_syscall6(), 0, 0, line)
+    if held:
+        do add(ir, (0, op_forget(), 0, forget_held(), 0, begin, line))
     end
     return ir
 end
@@ -2225,27 +2267,37 @@ func linux_goes_on(number):
     return n == 9 or n == 25 or n == 56 or n == 218 or n == 273 or n == 334 or n == 427
 end
 
-func emit_syscall_value(idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+func emit_syscall_value(idx, call, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let node = get(nodes, idx)
     if equal(node.0, "add") or equal(node.0, "sub"):
         for kid in node.2:
-            ir = emit_syscall_value(kid, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+            ir = emit_syscall_value(kid, call, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         end
         return emit_instr_line(ir, opcode_for_binop(node.0), 0, 0, node.3)
     end
     ir = emit_expr(idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if equal(node.0, "call") and equal(get(node.1, 0), "buffer_address"):
-        do set(ir, count(ir) - 1, (0, op_buffer_address(), 0, address_for_linux(), 0, "", node.3))
+        do set(ir, count(ir) - 1, (0, op_buffer_address(), call, address_for_linux(), 0, "", node.3))
     end
     return ir
 end
 
--- Gives each address that is held a slot of its own behind the others.
+-- Gives each address that is held a slot of its own behind the others, and the forget behind
+-- its call the first of the slots that were given since the call's values began: the code as
+-- it is by now is counted, without what was dropped as never reached (drop_dead_code).
 func number_held_addresses(code, slot):
     for i, instr in code:
         if instr.0 == op_buffer_address() and instr.2 == address_held():
             do set(code, i, (instr.0, slot, instr.2))
             slot = slot + 1
+        elif instr.0 == op_forget() and instr.2 == forget_held():
+            let first = slot
+            for k in instr.1 until i:
+                if get(code, k).0 == op_buffer_address() and get(code, k).2 == address_held():
+                    first = first - 1
+                end
+            end
+            do set(code, i, (instr.0, first, 0))
         end
     end
     return slot
@@ -2271,8 +2323,7 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
         return emit_word(name, call_node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     if equal(name, "linux_syscall6"):
-        ir = emit_syscall(kids, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_linux_syscall6(), 0, 0, call_line)
+        return emit_syscall(kids, call_line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if emits_core_call(call_node_idx, nodes, get(poly, caller_inst_idx)):
@@ -2882,7 +2933,13 @@ func emit_stmt(stmt_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
             return emit_let_parts(atoms, get(kids, 0), line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         end
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        ir = emit_instr_line(ir, op_store_local(), env.2, 0, line)
+        -- What a do threw away has a name with a blank in front (retag_do_calls): its slot is
+        -- no root, the store's second operand, or the value would stay until its block ends.
+        let thrown = 0
+        if index(get(atoms, 0), 0) == ' ':
+            thrown = 1
+        end
+        ir = emit_instr_line(ir, op_store_local(), env.2, thrown, line)
         return env_let(env, get(atoms, 0))
     end
     if equal(tag, "assign"):

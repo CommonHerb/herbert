@@ -20,9 +20,7 @@ chance, in calls that stop by themselves and say why.
 - `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator,
   by words, or whole as a number; trimmed, cut to its first letters, made capitals; columns filled by
   letters or with a number; a span of a buffer read for a byte, a field or a number
-  with the 2^63 check; and text, numbers and tenths written into a fixed buffer at an offset. The readers take nothing
-  from the heap, the writers nothing while the buffer has room, and `text_string` and `text_upper` make a new string at
-  every call. And, for [the everyday
+  with the 2^63 check; and text, numbers and tenths written into a fixed buffer at an offset. And, for [the everyday
   library](#the-everyday-library), text looked for in a text, taken apart into arrays of pieces, lines or words, parted
   into lines that fit a width, and made in columns, small letters or with commas; and numbers with a point, held without
   it. Requires `linux.herb`. Used by the everyday programs, knock, Scope and Scope's helper, by the `herbert` command, the
@@ -47,11 +45,10 @@ chance, in calls that stop by themselves and say why.
 - `json.herb`: JSON, the format feeds and web services speak, [tabled below](#jsonherb): a file or a text read whole and
   asked by paths (`"items.0.title"`), put into, and written. What is not JSON stops the program with its line, its
   column and what was wanted there. Requires `linux.herb`, `text.herb` and `files.herb`. Used by feedsheet and weather.
-- `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb):
-  the 32 bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A
-  `Sha256` record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs, so working
-  one out allocates nothing. Requires `linux.herb`. Used by the seed maker (`tools/reseed.herb`) and its checks, and by
-  `files_checksum`.
+- `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb): the 32
+  bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A `Sha256`
+  record (`sha256_new()`, once) holds the standard's tables and the room one checksum needs. Requires `linux.herb`. Used
+  by the seed maker (`tools/reseed.herb`) and its checks, and by `files_checksum`.
 - `folder.herb`: a folder a program makes for its own work, and the removing of it, [tabled below](#folderherb).
   `folder_own` makes a new folder, named for the process, that only its owner may look in, and keeps open the folder
   it made it in. `folder_remove` removes one name inside an open folder with everything under it and reaches nothing
@@ -74,8 +71,8 @@ chance, in calls that stop by themselves and say why.
 - `net.herb`: strict dotted IPv4, port and time-limit parsing, and a TCP knock:
   answered, refused, no answer, unreachable or a named error, within a time
   limit, never sending a byte, the socket closed on every path. A `Net` record
-  (`net_new()`, once) holds the state and every buffer a knock uses, so a knock
-  allocates nothing. Addresses only, no names. `net_knock` waits for the
+  (`net_new()`, once) holds the state and every buffer a knock uses.
+  Addresses only, no names. `net_knock` waits for the
   answer; `net_start`, `net_check`, `net_left` and `net_stop` knock without
   waiting, for a program that must keep going meanwhile. `net_start_reading`
   knocks without waiting too and, once the connection is taken, reads what the
@@ -89,7 +86,7 @@ chance, in calls that stop by themselves and say why.
   processor and memory counts from `/proc/stat` and `/proc/meminfo`, and the
   first line of a name file, read a byte at a time through one fixed 4096-byte
   chunk, only the first 1 MiB of a file looked at, with a `FiguresScan` record
-  (`figures_scan_new()`, once) so reading again allocates nothing; how full the
+  (`figures_scan_new()`, once); how full the
   disk holding a path is (`statfs`, worked out as `df` does, in a `FiguresDisk`);
   the drive's and the processor's temperatures from Linux's hwmon files, found
   once at startup (`FiguresHeat`), with the drive's limits and colour bands; and
@@ -134,7 +131,7 @@ chance, in calls that stop by themselves and say why.
   and decimal numbers, rendered without temporary per-frame strings.
 - `grid_map.herb`: bounded rectangular ASCII tile maps with enclosure, unique
   spawn and reachable collectible checks. Used by the maze.
-- `utf8.herb`: strict scalar decoding/encoding in buffers, without allocation or normalization. Used by Notes. (A
+- `utf8.herb`: strict scalar decoding/encoding in buffers, without normalization. Used by Notes. (A
   string is asked with `text_is_utf8`.)
 - `unicode_tables.herb` and `unicode_grapheme.herb`: pinned Unicode 18 data and
   extended grapheme boundaries. Data provenance and regeneration are documented
@@ -165,7 +162,7 @@ chance, in calls that stop by themselves and say why.
   and reusable atomic plain-text checkpoints. Copies persist until explicit user
   cleanup; reopening never adopts the original document. `recovery_reset(r)` ends
   a session so the next checkpoint starts a new one beside whichever document it
-  names, without allocating. See the Notes guide.
+  names. See the Notes guide.
 - `file_io.herb`: open a bounded regular file and save through an exclusive
   temporary file and atomic rename in its opened directory. Detected external
   changes are refused, with one exception a caller asks for: `file_recheck(f)`,
@@ -192,8 +189,8 @@ chance, in calls that stop by themselves and say why.
   A handle is a `File` record: `f.state` is a record in it (directory
   descriptor, last status, counts, mode), `f.bytes` holds the loaded bytes and
   `f.path` the NUL-terminated path; the stat buffers keep the kernel's layout.
-  `file_new(capacity)` allocates a handle's storage once and `file_load(f, path,
-  count)` loads a document into it, again and again, without allocating;
+  `file_new(capacity)` makes a handle's storage once and `file_load(f, path,
+  count)` loads a document into it, again and again;
   `file_open(path, capacity)` does both from a path string. `file_load`
   changes the handle only once the file is one it will read, or missing (a new
   document): it checks the path (22, then 36 for a leaf over 255 bytes, so a
@@ -228,11 +225,11 @@ provide general reusable memory and the Linux x86-64 boundary:
 
 | Primitive | Contract |
 | --- | --- |
-| `buffer_length(b)` | Current logical byte count, with no copy/allocation. |
+| `buffer_length(b)` | Current logical byte count. |
 | `buffer_get(b, i)` | Byte at `i`; fails with a located bounds diagnostic outside the logical length. |
-| `buffer_set(b, i, byte)` | Replace an existing byte; validates index and 0..255 value, returns the byte; does not grow or allocate. Aliases see the change. |
-| `buffer_copy(dst, at, src, from, n)` | Move `n` bytes from `src[from..)` to `dst[at..)`, returning `n`; both spans are checked against the initialized lengths before any byte moves (destination first; a located bounds diagnostic names the first position outside the buffer); overlap-safe in both directions; does not grow or allocate. |
-| `buffer_fill(b, n, v)` | Append `n` copies of the byte `v` (what `n` appends would leave), returning `n`; the value is checked first (0..255, the located append diagnostic); one allocation sized to the need when the capacity is exceeded, so a fresh buffer filled once with 4 bytes or more takes its size once. |
+| `buffer_set(b, i, byte)` | Replace an existing byte; validates index and 0..255 value, returns the byte; never grows the buffer. Aliases see the change. |
+| `buffer_copy(dst, at, src, from, n)` | Move `n` bytes from `src[from..)` to `dst[at..)`, returning `n`; both spans are checked against the initialized lengths before any byte moves (destination first; a located bounds diagnostic names the first position outside the buffer); overlap-safe in both directions; never grows a buffer. |
+| `buffer_fill(b, n, v)` | Append `n` copies of the byte `v` (what `n` appends would leave), returning `n`; the value is checked first (0..255, the located append diagnostic); one allocation sized to the need when the capacity is exceeded, so a fresh buffer filled once takes its size once. |
 | `buffer_address(b)` | **Unsafe address** of its bytes. A buffer that has grown has them elsewhere: take it again. Straight in a call of `linux_syscall6` it is good for that call; put anywhere else it keeps those bytes for the whole run ([the guide](../docs/LANGUAGE.md)). An empty buffer's leads to nothing. |
 | `linux_syscall6(n, a1, a2, a3, a4, a5, a6)` | **Unsafe** raw Linux/x86-64 system call, all arguments and the result are ints, 64 bits each. Unused arguments are normally zero. |
 
@@ -375,11 +372,18 @@ instead, with `use files` as well:
   does no harm in this library ([the rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy` stop
   the program. A place below zero is not the beginning: for the last 80 bytes of a text write `let at = count(s) - 80`
   and then `if at < 0: at = 0 end`.
-- **Memory** that a program can no longer reach is used again, and there is nothing to write for it; what it can reach
-  has 3.5 GiB in all. A file read as text takes twice its size while it is read, and its lines 16 bytes and more for
-  each besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not. A line, a piece or a word is
-  a cut of its text and keeps no more of it than itself, but it stays where it is, and what is free around it can be too
-  small for the next file: to keep a few of each of many files for long, copy them, `concat(line)`.
+- **Memory** that a program can no longer reach is used again, and there is nothing to write for it: a clock that writes
+  date and time every second comes to some 140 MB in its first days and stays there. What a program holds at once has
+  3.5 GiB in all. A file read as text takes twice its size while it is read, and its lines 16 bytes and more for each
+  besides, so a file of 50,000,000 empty lines fits and one of 100,000,000 does not. A line, a piece or a word is a cut
+  of its text. To keep one of each of thousands of files, copy it, `concat(line)`: the cuts leave holes between them
+  that the next file does not fit into. ([The language guide](../docs/LANGUAGE.md), Memory, has the sizes and the
+  times.)
+- **A large file.** `files_read` takes a file of up to 1.87 GB, and `program_input` too, but from a pipe less than 1
+  GiB. A program that needs 2 or 3 GB of standard input as one text writes
+  `linux_input(stdin_read(), "cannot read the input\n")` in its `main`. One that only goes through its input, however
+  large, reads it in steps, as [the program that reads for ever](#textherb) does. For a file that one opens it first,
+  `let file = linux_open(linux_cstring(path), linux_o_cloexec(), 0)`, and reads from `file` instead of 0.
 - **Not here yet,** and coming to the language or to this library: numbers with a point.
 
 Programs written on it, to read or to start from: [election](../examples/election.md), [overdue](../examples/overdue.md)
@@ -392,8 +396,12 @@ window).
 Results in parentheses are tuples, read with `.0`, `.1`, ... or given names, `let ok, value = text_number(s)`; a function
 that gives *nothing* is called with `do`. "-errno" is Linux's raw error, which `linux_error` tells from a result. A
 *span* is the buffer `b` from `at` up to `stop`, `stop` not included. A *path* is a NUL-terminated buffer
-(`linux_cstring(s)` makes one). Functions marked *allocates* make something new at each call. Its memory
-is used again once the program lets go of it; at every frame, a buffer that was made once is faster.
+(`linux_cstring(s)` makes one).
+
+**Memory.** What a function makes is used again once the program lets go of it, so the tables say nothing of it but
+where it is large. Three hold some for the whole run, for they put an address where it is kept:
+[`child_argument`](#childherb) the argument, [`fault_ready`](#faultherb) the filter, and `file_save` the bytes it is
+given, but only when it could not confirm the save before.
 
 **Below zero, in every unit:** a count or a width counts as 0, so `text_first(s, -1)` and `text_repeat(s, -1)` are
 empty, and in a column of width -1 a text stands as it is. A place or a piece is one that is not there, as one past the
@@ -419,22 +427,22 @@ a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 o
 | `linux_error(r)` | true when `r` is a raw -errno (-4095 to -1) |
 | `linux_largest()` | 9223372036854775807, 2^63 - 1: the largest number there is |
 | `linux_die(message)` | never comes back: writes `message` (a string; include the newline) to stderr and exits 1. So `do linux_die(m)` may end a function or an arm that gives anything |
-| `linux_buffer(size)` | a buffer of `size` zero bytes; *allocates* |
+| `linux_buffer(size)` | a buffer of `size` zero bytes |
 | `linux_range(b, offset, size)` | true when `size` bytes from `offset` lie inside `b` |
 | `linux_require_range(b, offset, size)` | nothing, or stops the program with `linux: byte-buffer range is outside its allocation` |
 | `linux_u16(b, o)`, `linux_u32(b, o)`, `linux_u64(b, o)` | the little-endian field at `o` |
 | `linux_put16(b, o, v)`, `linux_put32(b, o, v)`, `linux_put64(b, o, v)` | nothing: stores the low bits of `v` at `o`, little-endian |
 | `linux_copy(dst, offset, src, from, n)` | nothing: moves `n` bytes, overlap-safe |
 | `linux_text(dst, offset, s)` | nothing: the bytes of string `s` into `dst` at `offset` (`text_put` also gives the offset after) |
-| `linux_cstring(s)` | a path: `s` and a NUL; *allocates* |
+| `linux_cstring(s)` | a path: `s` and a NUL |
 | `linux_decimal(b, offset, n)` | the offset after `n` written in decimal, a minus sign first when it is below zero (the same as `text_put_whole`) |
 | `linux_nul_end(b, from, limit)` | the first NUL at or after `from`, or `limit` |
-| `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno, or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. *Allocates* `cap` bytes, however small the file |
-| `linux_environment()` | the environment as a buffer, read once; *allocates* 1 MiB, and one that is larger stops the program |
-| `linux_env(env, name)` | the value of `name` in `env`, `""` when absent or empty; *allocates* |
-| `linux_hostname()` | the host name; *allocates* |
-| `linux_arguments()` | (buffer, size): the command line, read once; *allocates* 64 KiB, and one that is longer, the program's name and a byte behind each argument counted, stops the program. [`program_arguments`](#programherb) takes any |
-| `linux_argument(args, k)` | argument `k` (0 is the program) as a string, `""` when missing or empty; *allocates* |
+| `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno, or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. It takes `cap` bytes, however small the file |
+| `linux_environment()` | the environment as a buffer, read once; it takes 1 MiB, and one that is larger stops the program |
+| `linux_env(env, name)` | the value of `name` in `env`, `""` when absent or empty |
+| `linux_hostname()` | the host name |
+| `linux_arguments()` | (buffer, size): the command line, read once; it takes 64 KiB, and one that is longer, the program's name and a byte behind each argument counted, stops the program. [`program_arguments`](#programherb) takes any |
+| `linux_argument(args, k)` | argument `k` (0 is the program) as a string, `""` when missing or empty |
 | `linux_argument_count(args)` | how many arguments there are, the program included (1 when none was given) |
 | `linux_clock_ms(clockbuf)`, `linux_clock_us(clockbuf)` | milliseconds, microseconds, on the monotonic clock (`clockbuf` at least 16 bytes), or -errno. It counts from no fixed moment: it is for lengths of time, never for the time of day |
 | `linux_poll(fd, pollbuf, events, timeout)` | the events ready on `fd`, 0 after `timeout` ms (below zero: it waits without end; past 2^31 - 1, nearly 25 days, it is that), or -errno (`pollbuf` 8 bytes) |
@@ -453,8 +461,8 @@ a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 o
 | `linux_input(read, message)` | the text that was read: `linux_input(stdin_read(), message)` in `main`; a failed read ends the program as `linux_die(message)` does |
 | `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0, from any function; like `linux_die` it never comes back. A write that fails ends it with status 1 and no message, as `print`'s does |
 | `linux_fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. Like `linux_die` it never comes back |
-| `linux_program_name()` | the name the program was started by, without its folders; *allocates* |
-| `linux_one_line(s)` | `s` with its newlines, tabs and escape codes written out (`\n`, `\x1b`), as `linux_fail` shows every message; *allocates* |
+| `linux_program_name()` | the name the program was started by, without its folders |
+| `linux_one_line(s)` | `s` with its newlines, tabs and escape codes written out (`\n`, `\x1b`), as `linux_fail` shows every message |
 | `linux_close(fd)` | close(2): 0 or -errno |
 | `linux_fstat(fd, answer)` | fstat(2) into `answer` (144 bytes; st_mode is `linux_u32(answer, 24)`): 0 or -errno |
 | `linux_statfs(path, answer)` | statfs(2) into `answer` (120 bytes): 0 or -errno |
@@ -495,7 +503,7 @@ or an array of them. What `linux_read` fills is a *buffer*, and a span is a part
 
 Times and lengths of time are read and written by [clock.herb](#clockherb).
 
-**Making a string** (each *allocates*, every call)
+**Making a string**
 
 | Function | Gives |
 | --- | --- |
@@ -504,7 +512,7 @@ Times and lengths of time are read and written by [clock.herb](#clockherb).
 
 **Taking a string apart and making one to show** ([the everyday
 library](#the-everyday-library)). A *mark* is a string of one letter or more (`", "`), where a *byte* above is one byte
-(`','`); an empty mark stops the program. Those that give an array or a new string *allocate*.
+(`','`); an empty mark stops the program.
 
 | Function | Gives |
 | --- | --- |
@@ -526,7 +534,7 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_wrapped(s, width)` | an array of lines of at most `width` letters: `s` parted between its words, a word too long cut. Its own line ends stay, and a tab becomes one blank |
 | `text_shown(s)` | `s` in quote marks, cut after 60 letters: how a stop shows a text |
 
-**Adding to a buffer's end** (nothing from the heap while the buffer has room)
+**Adding to a buffer's end**
 
 | Function | Gives |
 | --- | --- |
@@ -567,10 +575,9 @@ screen gives it two columns.
 `text_place` looks for a text inside a text. Whether `p` stands at `at` itself is
 `text_begins(slice(s, at, count(s)), p)`.
 
-All lines, fields or words at once come from `text_lines`, `text_split` and `text_words`. To
-step through them without taking heap, lines are walked with `while at < count(s)`, for a newline at the end starts no
-line; fields with `<=`, or an empty last one is lost. This one prints each field of a line, cut to a column, and how many
-letters it has:
+All lines, fields or words at once come from `text_lines`, `text_split` and `text_words`. To step through them one at a
+time, keeping none, lines are walked with `while at < count(s)`, for a newline at the end starts no line; fields with
+`<=`, or an empty last one is lost. This one prints each field of a line, cut to a column, and how many letters it has:
 
 ```herbert
 use linux, text
@@ -599,7 +606,7 @@ DVOřÁK AT TH    22
 
 **A program that reads for ever** (a pipe, a socket) keeps what it reads in one buffer. A line made a string with
 `text_string` is the plain way to go on; the fast one is to go over the buffer by positions. This one reads lines
-`name|number` from standard input for as long as they come and takes nothing from the heap after it has started:
+`name|number` from standard input for as long as they come, and makes nothing new after it has started:
 
 ```herbert
 use linux, text
@@ -655,8 +662,7 @@ span: here the name goes last on its row, where it needs no column. A name that 
 from 128 to 191.
 
 **Tenths in a column**: `votes` of `total`, in percent, right for a swing below zero too (`/ 10` and `% 10` by hand would
-make -6.8 of -5.2, for `/` rounds down). `b` is made once, `let b = linux_buffer(24)` before the loop, and a row then
-takes nothing from the heap:
+make -6.8 of -5.2, for `/` rounds down). `b` is made once, `let b = linux_buffer(24)` before the loop:
 
 ```
     let stop = text_put_tenths(b, 0, votes * 100, total)
@@ -665,10 +671,9 @@ takes nothing from the heap:
     do extend(out, "%\n")
 ```
 
-A line made of strings and whole numbers is shorter with the language's own `extend` and `concat`
-([the language guide](../docs/LANGUAGE.md), Text). The `text_put` writers are for a buffer written at fixed offsets,
-for tenths, and for a padding width the program works out. A line is built by passing each writer's result on, then
-printed without allocating:
+A line made of strings and whole numbers is shorter with the language's own `extend` and `concat` ([the language
+guide](../docs/LANGUAGE.md), Text). The `text_put` writers are for a buffer written at fixed offsets, for tenths, and
+for a padding width the program works out. A line is built by passing each writer's result on, then printed:
 
 ```herbert
 use linux, text
@@ -689,12 +694,12 @@ prints `up 2 days, 6:05`.
 ### files.herb
 
 Paths are strings, of at most 4,095 bytes. Every function that cannot do its work stops the program and names the file
-and the reason. All allocate. The path comes first: a line of text given in its place, with its line break, is refused as
-the name of a new file.
+and the reason. The path comes first: a line of text given in its place, with its line break, is refused as the name of
+a new file.
 
 | Function | Gives |
 | --- | --- |
-| `files_read(path)` | all of the file as text, byte for byte; a link is followed. Any size up to 1,878,999,999 bytes that the heap still has room for twice; past that it stops and says so, or the program ends out of memory |
+| `files_read(path)` | all of the file as text, byte for byte; a link is followed. Any size that the heap still has room for twice, so 1.87 GB at most; past that it stops and says so, or the program ends out of memory |
 | `files_lines(path)` | an array of its lines, without their newlines (or a carriage return just before one), and without the byte order mark, three bytes nobody sees, that a spreadsheet may put in front of the first |
 | `files_save(path, s)` | nothing: the file is now `s`, whole or not at all: `s` goes into a new file in the same folder, onto the disk, and then takes the name in one step. What it keeps and where it stops is below |
 | `files_add_to(path, s)` | nothing: `s` at the end of the file, which is made when it is not there. `s` brings its own `\n`. Programs that add with this go one after another; where Linux gives no lock for that (some network disks), it stops and adds nothing. Stops at a link, a folder and a file this user may not write. When only a part of `s` fits, the stop says that a part is in the file: it stays there, since taking it out could take another program's text with it. A file it had to make stays too |
@@ -738,16 +743,16 @@ mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, 
 | `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. What comes after the line is still there to read |
 | `program_piped()` | true when standard input is a file or another program, false at a keyboard |
 
-Standard input that cannot be read stops the program with the reason. So do the three that read it when they would wait for
-the keyboard while the window is taken over: there it is [`terminal_ask`](#terminalherb). All allocate. `program_seen` is
-their internal step.
+Standard input that cannot be read stops the program with the reason. So do the three that read it when they would wait
+for the keyboard while the window is taken over: there it is [`terminal_ask`](#terminalherb). `program_seen` is their
+internal step.
 
 ### random.herb
 
 | Function | Gives |
 | --- | --- |
-| `random_new()` | a `Random` with a seed from Linux, another each time, kept in its field `seed`; *allocates* |
-| `random_seeded(seed)` | a `Random` whose every number the seed settles: the same seed, the same run; *allocates* |
+| `random_new()` | a `Random` with a seed from Linux, another each time, kept in its field `seed` |
+| `random_seeded(seed)` | a `Random` whose every number the seed settles: the same seed, the same run |
 | `random_below(r, n)` | a number from 0 up to `n`, `n` left out, each as likely as any other; stops when `n` is below 1 or past 2^62 |
 | `random_pick(r, a)` | one of the things in the array `a`; stops when it is empty |
 | `random_shuffle(r, a)` | nothing: `a` itself put in another order, each as likely as any other |
@@ -788,15 +793,15 @@ With `1.204` for a county's votes it prints the rows before that one and stops: 
 
 | Function | Gives |
 | --- | --- |
-| `csv_read(path)` | the table in the file, a `CsvTable`: `names`, an array of the texts in the first row that has anything in it, and `rows`, an array with an array of cells for every row after it; *allocates* |
-| `csv_table(s)` | the same from the text `s`: `csv_table(program_input())` is what is piped in, and `csv_table("county,votes")` a new table without rows; *allocates* |
-| `csv_there(t, name)` | whether there is a column of that name, for a program that asks before it adds one; stops when there are two; *allocates* |
-| `csv_column(t, name)` | the place of the column of that name, for `get(row, place)`; blanks round the name and capitals (the letters `text_lower` knows) make no difference. Stops when there is none, and says which there are, or when there are two. Ask once, before the loop: it *allocates* |
+| `csv_read(path)` | the table in the file, a `CsvTable`: `names`, an array of the texts in the first row that has anything in it, and `rows`, an array with an array of cells for every row after it |
+| `csv_table(s)` | the same from the text `s`: `csv_table(program_input())` is what is piped in, and `csv_table("county,votes")` a new table without rows |
+| `csv_there(t, name)` | whether there is a column of that name, for a program that asks before it adds one; stops when there are two |
+| `csv_column(t, name)` | the place of the column of that name, for `get(row, place)`; blanks round the name and capitals (the letters `text_lower` knows) make no difference. Stops when there is none, and says which there are, or when there are two. Ask once, before the loop |
 | `csv_whole(t, i, place)` | the whole number in row `i` of `t.rows`, as [`text_to_whole`](#textherb) reads it, blanks round it aside; its stop names the file, the row and the column, and it stops for a row or a column that is not there |
 | `csv_rounded(t, i, place, places)` | any number there, as `text_rounded` reads it: `csv_rounded(t, i, paid, 2)` is an amount in cents |
-| `csv_where(t, i)` | where row `i` of `t.rows` was read, for a stop of your own: `results.csv, row 7`, the number a spreadsheet shows beside it, and `results.csv, new row 1` for one added since. It goes by the place, so ask before rows are taken out or put in another order; *allocates* |
-| `csv_save(path, t)` | nothing: the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops, and leaves the old file as it is, at a row with more cells than there are names, at a name or a row that is not in UTF-8, at two columns of one name, when no column has a name, and at a `t.mark` that is none of the three; *allocates* |
-| `csv_written(t)` | the same as a text, to print or to send on; *allocates* |
+| `csv_where(t, i)` | where row `i` of `t.rows` was read, for a stop of your own: `results.csv, row 7`, the number a spreadsheet shows beside it, and `results.csv, new row 1` for one added since. It goes by the place, so ask before rows are taken out or put in another order |
+| `csv_save(path, t)` | nothing: the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops, and leaves the old file as it is, at a row with more cells than there are names, at a name or a row that is not in UTF-8, at two columns of one name, when no column has a name, and at a `t.mark` that is none of the three |
+| `csv_written(t)` | the same as a text, to print or to send on |
 
 Names and rows are arrays like any others, so a column is added by a name and a cell for every row, and a row by its
 cells in order. A program that adds a column and saves the file finds it there the next time, so it asks first. To add to
@@ -1011,14 +1016,14 @@ Its next moment is counted from now, not from the last one: a loop that is alway
 
 | Function | Gives |
 | --- | --- |
-| `terminal_open()` | takes the window over and gives a `Terminal`, whose fields `wide` and `high` say how many letters and lines it has now. Stops when there is no terminal, and when it is taken over already; *allocates* |
+| `terminal_open()` | takes the window over and gives a `Terminal`, whose fields `wide` and `high` say how many letters and lines it has now. Stops when there is no terminal, and when it is taken over already |
 | `terminal_draw(screen, page)` | nothing: `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit, but for letters that take two columns. Drawn over the old page in one piece, so nothing flickers |
 | `terminal_key(screen)` | the next key, as text, however long it takes: the letter itself (`"a"`, `"é"`, `" "`), or its name: `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"home"`, `"end"`, `"page up"`, `"page down"`. Also `"resize"` when the window has another size, or the program was halted and goes on |
 | `terminal_key_until(screen, moment)` | the same, but `""` once it is that moment, as [`clock_milliseconds()`](#clockherb) counts: 1000 of them are a second. A key that is waiting by then is for the next call |
 | `terminal_ask(screen, prompt)` | (more, line), as `program_ask` gives it: the line typed at the bottom of the window, up to Enter, which may be empty; (false, "") when Escape is pressed. Backspace takes back a letter. A long text that is pasted shows when all of it has come |
 | `terminal_menu(screen, title, choices)` | the place in the array `choices`, from 0, of the one taken with the arrows and Enter; -1 when Escape is pressed. It starts at the first one, every time it is called, so it is for taking one thing and not for marking many. Longer than the window, it moves along. Stops when there is nothing to choose from |
 | `terminal_close(screen)` | nothing: the window as it was, and then what the program printed meanwhile. For a program that goes on after it: one that only ends need not call it |
-| `terminal_paint(s, style)` | `s` in a style of plain words: `"red"`, `"bold green"`, `"white on red"`. The colours are black, red, green, yellow, blue, purple, cyan, white and grey. Any other style stops the program: `""`, `"red on"`, two colours for one thing. It needs no `terminal_open`, and then gives plain `s` when standard output is no terminal; *allocates* |
+| `terminal_paint(s, style)` | `s` in a style of plain words: `"red"`, `"bold green"`, `"white on red"`. The colours are black, red, green, yellow, blue, purple, cyan, white and grey. Any other style stops the program: `""`, `"red on"`, two colours for one thing. It needs no `terminal_open`, and then gives plain `s` when standard output is no terminal |
 
 A list to pick from. This one shows what is in the folder where it is started, and then the text of the file taken:
 
@@ -1068,10 +1073,9 @@ as `\n`), and one half of it may be the name of another file.
 - **Keys not told** (F1, Ctrl with a letter, Alt, the mouse) are passed over whole. Shift or Ctrl held with an arrow
   changes nothing.
 
-A page drawn again takes nothing from the heap; `terminal_paint` makes a new text every time. `terminal_take`,
-`terminal_is`, `terminal_control`, `terminal_place`, `terminal_split`, `terminal_give_back`, `terminal_least`,
-`terminal_measure`, `terminal_send`, `terminal_byte`, `terminal_name`, `terminal_escape`, `terminal_fill`,
-`terminal_lay`, `terminal_one_line`, `terminal_no_style` and `terminal_colour` are its internal steps.
+`terminal_take`, `terminal_is`, `terminal_control`, `terminal_place`, `terminal_split`, `terminal_give_back`,
+`terminal_least`, `terminal_measure`, `terminal_send`, `terminal_byte`, `terminal_name`, `terminal_escape`,
+`terminal_fill`, `terminal_lay`, `terminal_one_line`, `terminal_no_style` and `terminal_colour` are its internal steps.
 
 ### json.herb
 
@@ -1185,9 +1189,9 @@ Its internal steps are the names not in the table.
 
 | Function | Gives |
 | --- | --- |
-| `sha256_new()` | a `Sha256`: the standard's tables and the room one checksum needs; *allocates* |
+| `sha256_new()` | a `Sha256`: the standard's tables and the room one checksum needs |
 | `sha256_of(s, data, from, count)` | nothing: works out the checksum of the `count` bytes of `data` from `from` (which must lie inside `data`) and keeps it in `s` |
-| `sha256_hex(s)` | the checksum last worked out, as a string of 64 hex digits (`0`-`9`, `a`-`f`); *allocates* |
+| `sha256_hex(s)` | the checksum last worked out, as a string of 64 hex digits (`0`-`9`, `a`-`f`) |
 | `sha256_put_hex(s, out, at)` | the offset after those 64 digits, written into `out` at `at` |
 | `sha256_byte(s, i)` | byte `i`, 0 to 31, of the checksum last worked out |
 
@@ -1211,9 +1215,9 @@ end
 
 | Function | Gives |
 | --- | --- |
-| `folder_own(under, stem)` | (status, path, name, dirfd): a new folder `under/stem-NUMBER` (strings) that only its owner may look in, NUMBER being the process's, then with `-2` to `-20` after it when the name is taken. `dirfd` is the folder at `under`, open (it may be reached through a link): `folder_remove(dirfd, linux_cstring(name))` takes the new folder away again. Status 0, or -errno with both strings empty and the same -errno for `dirfd` (-17 when twenty are in the way); *allocates* |
+| `folder_own(under, stem)` | (status, path, name, dirfd): a new folder `under/stem-NUMBER` (strings) that only its owner may look in, NUMBER being the process's, then with `-2` to `-20` after it when the name is taken. `dirfd` is the folder at `under`, open (it may be reached through a link): `folder_remove(dirfd, linux_cstring(name))` takes the new folder away again. Status 0, or -errno with both strings empty and the same -errno for `dirfd` (-17 when twenty are in the way) |
 | `folder_open(path)` | a descriptor for the folder at `path`, or -errno; a link, even to a folder, and anything that is not a folder are -20 |
-| `folder_remove(dirfd, name)` | 0 once what is called `name` inside the open folder `dirfd` is gone, a folder with everything under it, or -errno, some of it perhaps removed by then. `name` is a path of one name: an empty name, `.`, `..` and a name with a slash are -22, a `dirfd` that is not a descriptor -9, a name that is not there -2, folders more than 100 deep -40, and a folder where something is mounted is left with all that is in it, -18; *allocates* |
+| `folder_remove(dirfd, name)` | 0 once what is called `name` inside the open folder `dirfd` is gone, a folder with everything under it, or -errno, some of it perhaps removed by then. `name` is a path of one name: an empty name, `.`, `..` and a name with a slash are -22, a `dirfd` that is not a descriptor -9, a name that is not there -2, folders more than 100 deep -40, and a folder where something is mounted is left with all that is in it, -18 |
 | `folder_dots(b, at)` | true when the NUL-terminated name at `at` in `b` is `.` or `..` |
 
 `folder_remove_at` is its internal step.
@@ -1222,9 +1226,9 @@ end
 
 | Function | Gives |
 | --- | --- |
-| `child_new()` | a `Child`: the room Linux answers in. `c.none` is the empty path, for a folder or a file not given; `c.peak` is the last program's peak memory in KiB as Linux reports it, which is for holding a program to a ceiling of tens of MiB or more: it is often 0 for a very small program; *allocates* |
-| `child_arguments(count)` | room for `count` arguments, the program's own name the first; *allocates* |
-| `child_argument(argv, i, value)` | nothing: makes the path `value` argument `i` of `argv` (what is appended to `value` afterwards is not seen); an `i` that `argv` has no room for stops the program |
+| `child_new()` | a `Child`: the room Linux answers in. `c.none` is the empty path, for a folder or a file not given; `c.peak` is the last program's peak memory in KiB as Linux reports it, which is for holding a program to a ceiling of tens of MiB or more: it is often 0 for a very small program |
+| `child_arguments(count)` | room for `count` arguments, the program's own name the first |
+| `child_argument(argv, i, value)` | nothing: makes the path `value` argument `i` of `argv` (what is appended to `value` afterwards is not seen); an `i` that `argv` has no room for stops the program. `value` stays for the whole run, its length and some 40 bytes: a program that starts others for years makes the arguments that stay the same once |
 | `child_run(c, folder, path, argv, input, output, errors, seconds)` | (how, value) once the program at `path` has ended: (0, its exit status), (1, the signal that ended it; 14 is the time limit of `seconds`, 0 or below for none), (2, 0) when it could not be started, (3, 0) when its folder could not be entered or a file opened, (4, 0) when Linux made no new process. `folder`, `input`, `output` and `errors` are paths or `c.none`; `folder` is entered first, so the others are looked up from there. The caller's own standard input, output and error may be closed |
 
 `child_point` and `child_high` are its internal steps.
@@ -1239,11 +1243,11 @@ failed call, and by `checks/helper.herb`, which fails the helper's accepts.
 
 | Function | Gives |
 | --- | --- |
-| `fault_new()` | a `Fault` that fails nothing yet (it stops a program that calls Linux the 32-bit way); *allocates* |
+| `fault_new()` | a `Fault` that fails nothing yet (it stops a program that calls Linux the 32-bit way) |
 | `fault_fail(f, number, error)` | 0, or 0 - 22 when `error` is past 4095 or `f` is full: every call `number` gives `error` and is not done (error 0: gives 0, not done) |
 | `fault_fail_equal(f, number, error, arg, value)` | the same, only when argument `arg` (0 to 5) is exactly `value`, all 64 bits |
 | `fault_fail_above(f, number, error, arg, value)` | the same, only when argument `arg` is above `value`, unsigned (a descriptor above 2: any but the first three) |
-| `fault_ready(f)` | the address of the finished filter; rules may be added after and it called again |
+| `fault_ready(f)` | the address of the finished filter; rules may be added after and it called again. The filter stays for the whole run, some 4 KB for each new `Fault` |
 | `fault_start(program)` | 0 or -errno: the filter is on this program, for good, and for everything it starts |
 
 `fault_put` and `fault_room` are its internal steps. A filter sees an argument's whole 64-bit register, while Linux
@@ -1258,7 +1262,7 @@ an accent typed on its own with its letter. Requires `linux.herb` and `text.herb
 
 | Function | Gives |
 | --- | --- |
-| `stage_new(wide, high)` | a `Stage`, twice: `s.on` is true in the program, which now has a terminal of its own, and false in the check; *allocates*, and so does all of this |
+| `stage_new(wide, high)` | a `Stage`, twice: `s.on` is true in the program, which now has a terminal of its own, and false in the check |
 | `stage_wait(s, words)` | nothing, once `words` stand on a line of a finished page; after 20 seconds the check ends and shows the page |
 | `stage_press(s, keys)`, `stage_signal(s, signal)`, `stage_size(s, wide, high)` | keys typed, a signal to the program, another size of the window |
 | `stage_look(s)`, `stage_line(s, row)` | nothing, the page printed, each line between two bars; one line of it as text |
@@ -1269,17 +1273,17 @@ steps.
 
 ### figures.herb
 
-Readings allocate nothing once their record is made; the records' constructors and `figures_heat_find` allocate,
-at startup. Temperatures are in millidegrees Celsius, as Linux gives them.
+Make the records once, at startup, and read into them as often as you like. Temperatures are in millidegrees Celsius, as
+Linux gives them.
 
 | Function | Gives |
 | --- | --- |
-| `figures_scan_new()` | a `FiguresScan` for reading `/proc` files; *allocates* |
+| `figures_scan_new()` | a `FiguresScan` for reading `/proc` files |
 | `figures_read_stat(scan, path)` | (readable, total, busy) from a `/proc/stat` file: the first eight counters' sum, and it less idle and iowait; the eight counters stay in `scan.counts` |
 | `figures_read_meminfo(scan, path)` | (usable, MemTotal, MemAvailable) in KiB from a `/proc/meminfo` file; a total of zero is unusable |
 | `figures_read_name(scan, path)` | the length of the name file's first line, cut at 64 bytes, into `scan.name`; 0 when unreadable |
 | `figures_percent(part, whole)` | `part / whole` as a whole percent, a half rounding up, exact however large they are (`whole` above 0, `part` from 0 to `whole`) |
-| `figures_disk_new(path)` | a `FiguresDisk` for the disk holding `path` (`""` for none: statfs refuses it); *allocates* |
+| `figures_disk_new(path)` | a `FiguresDisk` for the disk holding `path` (`""` for none: statfs refuses it) |
 | `figures_statfs(disk)` | (asked, blocks, bfree, bavail, frsize) from statfs, f_bsize for an f_frsize of 0 |
 | `figures_disk_figures(disk, ok, blocks, bfree, bavail, frsize)` | nothing: sets `disk.state` (1 shown, 2 not), `used` and `avail` (blocks), `percent`, `size` and `free` (KiB), as `df` works them out |
 | `figures_disk_read(disk)` | nothing: the two above, again |
@@ -1289,8 +1293,8 @@ at startup. Temperatures are in millidegrees Celsius, as Linux gives them.
 | `figures_read_value(path, b)` | (plain, value): a file holding one whole number and at most one newline |
 | `figures_hwmon_path(b, root, which, file)` | the offset of the NUL after `root/hwmonN/file`, written into `b` |
 | `figures_hwmon_name(path, b)` | the length of a hwmon name file, less one newline; 0 when unreadable |
-| `figures_heat_new()`, `figures_sensor_new()` | a `FiguresHeat` (drive, processor, a 32-byte line) with nothing found, and one `FiguresSensor`; *allocate* |
-| `figures_heat_find(heat, root)` | nothing: finds the first `nvme` and the first `k10temp` (else `coretemp`) in `root/hwmon0` to `hwmon63`, and the drive's `temp1_max` and `temp1_crit` (0 for none: missing, not plain, 0 or above 200000); *allocates* |
+| `figures_heat_new()`, `figures_sensor_new()` | a `FiguresHeat` (drive, processor, a 32-byte line) with nothing found, and one `FiguresSensor` |
+| `figures_heat_find(heat, root)` | nothing: finds the first `nvme` and the first `k10temp` (else `coretemp`) in `root/hwmon0` to `hwmon63`, and the drive's `temp1_max` and `temp1_crit` (0 for none: missing, not plain, 0 or above 200000) |
 | `figures_sensor_found(sensor, root, which, kind)`, `figures_limit(path, b)` | its steps: a sensor found at `hwmonN` (kind 1 nvme, 2 k10temp, 3 coretemp); a limit read |
 | `figures_sensor_read(sensor, b)`, `figures_heat_read(heat)` | nothing: a sensor's `temp1_input` again (state 1 and `reading`, or 2 for n/a); both of them |
 | `figures_degrees(milli)` | whole degrees, a half rounding up |
@@ -1298,7 +1302,7 @@ at startup. Temperatures are in millidegrees Celsius, as Linux gives them.
 | `figures_reply_longest()` | 150: the longest version-2 line, its newline included |
 | `figures_reply_put(b, cpu, memory, disk, drive)` | the length of the version-2 line written into `b` from 0, for two readings as `figures_read_stat` and `figures_read_meminfo` give them, a `FiguresDisk` and the drive's `FiguresSensor` |
 | `figures_put_half(b, at, reading)`, `figures_put_drive(b, at, drive)` | its steps: a part, two numbers or `unavailable`; the drive's part |
-| `figures_reply_new()` | a `FiguresReply` to read replies into; *allocates* |
+| `figures_reply_new()` | a `FiguresReply` to read replies into |
 | `figures_reply_read(r, b, n)` | true when the first `n` bytes of `b` are exactly a line of version 1 or 2, within its rules, and `r` then filled (`version`, `cpu`, `total`, `busy`, `memory`, `mem_total`, `mem_available`, `disk`, `used`, `free`, `drive` 0 none, 1 n/a, 2 `reading` and `limit`) |
 | `figures_reply_half(b, at, stop)`, `figures_reply_space(b, at, stop)` | its steps: one part (well-formed, given, first, second, next); a space next |
 

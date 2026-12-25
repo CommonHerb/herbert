@@ -224,12 +224,14 @@ as text. The first call that needs one, or the first map, has that text parsed b
 from there on its functions are like any others: one copy for each list of types, and nothing of what is not called. So a
 program without them is the same bytes as if they were not there. Which function a word calls, its types say
 (`nc_core_pick`), in each copy anew; `same`, `before` and `put` for a tuple or a record are written as text on the spot,
-one for each type (`nc_core_shape`); `same` for a record asks first whether the two are one and the same (`core_one`, a
-word of the core's own that is one comparison of two words). A map is a record of the core's, of four arrays and a
-count, whose key and value types are put in where it is made. A record that can hold others of its own kind would have
+one for each type (`nc_core_shape`); `same` for a record asks first whether the two are one and the same, which they are
+when they lie in one place (`core_place`), since nothing moves. A map is a record of the core's, of four arrays and a
+count, whose key and value types are put in where it is made. A key that is taken out leaves a key and a value that hold
+nothing (`core_blank`: every word of them is 0), which nobody reads again; `core_rebuild` alone closes such gaps, and
+takes smaller arrays when most of the places are gaps. A record that can hold others of its own kind would have
 `put` call itself as deep as the tree goes, so there it only notes the record and where in the text it belongs, and one
-loop with a list of its own on the heap writes them out, and stops at one that comes again inside itself
-(`nc_core_put_kin`, `core_walk`). Two things follow for whoever changes this:
+loop with a list of its own on the heap writes them out, and stops at one that comes again inside itself, which it knows
+by its place too (`nc_core_put_kin`, `core_walk`). Two things follow for whoever changes this:
 
 - Nobody has seen the core's lines. A function of it that can stop the program takes the line of the call as one
   parameter more, which lowering adds, and a refusal inside one is told at the call that led there (`say_own_place`).
@@ -258,8 +260,15 @@ order comes from the program alone, so a change to inference moves no byte of a 
 A program that takes heap carries a collector, `stack/heap.herb`, ordinary Herbert that the compiler compiles behind the
 program's own functions (`nc_heap_join`). An instruction that takes heap moves r14 up to at most r15. When there is no
 room it calls the **doorway** (`nc_emit_heap_doorway`), which calls `heap_need`: a hole among what is free, or more of the
-heap, or a collection first. Nothing moves and no value carries anything for it. A program that takes less than 128 MiB
-never collects; its cost is some 15 KB in its file, the collector and the table below.
+heap, or a collection first. Nothing moves and no value carries anything for it.
+
+The first collection comes when 128 MiB have been **handed out**, and `heap_pace` says when the next does. What is
+handed out is room, and input counts as well. A block of more than 32 KiB has a room of its own size; a smaller one
+takes up to 1 MiB, for itself and those behind it, and what is left over at the end of that counts too: so a program
+whose own texts and records come to a little less than 128 MiB may collect. One that never does pays 16 to 50 KB in its
+file, the collector and the table below (86 for the compiler itself), the steps of 8 bytes in which everything is made,
+and two tests each time `buffer_address` gives an address to keep (below). One that collects pays for each thing it
+keeps, each time: the guide has the figures (Memory).
 
 What the program can still reach is found from its **roots**, the words of the open functions' frames that refer to the
 heap. The metadata scan knows the type of each word at each instruction, so it notes them at each place where a
@@ -277,10 +286,19 @@ For whoever changes this:
 - **A new slot for a value no name stands for** needs nothing more than the store that fills it: the scan types it as it
   types any other. A slot gets its first value at one place in the code; where two paths meet, the roots they share rest
   on that, and a second first value is `ERR 498` too. When its block ends it is no root any more (`op_forget`,
-  `nc_roots_forget`).
+  `nc_roots_forget`). That is too long for a value that nobody can name again, so say which of two it is: no root at all,
+  by the store's second operand, as what a `do` threw away and the tuple that a `let` of two names takes apart; or
+  forgotten behind its use, as the addresses held for a call of Linux are.
 - **An address is no root.** `buffer_address` straight in a call of `linux_syscall6` is good for the call: where a value
-  behind it can collect, a slot of its own holds the bytes (`emit_syscall`). Anywhere else it pins the bytes for the whole
-  run (`heap_pin`), and so does growing a buffer whose address was given out: the old bytes stay where they were.
+  behind it can collect, a slot of its own holds the bytes until the call has come back (`emit_syscall`, and the forget
+  behind the call). Anywhere else it pins the bytes for the whole run (`heap_pin`), and so does growing a buffer whose
+  address was given out: the old bytes stay where they were. The code looks at the pins itself before it calls
+  `heap_pin`, so an address that is taken again costs two tests (`nc_emit_buffer_address`).
+- **A word that refers to nothing is 0**, and the collector passes it over (`heap_reach`). Only `core_blank` makes one,
+  for the place in a map that a key was taken out of.
+- **Many values can hold one long text**, or parts of it, in any order. What lies in the stretch that was marked last is
+  done with at once, and any other goes by way of rows of bits, one above the other, that say what is marked already
+  (`heap_fill`): so each takes a few steps, however long the text is.
 - **Input** is read into what was never handed out, so it never collects (`heap_rest`).
 - **A program that ends out of memory** names the line that asked: the table has the line of each place, and `heap_line`
   goes up the frames to the first that is not in the core's own text (`nc_emit_heap_full`).

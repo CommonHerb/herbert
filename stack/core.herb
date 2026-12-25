@@ -3,12 +3,14 @@
 -- stack/compiler/core_text.herb of it, the text that the compiler carries, without
 -- the comments; stack/compiler/core.herb says how a program comes to use it.
 --
---   * A name that starts with core_ is the core's own. Nine of them mean a function
+--   * A name that starts with core_ is the core's own. Eleven of them mean a function
 --     for the type of the value they are given: core_same, core_before, core_hash,
 --     core_put, core_lay, core_open and core_text pick one of the functions below, or
 --     one that the compiler writes for a tuple or a record; core_like(a) is a new array
---     of a's type; core_one(a, b) asks whether two records are one and the same; and
---     core_files() is the names of the files that the program is made of, a line for each.
+--     of a's type; core_blank(a) is an item for a that holds nothing, which nobody may
+--     read again; core_place(r) is where the record r lies in memory, a number, so two
+--     records are one exactly when theirs are the same; and core_files() is the names
+--     of the files that the program is made of, a line for each.
 --   * No function is called core_ and then a word of the language (core_stop), or
 --     one is taken for the other.
 --   * A function that can stop the program takes the line of the call last, which
@@ -285,7 +287,9 @@ end
 
 -- The keys and the values stand in two arrays in the order they came, with the mark
 -- of each key beside them: its hash, from 1 to 4294967295, or 0 once it is taken
--- out. live is how many are not. slots, always a power of two long and never more
+-- out, and then its key and its value are let go at once: what stands in their places
+-- holds nothing (core_blank), and nobody reads it. live is how many are not taken
+-- out. slots, always a power of two long and never more
 -- than half full, finds a key: from the place that its hash names on, each slot
 -- holds 0 for none yet, 1 for one taken out, or a hash times 4294967296 plus the
 -- key's place counted from 1.
@@ -356,29 +360,36 @@ func core_enter(slots, h, entry):
     do set(slots, at, (h << 32) + entry)
 end
 
--- Closes the gaps that keys taken out have left, and enters every key again. The slots are
--- used again too while they are enough, so a map that keeps its size takes about as much
--- memory again, once (up to three times as much for a power of two), and then no more.
--- Where there are eight or more for each key, their array is shortened, and it is added to
--- when it must grow: one that grows again after most was taken out takes none anew.
+-- Closes the gaps that keys taken out have left, and enters every key again. This is the one
+-- place where a map changes its size. One that keeps it uses its arrays again, and so takes about
+-- as much memory again, once (up to three times as much for a power of two), and then no more.
+-- One that has eight slots or more for each key gets new ones that fit it, and the old ones are
+-- let go with all their room; for what goes through a map goes through all that is in them.
 func core_rebuild(m):
-    let to = 0
-    for i, mark in m.marks:
-        if mark != 0:
-            do set(m.marks, to, mark)
-            do set(m.keys, to, get(m.keys, i))
-            do set(m.values, to, get(m.values, i))
-            to = to + 1
-        end
-    end
-    do shorten(m.marks, to)
-    do shorten(m.keys, to)
-    do shorten(m.values, to)
     let want = count(m.slots)
-    if (to + 1) * 4 > want: want = want * 2 end
-    while want > 8 and (to + 1) * 8 <= want: want = want / 2 end
-    if want < count(m.slots): do shorten(m.slots, want) end
-    do core_clear(m.slots, want)
+    if (m.live + 1) * 4 > want: want = want * 2 end
+    while want > 8 and (m.live + 1) * 8 <= want: want = want / 2 end
+    if want < count(m.slots):
+        m.keys = core_live(m, m.keys)
+        m.values = core_live(m, m.values)
+        m.marks = core_live(m, m.marks)
+        m.slots = core_slots(want)
+    else:
+        let to = 0
+        for i, mark in m.marks:
+            if mark != 0:
+                do set(m.marks, to, mark)
+                do set(m.keys, to, get(m.keys, i))
+                do set(m.values, to, get(m.values, i))
+                to = to + 1
+            end
+        end
+        do shorten(m.marks, to)
+        do shorten(m.keys, to)
+        do shorten(m.values, to)
+    end
+    for i in 0 until count(m.slots): do set(m.slots, i, 0) end
+    while count(m.slots) < want: do add(m.slots, 0) end
     for i, mark in m.marks: do core_enter(m.slots, mark, i + 1) end
 end
 
@@ -413,14 +424,21 @@ func core_get_key_or(m, key, other):
     return get(m.values, i - 1)
 end
 
+-- With three places in four left by keys taken out, keys, values and a for would go through them
+-- all, however few are still there: so the map gets smaller then. What a for goes through is its
+-- own, and is not touched.
 func core_remove_key(m, key, line):
     let at = core_slot(m, key, core_hash(key))
     let i = (get(m.slots, at) & 4294967295)
     if i == 0: do core_stop_key(line, "remove", key) end
+    let value = get(m.values, i - 1)
     do set(m.slots, at, 1)
     do set(m.marks, i - 1, 0)
+    do set(m.keys, i - 1, core_blank(m.keys))
+    do set(m.values, i - 1, core_blank(m.values))
     m.live = m.live - 1
-    return core_taken(m, get(m.values, i - 1))
+    if count(m.keys) > 16 and m.live * 4 < count(m.keys): do core_rebuild(m) end
+    return value
 end
 
 -- What stands in a, the map's keys or its values, beside a key that is still there:
@@ -542,37 +560,64 @@ end
 -- of those that are begun; the line; the places in that text where another one
 -- belongs, each with the part of later that has it and which one it is there; and
 -- those parts, an array for each kind (nc_core_put_kin). open has the ones that are begun:
--- where the text of each starts and its first place, and how far both are written out.
--- mark is one of those, number deep of them, and moves on to the last whenever twice as many
--- are begun. In a ring the same ones come again and again, so one comes that is the mark.
+-- where the text of each starts and its first place, how far both are written out, and
+-- its seat, -1 for the first, which is no record. One that is begun and comes again inside
+-- itself is a ring, which has no end to write. So that it is seen the moment it comes,
+-- whatever else the records hold, where each of those that are begun lies (core_place)
+-- stands in seats: a row always a power of two long and at most half full, in which each
+-- has the first free seat from the one that its hash names on. The one begun last is done
+-- first, so its seat is made free again and nobody else's is in the way.
 func core_walk(to, later):
-    let open = [(0, 0, 0, 0)]
-    let mark = (0, 0)
-    let deep = 1
+    let open = [(0, 0, 0, 0, -1)]
+    let seats = core_slots(8)
     while count(open) > 0:
-        let text, place, done, next = get(open, count(open) - 1)
+        let text, place, done, next, seat = get(open, count(open) - 1)
         if next < count(later.2):
             let at, part, which = get(later.2, next)
             do core_copy(to.0, later.0, done, at)
-            do set(open, count(open) - 1, (text, place, at, next + 1))
+            do set(open, count(open) - 1, (text, place, at, next + 1, seat))
+            if count(open) * 2 >= count(seats): seats = core_more_seats(open, seats) end
             let from = buffer_length(later.0)
-            do add(open, (from, count(later.2), from, count(later.2)))
-            if core_open(later, part, which, mark): do core_stop_ring(to.1) end
-            if count(open) >= deep * 2:
-                mark = (part, which)
-                deep = count(open)
-            end
+            let first = count(later.2)
+            let free = core_open(later, seats, part, which)
+            do add(open, (from, first, from, first, free))
         else:
             do core_copy(to.0, later.0, done, buffer_length(later.0))
             do shorten(later.0, text)
             do shorten(later.2, place)
             do shorten(open, count(open) - 1)
-            if count(open) < deep:
-                mark = (0, 0)
-                deep = 1
-            end
+            if seat >= 0: do set(seats, seat, 0) end
         end
     end
+end
+
+func core_take_seat(seats, lies, line):
+    let free = core_seat(seats, lies)
+    if get(seats, free) != 0: do core_stop_ring(line) end
+    do set(seats, free, lies)
+    return free
+end
+
+-- The seat of the record that lies there, or the free one where looking for it ends.
+func core_seat(seats, lies):
+    let last = count(seats) - 1
+    let at = (((lies * -7046029254386353131) >> 32) & last)
+    while get(seats, at) != 0 and get(seats, at) != lies: at = ((at + 1) & last) end
+    return at
+end
+
+-- Twice as many seats, and those that are begun seated anew, the first begun first.
+func core_more_seats(open, seats):
+    let more = core_slots(count(seats) * 2)
+    for i, one in open:
+        if one.4 >= 0:
+            let lies = get(seats, one.4)
+            let seat = core_seat(more, lies)
+            do set(more, seat, lies)
+            do set(open, i, (one.0, one.1, one.2, one.3, seat))
+        end
+    end
+    return more
 end
 
 func core_copy(to, from, at, stop):
@@ -592,9 +637,8 @@ end
 -- --------------------------------------------------------------------
 
 -- There every call of core_stop_head is one of this, and line is 2097152 times the number
--- of its file in core_files(), plus the line there. (It stands behind all that was there
--- before it, and what came later stands behind it: a program carries the numbers of the
--- lines above, and one more line there would change them all.)
+-- of its file in core_files(), plus the line there. (It stands last: a program carries the
+-- numbers of the lines above, and one more line there would change them all.)
 func core_stop_in_file(b, line, word, what):
     let names = core_files()
     let at = 0
@@ -608,22 +652,4 @@ func core_stop_in_file(b, line, word, what):
         at = at + 1
     end
     do extend(b, " line ", line % 2097152, ": ", word, ": ", what)
-end
-
--- --------------------------------------------------------------------
--- Maps that lose their keys
--- --------------------------------------------------------------------
-
--- Empties every slot, and adds empty ones until there are want.
-func core_clear(slots, want):
-    for i in 0 until count(slots): do set(slots, i, 0) end
-    while count(slots) < want: do add(slots, 0) end
-end
-
--- value was taken out of m. With three places in four left by keys taken out, keys, values
--- and a for would go through them all, however few are still there: so the gaps are closed.
--- What a for goes through is its own, and is not touched.
-func core_taken(m, value):
-    if count(m.keys) > 16 and m.live * 4 < count(m.keys): do core_rebuild(m) end
-    return value
 end
