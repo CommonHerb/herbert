@@ -48,10 +48,11 @@ the votes: `election: results.csv, row 6: the text ends inside this row, at cell
 noticed is a cut inside the last number, which then counts for less, one right in front of it, and one right behind a
 row**: so look whether the precincts are as many as they should be.
 
-Capitals and the number of blanks make no difference to a name: `DANA PRUITT` in one county is `Dana Pruitt` in the
-next, and the table shows the first way it was written. Any other difference makes two names of it (`D. Pruitt`, or an
-`É` against an `e`), so look down the table for a candidate who is there twice. Accented capitals past `Þ`, such as `Ř`,
-are not matched with their small letters.
+Capitals and the number of blanks make no difference to a name: `DANA PRUITT` in one county is `Dana Pruitt` in
+the next, `JAN DVOŘÁK` is `Jan Dvořák`, and the table shows the first way it was written. The two small sigmas `ς`
+and `σ` count as the same letter. So do `ẞ` and `ß`, but `ss` stays two letters. The dotted `İ` and dotless `ı`
+stay as they are. Any other difference makes two names of it (`D. Pruitt`, or an `É` against an `e`), so look down
+the table for a candidate who is there twice.
 
 A row it cannot read ends the program with status 1, no table, and the row's number in the spreadsheet, also when it is
 another county's than the one named:
@@ -77,5 +78,5 @@ were joined.
 each a map of its candidates and one of its precincts, whose key is `show((county, precinct))`: a comma or anything else
 in the names never makes one precinct of two. `rising` puts the rows in order. 1,700 precincts, a small state, take a
 quarter of a second for two races of ten candidates (34,000 lines); 9,000 take a second for three races of five (135,000
-lines) and two seconds for ten races of three (270,000). The cases of `make answers` (`checks/first.cases`) hold its
-table and its refusals, and `make player` its files and its arguments.
+lines) and two and a half seconds for ten races of three (270,000). The cases of `make answers`
+(`checks/first.cases`) hold its table and its refusals, and `make player` its files and its arguments.

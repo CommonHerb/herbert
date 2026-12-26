@@ -18,16 +18,18 @@ chance, in calls that stop by themselves and say why.
   use most, by name (`linux_open`, `linux_read`, `linux_statfs`, `linux_socket`, `linux_o_cloexec()`, ...). Files are
   written by name with `files.herb`, and the time of day is `clock.herb`'s. Its functions are tabled [below](#linuxherb).
 - `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator,
-  by words, or whole as a number; trimmed, cut to its first letters, made capitals; columns filled by
-  letters or with a number; a span of a buffer read for a byte, a field or a number
+  by words, or whole as a number; trimmed, cut to its first letters, made capitals; columns filled with a
+  text, by the room it takes on a screen, or with a number; a span of a buffer read for a byte, a field or a number
   with the 2^63 check; and text, numbers and tenths written into a fixed buffer at an offset. And, for [the everyday
-  library](#the-everyday-library), text looked for in a text, taken apart into arrays of pieces, lines or words, parted
-  into lines that fit a width, and made in columns, small letters or with commas; and numbers with a point, held without
-  it. Requires `linux.herb`. Used by the everyday programs, knock, Scope and Scope's helper, by the `herbert` command, the
-  seed maker, the allowlist scanner and the checks, and by `net.herb`, `figures.herb` and the everyday units, which need it.
+  library](#the-everyday-library), text looked for in a text and replaced, taken apart into arrays of pieces, lines, words
+  or letters, parted into lines that fit a width, set in a table, and made in columns, small letters, with commas or for a
+  web page; and numbers with a point, held without it. Requires `linux.herb`. Used by the everyday programs, knock, Scope
+  and Scope's helper, by the `herbert` command, the seed maker, the allowlist scanner and the checks, and by `net.herb`,
+  `figures.herb` and the everyday units, which need it.
 - `files.herb`: files by name, whole: read as text or as lines, saved whole or not at all, added to, looked for,
-  listed, and checksummed, [tabled below](#filesherb). A file it cannot read or write ends the program with a line that
-  names the file and the reason. Requires `linux.herb`, `text.herb` and `sha256.herb`.
+  listed, and checksummed, [tabled below](#filesherb); folders made, things renamed, the home folder. A file it cannot
+  read or write ends the program with a line that names the file and the reason, or gives that line to a program that
+  must go on. Requires `linux.herb`, `text.herb` and `sha256.herb`.
 - `program.herb`: what a program is given, its arguments and what is typed or piped into it,
   [tabled below](#programherb). Requires `linux.herb`, `text.herb` and `files.herb`.
 - `random.herb`: chance: a fair number below another, one thing picked, an array shuffled, and the same run again from
@@ -142,8 +144,8 @@ chance, in calls that stop by themselves and say why.
   grapheme boundaries, whole-cluster deletion/navigation, four-column tabs and
   wrapped literal search. History retains up to 256 operations and at most
   `capacity` payload bytes, or the budget given to `text_buffer_history(capacity,
-  history)`; whole oldest records are evicted to fit. `text_replace` swaps a span
-  for new text as one undo step; a budget of twice the capacity holds any
+  history)`; whole oldest records are evicted to fit. `text_buffer_replace` swaps a
+  span for new text as one undo step; a budget of twice the capacity holds any
   whole-text replace. All editing storage is allocated at construction and reused. Loading marks every
   boundary once; an edit re-marks only the lines it touched, and `text_row` and `text_row_offset` count rows
   from one remembered line instead of the start. With a width set (`text_wrap(t, width, every)`, either one below 1
@@ -287,12 +289,12 @@ adds nothing. This one, `raffle.herb`, reads a line for each person, `name: tick
 draws a winner. It is started with `herbert run raffle.herb < tickets.txt`:
 
 ```herbert
-use program, random, text
+use linux, program, random, text
 
 func main():
     let hat = new_array(string)
     for line in program_lines():
-        let name = text_trim(text_before(line, ":"))
+        let name = linux_one_line(text_trim(text_before(line, ":")))
         let tickets = text_to_whole(text_trim(text_after(line, ":")))
         do print(text_left(name, 12), text_right(text_commas(tickets), 6))
         for i in 0 until tickets: do add(hat, name) end
@@ -327,8 +329,10 @@ instead, with `use files` as well:
 - **A stop.** A function here that cannot do its work ends the program with status 1 and one line on standard error,
   the program's own name in front: `raffle: cannot read tickets.txt: there is no such file or folder`, or
   `raffle: there is no ":" in "Ann 3"`. A program says its own the same way with the language's `do stop("no tickets
-  sold")`, or with `do linux_fail(...)`, which writes a tab or an escape code in a line of a file so that one can see it.
-  Neither comes back, so nothing has to stand after it, also at the end of a function that gives a value:
+  sold")`, or with `do linux_fail(...)`, which writes a tab or an escape code in a line of a file so that one can see it
+  and no terminal obeys it. Neither comes back, so nothing has to stand after it, also at the end of a function that
+  gives a value. A program that must go on after a failed save can ask for the same line with
+  [`files_try_save`](#filesherb).
 
   ```herbert
   func owner(line):
@@ -337,16 +341,20 @@ instead, with `use files` as well:
   end
   ```
 - **When the compiler shows a line of a file in `lib/`,** a call of yours gave the function there the wrong kind of
-  value, or took what it gives back for another kind. The call is marked too, [first or second](#function-tables). Most
-  often a number went in where a text is wanted (`text_commas(n)` or `show(n)` makes one), or a mark is
-  written the other way: a text, `","`, for `text_split`, `text_before` and `text_after`; one byte, `','`, for
-  `text_count`, `text_piece` and `text_nth`.
+  value, or took what it gives back for another kind. The call is marked too, [first or second](#function-tables), but
+  for what lies in an array: `text_table` with a number for a cell shows only lines of `lib/text.herb`. Most often a
+  number went in where a text is wanted (`text_commas(n)` or `show(n)` makes one), or a mark is written the other way: a
+  text, `","`, for `text_split`, `text_replace`, `text_before` and `text_after`; one byte, `','`, for `text_count`,
+  `text_piece` and `text_nth`.
 - **When the compiler asks `did you mean`,** the name it gives may be an internal step of the library. The functions to
   call are the ones in the tables below.
 - **When it stops at a line,** `herbert: raffle.herb line 6: division by zero`, the file is named: it is yours, or one of the
   library's that was given something it cannot work with.
 - **What a program prints** goes out with `print`, a line at a time; a long page goes out faster when it is built in a
   buffer with `extend`, `text_add_left`, `text_add_right` and `text_add_number` and printed once with `linux_print`.
+- **Text from outside,** out of a file, a feed or a file's name, may have codes in it that a terminal obeys:
+  `linux_one_line(s)` is safe to print, and `linux_one_line(s) != s` asks whether it had any. Make it safe before
+  measuring it or cutting it to a column, since the escapes take room. For a web page there is `text_html(s)`.
 - **A text that grows** in a loop goes into a buffer. `concat` makes the whole text again each time round, which for
   many thousand lines takes seconds. So, to put the lines of a file back after a change, each
   with a plain `\n` at its end, whatever ended it before:
@@ -419,6 +427,8 @@ shows below it where the library uses it. For some functions it is the other way
 to `text_count` for the byte `'|'`: a line of `lib/text.herb` first, and under it your call, `'text_count' was called
 here with (string, string)`. ERR 430 is a value of another kind than the one wanted: a number for a string, a string for
 a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 or 435 a buffer where a string is wanted.
+What the function takes out of an array that you gave it is marked in the library alone, and your call is not shown: a line
+of `text_table` there says that a cell is no text, or a row no array.
 
 ### linux.herb
 
@@ -437,7 +447,7 @@ a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 o
 | `linux_cstring(s)` | a path: `s` and a NUL |
 | `linux_decimal(b, offset, n)` | the offset after `n` written in decimal, a minus sign first when it is below zero (the same as `text_put_whole`) |
 | `linux_nul_end(b, from, limit)` | the first NUL at or after `from`, or `limit` |
-| `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno, or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. It takes `cap` bytes, however small the file |
+| `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno (-22 for a name with a NUL in it), or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. It takes `cap` bytes, however small the file |
 | `linux_environment()` | the environment as a buffer, read once; it takes 1 MiB, and one that is larger stops the program |
 | `linux_env(env, name)` | the value of `name` in `env`, `""` when absent or empty |
 | `linux_hostname()` | the host name |
@@ -462,7 +472,7 @@ a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 o
 | `linux_done(text)` | writes the string `text` to standard output and ends the program with status 0, from any function; like `linux_die` it never comes back. A write that fails ends it with status 1 and no message, as `print`'s does |
 | `linux_fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. Like `linux_die` it never comes back |
 | `linux_program_name()` | the name the program was started by, without its folders |
-| `linux_one_line(s)` | `s` with its newlines, tabs and escape codes written out (`\n`, `\x1b`), as `linux_fail` shows every message |
+| `linux_one_line(s)` | `s` made safe to show on one line, as `linux_fail` shows every message: a newline, a tab, a direction mark and whatever else a terminal obeys instead of showing it are written out as the language writes them, `\n` or byte by byte `\x1b`, `\xc2\x9b`, and so is a byte that is no part of a letter. What can be shown stays, so `linux_one_line(s) == s` asks whether all of it can |
 | `linux_close(fd)` | close(2): 0 or -errno |
 | `linux_fstat(fd, answer)` | fstat(2) into `answer` (144 bytes; st_mode is `linux_u32(answer, 24)`): 0 or -errno |
 | `linux_statfs(path, answer)` | statfs(2) into `answer` (120 bytes): 0 or -errno |
@@ -472,12 +482,11 @@ a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 o
 | `linux_set_option(fd, level, name, b, value)`, `linux_get_option(fd, level, name, b)` | setsockopt(2), getsockopt(2) of a 32-bit option through `b` (4, 8 bytes): 0 or -errno; the value read is `linux_u32(b, 0)` |
 | `linux_sleep(timespec)` | nanosleep(2) for the seconds and nanoseconds in `timespec` (16 bytes): 0 or -errno |
 
-`linux_timeout`, `linux_transfer`, `linux_read_file_loop`, `linux_name_matches`, `linux_string_loop` and `linux_digits`
-are its internal steps.
+`linux_timeout`, `linux_transfer`, `linux_read_file_loop`, `linux_name_matches`, `linux_string_loop`, `linux_digits`,
+`linux_letter_end`, `linux_letter_size`, `linux_letter_pair` and `linux_obeyed` are its internal steps.
 
 Files are written by name with `files_save` and `files_add_to` ([files.herb](#filesherb)), which end the program when
-they cannot. One that must go on after a failure adds to a file by hand: `linux_open(linux_cstring(name), 1089, 420)`
-opens it to add to its end, made if it is not there, and `linux_write_all` then adds to it.
+they cannot, or with `files_try_save` and `files_try_add_to` in a program that must go on.
 
 ### text.herb
 
@@ -488,14 +497,16 @@ or an array of them. What `linux_read` fills is a *buffer*, and a span is a part
 
 | Function | Gives |
 | --- | --- |
-| `text_line(s, at)` | (line, next): the line of string `s` from `at`, without its newline and a carriage return just before it |
+| `text_line(s, at)` | (line, next): the line of string `s` from `at`, without its newline and a carriage return just before it; `next` is `count(s) + 1` when that line had no newline, as with `text_piece` |
 | `text_piece(s, at, byte)` | (piece, next): `s` from `at` up to the next `byte` (`'\|'`) or the end; `next` is `count(s) + 1` after the last piece, so look at it before it goes into a `slice` |
 | `text_nth(s, n, byte)` | piece `n` of `s`, from 0; `""` when there is none |
 | `text_count(s, byte)` | how many times `byte` is in `s`, one less than its pieces |
 | `text_word(s, at)` | (word, next): the next word; words are parted by any run of spaces, tabs, newlines and carriage returns; `""` when none is left |
 | `text_trim(s)` | `s` without the spaces and tabs at either end |
 | `text_first(s, most)` | the first `most` letters of `s`, none of them split; all of `s` when it has no more |
+| `text_last(s, most)` | the last `most` letters of `s`, in the same way |
 | `text_letters(s)` | how many letters `s` has |
+| `text_width(s)` | how many columns of a screen `s` takes: two for a letter of Chinese, Japanese or Korean and for most emoji, also those that a second sign (U+FE0F) makes of a plain one, `⚠️` and `❤️`; none for a mark that is written above, below or on the letter in front of it (an accent typed on its own, most vowel signs of Thai), a joiner or the code of a colour that `terminal_paint` put in; one for any other. An emoji joined of several (a family, a skin tone) counts as its parts |
 | `text_begins(s, p)`, `text_ends(s, p)` | true when the string `s` begins, ends with the string `p` |
 | `text_number(s)` | (ok, value): all of `s` as a whole number, zeros in front allowed; (false, 0) for anything else, a blank and a minus sign included, so trim a typed field first |
 | `text_is_utf8(s)` | true when all of `s` is UTF-8. What a spreadsheet's plain `CSV` has for `é` is not |
@@ -508,7 +519,7 @@ Times and lengths of time are read and written by [clock.herb](#clockherb).
 | Function | Gives |
 | --- | --- |
 | `text_string(b, from, stop)` | the bytes of buffer `b` from `from` to `stop` as a string |
-| `text_upper(s)` | `s` in capitals, a to z and à to þ; the rest stays, so `Dvořák` is `DVOřÁK`. It has as many bytes as `s`, so a place found in the one is the same place in the other |
+| `text_upper(s)` | `s` in capitals: a to z, and the letters past them in Latin, Greek, Cyrillic and Armenian that the languages of Europe use, so `Dvořák` is `DVOŘÁK`. It has as many bytes as `s`, so a place found in the one is the same place in the other; the few letters whose other form has another size stay as they are (`ß`, `ı`, `İ`), and so do the letters of Greek with the accents it had before 1982 (`ἀ`, `ῆ`), rare letters and the code of a colour |
 
 **Taking a string apart and making one to show** ([the everyday
 library](#the-everyday-library)). A *mark* is a string of one letter or more (`", "`), where a *byte* above is one byte
@@ -519,7 +530,10 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_split(s, mark)` | an array of the pieces of `s` between the marks, empty ones kept, one more than there are marks: `"a,b,,"` at `","` is `a`, `b`, and two empty; `""` is one empty piece |
 | `text_lines(s)` | an array of the lines of `s`, as `text_line` reads them |
 | `text_words(s)` | an array of the words of `s`, as `text_word` reads them: `count(text_words(s))` is how many |
+| `text_letter_list(s)` | an array of the letters of `s`, each a text: `é` is one, where a `for` over `s` gives its two bytes |
 | `text_place(s, mark, at)` | where `mark` first comes in `s` from `at` on, or `count(s)` when it does not; the language's `find(s, mark)` looks from the start, and `has(s, mark)` asks whether it is in `s` at all |
+| `text_last_place(s, mark)` | where `mark` last comes in `s`, or `count(s)` when it does not: with `let dot = text_last_place(name, ".")`, `slice(name, dot, count(name))` is `.txt`, and empty for a name without an ending. It is never below 0, so ask `has(s, mark)` first where the place behind the mark is wanted. A file's name without its folders, there or not, is the last piece: `let parts = text_split(path, "/")` and `get(parts, count(parts) - 1)`; take it before its ending, for a folder's name may have a point too. Stops when `mark` is empty |
+| `text_replace(s, old, new)` | `s` with `new` in the place of each `old`, from the left; what it has put in is not looked at again. `s` itself stays as it was: `s = text_replace(s, old, new)`. Stops when `old` is empty |
 | `text_before(s, mark)`, `text_after(s, mark)` | what stands before, after the first mark; stops when it is not in `s` |
 | `text_trim_end(s)` | `s` without the spaces and tabs at its end |
 | `text_is_whole(s)` | true when all of `s` is a whole number from 0 up and below 2^63, with commas at its thousands (`1,500`), where `text_commas` puts them, or with none |
@@ -527,18 +541,24 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_rounded(s, places)` | the number written in `s` (`1,249.50`, `-30.25`, `880`) to the nearest with `places` digits behind its point, and without the point: cents with 2, tenths with 1. A half goes away from 0. A `$` in front (`$1,249.50`, `-$30.25`) is passed over. Stops when `s` is no number, and `48%` and `(30.25)` are none |
 | `text_with_point(n, places)` | the other way: `1249.50` for 124950 and 2, `-0.05` for -5 and 2 |
 | `text_dollars(cents)` | cents as money is written: `$1,249.50` for 124950, `-$0.05` for -5 |
-| `text_lower(s)` | `s` in small letters, the letters `text_upper` knows |
+| `text_lower(s)` | `s` in small letters, the letters `text_upper` knows; a Greek `Σ` at a word's end is `ς` by [Unicode’s rule](../docs/UNICODE.md), so `Α.Σ.` becomes `α.ς.` and `ΑΣ’Α` becomes `ασ’α` |
+| `text_key(s)` | what `s` is when capitals do not count, for telling whether two names are the same, `text_key(a) == text_key(b)`, or for counting by name in a map, `do set(votes, key, get(votes, key, 0) + 1)` with `let key = text_key(name)`: `DVOŘÁK` and `Dvořák` have one key. Accents and blanks count, and `ß` is not `ss` ([how](../docs/UNICODE.md)). Show the name itself and not its key |
 | `text_commas(n)` | `n` with its commas: `1,234,567`, `-1,234` |
+| `text_counted(n, one, many)` | a count with its word: `text_counted(n, "file", "files")` is `1 file`, `0 files`, `2,000 files` |
 | `text_repeat(s, n)` | `s` `n` times over; stops when that could never be held |
-| `text_left(s, width)`, `text_right(s, width)` | `s` with spaces after it (a name), before it (a figure), to `width` letters; a longer `s` is whole |
-| `text_wrapped(s, width)` | an array of lines of at most `width` letters: `s` parted between its words, a word too long cut. Its own line ends stay, and a tab becomes one blank |
-| `text_shown(s)` | `s` in quote marks, cut after 60 letters: how a stop shows a text |
+| `text_left(s, width)`, `text_right(s, width)` | `s` with spaces after it (a name), before it (a figure), to `width` columns as `text_width` counts them; a longer `s` is whole |
+| `text_middle(s, width)` | `s` in the middle of a column, the odd space behind it; a longer `s` is whole |
+| `text_cut(s, width)` | `s` when it fits `width` columns, or else what leaves room for a `…` behind it, so that one sees that it was cut: `text_left(text_cut(name, 20), 20)` is a column that no name breaks |
+| `text_table(rows, sides)` | an array of lines, one for each of `rows`, an array with an array of cells for each, every cell a text (`show(n)` or `text_commas(n)` makes one of a number): every column as wide as its widest cell, two spaces between two, none at a line's end. `sides` has a letter for each column, `l` where the cells stand at its left and `r` where they stand at its right, as figures do: `"lrr"`; a column it says nothing of is at the left, and any other letter stops the program. Cells may be painted. A tab or a line break is a space, including Next Line, Line Separator and Paragraph Separator. CR LF counts once |
+| `text_wrapped(s, width)` | an array of lines up to `width` columns wide. A width below one counts as one. A two-column letter stands alone if only one column is available. Lines break between words where possible, cutting a word that cannot fit. Blanks at a break fall away, colour codes stay, and a tab becomes one blank. The original line ends stay |
+| `text_shown(s)` | `s` as a stop shows a text: in quote marks, cut after 60 letters, and with what is in it written as the language writes it, a quote mark `\"`, a newline `\n`, an escape code `\x1b` |
+| `text_html(s)` | `s` made safe to stand in a web page, in its text or in the quote marks of a tag: `&`, `<`, `>`, `"` and `'` written as HTML wants them. It makes no address and no script safe |
 
 **Adding to a buffer's end**
 
 | Function | Gives |
 | --- | --- |
-| `text_add_left(b, s, width)` | the new length of buffer `b`; the string `s` added at the left of a column of `width` letters, the spaces after it; a longer `s` is whole |
+| `text_add_left(b, s, width)` | the new length of buffer `b`; the string `s` added at the left of a column of `width`, as `text_width` counts, the spaces after it; a longer `s` is whole |
 | `text_add_right(b, s, width)` | the same with `s` at the column's right, the spaces before it |
 | `text_add_number(b, n, width)` | the same with the number `n` in decimal at the column's right, as figures stand |
 | `text_add(out, s)`, `text_add_span(out, b, from, count)`, `text_add_whole(out, n)` | nothing: `s`, `count` bytes of buffer `b`, or `n` in decimal added to the end of `out` |
@@ -567,13 +587,41 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_put_padded(b, at, n, width)` | the offset after `n` with zeros in front to `width` digits (`07`) |
 | `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3`, `-0.1` and never `-0.0` (`unit` 1 to 2^59; any other stops the program) |
 
-`text_gap`, `text_continues`, `text_letter_end`, `text_digits`, `text_columns`, `text_spaces`, `text_zeros`, `text_thousands`, `text_marked`, `text_read`, `text_grouped` and `text_kept` are its internal steps.
+`text_gap`, `text_continues`, `text_past_letter`, `text_previous_letter`, `text_letter_end`, `text_letter_number`,
+`text_letter_width`, `text_fitting`, `text_step`, `text_emoji_sign`, `text_code_step`, `text_fold`, `text_folds`,
+`text_add_letter`, `text_range`, `text_among`, `text_from_hex`, `text_wide_letters`, `text_joining_marks`,
+`text_digits`, `text_columns`, `text_spaces`, `text_case_letter`, `text_put_case`, `text_ends_word`,
+`text_letter_back`, `text_beside_has_case`, `text_case_ignorable`, `text_with_case`, `text_small_behind`,
+`text_letter_capital`, `text_zeros`, `text_wrap_break`, `text_wrap_part`, `text_only`, `text_table_cell`,
+`text_plain_cell`, `text_table_break`, `text_search`, `text_thousands`, `text_marked`, `text_read`, `text_grouped` and
+`text_kept` are its internal steps.
 
-A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two) though a
-screen gives it two columns.
+A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two).
+Each byte outside a whole letter counts as one letter too, in a list, a count or a cut. A `width` is
+never letters but the columns that they take on a screen, so that what stands behind them stays in line: Japanese names
+too, and words that are painted. How wide a letter is drawn is each terminal's own affair, and some differ over a few
+signs: `⚠️` takes two columns here, and one in GNOME's terminals. What works it out adds some 10,600 bytes to a program
+that sets a column, 4,300 of them two tables made from [Unicode's](../docs/UNICODE.md).
 
-`text_place` looks for a text inside a text. Whether `p` stands at `at` itself is
-`text_begins(slice(s, at, count(s)), p)`.
+Whether `p` stands at `at` in `s` is `text_begins(slice(s, at, count(s)), p)`.
+
+A table, whatever its cells hold:
+
+```herbert
+use text
+
+func main():
+    let rows = [["COUNTY", "VOTES", "SHARE"], ["Ashby", "5,612", "71.3%"], ["Bell, North", "1,322", "16.8%"], ["Peña", "940", "11.9%"]]
+    for line in text_table(rows, "lrr"): do print(line) end
+end
+```
+
+```
+COUNTY       VOTES  SHARE
+Ashby        5,612  71.3%
+Bell, North  1,322  16.8%
+Peña           940  11.9%
+```
 
 All lines, fields or words at once come from `text_lines`, `text_split` and `text_words`. To step through them one at a
 time, keeping none, lines are walked with `while at < count(s)`, for a newline at the end starts no line; fields with
@@ -589,7 +637,7 @@ func main():
     while at <= count(s):
         let field = text_piece(s, at, '|')
         at = field.1
-        do text_add_left(out, text_upper(text_first(text_trim(field.0), 12)), 14)
+        do text_add_left(out, text_upper(text_cut(text_trim(field.0), 12)), 14)
         do text_add_number(out, text_letters(field.0), 4)
         do extend(out, "\n")
     end
@@ -600,13 +648,13 @@ end
 ```
 A1               2
 COLD OPEN        9
-DVOřÁK AT TH    22
+DVOŘÁK AT T…    22
                  0
 ```
 
 **A program that reads for ever** (a pipe, a socket) keeps what it reads in one buffer. A line made a string with
 `text_string` is the plain way to go on; the fast one is to go over the buffer by positions. This one reads lines
-`name|number` from standard input for as long as they come, and makes nothing new after it has started:
+`name|number` from standard input for as long as they come, and makes nothing new but each name, once it is safe to show:
 
 ```herbert
 use linux, text
@@ -622,9 +670,7 @@ func row(out, input, at, stop):
     end
     do shorten(out, 0)
     do text_add_number(out, n.1, 8)
-    do extend(out, "  ")
-    do text_add_span(out, input, at, bar - at)
-    do extend(out, "\n")
+    do extend(out, "  ", linux_one_line(text_string(input, at, bar)), "\n")
     do linux_print(out)
 end
 
@@ -657,9 +703,8 @@ end
 
 `Lee|87` comes out as `      87  Lee`. The last line may come without a newline, a line may come in two reads, and
 the carriage return of a line that ends CR LF is taken off by hand. The column writers take a string or a number, not a
-span: here the name goes last on its row, where it needs no column. A name that must fill one is `text_add_span`, then
-`buffer_fill(out, width - letters, ' ')` when it has fewer letters than `width`, its letters being its bytes less those
-from 128 to 191.
+span: here the name goes last on its row, where it needs no column. To put a name in a column, give
+`linux_one_line(text_string(input, at, bar))` to `text_add_left`.
 
 **Tenths in a column**: `votes` of `total`, in percent, right for a swing below zero too (`/ 10` and `% 10` by hand would
 make -6.8 of -5.2, for `/` rounds down). `b` is made once, `let b = linux_buffer(24)` before the loop:
@@ -693,9 +738,10 @@ prints `up 2 days, 6:05`.
 
 ### files.herb
 
-Paths are strings, of at most 4,095 bytes. Every function that cannot do its work stops the program and names the file
-and the reason. The path comes first: a line of text given in its place, with its line break, is refused as the name of
-a new file.
+Paths are strings, of at most 4,095 bytes. Every function but the three that give the line back stops the program when it
+cannot do its work, and names the file and the reason. The path comes first: a line of text given in its place, with its
+line break, is refused as the name of a new file. A path with the byte 0 in it, where Linux would cut it short and find
+another file, is refused everywhere.
 
 | Function | Gives |
 | --- | --- |
@@ -703,10 +749,16 @@ a new file.
 | `files_lines(path)` | an array of its lines, without their newlines (or a carriage return just before one), and without the byte order mark, three bytes nobody sees, that a spreadsheet may put in front of the first |
 | `files_save(path, s)` | nothing: the file is now `s`, whole or not at all: `s` goes into a new file in the same folder, onto the disk, and then takes the name in one step. What it keeps and where it stops is below |
 | `files_add_to(path, s)` | nothing: `s` at the end of the file, which is made when it is not there. `s` brings its own `\n`. Programs that add with this go one after another; where Linux gives no lock for that (some network disks), it stops and adds nothing. Stops at a link, a folder and a file this user may not write. When only a part of `s` fits, the stop says that a part is in the file: it stays there, since taking it out could take another program's text with it. A file it had to make stays too |
-| `files_there(path)` | true when a file or folder is there, false when nothing is; stops when Linux will not say |
+| `files_try_save(path, s)`, `files_try_add_to(path, s)` | the same two for a program that must go on: `""` when it is done, and else the line that would have ended the program, `cannot save notes.txt: the disk is full`. Keep it, `let why = files_try_save(...)`, and look: under `do` nobody sees that nothing was saved |
+| `files_save_trouble(path)` | that line without a save, or `""` when one would go well as things are: to ask before a long piece of work, or before much is typed. Nothing is there afterwards that was not. A full disk shows only when `s` is written. It is about a save: an adding to a file that is there already goes well also in a folder where no file can be made. For an adding there is no such question, only `files_try_add_to` |
+| `files_there(path)` | true when a file or folder is there, false when nothing is, as for an empty name; stops when Linux will not say |
 | `files_names(path)` | an array of the names in the folder, in no order (`rising` puts them in one): files, and folders and links too, which `files_read` or `files_save` may stop at. To work through files, take `files_under` |
+| `files_kind_of(path)` | what is there: `"file"`, `"folder"`, `"link"` wherever it leads, `"other"` (a pipe, a device) or `"nothing"`, as for an empty name; stops when Linux will not say |
 | `files_under(path)` | an array of `FilesFound` (`path`, `size` in bytes), one for each plain file in the folder and the folders inside it, in no order; links, and what goes away or becomes a link meanwhile, are left out, and only `path` itself may lead through a link. A folder it may not read stops it, and so does one too deep: each folder on the way down stays open, and Linux as a rule lets a program have 1,024 files open. A path of more than 4,095 bytes is given too, but nothing here opens a file by it |
 | `files_checksum(path)` | the file's SHA-256 checksum, 64 hex digits; read in steps, so a file of any size (about 15 MB a second) |
+| `files_make_folder(path)` | nothing: the folder is there, with those above it that were not. One that is there already stays as it is. Stops when something else has the name, and at a line break in a new one, as a save does |
+| `files_rename(path, to)` | nothing: the file or folder at `path` is at `to` now. `to` is a path as the first is: `files_rename("box/old.txt", "box/new.txt")` leaves it in `box`, and `"new.txt"` alone would move it out, to the folder the program was started in. It may go to any folder of the same disk. Nothing is ever written over: when something is at `to`, both stay as they were and it stops. It stops at a line break in a new name, as a save does |
+| `files_home()` | the home folder of whoever started the program, as `/home/ann`, for a file that the program keeps: `concat(files_home(), "/.blocks-best")`. Stops when the variable `HOME` does not say |
 
 **What a save keeps.** An old file's owner, group and permissions, those given to people by name (an ACL) too; a second
 name (a hard link) keeps the old bytes. Not kept: other marks a program may have hung on the file (extended attributes).
@@ -726,11 +778,33 @@ way, by Ctrl-C or `kill -9`, but for the instant between the new file's getting 
 place. On a disk that has no files without a name (some network and USB disks) a program stopped half way leaves
 `.herbert-save-NUMBERS.tmp`.
 
+A folder that cannot be made, a name that cannot be changed and a file that cannot be read end the program also when it
+has a window open: save first what must not be lost. A file that perhaps cannot be read is tried with
+[`linux_read_file`](#linuxherb), whose status is 0 or an error that `files_reason` puts into words. A name with the
+byte 0 in it gives -22 before any file is opened.
+
+A program that keeps a file of its own, and goes on when that cannot be:
+
+```herbert
+use files, program
+
+func main():
+    let best = concat(files_home(), "/.best-score")
+    let why = files_save_trouble(best)
+    if why != "": do print("Your points will not be kept: ", why) end
+    let more, points = program_ask("How many points? ")
+    if not more: return end
+    why = files_try_save(best, points)
+    if why == "": do print("Kept.") else: do print("Not kept: ", why) end
+end
+```
+
 `files_take(fd, name)` is `files_read` for a descriptor already open, `files_unmarked(s)` is `s` without a byte order
-mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, `files_refuse`, `files_fail`,
-`files_path`, `files_look`, `files_kind`, `files_size`, `files_open`, `files_await`, `files_target`, `files_no_signal`,
-`files_folder`, `files_put`, `files_meanwhile`, `files_self`, `files_people`, `files_rights`, `files_same`,
-`files_permit`, `files_list`, `files_walk` and `files_digest` are its internal steps.
+mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, `files_unmade`, `files_cannot`,
+`files_refuse`, `files_fail`, `files_unfit`, `files_path`, `files_look`, `files_kind`, `files_size`, `files_open`,
+`files_await`, `files_target`, `files_no_signal`, `files_folder`, `files_put`, `files_replace`, `files_meanwhile`,
+`files_self`, `files_people`, `files_rights`, `files_same`, `files_permit`, `files_list`, `files_walk` and
+`files_digest` are its internal steps.
 
 ### program.herb
 
@@ -740,7 +814,7 @@ mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, 
 | `program_usage(wants)` | never comes back: `usage: NAME wants` on standard error, status 1 |
 | `program_lines()` | an array of all the lines of standard input, up to its end, as `files_lines` gives a file's; a second call finds none left |
 | `program_input()` | all of it as one text, for `csv_table`, `json_of` or `text_words`; without the byte order mark in front |
-| `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. What comes after the line is still there to read |
+| `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. A byte order mark in front of the line is dropped. What comes after the line is still there to read |
 | `program_piped()` | true when standard input is a file or another program, false at a keyboard |
 
 Standard input that cannot be read stops the program with the reason. So do the three that read it when they would wait
@@ -760,13 +834,19 @@ internal step.
 For games, samples and draws, never for a password: whoever knows the seed knows the run. `random_bits` is its
 internal step.
 
+**The rule,** so that a program in another language can have the same run, and which stays as it is: the numbers are
+SplitMix64's, 64 bits each, the seed being its first state. `random_below(r, n)` takes the next one without its two
+lowest bits, `x >> 2`, takes another as long as it is not below the last multiple of `n` up to 2^62, and gives
+`x % n`. `random_pick` is the item at `random_below(r, count(a))`. `random_shuffle` goes from the last place down to the
+second, and lets each item change places with the one at `random_below(r, place + 1)`.
+
 ### csv.herb
 
 Tables as spreadsheets save them. The first row names the columns. This program reads `results.csv`, with a column
 `County` and a column `Votes` and whatever else, prints the votes of each row and adds them up:
 
 ```herbert
-use csv, text
+use csv, linux, text
 
 func main():
     let t = csv_read("results.csv")
@@ -774,7 +854,7 @@ func main():
     let votes = csv_column(t, "votes")
     let total = 0
     for i, row in t.rows:
-        do print(text_left(get(row, county), 14), text_right(text_commas(csv_whole(t, i, votes)), 8))
+        do print(text_left(linux_one_line(get(row, county)), 14), text_right(text_commas(csv_whole(t, i, votes)), 8))
         total = total + csv_whole(t, i, votes)
     end
     do print(text_left("Total", 14), text_right(text_commas(total), 8))
@@ -796,11 +876,11 @@ With `1.204` for a county's votes it prints the rows before that one and stops: 
 | `csv_read(path)` | the table in the file, a `CsvTable`: `names`, an array of the texts in the first row that has anything in it, and `rows`, an array with an array of cells for every row after it |
 | `csv_table(s)` | the same from the text `s`: `csv_table(program_input())` is what is piped in, and `csv_table("county,votes")` a new table without rows |
 | `csv_there(t, name)` | whether there is a column of that name, for a program that asks before it adds one; stops when there are two |
-| `csv_column(t, name)` | the place of the column of that name, for `get(row, place)`; blanks round the name and capitals (the letters `text_lower` knows) make no difference. Stops when there is none, and says which there are, or when there are two. Ask once, before the loop |
+| `csv_column(t, name)` | the place of the column of that name, for `get(row, place)`; blanks round the name and capitals (as `text_key` compares them) make no difference, so `Σ`, `σ` and `ς` are one name, as `A` and `a` are. Stops when there is none, and says which there are, or when there are two. Ask once, before the loop |
 | `csv_whole(t, i, place)` | the whole number in row `i` of `t.rows`, as [`text_to_whole`](#textherb) reads it, blanks round it aside; its stop names the file, the row and the column, and it stops for a row or a column that is not there |
 | `csv_rounded(t, i, place, places)` | any number there, as `text_rounded` reads it: `csv_rounded(t, i, paid, 2)` is an amount in cents |
-| `csv_where(t, i)` | where row `i` of `t.rows` was read, for a stop of your own: `results.csv, row 7`, the number a spreadsheet shows beside it, and `results.csv, new row 1` for one added since. It goes by the place, so ask before rows are taken out or put in another order |
-| `csv_save(path, t)` | nothing: the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops, and leaves the old file as it is, at a row with more cells than there are names, at a name or a row that is not in UTF-8, at two columns of one name, when no column has a name, and at a `t.mark` that is none of the three |
+| `csv_where(t, i)` | where row `i` of `t.rows` was read, for a stop of your own: `results.csv, row 7`, the number a spreadsheet shows beside it, and `results.csv, new row 1` for one added since. The number alone is `get(t.numbers, i)`, for a row that was read. Both go by the place, so ask before rows are taken out or put in another order |
+| `csv_save(path, t)` | nothing: the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops, and leaves the old file as it is, at a row with more cells than there are names, at a name or a row that is not in UTF-8, at two columns of one name (as `csv_column` compares them), when no column has a name, and at a `t.mark` that is none of the three |
 | `csv_written(t)` | the same as a text, to print or to send on |
 
 Names and rows are arrays like any others, so a column is added by a name and a cell for every row, and a row by its
@@ -839,7 +919,7 @@ a file that is there, read it, add to `t.rows` and save it:
 - **A title above the names** is taken for the names; `csv_column` then stops and shows it. **A file without names** loses
   its first row to `t.names`. Put them in front: `csv_table(concat("name,tickets\n", files_unmarked(files_read(path))))`,
   with the mark the file has between them.
-- **Dates** in an American spreadsheet are written `12/18/2026`; [clock.herb](#clockherb) shows how to read them.
+- **Dates** in an American spreadsheet are written `12/18/2026`, and [`clock_us_date`](#clockherb) reads them.
 - **What it saves** has the mark it was read with (`t.mark`: `","`, `";"` or `"\t"`; set it to change it), quote marks
   only where they are needed, and the byte order mark when there is a letter past ASCII, without which Excel shows `é` as
   `Ã©`. What a spreadsheet makes of a cell is its own doing: it shows `001` as 1, and works out what begins with `=`.
@@ -858,7 +938,7 @@ Dates, times of day and lengths of time, and the clock on the wall. This one tim
 each story, its length and its name, and says when each must start so that the show ends when it is told to:
 
 ```herbert
-use clock, program, text
+use clock, linux, program, text
 
 func main():
     let given = program_arguments()
@@ -867,7 +947,7 @@ func main():
     let at = clock_time(get(given, 0))
     for line in lines: at = at - clock_duration(text_before(line, " ")) end
     for line in lines:
-        do print(text_right(clock_time_text(at), 10), "  ", text_after(line, " "))
+        do print(text_right(clock_time_text(at), 10), "  ", linux_one_line(text_after(line, " ")))
         at = at + clock_duration(text_before(line, " "))
     end
     do print(text_right(clock_time_text(at), 10), "  OFF THE AIR")
@@ -901,13 +981,16 @@ All three are whole numbers, so `+`, `-` and `<` do the work:
 | `clock_date(s)` | the date written `2026-12-23`; stops when `s` is not one |
 | `clock_date_from(year, month, day)` | the same by its numbers; stops at one no calendar has, such as 2027, 2, 29 |
 | `clock_year(date)`, `clock_month(date)`, `clock_day(date)` | its parts, as numbers |
-| `clock_weekday(date)` | `Wednesday` |
+| `clock_us_date(s)` | the date written `12/18/2026`, the month first, as in the United States; `2/3/27` too: a year of two digits is taken as Excel takes it, 00 to 29 for 2000 to 2029 and 30 to 99 for 1930 to 1999. Stops when `s` is not one |
+| `clock_weekday(date)`, `clock_month_name(month)` | `Wednesday`, and `December` for 12; stops when `month` is not from 1 to 12 |
+| `clock_days_in(year, month)` | how many days that month has, 29 for February 2028. Give a year from 1000 to 9999 and a month from 1 to 12. Anything else stops the program |
 | `clock_date_text(date)`, `clock_long_date(date)` | `2026-12-23`, and `Wednesday, December 23, 2026` |
-| `clock_time(s)` | the time of day written `6:30 PM`, `6:30:15 p.m.`, `6 PM`, `18:30` or `18:30:00`; stops when `s` is not one. Without AM or PM it is the 24-hour clock, so `6:30` is in the morning |
+| `clock_short_date(date)` | `Wed Dec 23`, for a list |
+| `clock_time(s)` | the time of day written `6:30 PM`, `6:30:15 p.m.`, `6 PM`, `18:30` or `18:30:00`; stops when `s` is not one, and `018:30` is none: an hour has two digits at most. Without AM or PM it is the 24-hour clock, so `6:30` is in the morning |
 | `clock_time_text(time)`, `clock_time_24(time)` | `6:30 PM` (`6:30:15 PM` when there are seconds), and `18:30:00`, always eight letters, for a column |
 | `clock_duration(s)` | the length written `1:30`, `:30` or `1:02:30`, in seconds; stops when `s` is not one. `1:30` is a minute and a half |
 | `clock_duration_text(seconds)` | `1:30`, and from an hour on `1:02:30`; `-0:35` below zero |
-| `clock_is_date(s)`, `clock_is_time(s)`, `clock_is_duration(s)` | true when `s` is one, for a program that names the line itself |
+| `clock_is_date(s)`, `clock_is_us_date(s)`, `clock_is_time(s)`, `clock_is_duration(s)` | true when `s` is one, for a program that names the line itself |
 | `clock_moment(s)` | the moment that feeds and web services write as `2026-12-23T23:30:00Z` or `2026-12-23T18:30:00-05:00`, in seconds since 1970; the difference of two is how long lies between. Stops when `s` is not one, and when it does not say its zone |
 | `clock_moment_now()` | the moment it is now, in the same count: `clock_moment_now() - clock_moment(s)` is how many seconds ago a story went up, and `clock_moment(s) > clock_moment_now()` whether an embargo still holds |
 | `clock_at(moment)` | (date, time of day) here at that moment: the story of `23:30:00Z` went up at 6:30 PM in New York |
@@ -915,17 +998,12 @@ All three are whole numbers, so `+`, `-` and `<` do the work:
 | `clock_wait_until(time)` | nothing, when the clock here next shows `time`, as an alarm clock does: at once if it shows it now, tomorrow if it has just been. In a loop it wants a second's wait behind the work: *Every day at six*, below |
 | `clock_milliseconds()` | a count of thousandths of a second: how long a thing took is one taken after it less one taken before. By itself it means nothing |
 
-A spreadsheet in the United States writes a date as `12/18/2026`. `clock_date` refuses it, since elsewhere the day comes
-first; a program that knows turns it round:
-
-```herbert
-func us_date(s):
-    let p = text_split(s, "/")
-    if count(p) != 3: return s end
-    return concat(get(p, 2), "-", text_repeat("0", 2 - count(get(p, 0))), get(p, 0), "-", text_repeat("0", 2 - count(get(p, 1))), get(p, 1))
-end
-```
-
+- **12/18/2026** is for `clock_us_date`. `clock_date` refuses it, since in most countries the day comes first: whoever
+  writes the program knows where its dates are from, and the date itself does not say. To write one back so:
+  `concat(clock_month(date), "/", clock_day(date), "/", clock_year(date))`.
+- **More of the calendar,** with the numbers alone: `date % 7` is the day of the week, 0 for Sunday, so `date - date % 7`
+  is the Sunday of its week; `date - clock_day(date) + 1` is the first of its month; and
+  `text_after(clock_long_date(date), ", ")` is `December 23, 2026`.
 - **Every day at six.** The clock shows a time for a whole second, so a loop that only waited for it
   would go round thousands of times in that second:
 
@@ -1017,7 +1095,7 @@ Its next moment is counted from now, not from the last one: a loop that is alway
 | Function | Gives |
 | --- | --- |
 | `terminal_open()` | takes the window over and gives a `Terminal`, whose fields `wide` and `high` say how many letters and lines it has now. Stops when there is no terminal, and when it is taken over already |
-| `terminal_draw(screen, page)` | nothing: `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit, but for letters that take two columns. Drawn over the old page in one piece, so nothing flickers |
+| `terminal_draw(screen, page)` | nothing: `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit. **Not yet where many marks stand that take no column,** as the vowel signs of Thai and Hindi, the points of Hebrew and what is not seen in a few emoji (the flag of Scotland) do: each counts as a column here, so such a line loses its end, be it a word or a figure. An accent typed on its own counts as none. Drawn over the old page in one piece, so nothing flickers |
 | `terminal_key(screen)` | the next key, as text, however long it takes: the letter itself (`"a"`, `"é"`, `" "`), or its name: `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"home"`, `"end"`, `"page up"`, `"page down"`. Also `"resize"` when the window has another size, or the program was halted and goes on |
 | `terminal_key_until(screen, moment)` | the same, but `""` once it is that moment, as [`clock_milliseconds()`](#clockherb) counts: 1000 of them are a second. A key that is waiting by then is for the next call |
 | `terminal_ask(screen, prompt)` | (more, line), as `program_ask` gives it: the line typed at the bottom of the window, up to Enter, which may be empty; (false, "") when Escape is pressed. Backspace takes back a letter. A long text that is pasted shows when all of it has come |
@@ -1069,7 +1147,8 @@ as `\n`), and one half of it may be the name of another file.
   `?`, so a file with a strange name cannot wipe the window. A letter counts as one column, and an accent typed on its own
   as none. A letter that takes two, as emoji and Chinese ones do, counts as one all the same, so what stands at the end
   of a full line with some in it may be past the window's edge and not seen.
-- **Columns.** The codes of a colour count as letters for `text_left` and `text_right`: set the column first, then paint it.
+- **Columns.** The codes of a colour take no room in a column: `text_left(terminal_paint(name, "red"), 14)` is as wide as
+  `text_left(name, 14)`. But `text_first` and `text_letters` count them as the letters they are: cut first, then paint.
 - **Keys not told** (F1, Ctrl with a letter, Alt, the mouse) are passed over whole. Shift or Ctrl held with an arrow
   changes nothing.
 

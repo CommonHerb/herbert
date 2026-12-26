@@ -68,17 +68,35 @@ func clock_month(date): return clock_parts(date).1 end
 
 func clock_day(date): return clock_parts(date).2 end
 
-func clock_days_in(year, month): return clock_number(year + month / 12, month % 12 + 1, 1) - clock_number(year, month, 1) end
+func clock_known_year(year): return year >= 1000 and year <= 9999 end
 
-func clock_month_name(month): return text_nth("January,February,March,April,May,June,July,August,September,October,November,December", month - 1, ',') end
+func clock_need_month(month):
+    if month < 1 or month > 12: do linux_fail(concat("a month is wanted from 1 to 12, not ", month)) end
+end
+
+-- How many days a month has, 29 for 2028 and 2.
+func clock_days_in(year, month):
+    if not clock_known_year(year): do linux_fail(concat("a year is wanted from 1000 to 9999, not ", year)) end
+    do clock_need_month(month)
+    return clock_month_length(year, month)
+end
+
+-- A time zone rule may need the year next door to tell which year it is here.
+func clock_month_length(year, month):
+    return clock_number(year + month / 12, month % 12 + 1, 1) - clock_number(year, month, 1)
+end
+
+func clock_month_name(month):
+    do clock_need_month(month)
+    return text_nth("January,February,March,April,May,June,July,August,September,October,November,December", month - 1, ',')
+end
 
 -- The date by its year, month and day of the month. One that no calendar has
 -- ends the program: 2027, 2, 29.
 func clock_date_from(year, month, day):
-    if year < 1000 or year > 9999: do linux_fail(concat("a year is wanted from 1000 to 9999, not ", year)) end
-    if month < 1 or month > 12: do linux_fail(concat("a month is wanted from 1 to 12, not ", month)) end
-    if day < 1 or day > clock_days_in(year, month):
-        do linux_fail(concat(clock_month_name(month), " ", year, " has the days 1 to ", clock_days_in(year, month), ", not ", day))
+    let days = clock_days_in(year, month)
+    if day < 1 or day > days:
+        do linux_fail(concat(clock_month_name(month), " ", year, " has the days 1 to ", days, ", not ", day))
     end
     return clock_number(year, month, day)
 end
@@ -95,13 +113,53 @@ end
 
 func clock_is_date(s):
     let so, year, month, day = clock_written(s)
-    return so and year >= 1000 and month >= 1 and month <= 12 and day >= 1 and day <= clock_days_in(year, month)
+    return so and clock_in_calendar(year, month, day)
+end
+
+-- Whether the calendar has that day, in the years that these functions take.
+func clock_in_calendar(year, month, day):
+    return clock_known_year(year) and month >= 1 and month <= 12 and day >= 1 and day <= clock_month_length(year, month)
 end
 
 func clock_date(s):
     let so, year, month, day = clock_written(s)
+    if not so and clock_is_us_date(s): do linux_fail(concat("a date is written 2026-12-23, not ", text_shown(s), "; clock_us_date reads one with the month first")) end
     if not so: do linux_fail(concat("a date is written 2026-12-23, not ", text_shown(s))) end
     return clock_date_from(year, month, day)
+end
+
+-- The date written 12/18/2026, the month first, as in the United States; 2/3/2027 and
+-- 02/03/2027 are one. A year of two digits is taken as Excel takes it: 00 to 29 are
+-- 2000 to 2029, and 30 to 99 are 1930 to 1999. clock_date refuses all of these, for in
+-- most countries the day comes first.
+func clock_us_date(s):
+    let so, year, month, day = clock_us_written(s)
+    -- 18/12/2026, too, is told so: there the day stands first.
+    if not so or month < 1 or month > 12: do linux_fail(concat("a date with the month first is written 12/18/2026, not ", text_shown(s))) end
+    return clock_date_from(year, month, day)
+end
+
+func clock_is_us_date(s):
+    let so, year, month, day = clock_us_written(s)
+    return so and clock_in_calendar(year, month, day)
+end
+
+-- As clock_written, for such a date.
+func clock_us_written(s):
+    if length(s) < 6 or length(s) > 10: return (false, 0, 0, 0) end
+    let m, after_month = text_piece(s, 0, '/')
+    let d, after_day = text_piece(s, after_month, '/')
+    let y, after_year = text_piece(s, after_day, '/')
+    if after_year <= length(s) or length(m) > 2 or length(d) > 2: return (false, 0, 0, 0) end
+    let month = text_number(m)
+    let day = text_number(d)
+    let year = text_number(y)
+    if not (month.0 and day.0 and year.0): return (false, 0, 0, 0) end
+    let digits = length(y)
+    if digits == 4: return (true, year.1, month.1, day.1) end
+    if digits != 2: return (false, 0, 0, 0) end
+    if year.1 < 30: return (true, year.1 + 2000, month.1, day.1) end
+    return (true, year.1 + 1900, month.1, day.1)
 end
 
 func clock_date_text(date):
@@ -113,6 +171,12 @@ end
 func clock_long_date(date):
     let year, month, day = clock_parts(date)
     return concat(clock_weekday(date), ", ", clock_month_name(month), " ", day, ", ", year)
+end
+
+-- Wed Dec 23, for a list.
+func clock_short_date(date):
+    let year, month, day = clock_parts(date)
+    return concat(text_first(clock_weekday(date), 3), " ", text_first(clock_month_name(month), 3), " ", day)
 end
 
 -- Wednesday.
@@ -128,17 +192,22 @@ end
 -- without, by the 24-hour clock, 6:30 being in the morning. The seconds may be
 -- left out.
 func clock_read_time(s):
-    let t = text_lower(s)
     let cut = 0
-    if text_ends(t, "am") or text_ends(t, "pm"): cut = 2 end
-    if text_ends(t, "a.m.") or text_ends(t, "p.m."): cut = 4 end
-    let digits = slice(t, 0, length(t) - cut)
+    if length(s) >= 2 and (text_ends(s, "m") or text_ends(s, "M")): cut = 2 end
+    if length(s) >= 4 and (text_ends(s, ".m.") or text_ends(s, ".M.")): cut = 4 end
+    let digits = slice(s, 0, length(s) - cut)
+    let afternoon = false
     if cut > 0:
+        let half = index(s, length(digits))
+        afternoon = half == 'p' or half == 'P'
+        if not afternoon and half != 'a' and half != 'A': return (false, 0) end
         digits = text_trim_end(digits)
         -- A program may write a blank there that does not break, or a narrow one.
         if text_ends(digits, "\xc2\xa0"): digits = slice(digits, 0, length(digits) - 2) end
         if text_ends(digits, "\xe2\x80\xaf"): digits = slice(digits, 0, length(digits) - 3) end
     end
+    -- A length may have any number of digits in front, 018:30 too; an hour has two at most.
+    if length(text_piece(digits, 0, ':').0) > 2: return (false, 0) end
     let colons = text_count(digits, ':')
     if colons == 0 and cut > 0: digits = concat(digits, ":00:00") end
     if colons == 1: digits = concat(digits, ":00") end
@@ -147,7 +216,7 @@ func clock_read_time(s):
     if cut == 0: return (true, time) end
     if time < 3600 or time >= 46800: return (false, 0) end
     time = time % 43200
-    if index(t, length(t) - cut) == 'p': time = time + 43200 end
+    if afternoon: time = time + 43200 end
     return (true, time)
 end
 
@@ -549,14 +618,14 @@ func clock_change(rule, at, year):
         n = clock_digits(rule, clock_past(rule, week.1, '.'), 6)
         if month.0 == 0 or week.0 == 0: do clock_no_zone(rule) end
         date = clock_number(year, month.0, 1)
-        let last = date + clock_days_in(year, month.0) - 1
+        let last = date + clock_month_length(year, month.0) - 1
         date = date + (n.0 - date) % 7 + (week.0 - 1) * 7
         if date > last: date = date - 7 end
     elif clock_there(rule, at, 'J'):
         n = clock_digits(rule, at + 1, 365)
         if n.0 == 0: do clock_no_zone(rule) end
         date = date + n.0 - 1
-        if n.0 >= 60: date = date + clock_days_in(year, 2) - 28 end
+        if n.0 >= 60: date = date + clock_month_length(year, 2) - 28 end
     else:
         n = clock_digits(rule, at, 365)
         date = date + n.0

@@ -108,9 +108,11 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   better than the seed that built them. The runner has a loop of its own, and its cases hold `equal` on long strings.
 - **Anything drawn**, so look at it: where a click puts the cursor, Scope's rows, snake's colours and board, countdown's
   figures.
+- **How wide a terminal draws a letter:** the cases hold `text_width` to Unicode's own tables, and no terminal.
 - **Saving:** a disk that is really full; whether a save reaches the disk before a power cut; in Notes, the first
   fsync of a recovery copy failing or slow; in the everyday library, a file that belongs to somebody else, rights
-  changed by another program in the middle of a save, how large a file fits.
+  changed by another program in the middle of a save, how large a file fits, a thing renamed to another disk or on a
+  network disk (both are played by a call that fails), a second program taking the new name in that instant.
 - **Reading, in the everyday library:** a file that goes away while a tree is walked; that a wait for input ends as
   soon as some comes.
 - **Notes' clipboard:** its request counting at the exact 16-bit edges, refusals read only after 65,536 requests, a

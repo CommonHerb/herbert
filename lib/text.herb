@@ -29,15 +29,15 @@
 -- string first (text_string), or is read where it lies, which is faster: by the
 -- readers of a buffer (text_until, text_field, text_whole, text_is), writing
 -- with extend, text_add_span and text_add_number.
--- lib/README.md shows a program that reads for ever this way and takes no
--- memory after it has started.
+-- lib/README.md shows a program that reads for ever this way and makes nothing
+-- new but each name.
 --
 -- Times and lengths of time are lib/clock.herb's.
 --
--- A letter is a UTF-8 code point: a byte that starts one and the bytes 128 to
--- 191 that go on with it. So é is one letter, an accent typed on its own is
--- one more, and an emoji is one (a flag is two) though a screen gives it two
--- columns.
+-- A letter is a UTF-8 code point: each byte outside a whole one counts
+-- as a letter too. So é is one letter, an accent typed on its own is one
+-- more, and an emoji is one (a flag is two). What it takes on a screen is another
+-- count (text_width), and a column's width is always that one.
 
 use linux
 
@@ -257,54 +257,171 @@ func text_continues(b): return b >= 128 and b < 192 end
 -- Where the letter of UTF-8 that begins at at in s ends; at itself when none
 -- does: one cut short, longer than it need be, half of a pair, or past the last
 -- letter there is (RFC 3629).
-func text_letter_end(s, at):
-    let a = index(s, at)
-    if a < 128: return at + 1 end
-    let size = 2
-    if a >= 224: size = 3 end
-    if a >= 240: size = 4 end
-    if a < 194 or a > 244 or at + size > length(s): return at end
-    for c in slice(s, at + 1, at + size):
-        if not text_continues(c): return at end
-    end
-    let b = index(s, at + 1)
-    if (a == 224 and b < 160) or (a == 237 and b >= 160) or (a == 240 and b < 144) or (a == 244 and b >= 144): return at end
-    return at + size
-end
+func text_letter_end(s, at): return linux_letter_end(s, at) end
 
 -- Whether all of s is UTF-8. A Windows or a Mac file with an é in it is not.
 func text_is_utf8(s):
     let at = 0
     while at < length(s):
-        let next = text_letter_end(s, at)
+        let next = linux_letter_end(s, at)
         if next == at: return false end
         at = next
     end
     return true
 end
 
--- How many letters s has: its bytes, those 128 to 191 left out.
+-- How many letters s has.
 func text_letters(s):
     let n = 0
     let i = 0
     while i < length(s):
-        if not text_continues(index(s, i)): n = n + 1 end
-        i = i + 1
+        i = text_past_letter(s, i)
+        n = n + 1
     end
     return n
 end
 
--- The first most letters of s, or all of s when it has no more: a cut, which
--- never splits a letter. Bytes 128 to 191 that s begins with go on with no
--- letter: they are kept, for 0 letters too (text not in UTF-8 has them: a
--- Windows pound sign is the byte 163).
+-- The first most letters of s, or all of s when it has no more. A cut
+-- never splits a letter. The bytes 128 to 191 go with the byte in front
+-- only when they form a whole letter together. A file in another encoding
+-- may have one all by itself, as a Windows pound sign (163).
 func text_first(s, most):
     let i = 0
-    while i < length(s) and (most > 0 or text_continues(index(s, i))):
-        if not text_continues(index(s, i)): most = most - 1 end
-        i = i + 1
+    while i < length(s) and most > 0:
+        i = text_past_letter(s, i)
+        most = most - 1
     end
     return slice(s, 0, i)
+end
+
+-- The last most letters of s, or all of s when it has no more.
+func text_last(s, most):
+    let i = length(s)
+    while i > 0 and most > 0:
+        i = text_previous_letter(s, i)
+        most = most - 1
+    end
+    return slice(s, i, length(s))
+end
+
+-- How many columns of a screen s takes. Most letters take one; those of East Asia
+-- and most emoji two; a mark that is written above, below or on the letter in front of
+-- it, and one that joins or is not seen, none (text_letter_width). A sign that U+FE0F
+-- behind it makes an emoji of, as in ⚠️ and ❤️, takes two. The code of a colour, as
+-- lib/terminal.herb's terminal_paint puts one in, takes none. A byte that is part of no
+-- letter takes one, for the sign a screen shows in its place.
+func text_width(s):
+    let columns = 0
+    let at = 0
+    while at < length(s):
+        let c = index(s, at)
+        if c >= ' ' and c < 128 and (at + 1 == length(s) or index(s, at + 1) != 239):
+            columns = columns + 1
+            at = at + 1
+        else:
+            let next, takes = text_step(s, at)
+            columns = columns + takes
+            at = next
+        end
+    end
+    return columns
+end
+
+-- Where the first part of s ends that takes at most width columns: no letter split,
+-- and no accent parted from the letter in front of it.
+func text_fitting(s, width):
+    let at = 0
+    while at < length(s):
+        let next, takes = text_step(s, at)
+        if takes > width: return at end
+        width = width - takes
+        at = next
+    end
+    return at
+end
+
+-- One step of the two above: where the letter, the code or the byte at at in s
+-- ends, and how many columns it takes.
+func text_step(s, at):
+    let c = index(s, at)
+    if c == '\x1b': return text_code_step(s, at) end
+    let next = at + 1
+    let takes = 1
+    if c >= 128:
+        next = text_letter_end(s, at)
+        if next == at: return (at + 1, 1) end
+        takes = text_letter_width(text_letter_number(s, at, next))
+    end
+    if next < length(s) and index(s, next) == 239 and text_emoji_sign(c, takes) and text_begins(slice(s, next, length(s)), "\xef\xb8\x8f"): takes = 2 end
+    return (next, takes)
+end
+
+-- U+FE0F widens a plain sign to two columns. A space put before a cell stays one.
+func text_emoji_sign(first, takes): return takes == 1 and first != ' ' end
+
+-- The code of a colour: Escape, [, numbers with ; between them, and m. An Escape
+-- that begins no such thing is a letter like any other.
+func text_code_step(s, at):
+    let i = at + 1
+    if i < length(s) and index(s, i) == '[':
+        i = i + 1
+        while i < length(s) and (text_digit(index(s, i)) or index(s, i) == ';'): i = i + 1 end
+        if i < length(s) and index(s, i) == 'm': return (i + 1, 0) end
+    end
+    return (at + 1, 1)
+end
+
+-- The number that Unicode gives the letter of s from at up to stop, one past ASCII:
+-- 233 for é.
+func text_letter_number(s, at, stop):
+    let n = (index(s, at) & 31)
+    if stop == at + 4: n = (n & 7) end
+    for c in slice(s, at + 1, stop): n = ((n << 6) | (c & 63)) end
+    return n
+end
+
+-- How many columns the letter of that number takes, by two tables that stand at the
+-- end of this file. Most pages have none that stands in either, so what is common is
+-- told first. It is one below U+0300, and for more of Latin (ế), Greek, Cyrillic and
+-- Armenian, for “ ” ’ – … € and → and the like, and for the lines and blocks that a box is
+-- drawn with. What lies between these stretches has letters that take two or none.
+func text_letter_width(n):
+    if n < 768 or (n >= 880 and n < 1155) or (n >= 1162 and n < 1425): return 1 end
+    if (n >= 7680 and n < 8203) or (n >= 8208 and n < 8232) or (n >= 8304 and n < 8400) or (n >= 8433 and n < 8986) or (n >= 9472 and n < 9725): return 1 end
+    if n >= 4352 and text_among(text_wide_letters(), n): return 2 end
+    if text_among(text_joining_marks(), n): return 0 end
+    return 1
+end
+
+-- Which range of a table holds n, and how far in it lies. Each entry begins
+-- with 8 hex digits: 5 for the first number, then 3 for how far the last lies
+-- behind it. The ranges stand in order and do not overlap.
+func text_range(table, n, size):
+    let low = 0
+    let high = length(table) / size
+    while low < high:
+        let middle = ((low + high) >> 1)
+        let at = middle * size
+        let behind = n - text_from_hex(slice(table, at, at + 5))
+        if behind < 0:
+            high = middle
+        elif behind > text_from_hex(slice(table, at + 5, at + 8)):
+            low = middle + 1
+        else:
+            return (at, behind)
+        end
+    end
+    return (-1, 0)
+end
+
+func text_among(table, n): return text_range(table, n, 8).0 >= 0 end
+
+func text_from_hex(digits):
+    let n = 0
+    for c in digits:
+        if c <= '9': n = n * 16 + c - '0' else: n = n * 16 + c - 'a' + 10 end
+    end
+    return n
 end
 
 -- s into b at at: the offset after it.
@@ -400,20 +517,20 @@ func text_columns(n):
     return text_digits(n)
 end
 
--- A column of width letters, at b's end: text_add_left puts the string s at the
--- column's left, the spaces after it (a name); text_add_right at its right, the
--- spaces before it (a time); text_add_number the number n in decimal at its
--- right (a figure), with no string made of it first. One as wide or
+-- A column of width, as text_width counts, at b's end: text_add_left puts the
+-- string s at the column's left, the spaces after it (a name); text_add_right at its
+-- right, the spaces before it (a time); text_add_number the number n in decimal at
+-- its right (a figure), with no string made of it first. One as wide or
 -- wider is written whole, never cut, so a figure is never wrong; a name is cut
--- first, with text_first. b's new length.
+-- first, with text_cut. b's new length.
 func text_add_left(b, s, width):
     do extend(b, s)
-    do text_spaces(b, text_letters(s), width)
+    do text_spaces(b, text_width(s), width)
     return buffer_length(b)
 end
 
 func text_add_right(b, s, width):
-    do text_spaces(b, text_letters(s), width)
+    do text_spaces(b, text_width(s), width)
     return extend(b, s)
 end
 
@@ -422,7 +539,7 @@ func text_add_number(b, n, width):
     return extend(b, n)
 end
 
--- The spaces that taken letters leave of a column of width.
+-- The spaces that so many columns taken leave of a column of width.
 func text_spaces(b, taken, width):
     if taken < width: do buffer_fill(b, width - taken, ' ') end
 end
@@ -438,22 +555,162 @@ func text_string(b, from, stop):
     return freeze(out)
 end
 
--- s in capitals: a to z, and à to þ except ÷. In UTF-8 those are the byte 195
--- then 160 to 190, and each capital is 32 less, so s keeps its length. Other
--- letters (ß, ÿ, œ, ř) stay as they are, so Dvořák is DVOřÁK. The heap
--- text_string takes for as many bytes, and é is two of them.
+-- s in capitals, and s in small letters: a to z, and the letters past them that
+-- the languages of Europe use, Latin, Greek, Cyrillic and Armenian, so Dvořák is
+-- DVOŘÁK. s keeps its length, and a place in it is the same place in what is
+-- given: so the few letters whose other form has another length stay as they are
+-- (ß, ı, İ), and so does the code of a colour, whose m is no letter. The letters of
+-- Greek with the accents it had before 1982 (ἀ, ῆ), of which many have no capital of
+-- one letter, stay too, and so do rare ones. The heap text_string takes for as many
+-- bytes, and é is two of them.
 func text_upper(s):
     let b = new_buffer()
     do extend(b, s)
-    let before = 0
     let i = 0
     while i < length(s):
         let c = index(s, i)
-        if (c >= 'a' and c <= 'z') or (before == 195 and c >= 160 and c <= 190 and c != 183): do buffer_set(b, i, c - 32) end
-        before = c
-        i = i + 1
+        if c < 128 and c != '\x1b':
+            if c >= 'a' and c <= 'z': do buffer_set(b, i, c - 32) end
+            i = i + 1
+        else:
+            let n, stop = text_case_letter(s, i)
+            let capital = text_letter_capital(n)
+            if capital != n: do text_put_case(b, i, stop, capital) end
+            i = stop
+        end
     end
     return freeze(b)
+end
+
+-- Only small letters need the two tables that tell where a Greek word ends.
+func text_lower(s):
+    let b = new_buffer()
+    do extend(b, s)
+    let i = 0
+    while i < length(s):
+        let c = index(s, i)
+        if c < 128 and c != '\x1b':
+            if c >= 'A' and c <= 'Z': do buffer_set(b, i, c + 32) end
+            i = i + 1
+        else:
+            let n, stop = text_case_letter(s, i)
+            let small = n + text_small_behind(n)
+            if n == 931 and text_ends_word(s, i): small = 962 end
+            if small != n: do text_put_case(b, i, stop, small) end
+            i = stop
+        end
+    end
+    return freeze(b)
+end
+
+-- The letter and where to read on. Leave a stray byte, a colour and any
+-- four-byte letter alone. None has another form here.
+func text_case_letter(s, i):
+    let c = index(s, i)
+    if c == '\x1b': return (-1, text_code_step(s, i).0) end
+    if c < 128: return (c, i + 1) end
+    let stop = text_letter_end(s, i)
+    if stop == i: return (-1, i + 1) end
+    if stop == i + 4: return (-1, stop) end
+    return (text_letter_number(s, i, stop), stop)
+end
+
+-- In a pair of three-byte letters only the last byte differs.
+func text_put_case(b, i, stop, n):
+    do buffer_set(b, stop - 1, (128 | (n & 63)))
+    if stop == i + 2: do buffer_set(b, i, (192 | (n >> 6))) end
+end
+
+-- Unicode's Final_Sigma: the nearest letter that counts on the left must
+-- have case, and the one on the right must not. Pass over colour codes too.
+func text_ends_word(s, i):
+    return text_beside_has_case(s, i, true) and not text_beside_has_case(s, i + 2, false)
+end
+
+func text_beside_has_case(s, at, back):
+    while true:
+        if back: at = text_letter_back(s, at) end
+        if at < 0 or at == length(s): return false end
+        let n = index(s, at)
+        let stop = at + 1
+        if n == '\x1b':
+            stop = text_code_step(s, at).0
+            if stop == at + 1: return false end
+        else:
+            if n >= 128:
+                stop = text_letter_end(s, at)
+                if stop == at: return false end
+                n = text_letter_number(s, at, stop)
+            end
+            -- The common stretches of Greek, and a blank or line end.
+            if (n >= 910 and n <= 929) or (n >= 931 and n <= 1013): return true end
+            if n <= 32: return false end
+            -- Some letters have both properties. Passing over them comes first.
+            if not text_among(text_case_ignorable(), n): return text_among(text_with_case(), n) end
+        end
+        if not back: at = stop end
+    end
+end
+
+-- Where what stands in front of i in s begins, a letter or the code of a colour as a
+-- whole: below 0 when nothing does.
+func text_letter_back(s, i):
+    let at = text_previous_letter(s, i)
+    if at < 0 or index(s, at) != 'm': return at end
+    let code = at - 1
+    while code > 0 and (text_digit(index(s, code)) or index(s, code) == ';'): code = code - 1 end
+    if code > 0 and index(s, code) == '[' and index(s, code - 1) == '\x1b': return code - 1 end
+    return at
+end
+
+-- How far behind the capital of the number n its small letter stands, or 0 when n is
+-- no capital, or one whose small letter has another length. Most are parted by 32,
+-- or stand in pairs, each capital in front of its small letter: at an even number,
+-- but in four stretches at an odd one.
+func text_small_behind(n):
+    if n >= 'A' and n <= 'Z': return 32 end
+    if n < 192: return 0 end
+    if n <= 222 and n != 215: return 32 end
+    if n < 256 or n == 304: return 0 end
+    if n == 376: return -121 end
+    if (n >= 313 and n <= 328) or (n >= 377 and n <= 382) or n == 431 or (n >= 461 and n <= 476) or (n >= 1217 and n <= 1230): return n % 2 end
+    if n <= 311 or (n >= 330 and n <= 375) or n == 416 or (n >= 478 and n <= 495) or n == 500 or (n >= 504 and n <= 543) or (n >= 546 and n <= 563): return 1 - n % 2 end
+    if n == 399: return 202 end
+    if n == 439: return 219 end
+    if n < 902: return 0 end
+    if n == 902: return 38 end
+    if n >= 904 and n <= 906: return 37 end
+    if n == 908: return 64 end
+    if n == 910 or n == 911: return 63 end
+    if n >= 913 and n <= 939 and n != 930: return 32 end
+    if n >= 1024 and n <= 1039: return 80 end
+    if n >= 1040 and n <= 1071: return 32 end
+    if (n >= 1120 and n <= 1153) or (n >= 1162 and n <= 1215) or (n >= 1232 and n <= 1327): return 1 - n % 2 end
+    if n == 1216: return 15 end
+    if n >= 1329 and n <= 1366: return 48 end
+    if (n >= 7680 and n <= 7829) or (n >= 7840 and n <= 7935): return 1 - n % 2 end
+    return 0
+end
+
+-- The number of the capital of the small letter n, or n itself when it has none: the
+-- capital is the one that has n behind it by the rule above, so the two cannot part.
+func text_letter_capital(n):
+    if n < 128: return n end
+    if n == 962: return 931 end
+    if (n > 1414 and n < 7680) or n > 7935: return n end
+    if text_small_behind(n - 1) == 1: return n - 1 end
+    if text_small_behind(n - 32) == 32: return n - 32 end
+    if text_small_behind(n - 80) == 80: return n - 80 end
+    if text_small_behind(n - 48) == 48: return n - 48 end
+    if n == 255: return 376 end
+    if text_small_behind(n - 37) == 37: return n - 37 end
+    if text_small_behind(n - 38) == 38: return n - 38 end
+    if text_small_behind(n - 63) == 63: return n - 63 end
+    if text_small_behind(n - 64) == 64: return n - 64 end
+    if text_small_behind(n - 15) == 15: return n - 15 end
+    if text_small_behind(n - 202) == 202: return n - 202 end
+    if text_small_behind(n - 219) == 219: return n - 219 end
+    return n
 end
 
 -- The zeros that stand in front of n, 0 or above, to make it width digits wide, 3 at
@@ -471,19 +728,19 @@ end
 -- What they take from the heap: the arrays 16 bytes a piece and as much again
 -- to grow in, the pieces in them nothing, for each is a cut of s; those that
 -- give a new text about twice that text; and those that only look or cut
--- (text_place, text_before, text_after, text_trim_end, text_is_whole and
--- text_to_whole) nothing.
+-- (text_place, text_last_place, text_before, text_after, text_trim_end, text_is_whole
+-- and text_to_whole) nothing.
 
 -- Where mark first comes in s from at on: its place, or length(s) when it does
 -- not come, so text_place(s, mark, 0) < length(s) says whether it is in s.
 func text_place(s, mark, at):
     if length(mark) == 0: do linux_fail("a mark to look for must have at least one letter") end
-    if at < 0: return length(s) end
-    while at < length(s):
-        if index(s, at) == index(mark, 0) and text_begins(slice(s, at, length(s)), mark): return at end
-        at = at + 1
-    end
-    return length(s)
+    -- The separators of most lines and fields are one byte.
+    if length(mark) > 1: return text_search(s, mark, at, false) end
+    if at < 0 or at > length(s): return length(s) end
+    let byte = index(mark, 0)
+    while at < length(s) and index(s, at) != byte: at = at + 1 end
+    return at
 end
 
 -- The pieces of s between the marks: "a,b,," at "," is "a", "b", "" and "".
@@ -526,10 +783,52 @@ func text_words(s):
     return words
 end
 
--- What a text shows as in a stop's message: in quotes, a long one cut.
+-- s itself, for a place that would take a number or an array too, as a piece of extend
+-- does: with this the compiler refuses what is no text, and does not write it out.
+func text_only(s): return slice(s, 0, length(s)) end
+
+-- What a text shows as in a stop's message: in quote marks, as the language writes
+-- a text, so one inside it is \", a line break \n and an escape code \x1b; cut after
+-- 60 letters.
 func text_shown(s):
-    if text_letters(s) > 60: return concat("\"", text_first(s, 60), "...\"") end
-    return concat("\"", s, "\"")
+    let first = text_first(s, 60)
+    let out = new_buffer()
+    do extend(out, "\"")
+    for c in first:
+        if c == '"' or c == '\\': do extend(out, "\\") end
+        do append(out, c)
+    end
+    if length(first) < length(s): do extend(out, "...") end
+    do extend(out, "\"")
+    return linux_one_line(freeze(out))
+end
+
+-- Where mark last comes in s, or length(s) when it does not: the ending of a file's
+-- name, the name behind its folders.
+func text_last_place(s, mark):
+    if length(mark) == 0: do linux_fail("a mark to look for must have at least one letter") end
+    let at = length(s) - length(mark)
+    if length(mark) > 1: return text_search(s, mark, at, true) end
+    let byte = index(mark, 0)
+    while at >= 0 and index(s, at) != byte: at = at - 1 end
+    if at < 0: return length(s) end
+    return at
+end
+
+-- s with new in the place of each old, from the left; what is put in is not looked
+-- at again. An old of no letters ends the program, as any empty mark does.
+func text_replace(s, old, new):
+    let at = text_place(s, old, 0)
+    if at == length(s): return s end
+    let out = new_buffer()
+    let from = 0
+    while at < length(s):
+        do extend(out, slice(s, from, at), text_only(new))
+        from = at + length(old)
+        at = text_place(s, old, from)
+    end
+    do extend(out, slice(s, from, length(s)))
+    return freeze(out)
 end
 
 -- What stands before the first mark in s, and what stands after it. Both stop
@@ -550,22 +849,6 @@ func text_trim_end(s):
     let stop = length(s)
     while stop > 0 and text_blank(index(s, stop - 1)): stop = stop - 1 end
     return slice(s, 0, stop)
-end
-
--- s in small letters: A to Z, and À to Þ except ×, the letters text_upper makes
--- capitals of. Other letters (Ř) stay as they are, and s keeps its length.
-func text_lower(s):
-    let b = new_buffer()
-    do extend(b, s)
-    let before = 0
-    let i = 0
-    while i < length(s):
-        let c = index(s, i)
-        if (c >= 'A' and c <= 'Z') or (before == 195 and c >= 128 and c <= 158 and c != 151): do buffer_set(b, i, c + 32) end
-        before = c
-        i = i + 1
-    end
-    return freeze(b)
 end
 
 -- Whether all of s is a whole number from 0 up that fits, and that number. It may
@@ -688,42 +971,69 @@ end
 func text_repeat(s, n):
     if n < 0: n = 0 end
     if length(s) > 0 and n > 4000000000 / length(s): do linux_fail(concat("there is no room for ", text_shown(s), " ", n, " times over")) end
-    let b = linux_buffer(n * length(s))
-    let at = 0
-    while at < buffer_length(b): at = text_put(b, at, s) end
+    if length(s) == 1:
+        let line = new_buffer()
+        do buffer_fill(line, n, index(s, 0))
+        return freeze(line)
+    end
+    let size = n * length(s)
+    let b = linux_buffer(size)
+    if size > 0: do linux_text(b, 0, s) end
+    -- What stands there is put behind itself, so each time there is twice as much.
+    let at = length(s)
+    while at < size:
+        let more = at
+        if more > size - at: more = size - at end
+        do buffer_copy(b, at, b, 0, more)
+        at = at + more
+    end
     return freeze(b)
 end
 
--- s parted into lines of at most width letters (at least 1), for a page or a
--- column: between two words where it can be, and the blanks there left out; a word
--- longer than that is cut. The line ends s has stay, an empty line too. A tab
--- becomes one blank: a window makes up to eight columns of it, and the line's last
--- words would then stand past the window's edge.
+-- s parted into lines of at most width columns, as text_width counts them (at least
+-- 1), for a page or a column: between two words where it can be, and the blanks there
+-- left out; a word longer than that is cut. The line ends s has stay, an empty line
+-- too. A tab becomes one blank: a window makes up to eight columns of it, and the
+-- line's last words would then stand past the window's edge. A letter of two columns
+-- stands alone where there is but one.
 func text_wrapped(s, width):
     let lines = new_array(string)
     if width < 1: width = 1 end
     let plain = new_buffer()
-    do extend(plain, s)
+    do extend(plain, text_only(s))
     for i, c in s:
         if c == '\t': do buffer_set(plain, i, ' ') end
     end
     for line in text_lines(freeze(plain)):
-        let rest = text_trim_end(line)
-        let head = text_first(rest, width + 1)
-        while text_letters(head) > width:
-            let stop = length(head)
-            while stop > 0 and not text_blank(index(head, stop - 1)): stop = stop - 1 end
-            if text_trim(slice(head, 0, stop)) == "": stop = length(text_first(rest, width)) end
-            do add(lines, text_trim_end(slice(rest, 0, stop)))
-            rest = text_trim(slice(rest, stop, length(rest)))
-            head = text_first(rest, width + 1)
+        let from = 0
+        while true:
+            let stop, next = text_wrap_break(line, from, width)
+            do add(lines, text_wrap_part(line, from, stop, next))
+            if next == length(line): break end
+            from = next
         end
-        do add(lines, rest)
     end
     return lines
 end
 
--- s in a column of width letters, as text_add_left and text_add_right set it:
+-- The line ends at stop. Between stop and next the blanks fall away,
+-- but keep any colour codes among them or at the end of the line.
+-- Usually there are none, and the line is simply a cut of the text.
+func text_wrap_part(line, from, stop, next):
+    let part = slice(line, from, stop)
+    while stop < next and index(line, stop) == ' ':
+        stop = stop + 1
+    end
+    if stop == next: return part end
+    let out = new_buffer()
+    do extend(out, part)
+    for c in slice(line, stop, next):
+        if c != ' ': do append(out, c) end
+    end
+    return freeze(out)
+end
+
+-- s in a column of width, as text_add_left and text_add_right set it:
 -- at the column's left (a name) or its right (a figure). A longer s is whole.
 func text_left(s, width):
     let b = new_buffer()
@@ -735,6 +1045,110 @@ func text_right(s, width):
     let b = new_buffer()
     do text_add_right(b, s, width)
     return freeze(b)
+end
+
+-- s in the middle of a column of width; the odd blank stands behind it.
+func text_middle(s, width):
+    let takes = text_width(s)
+    if takes >= width: return s end
+    return text_left(text_right(s, takes + ((width - takes) >> 1)), width)
+end
+
+-- s, or as much of its beginning as leaves room for a … behind it in width columns:
+-- a cut that one can see. Words that are painted get their colour's end behind that.
+func text_cut(s, width):
+    if width < 0: width = 0 end
+    if text_width(s) <= width: return s end
+    if width == 0: return "" end
+    let kept = slice(s, 0, text_fitting(s, width - 1))
+    if text_count(kept, '\x1b') > 0: return concat(kept, "…\x1b[0m") end
+    return concat(kept, "…")
+end
+
+-- The lines of a table, one for each of rows, an array with an array of cells for
+-- each: every column as wide as its widest cell, two blanks between two, and none at
+-- a line's end. sides says for each column where its cells stand, l at the left or r at
+-- the right; one that sides has no letter for is at the left. A cell stays on its line:
+-- a line break or a tab in it is one blank.
+func text_table(rows, sides):
+    for c in text_only(sides):
+        if c != 'l' and c != 'r': do linux_fail(concat("text_table wants an l or an r for each column, as in \"lrr\", not ", text_shown(sides))) end
+    end
+    let widths = new_array(int)
+    let columns = 0
+    for row in rows:
+        for i, cell in row: -- each row is an array of texts, ["Ann", "3"]
+            if i == columns:
+                do add(widths, 0)
+                columns = columns + 1
+            end
+            let width = text_width(text_table_cell(cell)) -- rows: [["Ann", "3"], ...], each cell a text, as show(n) is
+            if width > get(widths, i): do set(widths, i, width) end
+        end
+    end
+    let lines = new_array(string)
+    let line = new_buffer()
+    for row in rows:
+        do shorten(line, 0)
+        for i, cell in row:
+            if i > 0: do extend(line, "  ") end
+            if i < length(sides) and index(sides, i) == 'r':
+                do text_add_right(line, text_table_cell(cell), get(widths, i))
+            else:
+                do text_add_left(line, text_table_cell(cell), get(widths, i))
+            end
+        end
+        do add(lines, text_trim_end(freeze(line)))
+    end
+    return lines
+end
+
+-- s with a blank for each line break and each tab in it.
+func text_table_cell(s):
+    let at = text_table_break(s, 0)
+    if at == length(s): return s end
+    return text_plain_cell(s, at)
+end
+
+-- The letters of s, each a text of its own, where a for over s gives its bytes. A byte
+-- that is part of no letter is an item too.
+func text_letter_list(s):
+    let letters = new_array(string)
+    let at = 0
+    while at < length(s):
+        let stop = text_past_letter(s, at)
+        do add(letters, slice(s, at, stop))
+        at = stop
+    end
+    return letters
+end
+
+-- s made safe to stand in a web page, between two tags or in the quote marks of one:
+-- what HTML would obey, & < > " and ', written as it wants them.
+func text_html(s):
+    let out = new_buffer()
+    for c in text_only(s):
+        if c == '&':
+            do extend(out, "&amp;")
+        elif c == '<':
+            do extend(out, "&lt;")
+        elif c == '>':
+            do extend(out, "&gt;")
+        elif c == '"':
+            do extend(out, "&quot;")
+        elif c == '\'':
+            do extend(out, "&#39;")
+        else:
+            do append(out, c)
+        end
+    end
+    return freeze(out)
+end
+
+-- A count with its word: "1 file", "2,000 files", "0 files".
+func text_counted(n, one, many):
+    if n < 1 or n > 1: return concat(text_commas(n), " ", text_only(many)) end
+    return concat("1 ", text_only(one))
 end
 
 -- n with a comma at each thousand: 1,234,567, and -1,234 for 0 - 1234.
@@ -750,4 +1164,192 @@ func text_thousands(size):
     if more == 0: return concat(size) end
     let rest = size - more * 1000
     return concat(text_thousands(more), ",", text_zeros(rest, 3), rest)
+end
+
+-- Step over a whole letter, or one stray byte.
+func text_past_letter(s, at):
+    if index(s, at) < 128: return at + 1 end
+    let stop = text_letter_end(s, at)
+    if stop == at: return at + 1 end
+    return stop
+end
+
+-- The step back from i. Only a whole letter ending there can take more
+-- than one byte, and at most four.
+func text_previous_letter(s, i):
+    let at = i - 1
+    if at < 0 or not text_continues(index(s, at)): return at end
+    while at > 0 and i - at < 4 and text_continues(index(s, at)): at = at - 1 end
+    if text_letter_end(s, at) == i: return at end
+    return i - 1
+end
+
+-- A key for comparing names, by Unicode's simple case folding. A letter
+-- always gives one letter, though its number of bytes can change. Both small
+-- sigmas give σ wherever they stand. Keep the original name to show.
+func text_key(s):
+    let out = new_buffer()
+    let at = 0
+    while at < length(s):
+        let c = index(s, at)
+        if c < 128:
+            if c >= 'A' and c <= 'Z': c = c + 32 end
+            do append(out, c)
+            at = at + 1
+        else:
+            let stop = text_letter_end(s, at)
+            if stop == at:
+                do append(out, c)
+                at = at + 1
+            else:
+                do text_add_letter(out, text_fold(text_letter_number(s, at, stop)))
+                at = stop
+            end
+        end
+    end
+    return freeze(out)
+end
+
+-- Each range has six more digits: where its first letter goes, then 1 for
+-- every letter or 2 for every other one (capitals paired with small letters).
+func text_fold(n):
+    let table = text_folds()
+    let at, behind = text_range(table, n, 14)
+    if at < 0 or (index(table, at + 13) == '2' and behind % 2 == 1): return n end
+    return text_from_hex(slice(table, at + 8, at + 13)) + behind
+end
+
+-- One Unicode scalar in UTF-8.
+func text_add_letter(out, n):
+    if n < 128:
+        do append(out, n)
+        return
+    end
+    if n < 2048:
+        do append(out, 192 + (n >> 6))
+    else:
+        if n < 65536:
+            do append(out, 224 + (n >> 12))
+        else:
+            do append(out, 240 + (n >> 18))
+            do append(out, 128 + ((n >> 12) & 63))
+        end
+        do append(out, 128 + ((n >> 6) & 63))
+    end
+    do append(out, 128 + (n & 63))
+end
+
+-- Where mark, two bytes or more, stands in s: the first place from at on, or with
+-- last the last one from at back; length(s) when there is none. A plain walk.
+func text_search(s, mark, at, last):
+    let size = length(mark)
+    let stop = length(s) - size + 1
+    if at < 0 or at >= stop: return length(s) end
+    let step = 1
+    if last:
+        step = -1
+        stop = -1
+    end
+    let first = index(mark, 0)
+    while at != stop:
+        if index(s, at) == first and equal(slice(s, at, at + size), mark): return at end
+        at = at + step
+    end
+    return length(s)
+end
+
+-- Where to end the line and where to start the next. Remember the last run
+-- of blanks between words. A colour code neither ends that run nor fills a
+-- column. Read through the blanks even when the line is full, so a final
+-- colour reset stays on this line.
+func text_wrap_break(s, from, width):
+    let at = from
+    let used = 0
+    let gap = -1
+    let after = 0
+    let in_gap = false
+    let word = false
+    while at < length(s):
+        let next, takes = text_step(s, at)
+        if index(s, at) == ' ':
+            if not in_gap: gap = at end
+            in_gap = true
+            after = next
+        elif takes > 0 or index(s, at) != '\x1b':
+            if used > 0 and used + takes > width and (takes > 0 or in_gap):
+                if gap >= 0: return (gap, after) end
+                return (at, at)
+            end
+            -- Keep the indentation of the first word, even when we cut it.
+            if not word: gap = -1 end
+            word = true
+            in_gap = false
+        end
+        used = used + takes
+        at = next
+    end
+    if in_gap: return (gap, at) end
+    return (at, at)
+end
+
+-- s with a blank for each line break and each tab in it. Most cells need
+-- no copy. A carriage return and newline together make just one break.
+func text_plain_cell(s, at):
+    let out = new_buffer()
+    let from = 0
+    while at < length(s):
+        do extend(out, slice(s, from, at), " ")
+        from = text_past_letter(s, at)
+        if index(s, at) == '\r' and from < length(s) and index(s, from) == '\n': from = from + 1 end
+        at = text_table_break(s, from)
+    end
+    do extend(out, slice(s, from, length(s)))
+    return freeze(out)
+end
+
+-- Tab, the line breaks of ASCII, Next Line, Line Separator and Paragraph Separator.
+func text_table_break(s, at):
+    while at < length(s):
+        let c = index(s, at)
+        if (c >= 9 and c <= 13) or (c >= 28 and c <= 30): return at end
+        if c == 194 and text_begins(slice(s, at, length(s)), "\xc2\x85"): return at end
+        if c == 226 and at + 3 <= length(s):
+            let letter = slice(s, at, at + 3)
+            if letter == "\xe2\x80\xa8" or letter == "\xe2\x80\xa9": return at end
+        end
+        at = at + 1
+    end
+    return at
+end
+
+-- The tables of text_letter_width, made of Unicode 18's (docs/UNICODE.md).
+
+-- The letters that take two columns: Wide and Fullwidth in EastAsianWidth.txt, less
+-- the marks below.
+func text_wide_letters():
+    return "0110005f0231a00102329001023e9003023f0000023f3000025fd00102614001026300070264800b0267f0000268a00502693000026a1000026aa001026bd001026c4001026ce000026d4000026ea000026f2001026f5000026fa000026fd000027050000270a001027280000274c0000274e000027530020275700002795002027b0000027bf00002b1b00102b5000002b5500002e8001902e9b05802f000d502ff00390302e010030410550309b0640310502a0313105d03190055031ef02f0322002703250fff04250fff05250fff06250fff07250fff08250fff09250fff0a25023c0a4900360a96001c0ac00fff0bc00fff0cc00ba30f9001ff0fe100090fe300220fe540120fe680030ff0105f0ffe000616fe000316ff000617000fff18000cda18cff02118d8007218e00391191a00321aff00031aff50061affd0011b0001281b1320001b1500021b1550001b1640041b17018b1d3000561d3600161f0040001f0cf0001f18e0001f1910091f1ae0001f2000021f21002b1f2400081f2500011f2600051f3000201f32d0081f3370451f37e0151f3a002a1f3cf0041f3e00101f3f40001f3f80461f4400001f4420ba1f4ff03e1f54b0031f5500171f57a0001f5950011f5a40001f5fb0541f6800451f6cc0001f6d00021f6d50041f6dc0031f6eb0011f6f40081f7da0001f7e000b1f7f00001f90c02e1f93c0091f9470b81fa7000c1fa800461fac80001facc0111fadf00c1faef00b20000fff21000fff22000fff23000fff24000fff25000fff26000fff27000fff28000fff29000fff2a000fff2b000fff2c000fff2d000fff2e000fff2f000ffd30000fff31000fff32000fff33000fff34000fff35000fff36000fff37000fff38000fff39000fff3a000fff3b000fff3c000fff3d000fff3e000fff3f000ffd"
+end
+
+-- What takes no column: from U+0300 on, what lib/unicode_tables.herb has as a mark
+-- that goes on with the letter in front of it, a joiner, a control, or the vowel or
+-- last part of a Korean syllable. But not a mark that stands beside its letter, in a
+-- place of its own, as the sign for a long a does in Bengali and Tamil; nor the five
+-- skin tones, which take two, as each part of an emoji does that is joined of several.
+func text_joining_marks():
+    return "0030006f004830060059102c005bf000005c1001005c4001005c70020061000a0061c0000064b01400670000006d6006006df005006e7001006ea003007110000073001a007a600a007eb008007fd000008160030081b00800825002008290040085900200897008008ca017008e301f0093a0000093c000009410070094d000009510060096200100981000009bc000009c1003009cd000009e2001009fe00000a0100100a3c00000a4100100a4700100a4b00200a5100000a7000100a7500000a8100100abc00000ac100400ac700100acd00000ae200100afa00500b0100000b3c00000b3f00000b4100300b4d00000b5300300b6200100b8200000bc000000bcd00000c0000000c0400000c3c00000c3e00200c4600200c4a00300c5500100c6200100c8100000cbc00000cbf00000cc600000ccc00100ce200100d0000100d3b00100d4100300d4d00000d6200100d8100000dca00000dd200200dd600000e3100000e3400600e4700700eb100000eb400800ec800600f1800100f3500000f3700000f3900000f7100d00f8000400f8600100f8d00a00f9902300fc60000102d00301032005010390010103d001010580010105e0020107100301082000010850010108d0000109d0000116009f0135d00201712002017320010175200101772001017b4001017b7006017c6000017c900a017dd0000180b00401885001018a90000192000201927001019320000193900201a1700101a1b00001a5600001a5800601a6000001a6200001a6500701a7300901a7f00001ab004001b0000301b3400001b3600401b3c00001b4200001b6b00801b8000101ba200301ba800101bab00201be600001be800101bed00001bef00201c2c00701c3600101cd000201cd400c01ce200601ced00001cf400001cf800101dc003f0200b004020280060206000f020d002002cef00202d7f00002de001f0302a003030990010a66f0030a6740090a69e0010a6f00010a8020000a8060000a80b0000a8250010a82c0000a8c40010a8e00110a8ff0000a9260070a94700a0a9800020a9b30000a9b60030a9bc0010a9e50000aa290050aa310010aa350010aa430000aa4c0000aa7c0000aab00000aab20020aab70010aabe0010aac10000aaec0010aaf60000abe50000abe80000abed0000d7b00160d7cb0300fb1e0000fe0000f0fe2000f0feff0000fff000b101fd000102e00001037600410a0100210a0500110a0c00310a3800210a3f00010ae500110d2400310d6900410eab00110ecb00410ef000f10f4600a10f82003110010001103800e11070000110730011107f002110b3003110b9001110c200011100002111270041112d0071117300011180001111b6008111c9003111cf0001122f00211234000112360011123e00011241000112df000112e3007113000011133b001113400001136600611370004113bb005113ce000113d0000113d2000113e10011143800711442002114460001145e000114b3005114ba000114bf001114c2001115b2003115bc001115bf001115dc001116330071163d0001163f001116ab000116ad000116b0005116b70001171d0001171f00011722003117270041182f008118390011193b0011193e00011943000119d4003119da001119e000011a0100911a3300511a3b00311a4700011a5100511a5900211a8a00c11a9800111b6000011b6200211b6600011c3000611c3800511c3f00011c9201511caa00611cb200111cb500111d3100511d3a00011d3c00111d3f00611d4700011d9000111d9500011d9700011df000011ef300111f0000111f3600411f4000011f4200011f5a000134300101344700e1611e00b1612d00216af000416b3000616f4f00016f8f00316fe40001bc9d0011bca00031cf0002d1cf300161d1270011d1670021d17300f1d1850061d1aa0031d2420021d25b0011da000361da3b0311da750001da840001da9b0041daa100e1e0000061e0080101e01b0061e0230011e0260041e08f0001e1300061e2ae0001e2ec0031e4ec0031e5ee0011e6e30001e6e60001e6ee0011e6f50001e8d00061e944006e0000fff"
+end
+
+-- Unicode 17, DerivedCoreProperties: Cased and Case_Ignorable, in the
+-- same ranges as text_among reads for column widths. See docs/UNICODE.md.
+func text_with_case():
+    return "0004101900061019000aa000000b5000000ba000000c0016000d801e000f80c2001bc003001c40cf00296022002c0001002e00040034500000370003003760010037a0030037f00000386000003880020038c0000038e013003a3052003f708a0048a0a50053102500560028010a0025010c7000010cd000010d002a010fc003013a0055013f800501c8000a01c9002a01cbd00201d000bf01e0011501f1800501f2002501f4800501f5000701f5900001f5b00001f5d00001f5f01e01f8003401fb600601fbe00001fc200201fc600601fd000301fd600501fe000c01ff200201ff6006020710000207f0000209000c02102000021070000210a00902115000021190040212400002126000021280000212a0030212f005021390000213c003021450040214e0000216001f02183001024b603302c000e402ceb00302cf200102d0002502d2700002d2d0000a64002d0a68001d0a7220650a78b0030a79004c0a7f10050a7f80020ab3002a0ab5c00d0ab7004f0fb000060fb130040ff210190ff410191040004f104b0023104d80231057000a1057c00e1058c006105940011059700a105a300e105b3006105bb001107800001078300210787029107b200810c8003210cc003210d5001510d70015118a003f16e4003f16ea001816ebb0181d4000541d4560461d49e0011d4a20001d4a50011d4a90031d4ae00b1d4bb0001d4bd0061d4c50401d5070031d50d0071d5160061d51e01b1d53b0031d5400041d5460001d54a0061d5521531d6a80181d6c20181d6dc01e1d6fc0181d71601e1d7360181d75001e1d7700181d78a01e1d7aa0181d7c40071df000091df0b0131df250051e03003d1e9000431f1300191f1500191f170019"
+end
+
+func text_case_ignorable():
+    return "000270000002e0000003a0000005e00000060000000a8000000ad000000af000000b4000000b7001002b00bf003740010037a000003840010038700000483006005590000055f0000059102c005bf000005c1001005c4001005c7000005f4000006000050061000a0061c000006400000064b01400670000006d6007006df009006ea0030070f000007110000073001a007a600a007eb00a007fa000007fd0000081601700859002008880000089000100897008008c90390093a0000093c000009410070094d00000951006009620010097100000981000009bc000009c1003009cd000009e2001009fe00000a0100100a3c00000a4100100a4700100a4b00200a5100000a7000100a7500000a8100100abc00000ac100400ac700100acd00000ae200100afa00500b0100000b3c00000b3f00000b4100300b4d00000b5500100b6200100b8200000bc000000bcd00000c0000000c0400000c3c00000c3e00200c4600200c4a00300c5500100c6200100c8100000cbc00000cbf00000cc600000ccc00100ce200100d0000100d3b00100d4100300d4d00000d6200100d8100000dca00000dd200200dd600000e3100000e3400600e4600800eb100000eb400800ec600000ec800600f1800100f3500000f3700000f3900000f7100d00f8000400f8600100f8d00a00f9902300fc60000102d00301032005010390010103d001010580010105e0020107100301082000010850010108d0000109d000010fc0000135d00201712002017320010175200101772001017b4001017b7006017c6000017c900a017d7000017dd0000180b0040184300001885001018a90000192000201927001019320000193900201a1700101a1b00001a5600001a5800601a6000001a6200001a6500701a7300901a7f00001aa700001ab002d01ae000b01b0000301b3400001b3600401b3c00001b4200001b6b00801b8000101ba200301ba800101bab00201be600001be800101bed00001bef00201c2c00701c3600101c7800501cd000201cd400c01ce200601ced00001cf400001cf800101d2c03e01d7800001d9b06401fbd00001fbf00201fcd00201fdd00201fed00201ffd0010200b0040201800102024000020270000202a0040206000402066009020710000207f0000209000c020d002002c7c00102cef00202d6f00002d7f00002de001f02e2f000030050000302a003030310040303b00003099005030fc0020a0150000a4f80050a60c0000a66f0030a6740090a67f0000a69c0030a6f00010a7000210a7700000a7880020a7f10030a7f80010a8020000a8060000a80b0000a8250010a82c0000a8c40010a8e00110a8ff0000a9260070a94700a0a9800020a9b30000a9b60030a9bc0010a9cf0000a9e50010aa290050aa310010aa350010aa430000aa4c0000aa700000aa7c0000aab00000aab20020aab70010aabe0010aac10000aadd0000aaec0010aaf30010aaf60000ab5b0040ab690020abe50000abe80000abed0000fb1e0000fbb20100fe0000f0fe130000fe2000f0fe520000fe550000feff0000ff070000ff0e0000ff1a0000ff3e0000ff400000ff700000ff9e0010ffe30000fff9002101fd000102e0000103760041078000510787029107b200810a0100210a0500110a0c00310a3800210a3f00010ae500110d2400310d4e00010d6900410d6f00010eab00110ec500010efa00510f4600a10f82003110010001103800e11070000110730011107f002110b3003110b9001110bd000110c2000110cd00011100002111270041112d0071117300011180001111b6008111c9003111cf0001122f00211234000112360011123e00011241000112df000112e3007113000011133b001113400001136600611370004113bb005113ce000113d0000113d2000113e10011143800711442002114460001145e000114b3005114ba000114bf001114c2001115b2003115bc001115bf001115dc001116330071163d0001163f001116ab000116ad000116b0005116b70001171d0001171f00011722003117270041182f008118390011193b0011193e00011943000119d4003119da001119e000011a0100911a3300511a3b00311a4700011a5100511a5900211a8a00c11a9800111b6000011b6200211b6600011c3000611c3800511c3f00011c9201511caa00611cb200111cb500111d3100511d3a00011d3c00111d3f00611d4700011d9000111d9500011d9700011dd900011ef300111f0000111f3600411f4000011f4200011f5a000134300101344700e1611e00b1612d00216af000416b3000616b4000316d4000216d6b00116f4f00016f8f01016fe000116fe300116ff20011aff00031aff50061affd0011bc9d0011bca00031cf0002d1cf300161d1670021d17300f1d1850061d1aa0031d2420021da000361da3b0311da750001da840001da9b0041daa100e1e0000061e0080101e01b0061e0230011e0260041e03003d1e08f0001e13000d1e2ae0001e2ec0031e4eb0041e5ee0011e6e30001e6e60001e6ee0011e6f50001e6ff0001e8d00061e9440071f3fb004e0001000e002005fe01000ef"
+end
+
+-- Unicode 17, CaseFolding, common and simple mappings. See text_fold.
+func text_folds():
+    return "00041019000611000b5000003bc1000c0016000e01000d8006000f810010002e001012001320040013320013900e0013a20014a02c0014b200178000000ff1001790040017a20017f00000073100181000002531001820020018320018600000254100187000001881001890010025610018b0000018c10018e000001dd10018f000002591001900000025b10019100000192100193000002601001940000026310019600000269100197000002681001980000019910019c0000026f10019d0000027210019f000002751001a0004001a12001a6000002801001a7000001a81001a9000002831001ac000001ad1001ae000002881001af000001b01001b10010028a1001b3002001b42001b7000002921001b8000001b91001bc000001bd1001c4000001c61001c5000001c61001c7000001c91001c8000001c91001ca000001cc1001cb010001cc2001de010001df2001f1000001f31001f2002001f32001f6000001951001f7000001bf1001f8026001f92002200000019e1002220100022320023a00002c6510023b0000023c10023d0000019a10023e00002c661002410000024210024300000180100244000002891002450000028c10024600800247200345000003b9100370002003712003760000037710037f000003f3100386000003ac100388002003ad10038c000003cc10038e001003cd100391010003b11003a3008003c31003c2000003c31003cf000003d71003d0000003b21003d1000003b81003d5000003c61003d6000003c01003d8016003d92003f0000003ba1003f1000003c11003f4000003b81003f5000003b51003f7000003f81003f9000003f21003fa000003fb1003fd0020037b10040000f0045010041001f004301004600200046120048a0340048b2004c0000004cf1004c100c004c22004d005e004d1200531025005611010a002502d001010c700002d271010cd00002d2d1013f8005013f0101c8000000432101c8100000434101c820000043e101c8300100441101c8500000442101c860000044a101c8700000463101c880000a64b101c8900001c8a101c9002a010d0101cbd002010fd101e0009401e01201e9b00001e61101e9e000000df101ea005e01ea1201f0800701f00101f1800501f10101f2800701f20101f3800701f30101f4800501f40101f5900601f51201f6800701f60101f8800701f80101f9800701f90101fa800701fa0101fb800101fb0101fba00101f70101fbc00001fb3101fbe000003b9101fc800301f72101fcc00001fc3101fd300000390101fd800101fd0101fda00101f76101fe3000003b0101fe800101fe0101fea00101f7a101fec00001fe5101ff800101f78101ffa00101f7c101ffc00001ff3102126000003c910212a0000006b10212b000000e51021320000214e10216000f02170102183000021841024b6019024d0102c0002f02c30102c6000002c61102c620000026b102c6300001d7d102c640000027d102c6700402c68202c6d00000251102c6e00000271102c6f00000250102c7000000252102c7200002c73102c7500002c76102c7e0010023f102c8006202c81202ceb00202cec202cf200002cf310a64002c0a64120a68001a0a68120a72200c0a72320a73203c0a73320a7790020a77a20a77d00001d7910a77e0080a77f20a78b0000a78c10a78d0000026510a7900020a79120a7960120a79720a7aa0000026610a7ab0000025c10a7ac0000026110a7ad0000026c10a7ae0000026a10a7b00000029e10a7b10000028710a7b20000029d10a7b30000ab5310a7b400e0a7b520a7c40000a79410a7c50000028210a7c600001d8e10a7c70020a7c820a7cb0000026410a7cc00e0a7cd20a7dc0000019b10a7f50000a7f610ab7004f013a010fb050000fb0610ff210190ff41110400027104281104b0023104d811057000a1059711057c00e105a311058c006105b3110594001105bb110c8003210cc0110d5001510d701118a001f118c0116e4001f16e60116ea001816ebb11e9000211e9221"
 end

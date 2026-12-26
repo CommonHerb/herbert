@@ -254,6 +254,8 @@ func linux_read_file(path, cap):
         return (0 - 22, new_buffer(), 0)
     end
     let pathname = linux_cstring(path)
+    -- Linux would take the name to end at a NUL in it, and open another file.
+    if linux_nul_end(pathname, 0, length(path)) < length(path): return (0 - 22, new_buffer(), 0) end
     let fd = linux_syscall6(2, buffer_address(pathname), 524288, 0, 0, 0, 0)
     if linux_error(fd):
         return (fd, new_buffer(), 0)
@@ -580,27 +582,79 @@ end
 -- program with status 1. The stops of the everyday library all go through it.
 func linux_fail(message): do linux_die(concat(linux_one_line(concat(linux_program_name(), ": ", message)), "\n")) end
 
--- s on one line, whatever is in it: a byte that a screen would obey and not
--- show (below 32, and 127) is written as the language writes it, \n or \x1b, so
--- a stop that shows a line of a file cannot clear the screen or go on for
--- lines. Allocates.
+-- s on one line, whatever is in it: what a screen would obey and not show is
+-- written as the language writes it, byte by byte, \n or \x1b, so a stop that shows
+-- a line of a file cannot clear the screen or go on for lines. That is a byte below
+-- 32, and 127; a byte that is part of no letter; the letters U+0080 to U+009F, of
+-- which U+009B is an Escape and its [ in one; and those that break a line or turn
+-- the rest of it round. All others stay. Allocates.
 func linux_one_line(s):
     let b = new_buffer()
     let i = 0
     while i < length(s):
         let c = index(s, i)
+        if c >= ' ' and c < 127:
+            do append(b, c)
+            i = i + 1
+            continue
+        end
+        let stop = linux_letter_end(s, i)
         if c == '\n':
             do extend(b, "\\n")
         elif c == '\r':
             do extend(b, "\\r")
         elif c == '\t':
             do extend(b, "\\t")
-        elif c < 32 or c == 127:
-            do extend(b, "\\x", slice("0123456789abcdef", c / 16, c / 16 + 1), slice("0123456789abcdef", c % 16, c % 16 + 1))
+        elif c == 0:
+            do extend(b, "\\0")
+        elif c < 32 or c == 127 or stop == i or linux_obeyed(slice(s, i, stop)):
+            if stop == i: stop = i + 1 end
+            for d in slice(s, i, stop):
+                do extend(b, "\\x", slice("0123456789abcdef", (d >> 4), (d >> 4) + 1), slice("0123456789abcdef", (d & 15), (d & 15) + 1))
+            end
         else:
-            do append(b, c)
+            do extend(b, slice(s, i, stop))
         end
-        i = i + 1
+        i = stop
     end
     return freeze(b)
+end
+
+-- Where the letter of UTF-8 that begins at at in s ends; at itself when none
+-- does: one cut short, longer than it need be, half of a pair, or past the last
+-- letter there is (RFC 3629).
+func linux_letter_end(s, at):
+    let a = index(s, at)
+    if a < 128: return at + 1 end
+    let size = linux_letter_size(a)
+    if size == 0 or at + size > length(s): return at end
+    for c in slice(s, at + 1, at + size):
+        if c < 128 or c > 191: return at end
+    end
+    if not linux_letter_pair(a, index(s, at + 1)): return at end
+    return at + size
+end
+
+-- The size of a letter past ASCII from its first byte, or zero for a stray byte.
+func linux_letter_size(a):
+    if a < 194 or a > 244: return 0 end
+    if a < 224: return 2 end
+    if a < 240: return 3 end
+    return 4
+end
+
+-- Given a start and a continuation, rule out longer spellings, halves of
+-- pairs and numbers past U+10FFFF. The window reads these bytes one at a time.
+func linux_letter_pair(a, b):
+    return not ((a == 224 and b < 160) or (a == 237 and b >= 160) or (a == 240 and b < 144) or (a == 244 and b >= 144))
+end
+
+-- C1 controls, the two line separators and all the Unicode direction controls:
+-- three marks, U+202A to U+202E and U+2066 to U+2069.
+func linux_obeyed(letter):
+    if letter == "\xd8\x9c" or letter == "\xe2\x80\x8e" or letter == "\xe2\x80\x8f": return true end
+    if length(letter) == 2: return index(letter, 0) == 194 and index(letter, 1) < 160 end
+    if length(letter) != 3 or index(letter, 0) != 226: return false end
+    let last = index(letter, 2)
+    return (index(letter, 1) == 128 and last >= 168 and last <= 174) or (index(letter, 1) == 129 and last >= 166 and last <= 169)
 end

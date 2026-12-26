@@ -19,6 +19,7 @@ date,time,title,words,address
 
 It reads a file in the form of JSON Feed ([jsonfeed.org](https://www.jsonfeed.org/)), saved from the web beforehand:
 Herbert does not fetch pages yet. The feed says `2026-12-23T03:30:00+00:00`, and the table 10:30 in the evening before.
+In a title or an address, a line break or a control is written out, as `\n` or `\x1b`.
 What a story leaves out, or gives as `null`, is an empty cell. A feed that is not JSON ends the program with the line and
 the column, and one without `items` with what it has instead.
 
