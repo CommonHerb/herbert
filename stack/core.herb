@@ -334,6 +334,7 @@ record core_map:
     keys: array(int)
     values: array(int)
     live: int
+    salt: int
 end
 
 func core_slots(n):
@@ -342,7 +343,26 @@ func core_slots(n):
     return a
 end
 
-func core_empty_map(keys, values): return core_map(core_slots(8), new_array(int), keys, values, 0) end
+-- A different starting value for each map, so keys chosen before a program
+-- runs cannot all be made to start at one slot. 318 is getrandom, -4 EINTR.
+func core_chance():
+    let b = new_buffer()
+    do buffer_fill(b, 8, 0)
+    let at = 0
+    while at < 8:
+        let got = linux_syscall6(318, buffer_address(b) + at, 8 - at, 0, 0, 0, 0)
+        if got > 0:
+            at = at + got
+        elif got != -4:
+            do core_stop_said("cannot make a map: allow Linux getrandom and try again")
+        end
+    end
+    let n = 0
+    for c in b: n = (n << 8) | c end
+    return n
+end
+
+func core_empty_map(keys, values): return core_map(core_slots(8), new_array(int), keys, values, 0, core_chance()) end
 
 -- [key: value, ...], given as an array of pairs.
 func core_map_of(pairs, line):
@@ -355,21 +375,22 @@ func core_map_of(pairs, line):
     return m
 end
 
--- A slot is found by the lowest bits. For keys that are multiples of a large power of two
--- those of the product are all 0, so the bits above are folded into them.
-func core_hash_int(n):
-    let h = ((n * -7046029254386353131) >> 32)
-    h = (h ^ (h >> 16))
+-- The two multiplications of SplitMix64 mix high and low bits. Keep the
+-- upper half of the result, with 0 reserved for a key that was taken out.
+func core_mix(h):
+    h = (h ^ (h >> 30)) * -4658895280553007687
+    h = (h ^ (h >> 27)) * -7723592293110705685
+    h = ((h ^ (h >> 27)) >> 32)
     if h == 0: return 1 end
     return h
 end
 
-func core_hash_text(s):
-    let h = -3750763034362895579
+func core_hash_int(n, salt): return core_mix(n ^ salt) end
+
+func core_hash_text(s, salt):
+    let h = -3750763034362895579 ^ salt
     for c in s: h = (h ^ c) * 1099511628211 end
-    h = ((h ^ (h >> 32)) & 4294967295)
-    if h == 0: return 1 end
-    return h
+    return core_mix(h)
 end
 
 -- The slot that holds key, whose hash is h, or the empty one where looking for it ends.
@@ -429,7 +450,7 @@ func core_rebuild(m):
 end
 
 func core_set_key(m, key, value):
-    let h = core_hash(key)
+    let h = core_hash(key, m.salt)
     let i = core_entry(m, key, h)
     if i > 0:
         do set(m.values, i - 1, value)
@@ -445,16 +466,16 @@ end
 
 func core_count_keys(m): return m.live end
 
-func core_has_key(m, key): return core_entry(m, key, core_hash(key)) > 0 end
+func core_has_key(m, key): return core_entry(m, key, core_hash(key, m.salt)) > 0 end
 
 func core_get_key(m, key, line):
-    let i = core_entry(m, key, core_hash(key))
+    let i = core_entry(m, key, core_hash(key, m.salt))
     if i == 0: do core_stop_key(line, "get", key) end
     return get(m.values, i - 1)
 end
 
 func core_get_key_or(m, key, other):
-    let i = core_entry(m, key, core_hash(key))
+    let i = core_entry(m, key, core_hash(key, m.salt))
     if i == 0: return other end
     return get(m.values, i - 1)
 end
@@ -463,7 +484,7 @@ end
 -- all, however few are still there: so the map gets smaller then. What a for goes through is its
 -- own, and is not touched.
 func core_remove_key(m, key, line):
-    let at = core_slot(m, key, core_hash(key))
+    let at = core_slot(m, key, core_hash(key, m.salt))
     let i = (get(m.slots, at) & 4294967295)
     if i == 0: do core_stop_key(line, "remove", key) end
     let value = get(m.values, i - 1)
