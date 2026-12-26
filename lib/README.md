@@ -38,15 +38,26 @@ chance, in calls that stop by themselves and say why.
   number read from a cell, and written so that a spreadsheet opens them. Requires `linux.herb`, `text.herb` and
   `files.herb`. Used by election, overdue and feedsheet.
 - `clock.herb`: dates, times of day and lengths of time, [tabled below](#clockherb): read, written and worked with as
-  whole numbers; the date and the time here, summer time and all; the moments in feeds; and waiting. Requires
+  whole numbers; the date and the time here, summer time and all; moments in feeds, mail and HTTP headers, and waiting. Requires
   `linux.herb` and `text.herb`. Used by the rundown sheet, overdue, feedsheet, weather, countdown, prompter and snake.
 - `terminal.herb`: a program that takes over the terminal's window, [tabled below](#terminalherb): keys one by one, a
   whole page drawn at a time, a line typed in it, a menu, and the window given back however the program ends; and, for
   any program, words in colour that stay out of files, and how wide the window is. Requires `linux.herb`, `text.herb`
   and `clock.herb`. Used by snake, countdown, prompter and overdue.
 - `json.herb`: JSON, the format feeds and web services speak, [tabled below](#jsonherb): a file or a text read whole and
-  asked by paths (`"items.0.title"`), put into, and written. What is not JSON stops the program with its line, its
-  column and what was wanted there. Requires `linux.herb`, `text.herb` and `files.herb`. Used by feedsheet and weather.
+  asked by paths (`"items.0.title"`), put into, and written. For bad input `json.try` gives a
+  reason and lets the program go on. Requires `linux.herb`, `text.herb` and `files.herb`. Used by feedsheet and weather.
+- [`web.herb`](#webherb) fetches pages and JSON over HTTPS or HTTP. Use `web.page` and `web.page_json`
+  for a single request, or keep a `web.new()` client to reuse its buffers. See [weather](../examples/weather.md)
+  and [feedsheet](../examples/feedsheet.md).
+- [`feeds.herb`](#feedsherb) reads RSS, Atom and JSON Feed into the same kind of story.
+  [Headlines](../examples/headlines.md) puts the latest stories on a page for a phone.
+- [`server.herb`](#serverherb) serves HTTP/1.1 on a trusted home network. See [signup](../examples/signup.md)
+  for forms. The connection is unencrypted.
+- The client uses [DNS](#dnsherb), [HTTP](#httpherb), [gzip and zlib](#inflateherb), [TCP](#wireherb),
+  [TLS](#tlsherb), [certificates](#certsherb), [hashes](#hashherb), [authenticated encryption](#aeadherb)
+  and [elliptic curves](#curvesherb). The `herbert` command follows `use` lines. For a manual build,
+  `make program SOURCE=examples/weather.herb SUPPORT=web` includes the everyday and web libraries.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb): the 32
   bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A `Sha256`
   record (`sha256.new()`, once) holds the standard's tables and the room one checksum needs. Requires `linux.herb`. Used
@@ -1050,6 +1061,7 @@ All three are whole numbers, so `+`, `-` and `<` do the work:
 | `clock.duration_text(seconds)` | `1:30`, and from an hour on `1:02:30`; `-0:35` below zero |
 | `clock.is_date(s)`, `clock.is_us_date(s)`, `clock.is_time(s)`, `clock.is_duration(s)` | true when `s` is one, for a program that names the line itself |
 | `clock.moment(s)` | the moment that feeds and web services write as `2026-12-23T23:30:00Z` or `2026-12-23T18:30:00-05:00`, in seconds since 1970; the difference of two is how long lies between. Stops when `s` is not one, and when it does not say its zone |
+| `clock.is_moment(s)` | true when `clock.moment(s)` would accept `s`, including a mail or HTTP date with a zone |
 | `clock.moment_now()` | the moment it is now, in the same count: `clock.moment_now() - clock.moment(s)` is how many seconds ago a story went up, and `clock.moment(s) > clock.moment_now()` whether an embargo still holds |
 | `clock.at(moment)` | (date, time of day) here at that moment: the story of `23:30:00Z` went up at 6:30 PM in New York |
 | `clock.wait(seconds)` | nothing, after that many seconds; at once for 0 and below |
@@ -1093,6 +1105,23 @@ All three are whole numbers, so `+`, `-` and `<` do the work:
   A `TZ` that names no zone ends the program.
 
 Its internal steps are the names not in the table.
+
+**Mail and web dates.** `clock.moment` also reads dates as written in mail and HTTP headers (RFC 5322
+and RFC 9110). A numeric offset or one of `GMT`, `UT`, `UTC`, `Z`, `EST`, `EDT`, `CST`, `CDT`, `MST`,
+`MDT`, `PST` and `PDT` gives the zone. The weekday may be left out. A two-digit year falls in 1950–2049.
+This prints `2026-12-24 9:40:34 AM` in New York.
+
+```herbert
+use clock
+
+func main():
+    let s = "Thu, 24 Dec 2026 09:40:34 -0500"
+    if clock.is_moment(s):
+        let date, time = clock.at(clock.moment(s))
+        do print(clock.date_text(date), " ", clock.time_text(time))
+    end
+end
+```
 
 ### terminal.herb
 
@@ -1286,6 +1315,9 @@ stops: `headlines: feed.json: there is no "titel" in items.0, which is an object
 | --- | --- |
 | `json.read(path)` | the JSON in the file at `path`: a `Json`, `v` below |
 | `json.of(s)` | the JSON in the text `s`; `json.of(program.input())` is what is piped in, and `json.of("{}")` and `json.of("[]")` are a new object and a new list |
+| `json.named(name, s)` | as `json.of(s)`, with the source called `name` in later messages |
+| `json.try(name, s)` | `(true, value, "")` or `(false, empty, why)` with a reason on one safe line. Later questions can still stop the program |
+| `json.try_within(name, s, most, until)` | also limits the total names and values to `most` and stops reading at `until` by `linux.clock_ms`. Zero for either means no such limit |
 | `json.as_text(v, path)` | the text there, or a number the way it is written, `72.40` |
 | `json.whole(v, path)` | the whole number there; `5.0` and `1e3` are whole, `72.4` stops the program |
 | `json.number(v, path)` | the number there, a decimal: `72.4`, and 5.0 for `5`; 16 digits of it, and `1e400` is too large and stops the program |
@@ -1351,6 +1383,20 @@ have no name, so theirs is `""`. This keeps every score of a game, and begins th
   all of it again: ask first and put afterwards, not in turns by the thousand.
 
 Its internal steps are the names not in the table.
+
+**When the text might be bad.** This prints `4` and then reports the missing value at column 11.
+Check the result before asking for a field.
+
+```herbert
+use json
+
+func main():
+    for s in ["{\"count\": 4}", "{\"count\": }"]:
+        let ok, v, why = json.try("report.json", s)
+        if ok: do print(json.whole(v, "count")) else: do print(why) end
+    end
+end
+```
 
 ### sha256.herb
 
@@ -1476,3 +1522,343 @@ Linux gives them.
 
 The other functions (`figures.stat_byte`, `figures.mem_byte`, `figures.feed`, `figures.read`, ...) are the
 scanner's internal steps.
+
+### web.herb
+
+Use `web.page` for a page or two. This program prints the size in bytes of the text it gets.
+
+```herbert
+use web
+
+func main():
+    let page = web.page("https://example.com/")
+    do print(count(page), " bytes")
+end
+```
+
+For repeated visits, keep one `web.Web` and its buffers. The program can report a failure and keep going.
+
+```herbert
+use json, web
+
+func main():
+    let w = web.new()
+    w.seconds = 10
+    let ok, feed = web.fetch_json(w, "https://www.jsonfeed.org/feed.json")
+    if ok:
+        do print(json.as_text(feed, "title"), ": ", count(json.items(feed, "items")), " stories")
+    else:
+        do print("not today (", w.status, "): ", w.why)
+    end
+end
+```
+
+| Function | Gives |
+| --- | --- |
+| `web.page(address)` | the whole page as text, or a stop with `NAME: cannot get ADDRESS: SENTENCE`. Makes a client for this call |
+| `web.page_json(address)` | the page as JSON. Also stops for bad JSON. A later question that fails names the address |
+| `web.new()` | a reusable client, about 0.7 MB with the list of authorities loaded from `/etc/ssl/certs/ca-certificates.crt`. If the list cannot be read, HTTPS fails with a reason and HTTP still works |
+| `web.fetch(w, address)` | true when the whole response with status 200 is unpacked in `w.body`. On failure the buffer is empty and `w.why` gives one safe line |
+| `web.fetch_json(w, address)` | `(true, value)` or `(false, empty)` with `w.why` set, including when parsing ran out of time or space for values. An unreadable JSON page can still be in `w.body` |
+| `web.as_text(w)` | `w.body` as text. Converts ISO-8859-1 and Windows-1252 to UTF-8 when named in Content-Type, otherwise keeps the bytes |
+| `web.from_latin(b)` | a string or buffer of Windows-1252 bytes as UTF-8 text |
+| `web.header(w, name)` | the last response's header, ignoring case in `name`, or `""` when absent |
+| `web.word(s)` | one word for a query, with spaces, `&`, `#`, `+`, `%` and other special bytes written as `%XX` |
+
+**Limits.** Set `w.seconds` from 1 to 600 (default 30). One limit covers looking up the name, connecting,
+checking certificates, downloading, unpacking and converting the page, and reading JSON or a feed. DNS gets
+up to ten seconds. Up to eight IPv4 addresses get four seconds or a smaller fair share each, the last up to
+ten seconds. The client follows at most eight redirects and refuses to go from HTTPS to HTTP.
+`w.hops` counts them. `w.status` is the last HTTP status, or 0 before a complete response head arrives.
+On an error `w.said` can hold up to 500 letters of the site's text or JSON.
+
+Set `w.most` from 0 to 268,435,456 bytes (default 33,554,432). Each of the packed and unpacked bodies must
+fit. JSON gets at most `floor(w.most / 16)` names and values together, with a minimum allowance of one.
+Buffers grow to fit the largest page read so far. Herbert can reclaim old text and parsed values when you let
+them go. Set a smaller ceiling such as `4194304` to limit peak memory. A program serving visitors too can set
+`w.seconds = 5` to shorten their wait. `w.agent` is the User-Agent, initially `"web-client/1"`.
+Invalid settings stop the program.
+
+**Where a page ends.** Over HTTP, a connection closing without a length or chunk framing could mean a
+cut connection. The default `w.open_ended = false` refuses such a page. Set it to true only for a device
+whose replies you accept even if cut short. On an error the client can still show what arrived, with a
+warning. Over HTTPS a page that relies on a closing connection must end with a verified `close_notify`.
+That tells you the site ended the transfer, even if the site itself left something out.
+
+**What HTTPS checks.** Before sending the request, the client checks the hostname, the dates against
+this computer's clock and the signatures up to a trusted authority. The site must prove it holds the
+certificate's private key in this handshake. TLS authenticates the bytes in transit. There is no setting to
+turn off verification. Plain HTTP gives neither privacy nor proof of identity.
+
+**Limits of this protection.** This is Herbert's own implementation. No outside security expert has
+audited it. The curve arithmetic leaks timing through table lookups, conditional reductions and division.
+The AES code uses bit operations and relies on processor timing that has not been measured here.
+There are no revocation checks (OCSP, stapling or CRLs), Certificate Transparency checks or pinning.
+A stolen, revoked certificate can still be accepted until expiry. Keys and plaintext may remain in memory
+until overwritten. DNS and the TLS greeting (SNI) reveal the hostname. Traffic sizes and timing remain visible.
+
+**Some honest sites will be refused.**
+
+- TLS 1.0 and 1.1, or TLS 1.2 without Extended Master Secret, ephemeral elliptic-curve key agreement
+  and an offered ChaCha20-Poly1305 or AES-GCM cipher.
+- A P-384 site key in TLS 1.2 (supported in TLS 1.3), a request for a second hello (HelloRetryRequest)
+  or a request for a client certificate.
+- An intermediate with Name Constraints, even when they allow the name. A signer whose Extended Key Usage
+  has only `anyExtendedKeyUsage` without `serverAuth`. Critical Certificate Policies with a qualifier,
+  negative or over-20-byte serial numbers, or mismatched ASN.1 string types in issuer and subject names.
+- IPv6-only sites, HTTPS with a numeric address, or an unframed HTTP page under the default settings.
+
+### feeds.herb
+
+Read RSS 2.0, 0.9 or 1.0, Atom (RFC 4287), or JSON Feed 1 or 1.1. A `feeds.Feed` has a `title` and
+an array of `stories` in the order given. Each `feeds.Story` has `title`, `link`, `text` and `moment`.
+
+```herbert
+use clock, feeds
+
+func main():
+    let xml = concat("<rss><channel><title>Two Rivers</title><item>",
+                     "<title>Bridge &amp; road &lt;b&gt;open&lt;/b&gt;</title>",
+                     "<link>https://news.example/1</link>",
+                     "<pubDate>Thu, 24 Dec 2026 09:40:34 -0500</pubDate>",
+                     "</item></channel></rss>")
+    let feed = feeds.of(xml)
+    do print(feed.title)
+    for story in feed.stories:
+        let date, time = clock.at(story.moment)
+        do print(clock.date_text(date), " ", story.title, " (", story.link, ")")
+    end
+end
+```
+
+In New York this prints
+
+```text
+Two Rivers
+2026-12-24 Bridge & road open (https://news.example/1)
+```
+
+| Function | Gives |
+| --- | --- |
+| `feeds.page(address)` | the feed at the address. Makes a web client and stops on any fetch or parse error |
+| `feeds.fetch(w, address)` | `(true, feed)` or `(false, empty_feed)` with `w.why` set. Download and parsing share `w.seconds` |
+| `feeds.of(s)` | the feed in text `s`, or a stop with the reason |
+| `feeds.try(s)` | `(true, feed, "")` or `(false, empty_feed, why)` with a one-line reason |
+| `feeds.try_within(s, until)` | as `feeds.try`, with a deadline in `linux.clock_ms` units, or 0 for none |
+
+Titles and story text have one line, with markup stripped and common entities read. They can still contain
+anything a stranger wrote. Use `server.shown` for text and `server.link` for a link. Missing text is `""`.
+A moment is in seconds since 1970, or 0 when missing, unreadable or outside years 1001–9998.
+
+The reader finishes the feed before returning any story. It refuses cut-off elements, fetches nothing else
+and never expands custom XML entities. Limits are 10,000 stories, 1,000 levels of nesting and 400,000 JSON
+names and values. Allow room for the feed and its stories. In the original trials RSS and Atom took about
+twice the feed size, short stories up to three times, and JSON Feeds five to six times.
+
+### server.herb
+
+A small HTTP/1.1 server for a trusted home network. It opens no files for a visitor. Your program chooses
+what to send. This page shows the last name submitted.
+
+```herbert
+use server
+
+func main():
+    let s = server.open(8080)
+    let who = ""
+    do print("open http://", server.address(s), ":", s.port, " on your phone")
+    while true:
+        let visit = server.wait(s)
+        if visit.path == "/" and visit.method == "GET":
+            do server.page(s, concat("<form method=post action=/sign>",
+                "<input name=name><button>Sign</button></form><p>", server.shown(who), "</p>"))
+        elif visit.path == "/sign" and visit.method == "POST":
+            who = server.word(visit, "name")
+            do server.go(s, "/")
+        else:
+            do server.refuse(s, 404)
+        end
+    end
+end
+```
+
+| Function | Gives |
+| --- | --- |
+| `server.open(port)` | a `server.Server` listening on port 1024–65535. Give 0 for Linux to choose a free port and read it from `s.port`. Stops if it cannot open the port |
+| `server.address(s)` | this computer's local IPv4 address as text |
+| `server.wait(s)` | the next complete `server.Visit` with `method` and `path`, while tending up to 16 connections |
+| `server.wait_until(s, moment)` | the same, with `visit.method == ""` when `clock.milliseconds()` reaches `moment` first |
+| `server.word(visit, name)` | the last value sent under `name` in the query or form, or `""` if absent |
+| `server.words(visit, name)` | every value sent under that name, in order |
+| `server.names(visit)` | each name sent, once |
+| `server.page(s, html)` | sends 200 and a string or buffer of HTML. Adds a doctype, UTF-8 and mobile viewport to a fragment |
+| `server.plain(s, body)` | sends 200 and UTF-8 plain text |
+| `server.send(s, status, kind, body)` | sends status 200–599 with Content-Type `kind` |
+| `server.go(s, path)` | sends a 303 redirect to a path on this server |
+| `server.refuse(s, status)` | sends a short error page with status 400–599 |
+| `server.shown(s)`, `server.add_shown(b, s)` | escape HTML text and quoted attribute values, returning a string or appending to `b` |
+| `server.link(address, words)`, `server.add_link(b, address, words)` | make an escaped HTML link for HTTP or HTTPS and show just the escaped words otherwise, returning a string or appending to `b` |
+| `server.close(s)` | closes the listener and its connections |
+
+Ask for the words and answer the visit before waiting again. A phone can reach the server only if the
+firewall permits it. The server checks for local or private IPv4 addresses, checks the Host and checks
+browser origin headers on POST. **Nothing is encrypted.** Anyone on the same network, including on public
+Wi-Fi, could read or send requests. Keep visitor text out of scripts, styles and raw addresses.
+
+A visitor has five seconds to send a request and ten seconds plus one per 32 KB to receive the answer.
+Limits are 8 KiB of headers, 2 KiB of request target with 32 query words, a 64 KiB form and 100 words
+in all. An answer over 16 MiB gets a 500 response and a warning on standard error.
+
+The server starts with about 1.3 MiB. It reuses space for bare GETs to the first 64 known paths. It
+limits allocations for new paths, forms and words to a 64 MiB burst plus 4 KiB per second. Past this
+pace those visits get 503 while known bare GETs keep working. This limit still applies when garbage
+collection recovers the space. What your own program builds for a visit is separate.
+
+### dns.herb
+
+IPv4 names are looked up first in `/etc/hosts`, then with the servers in `/etc/resolv.conf`. Both files
+are read afresh. A truncated UDP answer is retried over TCP. This example prints `127.0.0.1`.
+
+```herbert
+use dns, linux, net
+
+func main():
+    let n = dns.new()
+    let timer = linux.bytes(16)
+    let code = dns.lookup(n, "localhost", linux.clock_ms(timer) + 5000)
+    if code != 0: do linux.fail(dns.why(n, code)) end
+    let out = new_buffer()
+    do net.add_address(out, dns.address(n, 0))
+    do print(freeze(out))
+end
+```
+
+| Function | Gives |
+| --- | --- |
+| `dns.new()` | a reusable `dns.Book` |
+| `dns.lookup(n, name, until)` | 0 on success, 1 at the deadline, 100 for no such name, 101 for no IPv4 address, 103 for no answer, or another refusal code |
+| `dns.found(n)`, `dns.address(n, i)` | how many addresses were found (1–8 on success) and address `i` as a packed 32-bit number, starting at 0 |
+| `dns.why(n, code)` | the reason for a code |
+
+In DNS, HTTP, wire and TLS, `until` is a deadline in the milliseconds counted by `linux.clock_ms`.
+
+### http.herb
+
+HTTP/1.1 on an open `wire.Line`. Use one connection per request. Check the status as well as the return
+code. A complete 404 response is still a successful transfer. Close the wire after the request, even on error.
+
+| Function | Gives |
+| --- | --- |
+| `http.new()`, `http.new_url()` | a reusable `http.Http` and `http.Url` |
+| `http.url(u, address)` | 0 and `u.secure`, `u.host`, `u.port` and `u.target` filled, or an address error (150–159) |
+| `http.fetch(h, w, u, agent, body, most, until)` | sends GET and reads a response, as `http.start` then `http.page` |
+| `http.start(h, w, u, agent, until)` | sends the request and reads the status and headers into `h.status` and `h.head` |
+| `http.page(h, w, body, most, until)` | reads at most `most` bytes, removing chunk framing but keeping any compression. `h.loose` says only the connection close marked the end |
+| `http.words(h, w, out, most, until)` | reads as much as it can of an error response without disturbing the status or headers |
+| `http.header(h, name)` | `(found, at, size)` in `h.head` for a lowercase header name |
+| `http.moved(h, u, next)` | resolves Location relative to `u` into `next`. Refuses HTTPS to HTTP with code 172 |
+| `http.forget(h)`, `http.why(h, code)` | clear the previous response, or explain a code |
+
+### inflate.herb
+
+Unpack Deflate data in gzip (RFC 1952) or zlib (RFC 1950). Set `z.until` for a deadline in
+`linux.clock_ms` units, including time to check the result. Zero means no deadline.
+
+| Function | Gives |
+| --- | --- |
+| `inflate.new()` | reusable `inflate.Inflate` workspace |
+| `inflate.gzip(z, b, at, count, out, most)` | unpacks `count` bytes from `at`, checks length and CRC-32 and appends at most `most` bytes to `out`, with a 512 MiB ceiling. Returns 0 on success. On error restores `out` and returns 1 for time or a code in 200–212 |
+| `inflate.zlib(z, b, at, count, out, most)` | the same for a zlib stream with Adler-32 |
+| `inflate.why(z, code)` | the reason for a code |
+
+### wire.herb
+
+One TCP connection. For HTTPS load trusted roots with `certs.load(w.tls.certs, path)` and require
+`wire.secure` to succeed before sending a request. The plain connection has no protection.
+
+| Function | Gives |
+| --- | --- |
+| `wire.new()` | a reusable `wire.Line` with TLS and certificate storage |
+| `wire.open(w, ip, port, until)` | opens non-blocking TCP to a packed IPv4 address, returning 0 or an error code |
+| `wire.secure(w, name, until)` | negotiates TLS and verifies the site for `name`. Returns 0 on success and closes the socket on failure |
+| `wire.send(w, b, at, count, until)` | 0 when all bytes were sent, otherwise a code |
+| `wire.read(w, b, at, most, until)` | bytes read (at most `most`), 0 on a proper end, or the negative of an error code |
+| `wire.close(w)`, `wire.why(w, code)` | finish and close the connection, or explain a code |
+
+### tls.herb
+
+The client used by `wire` speaks TLS 1.3 (RFC 8446) and strict TLS 1.2 (RFCs 5246, 7627, 5746 and
+8422). It offers X25519 and P-256, ChaCha20-Poly1305 and AES-GCM. It seals alerts once handshake
+keys exist, refuses renegotiation and key updates, and accepts at most 16,777,216 incoming records per key.
+Use `wire.secure` to manage the connection. [Read the security limits](#webherb) before relying on it.
+
+| Function | Gives |
+| --- | --- |
+| `tls.new()` | a reusable `tls.Tls`, held in `w.tls` |
+| `tls.start(t, w, name, until)` | 0 when the handshake and certificate checks succeed. Discard the connection on any other code |
+| `tls.read(t, w, b, at, most, until)` | verified bytes read, 0 after the site's closing alert, or a negative error code |
+| `tls.send(t, w, b, at, count, until)` | sends sealed records of up to 16,384 bytes, returning 0 or an error code |
+| `tls.close(t, w)` | sends the closing alert once on a working connection. The caller closes the socket |
+| `tls.why(t, code)` | the reason for a code |
+
+### certs.herb
+
+Check X.509 certificates and TLS signatures. `c.until` is a deadline for verification in `linux.clock_ms`
+units, or 0 for no deadline. The supported certificates and limits are described under [web](#webherb).
+
+| Function | Gives |
+| --- | --- |
+| `certs.new(math)` | reusable `certs.Certs` with a workspace made by `curves.new()` |
+| `certs.load(c, path)` | loads trusted roots from a PEM file, returning 0 or a code |
+| `certs.loaded(c)` | the number of trusted roots |
+| `certs.start(c)`, `certs.push(c, b, at, count)` | reset the chain for a connection, then add each DER certificate, the site's first |
+| `certs.check(c, name, now)` | checks the chain, hostname, key use, extended key use and dates at Unix second `now`. Returns 0, 1 at the deadline or a certificate error |
+| `certs.verify(c, version, scheme, b, at, count, sig, gat, glen)` | checks the handshake signature with the site's key for TLS version 12 or 13, returning 0 or an error code |
+| `certs.why(c, code)` | the reason for a code |
+
+### hash.herb
+
+For these functions a span is a buffer, its starting offset and a byte count. Reserve the output room
+before calling. A `hash.Hash` or `hash.Hmac` can be reused. A call can leave secrets in that storage.
+
+| Function | Gives |
+| --- | --- |
+| `hash.new(kind)`, `hash.size(h)` | a SHA-256, SHA-384 or SHA-512 workspace for kind 256, 384 or 512, and its digest size in bytes |
+| `hash.start(h)`, `hash.update(h, b, at, count)` | start a new digest, then take in one span at a time |
+| `hash.peek(h, out, oat)` | writes the digest so far at `oat`, leaving `h` ready for more bytes |
+| `hash.of(h, b, at, count, out, oat)` | starts over and writes the digest of one span |
+| `hash.same(a, aat, b, bat, count)` | true for equal spans, comparing every byte |
+| `hash.new_hmac(kind)` | an HMAC workspace with the chosen SHA digest |
+| `hash.hmac_of(m, key, kat, klen, b, at, count, out, oat)` | writes the HMAC of one span under the given key |
+| `hash.hkdf_extract(m, salt, sat, slen, ikm, iat, ilen, out, oat)` | writes the pseudorandom key from HKDF-Extract (RFC 5869) |
+| `hash.hkdf_expand(m, prk, pat, info, iat, ilen, out, oat, olen)` | expands a digest-sized key to `olen` bytes, up to 255 digests. Keep the output apart from `info` |
+| `hash.hkdf_expand_label(m, secret, sat, label, context, cat, clen, out, oat, olen)` | expands a digest-sized secret with a TLS 1.3 label and context |
+| `hash.prf12(m, secret, sat, slen, label, seed, dat, dlen, out, oat, olen)` | writes `olen` bytes of TLS 1.2 PRF output. Keep it apart from the seed |
+| `hash.secret_random(b, at, count)` | true only when Linux `getrandom` filled the span. On false discard it |
+
+### aead.herb
+
+Authenticated encryption for TLS. **Never reuse a 12-byte nonce with the same key.** Associated data
+(`aad`) is authenticated and stays in the clear. The workspace retains key material.
+
+| Function | Gives |
+| --- | --- |
+| `aead.new()` | a reusable `aead.Aead` |
+| `aead.key(a, kind, key, kat)` | sets the key starting at `kat`. Kind 20 is ChaCha20-Poly1305 (32 bytes), 128 or 256 is AES-GCM (16 or 32 bytes) |
+| `aead.seal(a, nonce, nat, aad, aat, alen, b, at, count)` | encrypts in place and writes a 16-byte tag immediately after the span. Leave room for it |
+| `aead.open(a, nonce, nat, aad, aat, alen, b, at, count)` | here `count` includes the tag. Returns true and decrypts in place only after verification. On false the buffer is unchanged |
+
+### curves.herb
+
+The code is variable-time. Check every incoming key length before use. X25519 uses 32-byte little-endian
+values. P-256 and P-384 points are uncompressed, 65 or 97 bytes, with big-endian coordinates.
+Check the return value of a key agreement before using the result.
+
+| Function | Gives |
+| --- | --- |
+| `curves.new()` | a reusable `curves.Curves` |
+| `curves.x25519_public(c, out, oat, k, kat)` | writes the 32-byte public share for the secret at `kat` |
+| `curves.x25519(c, out, oat, k, kat, u, uat)` | writes a 32-byte shared secret and returns false for an all-zero result |
+| `curves.p256_public(c, out, oat, k, kat)` | writes a 65-byte public point, returning false for an invalid secret |
+| `curves.p256_shared(c, out, oat, k, kat, q, qat)` | writes a 32-byte shared secret, returning false for an invalid point or secret |
+| `curves.ecdsa_verify(c, curve, q, qat, digest, dat, dlen, sig, gat, glen)` | true when the DER signature verifies for the digest and public point on curve 256 or 384 |
