@@ -931,7 +931,7 @@ With `1.204` for a county's votes it prints the rows before that one and stops: 
 | Function | Gives |
 | --- | --- |
 | `csv.read(path)` | the table in the file, a `csv.Table`: `names`, an array of the texts in the first row that has anything in it, and `rows`, an array with an array of cells for every row after it |
-| `csv.of(s)` | the same from the text `s`: `csv.of(program.input())` is what is piped in, and `csv.of("county,votes")` a new table without rows |
+| `csv.of(s)` | the same from the text `s`: `csv.of(program.input())` is what is piped in, and `csv.of("county,votes")` a new table without rows. Stops at the name of a file, `results.csv` |
 | `csv.there(t, name)` | whether there is a column of that name, for a program that asks before it adds one; stops when there are two |
 | `csv.column(t, name)` | the place of the column of that name, for `get(row, place)`; blanks round the name and capitals (as `text.key` compares them) make no difference, so `Σ`, `σ` and `ς` are one name, as `A` and `a` are. Stops when there is none, and says which there are, or when there are two. Ask once, before the loop |
 | `csv.whole(t, i, place)` | the whole number in row `i` of `t.rows`, as [`text.whole`](#textherb) reads it, blanks round it aside; its stop names the file, the row and the column, and it stops for a row or a column that is not there |
