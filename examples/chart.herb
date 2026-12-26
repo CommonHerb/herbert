@@ -1,0 +1,154 @@
+-- A spreadsheet as a bar chart. See examples/chart.md.
+use canvas, csv, files, linux, png, program, text
+
+record Bar:
+    label: string
+    value: decimal
+end
+
+func bar(row, where):
+    let s = text.trim(get(row, 1))
+    if not text.is_number(s) or text.number(s) < 0:
+        do linux.fail(concat(where, ": give a number of zero or more in the second column"))
+    end
+    return Bar(text.trim(get(row, 0)), text.number(s))
+end
+
+-- csv.read puts the first row in names, even in a sheet without a header.
+func bars(t):
+    if count(t.names) < 2: do linux.fail(concat(t.file, ": give a label and a number in each row")) end
+    let result = new_array(Bar)
+    if text.is_number(text.trim(get(t.names, 1))): do add(result, bar(t.names, concat(t.file, ", row 1"))) end
+    for i, row in t.rows:
+        if count(result) == 24: do linux.fail(concat(t.file, ": keep at most 24 data rows")) end
+        do add(result, bar(row, csv.where(t, i)))
+    end
+    if count(result) == 0: do linux.fail(concat(t.file, ": give at least one data row")) end
+    return result
+end
+
+-- A single line of the bitmap alphabet. Keep a place for the mark that
+-- says the label was cut short.
+func label(s, room):
+    let b = new_buffer()
+    for ch in text.letters(text.first(text.trim(s), room + 1)):
+        if count(ch) == 1 and get(ch, 0) >= 32 and get(ch, 0) <= 126:
+            do extend(b, ch)
+        else:
+            do append(b, '?')
+        end
+    end
+    if buffer_length(b) > room:
+        do shorten(b, room - 1)
+        do append(b, '~')
+    end
+    return text.upper(freeze(b))
+end
+
+func number(v, room):
+    let s = show(v)
+    if text.ends(s, ".0"): s = slice(s, 0, count(s) - 2) end
+    if count(s) <= room: return s end
+    -- For a very large or small figure, show the power of ten too.
+    let power = 0
+    while v >= 10:
+        v = v / 10
+        power = power + 1
+    end
+    while v < 1:
+        v = v * 10
+        power = power - 1
+    end
+    let digits = places(v, 2)
+    if digits == "10.00":
+        digits = "1.00"
+        power = power + 1
+    end
+    return concat(digits, "E", power)
+end
+
+func centered(pic, s, x, y, size, ink):
+    do canvas.draw_text(pic, s, x - floor(canvas.text_width(s, size) / 2), y, size, ink)
+end
+
+-- In a crowded row, turn the figures that would run into a neighbour.
+func figure(pic, s, x, base, room, ink):
+    let width = canvas.text_width(s, 1)
+    if width > room:
+        let strip = canvas.new(width, 7, 0)
+        do canvas.draw_text(strip, s, 0, 0, 1, ink)
+        for i in 0 until width:
+            for j in 0 until 7: do canvas.paint(pic, x + j - 3, base - i - 1, canvas.at(strip, i, j)) end
+        end
+    elif width * 2 <= room:
+        do centered(pic, s, x, base - 14, 2, ink)
+    else:
+        do centered(pic, s, x, base - 7, 1, ink)
+    end
+end
+
+func draw(data, title):
+    let pic = canvas.new(640, 400, canvas.rgb(248, 250, 252))
+    let ink = canvas.rgb(24, 43, 67)
+    let quiet = canvas.rgb(72, 94, 114)
+    let grid = canvas.rgb(214, 225, 233)
+    let colors = [canvas.rgb(24, 159, 154), canvas.rgb(63, 123, 207), canvas.rgb(245, 155, 79), canvas.rgb(135, 106, 194)]
+    do canvas.rect(pic, 28, 24, 6, 25, get(colors, 0))
+    do canvas.draw_text(pic, label(title, 31), 46, 26, 3, ink)
+
+    let slot = floor(544 / count(data))
+    let width = min(112, floor(slot * 2 / 3))
+    let peak = 0.0
+    let height = 240
+    for item in data:
+        if item.value > peak: peak = item.value end
+        let wide = canvas.text_width(number(item.value, 16), 1)
+        if wide > slot - 4: height = min(height, 264 - wide) end
+    end
+    if peak == 0: peak = 1.0 end
+    for tick in 0 until 5:
+        let y = 338 - floor(tick * height / 4)
+        let s = number(peak * (tick / 4), 9)
+        do canvas.draw_text(pic, s, 62 - canvas.text_width(s, 1), y - 3, 1, quiet)
+        do canvas.line(pic, 72, y, 616, y, grid)
+    end
+    do canvas.line(pic, 72, 338 - height, 72, 338, ink)
+    do canvas.line(pic, 72, 338, 616, 338, ink)
+    for i, item in data:
+        let x = 72 + floor((2 * i + 1) * 272 / count(data))
+        let left = x - floor(width / 2)
+        let h = round(item.value / peak * height)
+        let top = 338 - h
+        do canvas.rect(pic, left, top, width, h, get(colors, i % count(colors)))
+        do canvas.frame(pic, left, top, width, h, 1, ink)
+        do figure(pic, number(item.value, 16), x, top - 8, slot - 4, ink)
+        let size = 1
+        if slot >= 68: size = 2 end
+        do centered(pic, label(item.label, floor(slot / (6 * size))), x, 354, size, quiet)
+    end
+    return pic
+end
+
+func make_chart(input, output, title):
+    let t = csv.read(input)
+    let data = bars(t)
+    if input == output: do linux.fail("choose a different file for the picture") end
+    let why = files.save_trouble(output)
+    if why != "": do linux.fail(why) end
+    if title == "":
+        title = get(t.names, 1)
+        if text.is_number(text.trim(title)) or text.trim(title) == "": title = "Values" end
+    end
+    do png.save(output, draw(data, title))
+    do print("wrote ", linux.one_line(output), " (640x400, ", count(data), " bars)")
+end
+
+func main():
+    let asked = program.options([
+        "chart [--title TITLE] INPUT.csv OUTPUT.png",
+        "  --title TITLE  words above the bars",
+        "  --help         this page"
+    ])
+    if count(asked.rest) != 2: do program.usage("[--title TITLE] INPUT.csv OUTPUT.png") end
+    do make_chart(get(asked.rest, 0), get(asked.rest, 1), program.option(asked, "--title", ""))
+end
