@@ -2336,15 +2336,18 @@ func say_names(names, from, between):
 end
 
 -- The nodes of a function stand in one run that ends with its own, each after what
--- it is made of: the first and the last of the function a copy is of.
-func say_run(cx, copy):
+-- it is made of: the first and the last of function fn, or of the one a copy is of.
+func say_fn_run(cx, fn):
     let funcs = get(cx.nodes, cx.prog).2
-    let fn = get(cx.copies, copy).fn
     let first = 0
     if fn > 0:
         first = get(funcs, fn - 1)
     end
     return (first, get(funcs, fn))
+end
+
+func say_run(cx, copy):
+    return say_fn_run(cx, get(cx.copies, copy).fn)
 end
 
 -- The last let or loop to make name before idx, or the first after it.
@@ -2677,9 +2680,13 @@ func say_word_at(source, place):
     return slice(source, line.2, say_mark_end(source, line.2, line.1))
 end
 
--- The names of the parameters of this copy's function.
+-- The names of the parameters of function fn, or of this copy's function.
+func say_fn_parameters(cx, fn):
+    return get(cx.nodes, nc_infer_kid(cx, say_fn_run(cx, fn).1, 0)).1
+end
+
 func say_parameters(cx, copy):
-    return get(cx.nodes, nc_infer_kid(cx, say_run(cx, copy).1, 0)).1
+    return say_fn_parameters(cx, get(cx.copies, copy).fn)
 end
 
 -- Which parameter of this copy's function node idx names: its position plus 1, or 0
@@ -2697,12 +2704,14 @@ func say_parameter(cx, copy, idx):
     return 0
 end
 
--- Whether this copy's function gives name another value (NAME = e).
+-- Whether this copy's function gives name another value (NAME = e) on a reachable line.
 func say_assigns(cx, copy, name):
     let run = say_run(cx, copy)
-    for i in run.0 until run.1:
+    let i = run.1
+    while i > run.0:
         let node = get(cx.nodes, i)
         if node.0 == "assign" and get(node.1, 0) == name: return true end
+        i = say_above(cx, node, i)
     end
     return false
 end
@@ -2892,8 +2901,8 @@ func say_takes(cx, node, k):
     return letter
 end
 
--- The kind of the number, letter or text written out on the other side of kid k of an
--- operator, or a blank.
+-- The kind of the number, letter, text or bool written out on the other side of kid k of
+-- an operator, or a blank.
 func say_beside(cx, node, k):
     if count(node.2) == 2 and node.0 != "call" and node.0 != "record-new":
         let other = get(cx.nodes, get(node.2, 1 - k)).0
@@ -2901,56 +2910,159 @@ func say_beside(cx, node, k):
             return 'n'
         elif other == "str":
             return 's'
+        elif other == "bool":
+            return 'l'
         end
     end
     return ' '
 end
 
 -- Whether this copy's function uses name as a value of this kind, where one of kind
--- wants belongs: anywhere but at node up, or at up by what stands beside it. Then the
--- function does not agree with itself, and the call that gave the value is right. Only
--- what is certain counts. That is a place that takes this kind and not the other, as in
--- length(x), typed or not. A for proves that something with items was wanted, not which; like an == with what
--- is no parameter it says so once it has been typed, above up, and the == only when
--- every value it may have held was known (say_sure). What stands behind a return is
--- never typed and proves nothing. A call that hands name on says what the function it
--- calls does with it, one step far (deep).
+-- wants belongs: anywhere but at node up (or in another slot of the call at up), or at up
+-- by what stands beside it. Then the function does not agree with itself, and the call
+-- that gave the value is right. Only what is certain counts. That is a place that takes
+-- this kind and not the other, as in length(x), typed or not. A for proves that something
+-- with items was wanted, not which; like an == with what is no parameter (and no second
+-- number kind) it says so once it has been typed with this kind, above up, and the ==
+-- only when every value it may have held was known (say_sure). What stands behind a
+-- return is never typed and proves nothing. A call that hands name on says what the
+-- function it calls does with it, through further calls on a worklist.
 func say_uses(cx, copy, up, name, kind, wants, deep):
-    let run = say_run(cx, copy)
-    let items = say_among(wants, 'x') or wants == 'b'
-    let sure = say_sure(cx, copy)
-    let i = run.1
-    while i > run.0:
-        let node = get(cx.nodes, i)
-        let equality = node.0 == "eq" or node.0 == "ne"
-        if kind == 'r' and node.0 == "field-assign" and get(node.1, 0) == name:
-            return true
+    return say_uses_at(cx, copy, up, 0 - 1, name, kind, wants)
+end
+
+func say_uses_at(cx, copy, up, skip, name, kind, wants):
+    let made = get(cx.copies, copy)
+    let fn = made.fn
+    let actual = '?'
+    let work = new_array((int, int, int, int, string, int))
+    let seen = new_map(string, int)
+    for k, param in say_fn_parameters(cx, fn):
+        if param == name:
+            if k < count(made.params):
+                actual = say_kind(cx, get(made.params, k))
+            end
+            do set(seen, concat(fn, ":", k), 2)
         end
-        for k, kid in node.2:
-            let used = get(cx.nodes, kid)
-            if used.0 == "name" and get(used.1, 0) == name:
-                let takes = say_takes(cx, node, k)
-                if i < up and ((node.0 == "for" and not items) or (equality and sure and not say_is_parameter(cx, copy, get(node.2, 1 - k)))):
-                    return true
-                elif (i == up and node.0 != "call" and node.0 != "record-new") or equality:
-                    takes = say_beside(cx, node, k)
-                elif deep and node.0 == "call" and say_hands_on(cx, copy, i, k, kind, wants):
-                    return true
-                end
-                if say_among(kind, takes) and not say_among(wants, takes):
-                    return true
+    end
+    do add(work, (copy, fn, up, skip, name, actual))
+    return say_uses_work(cx, work, seen, kind, wants)
+end
+
+func say_uses_work(cx, work, seen, kind, wants):
+    let items = say_among(wants, 'x') or wants == 'b'
+    let both_numbers = say_among(kind, 'n') and say_among(wants, 'n')
+    while count(work) > 0:
+        let frame = get(work, count(work) - 1)
+        do shorten(work, count(work) - 1)
+        let copy = frame.0
+        let fn = frame.1
+        let up = frame.2
+        let skip = frame.3
+        let name = frame.4
+        let actual = frame.5
+        let sure = false
+        if copy >= 0 and actual == kind:
+            sure = say_sure(cx, copy)
+        end
+        let run = say_fn_run(cx, fn)
+        let i = run.1
+        while i > run.0:
+            let node = get(cx.nodes, i)
+            let equality = node.0 == "eq" or node.0 == "ne"
+            if kind == 'r' and node.0 == "field-assign" and get(node.1, 0) == name and not say_param_changed(cx, fn, i, name):
+                return true
+            end
+            for k, kid in node.2:
+                if not (i == up and kid == skip and (node.0 == "call" or node.0 == "record-new")):
+                    let used = get(cx.nodes, kid)
+                    if used.0 == "name" and get(used.1, 0) == name and not say_param_changed(cx, fn, kid, name):
+                        let takes = say_takes(cx, node, k)
+                        if i < up and actual == kind and ((node.0 == "for" and not items) or (equality and not both_numbers and sure and not say_fn_is_parameter(cx, fn, get(node.2, 1 - k)))):
+                            return true
+                        elif (i == up and node.0 != "call" and node.0 != "record-new") or equality:
+                            takes = say_beside(cx, node, k)
+                        elif node.0 == "call":
+                            do say_push_callee(cx, work, seen, copy, i, k, kind)
+                        end
+                        if say_among(kind, takes) and not say_among(wants, takes):
+                            return true
+                        end
+                    end
                 end
             end
+            i = say_above(cx, node, i)
         end
-        i = say_above(cx, node, i)
     end
     return false
 end
 
--- Whether node idx is a name that a parameter of this copy's function has.
-func say_is_parameter(cx, copy, idx):
+-- Whether node idx is a name that a parameter of function fn has.
+func say_fn_is_parameter(cx, fn, idx):
     let node = get(cx.nodes, idx)
-    return node.0 == "name" and err_name_seen(say_parameters(cx, copy), get(node.1, 0))
+    return node.0 == "name" and err_name_seen(say_fn_parameters(cx, fn), get(node.1, 0))
+end
+
+-- Which function of the program a call node names, or -1 when it names a word of the
+-- language, main, none that is there, or one with another number of parameters.
+func say_call_fn(cx, call):
+    let node = get(cx.nodes, call)
+    let name = get(node.1, 0)
+    if index(name, 0) == '.' or err_is_builtin_name(name) or equal(name_plain(name), "main"):
+        return 0 - 1
+    end
+    let funcs = get(cx.nodes, cx.prog).2
+    let n = count(funcs)
+    if cx.pool.core_map != 0:
+        n = cx.pool.core_funcs
+    end
+    let callee = nc_func_lookup_loop(funcs, 0, n, name, cx.nodes)
+    if callee.0 == 0 or callee.2 != count(node.2):
+        return 0 - 1
+    end
+    return callee.1
+end
+
+-- Whether at node idx of function fn, a parameter called name has been shadowed by a
+-- reachable let or for, or may hold another value on a reachable line that is no sum of
+-- itself (say_replaced).
+func say_param_changed(cx, fn, idx, name):
+    let run = say_fn_run(cx, fn)
+    let upto = idx
+    for i in idx + 1 until run.1:
+        let node = get(cx.nodes, i)
+        if node.0 == "body":
+            for stmt in node.2:
+                if stmt >= idx:
+                    break
+                end
+                let line = get(cx.nodes, stmt)
+                if line.0 == "let" and err_name_seen(line.1, name):
+                    return true
+                end
+                if stmt_ends_return(stmt, cx.nodes):
+                    break
+                end
+            end
+        elif (node.0 == "for" or node.0 == "for-range") and get(node.2, count(node.2) - 2) < idx and err_name_seen(node.1, name):
+            return true
+        end
+        if is_loop_tag(node.0):
+            let first = say_loop_start(cx, i)
+            if first <= idx:
+                upto = i
+            end
+        end
+    end
+    let i = upto - 1
+    while i > run.0:
+        let node = get(cx.nodes, i)
+        if i != idx and node.0 == "assign" and get(node.1, 0) == name and not say_in_sum(cx, get(node.2, 0), name):
+            return true
+        end
+        i = say_above(cx, node, i)
+    end
+    return false
 end
 
 -- The node to look at before node i, going up through a function: the one before it,
@@ -2976,39 +3088,161 @@ func say_sure(cx, copy):
     return not get(cx.copies, copy).due
 end
 
--- Whether the function that call calls in this copy uses the call's kid k as a value of
--- this kind. What of it has to be typed proves nothing before it was typed to its end. A
--- function of the core is not looked into: it may take other values than the word that
--- stands there, as stop's takes one text of all the pieces, and say_takes knows the word.
-func say_hands_on(cx, copy, call, k, kind, wants):
-    let calls = get(cx.copies, copy).calls
-    let i = nc_note_find(calls, call)
-    if i == 0 - 1:
-        return false
-    end
-    let to = get(calls, i).1
-    if nc_core_has(cx, to):
-        return false
-    end
+-- Pushes the function that call calls for its kid k onto work when that parameter has not
+-- been scanned at an equal or stronger typing level yet. A function of the core is not
+-- looked into: it may take other values than the word that stands there, as stop's takes
+-- one text of all the pieces, and say_takes knows the word.
+func say_push_callee(cx, work, seen, copy, call, k, kind):
+    let to = 0 - 1
+    let fn = 0 - 1
     let typed = 0
-    if get(cx.copies, to).typed:
-        typed = say_run(cx, to).1
+    let actual = '?'
+    if copy >= 0:
+        let calls = get(cx.copies, copy).calls
+        let i = nc_note_find(calls, call)
+        if i != 0 - 1:
+            to = get(calls, i).1
+            if nc_core_has(cx, to):
+                return
+            end
+            let made = get(cx.copies, to)
+            fn = made.fn
+            if made.typed:
+                typed = say_fn_run(cx, fn).1
+            end
+            if k < count(made.params):
+                actual = say_kind(cx, get(made.params, k))
+            end
+        end
     end
-    return say_uses(cx, to, typed, get(say_parameters(cx, to), k), kind, wants, false)
+    if fn < 0:
+        fn = say_call_fn(cx, call)
+    end
+    if fn < 0:
+        return
+    end
+    let params = say_fn_parameters(cx, fn)
+    if k >= count(params):
+        return
+    end
+    let level = 1
+    if to >= 0 and actual == kind:
+        level = 2
+        if typed > 0:
+            level = 3
+            if say_sure(cx, to):
+                level = 4
+            end
+        end
+    else:
+        to = 0 - 1
+        typed = 0
+        actual = '?'
+    end
+    let key = concat(fn, ":", k)
+    if get(seen, key, 0) >= level:
+        return
+    end
+    do set(seen, key, level)
+    do add(work, (to, fn, typed, 0 - 1, get(params, k), actual))
+end
+
+-- Whether the function that call calls uses the call's kid k as a value of this kind,
+-- even when call stands below the mistake and has not been visited yet.
+func say_hands_on(cx, copy, call, k, kind, wants):
+    let work = new_array((int, int, int, int, string, int))
+    let seen = new_map(string, int)
+    do say_push_callee(cx, work, seen, copy, call, k, kind)
+    return say_uses_work(cx, work, seen, kind, wants)
+end
+
+-- Whether the function that call calls puts kid fixed_k in a fixed-kind slot and kid
+-- item_k in an item (*) slot of the same word, straight or through further calls.
+func say_hands_pair_item(cx, call, fixed_k, item_k):
+    let first = say_call_fn(cx, call)
+    if first < 0 or fixed_k == item_k:
+        return false
+    end
+    let work = new_array((int, int, int))
+    let seen = new_map(string, bool)
+    do set(seen, concat(first, ":", fixed_k, ":", item_k), true)
+    do add(work, (first, fixed_k, item_k))
+    while count(work) > 0:
+        let frame = get(work, count(work) - 1)
+        do shorten(work, count(work) - 1)
+        let fn = frame.0
+        let params = say_fn_parameters(cx, fn)
+        if frame.1 < count(params) and frame.2 < count(params):
+            let fixed_name = get(params, frame.1)
+            let item_name = get(params, frame.2)
+            let run = say_fn_run(cx, fn)
+            let i = run.1
+            while i > run.0:
+                let node = get(cx.nodes, i)
+                if count(node.2) >= 2:
+                    for fixed_at, fixed_kid in node.2:
+                        let f_used = get(cx.nodes, fixed_kid)
+                        if f_used.0 == "name" and get(f_used.1, 0) == fixed_name and not say_param_changed(cx, fn, fixed_kid, fixed_name):
+                            for item_at, item_kid in node.2:
+                                let x_used = get(cx.nodes, item_kid)
+                                if fixed_at != item_at and x_used.0 == "name" and get(x_used.1, 0) == item_name and not say_param_changed(cx, fn, item_kid, item_name):
+                                    let fixed_takes = say_takes(cx, node, fixed_at)
+                                    if fixed_takes != ' ' and fixed_takes != '*' and say_takes(cx, node, item_at) == '*':
+                                        return true
+                                    elif node.0 == "call":
+                                        let callee = say_call_fn(cx, i)
+                                        let key = concat(callee, ":", fixed_at, ":", item_at)
+                                        if callee >= 0 and not get(seen, key, false):
+                                            do set(seen, key, true)
+                                            do add(work, (callee, fixed_at, item_at))
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                i = say_above(cx, node, i)
+            end
+        end
+    end
+    return false
 end
 
 -- Whether node up was given two parameters the wrong way round: one of this kind where
 -- another belongs (wants), and one of that kind where this one does. An item may be of
--- any kind: that one must be used as what it is elsewhere.
-func say_swapped(cx, copy, up, kind, wants):
+-- any kind: that one must belong to the same call and be used as what it is elsewhere.
+-- A file of the library is never at fault for a swap.
+func say_swapped(cx, copy, up, idx, kind, wants):
+    if say_is_library_unit(cx.pool, say_file(cx.nodes, up)):
+        return false
+    end
     let node = get(cx.nodes, up)
+    let bad_k = 0 - 1
+    for j, one in node.2:
+        if one == idx:
+            bad_k = j
+        end
+    end
     for k, kid in node.2:
-        let given = say_parameter(cx, copy, kid)
-        if given != 0:
-            let its = say_kind(cx, get(get(cx.copies, copy).params, given - 1))
-            let takes = say_takes(cx, node, k)
-            if say_among(its, wants) and (takes == kind or (takes == '*' and say_uses(cx, copy, up, get(get(cx.nodes, kid).1, 0), its, kind, true))):
-                return true
+        if k != bad_k:
+            let given = say_parameter(cx, copy, kid)
+            if given != 0:
+                let its = say_kind(cx, get(get(cx.copies, copy).params, given - 1))
+                let takes = say_takes(cx, node, k)
+                if say_among(its, wants):
+                    if takes == '*' and say_uses_at(cx, copy, up, kid, get(get(cx.nodes, kid).1, 0), its, kind):
+                        return true
+                    elif takes != ' ' and takes != '*' and say_among(kind, takes) and not say_among(its, takes):
+                        return true
+                    elif takes == ' ' and node.0 == "call":
+                        if say_hands_on(cx, copy, up, k, kind, its):
+                            return true
+                        elif bad_k >= 0 and say_hands_pair_item(cx, up, bad_k, k) and not say_hands_on(cx, copy, up, k, its, kind) and say_uses_at(cx, copy, up, kid, get(get(cx.nodes, kid).1, 0), its, kind):
+                            return true
+                        end
+                    end
+                end
             end
         end
     end
@@ -3026,7 +3260,7 @@ func say_origin(cx, up, idx, kind, wants):
     let given = say_parameter(cx, copy, idx)
     while given != 0:
         let name = get(get(cx.nodes, idx).1, 0)
-        if say_assigns(cx, copy, name) or (kind != wants and (say_uses(cx, copy, up, name, kind, wants, true) or say_swapped(cx, copy, up, kind, wants))):
+        if say_assigns(cx, copy, name) or (kind != wants and (say_uses_at(cx, copy, up, idx, name, kind, wants) or say_swapped(cx, copy, up, idx, kind, wants))):
             return from
         end
         from = (copy, given, up, idx)
