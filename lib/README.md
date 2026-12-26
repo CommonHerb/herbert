@@ -30,7 +30,7 @@ chance, in calls that stop by themselves and say why.
   listed, and checksummed, [tabled below](#filesherb); folders made, things renamed, the home folder. A file it cannot
   read or write ends the program with a line that names the file and the reason, or gives that line to a program that
   must go on. Requires `linux.herb`, `text.herb` and `sha256.herb`.
-- `program.herb`: what a program is given, its arguments and what is typed or piped into it,
+- `program.herb`: what a program is given, its arguments, its options and what is typed or piped into it,
   [tabled below](#programherb). Requires `linux.herb`, `text.herb` and `files.herb`.
 - `random.herb`: chance: a fair number below another, one thing picked, an array shuffled, and the same run again from
   the same seed, [tabled below](#randomherb). Requires `linux.herb`. Used by snake.
@@ -376,10 +376,10 @@ instead, with `use files` as well:
   write it with its minus sign. `text_rounded` and `csv_rounded` read one. The readers of a whole number (`text_number`,
   `text_to_whole`, `csv_whole`) take none, for what is counted is not below 0; where one may stand all the same, a
   function of your own takes it off first:
-  `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, count(s))) end`. A width or a count worked out below zero
-  does no harm in this library ([the rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy` stop
-  the program. A place below zero is not the beginning: for the last 80 bytes of a text write `let at = count(s) - 80`
-  and then `if at < 0: at = 0 end`.
+  `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, count(s))) end`. Behind an option it is read, by
+  [`program_option_whole`](#programherb). A width or a count worked out below zero does no harm in this library ([the
+  rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy` stop the program. A place below zero is
+  not the beginning: for the last 80 bytes of a text write `let at = count(s) - 80` and then `if at < 0: at = 0 end`.
 - **Memory** that a program can no longer reach is used again, and there is nothing to write for it: a clock that writes
   date and time every second comes to some 140 MB in its first days and stays there. What a program holds at once has
   3.5 GiB in all. A file read as text takes twice its size while it is read, and its lines 16 bytes and more for each
@@ -812,14 +812,66 @@ mark, and `files_reason(error)` the words for a raw -errno. `files_new_reason`, 
 | --- | --- |
 | `program_arguments()` | an array of what was typed after the program's name |
 | `program_usage(wants)` | never comes back: `usage: NAME wants` on standard error, status 1 |
+| `program_options(page)` | a `ProgramOptions`: what was typed after the name, read by the lines of the help page (below). Its field `rest` is an array of the words that are no option, in order |
+| `program_given(asked, "--sort")` | whether that option was typed |
+| `program_option(asked, "--kind", other)` | the text that stood behind it, or `other` when it was not typed |
+| `program_option_whole(asked, "--top", other, least, most)` | the whole number behind it, with commas or without, or `other`; stops at anything but one from `least` to `most` |
+| `program_help(asked)` | never comes back: the page on standard output, status 0, for somebody who asked for it. To say that something was left out there is `program_usage` |
 | `program_lines()` | an array of all the lines of standard input, up to its end, as `files_lines` gives a file's; a second call finds none left |
 | `program_input()` | all of it as one text, for `csv_table`, `json_of` or `text_words`; without the byte order mark in front |
 | `program_ask(prompt)` | (more, line): prints `prompt` (to standard output, so into the file when that goes to one) and waits for one line; (false, "") at the end of the input. A byte order mark in front of the line is dropped. What comes after the line is still there to read |
 | `program_piped()` | true when standard input is a file or another program, false at a keyboard |
 
+**Options** are told once, as the lines of the help page, and the program reads them by it. `largest.herb`:
+
+```herbert
+use files, program, text
+
+func main():
+    let asked = program_options([
+        "largest FOLDER: the largest files in it, and in the folders inside it",
+        "",
+        "  --top N         how many to show; 10 unless you say",
+        "  --ending END    only files whose names end so: --ending .jpg",
+        "  --names         their names alone",
+        "  --help          this page"
+    ])
+    if count(asked.rest) != 1: do program_usage("FOLDER   (largest --help says more)") end
+    let top = program_option_whole(asked, "--top", 10, 1, 1000)
+    let found = new_array(FilesFound)
+    let sizes = new_array(int)
+    for file in files_under(get(asked.rest, 0)):
+        if text_ends(file.path, program_option(asked, "--ending", "")):
+            do add(found, file)
+            do add(sizes, file.size)
+        end
+    end
+    for i, file in falling(found, sizes):
+        if i == top: break end
+        if not program_given(asked, "--names"): do write(text_right(text_commas(file.size), 14), "  ") end
+        do print(file.path)
+    end
+end
+```
+
+- **A line that begins with a dash and a name** tells of an option: its name, one blank and a word in capitals when
+  something must stand behind it, then two blanks or more, and what it is for. An option has one name, so no
+  `-o, --out FILE`, and what belongs behind it cannot be left out, so no `[FILE]`; a bracket inside the word, `N[KMG]`,
+  is a part of it. The other lines only stand on the page; one that carries an example on begins with a word.
+- **What may be typed:** `largest --top 20 photos`, `largest photos --top=20`. A value that begins with a dash needs the
+  `=`, `--ending=-small.jpg`, or it is taken for an option typed wrong. But `-` alone and a number below zero, `-5`, are
+  no options and need none. Nor is what follows a lone `--` an option, whatever it looks like. A whole number may have
+  commas at its thousands.
+- **`--help`, `-h` and `help` as the only word** print the page and end the program with status 0, whether the page tells
+  of them or not; a page may have an `-h` of its own. A file that is called `help` is given as `./help`.
+- **What is wrong ends the program** in words: `largest: there is no option --tpo; did you mean --top?`, an option that is
+  there twice, one that lacks what belongs behind it, and one with something behind it that takes nothing. So does a slip
+  of the program's own: a line that cannot be read, or an option it asks for and the page does not have.
+
 Standard input that cannot be read stops the program with the reason. So do the three that read it when they would wait
-for the keyboard while the window is taken over: there it is [`terminal_ask`](#terminalherb). `program_seen` is their
-internal step.
+for the keyboard while the window is taken over: there it is [`terminal_ask`](#terminalherb). `program_seen`,
+`program_bad_line`, `program_dashes`, `program_told`, `program_place`, `program_dashed`, `program_take`, `program_no_option`,
+`program_apart` and `program_asked` are its internal steps.
 
 ### random.herb
 

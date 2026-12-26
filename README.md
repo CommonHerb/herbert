@@ -41,8 +41,8 @@ mistakes. `make install` puts the command in `~/.local/bin`; without it, `make h
 the same. [docs/BUILDING.md](docs/BUILDING.md) has the rest of it, and [the language guide](docs/LANGUAGE.md) starts with
 programs like this one. A program may be made of several files, and use those in `lib/`
 ([lib/README.md](lib/README.md)): for a small tool of your own start with
-[the everyday library](lib/README.md#the-everyday-library): files, arguments, text, spreadsheets, dates and times, JSON,
-the terminal's window and chance.
+[the everyday library](lib/README.md#the-everyday-library): files, arguments and options, text, spreadsheets, dates and times,
+JSON, the terminal's window and chance.
 
 ## The programs here
 

@@ -1,5 +1,5 @@
--- What a program is given: its arguments, and what is typed or piped into it.
--- Requires lib/linux.herb, lib/text.herb and lib/files.herb; no main. Each
+-- What a program is given: its arguments, its options, and what is typed or piped
+-- into it. Requires lib/linux.herb, lib/text.herb and lib/files.herb; no main. Each
 -- call takes heap for what it gives.
 
 use files, linux, text
@@ -21,6 +21,239 @@ end
 -- The end of a program that was started the wrong way: "usage: NAME " and what
 -- it wants ("RESULTS.csv [COUNTY]") on standard error, and status 1.
 func program_usage(wants): do linux_die(concat("usage: ", linux_program_name(), " ", wants, "\n")) end
+
+-- Options, the words that begin with a dash: told once, as the lines of the help page,
+-- and read from there.
+--
+--   let asked = program_options([
+--       "heft FOLDER: what takes the most room in a folder",
+--       "",
+--       "  --top N    how many to show, 10 when nothing is said",
+--       "  --links    count what links lead to as well",
+--       "  --help     this page"
+--   ])
+--   let top = program_option_whole(asked, "--top", 10, 1, 1000)
+--   if program_given(asked, "--links"): ...
+--   for folder in asked.rest: ...
+--
+-- A line that begins with a dash and a name tells of an option: its one name, a word in
+-- capitals when something must stand behind it, and after two blanks or more what it is
+-- for. Every other line only stands on the page.
+
+-- page is those lines; names the options, wants the word in capitals of each, ""
+-- for none; given which were typed and values what stood behind them. rest is what
+-- was typed and is no option, in order.
+record ProgramOptions:
+    page: array(string)
+    names: array(string)
+    wants: array(string)
+    given: array(bool)
+    values: array(string)
+    rest: array(string)
+end
+
+-- What was typed, held against the page. What belongs behind an option is the next
+-- word, or stands behind a =, --top=20, and has to when it begins with a dash and is no
+-- number. A -- by itself says that no more options follow; a - by itself and a number
+-- below zero are none. help as the only word, --help and, unless the page has another
+-- use for it, -h print the page and end the program. So does, with a stop, an option
+-- that the page has not, one typed twice, one that lacks what belongs behind it, and
+-- one with something behind it that takes nothing.
+func program_options(page):
+    let o = ProgramOptions(page, new_array(string), new_array(string), new_array(bool), new_array(string), new_array(string))
+    for line in page: do program_told(o, line) end
+    let typed = program_arguments()
+    if count(typed) == 1 and get(typed, 0) == "help": do program_help(o) end
+    let open = true
+    let next = 0
+    while next < count(typed):
+        let word = get(typed, next)
+        next = next + 1
+        if open and word == "--":
+            open = false
+        elif open and program_dashed(o, word):
+            next = program_take(o, typed, word, next)
+        else:
+            do add(o.rest, word)
+        end
+    end
+    return o
+end
+
+-- The page on standard output, and the end of the program with status 0.
+func program_help(o):
+    let out = new_buffer()
+    for line in o.page: do extend(out, line, "\n") end
+    do linux_done(freeze(out))
+end
+
+-- Show the whole line, with a line break in it written as in the source.
+-- A text inside an array is quoted so. Leave the two brackets out.
+func program_bad_line(line, why):
+    let shown = show([line])
+    do linux_fail(concat("program_options cannot read the line ", slice(shown, 1, length(shown) - 1), ": ", why))
+end
+
+-- Only the dashes before the name. A dash inside it is a letter like any other.
+func program_dashes(name):
+    let n = 0
+    while n < length(name) and index(name, n) == '-': n = n + 1 end
+    return n
+end
+
+-- The option that a line of the page tells of, if it does, into o.
+func program_told(o, line):
+    let told = text_trim(line)
+    -- The first pair of blanks begins the description. A line break anywhere,
+    -- even in a title or a description, would put another line on the page.
+    let stop = length(told)
+    for i, c in told:
+        if (c < 32 and c != '\t') or c == 127:
+            do program_bad_line(told, "give each line a text of its own, with only spaces or tabs for blanks")
+        end
+        if i + 1 < stop and text_blank(c) and text_blank(index(told, i + 1)): stop = i end
+    end
+    let words = text_words(slice(told, 0, stop))
+    if count(words) == 0: return end
+    let name = get(words, 0)
+    let dashes = program_dashes(name)
+    if dashes == 0 or dashes > 2 or dashes == length(name): return end
+    let wants = ""
+    if count(words) == 2: wants = get(words, 1) end
+    if name == "--help" and wants != "": do program_bad_line(told, "--help shows this page and takes no value") end
+    -- The first letter must have a small form. Which small form makes no difference.
+    let capitals = wants == "" or (text_small_behind(text_case_letter(wants, 0).0) != 0 and text_upper(wants) == wants)
+    if count(words) > 2 or not capitals or text_count(name, ',') > 0 or text_count(name, '=') > 0:
+        do program_bad_line(told, "an option has one name, which comes first; then a word in capitals when something must stand behind it; and then two blanks or more, as in --top N    how many to show")
+    end
+    if program_place(o, name) >= 0: do program_bad_line(told, concat("there are two lines for ", name, ", give one another name")) end
+    do add(o.names, name)
+    do add(o.wants, wants)
+    do add(o.given, false)
+    do add(o.values, "")
+end
+
+-- The place of the option called name, or -1.
+func program_place(o, name):
+    for i, one in o.names:
+        if one == name: return i end
+    end
+    return -1
+end
+
+-- Whether word is written as an option is.
+func program_dashed(o, word):
+    if not text_begins(word, "-") or word == "-": return false end
+    if not text_digit(index(word, 1)) or program_place(o, word) >= 0: return true end
+    -- Even a number too large for an int, or with commas misplaced, is a number here.
+    return text_read(text_replace(word, ",", ""), 0).0 == 0
+end
+
+-- The option in word, and what belongs behind it, into o; what stands there next is
+-- at next in typed. The place after all that was read.
+func program_take(o, typed, word, next):
+    let name, at = text_piece(word, 0, '=')
+    let joined = at <= length(word)
+    if joined and program_dashes(name) == length(name): do linux_fail(concat("give an option name before the = in ", text_shown(word))) end
+    let i = program_place(o, name)
+    let help = name == "--help" or (name == "-h" and i < 0)
+    if i < 0 and not help: do program_no_option(o, name) end
+    if joined and (help or get(o.wants, i) == ""): do linux_fail(concat("nothing belongs behind ", name, ", and here is ", text_shown(word))) end
+    if help: do program_help(o) end
+    if get(o.given, i): do linux_fail(concat(name, " is there twice")) end
+    do set(o.given, i, true)
+    let wants = get(o.wants, i)
+    if joined: do set(o.values, i, slice(word, at, length(word))) end
+    if joined or wants == "": return next end
+    -- What looks like an option there was meant as one, also when it is typed wrong. A dash
+    -- with a digit behind it begins a number, unless the page has that very option.
+    let missing = concat("something belongs behind ", name, ": ", name, " ", wants)
+    if next == count(typed): do linux_fail(missing) end
+    let value = get(typed, next)
+    if program_dashed(o, value):
+        do linux_fail(concat(missing, ", and here is ", text_shown(value), "; if you mean that, write ", name, "=", wants))
+    end
+    do set(o.values, i, value)
+    return next + 1
+end
+
+-- At most half the letters may change, rounded up (tpo for top), and never
+-- all of them. A missing dash costs a change, but dashes give no extra room.
+func program_no_option(o, name):
+    let letters = text_letters(slice(name, program_dashes(name), length(name)))
+    let near = ""
+    let least = letters
+    let names = slice(o.names, 0, count(o.names))
+    for help in ["--help", "-h"]:
+        if not has(names, help): do add(names, help) end
+    end
+    for one in names:
+        -- A name already known never comes here. No other can be closer than one change.
+        if least <= 1: break end
+        let apart = program_apart(name, one)
+        if apart < least and apart <= (letters + 1) / 2:
+            least = apart
+            near = one
+        end
+    end
+    if near != "": do linux_fail(concat("there is no option ", name, "; did you mean ", near, "?")) end
+    do linux_fail(concat("there is no option ", name, "; ", linux_program_name(), " --help shows those that there are"))
+end
+
+-- How many letters have to be put in, taken out or changed to make b of a. row has
+-- that for the letters of a so far and each beginning of b.
+func program_apart(a, b):
+    let right = text_letter_list(b)
+    let row = new_array(int)
+    for n in 0 until count(right) + 1: do add(row, n) end
+    for i, c in text_letter_list(a):
+        let corner = i
+        do set(row, 0, i + 1)
+        for j, d in right:
+            let best = corner
+            if c != d: best = best + 1 end
+            corner = get(row, j + 1)
+            if corner + 1 < best: best = corner + 1 end
+            if get(row, j) + 1 < best: best = get(row, j) + 1 end
+            do set(row, j + 1, best)
+        end
+    end
+    return get(row, count(right))
+end
+
+-- The place of an option that the program itself asks for: one that its page does not
+-- have is a slip in the program, and ends it.
+func program_asked(o, name):
+    let i = program_place(o, name)
+    if i < 0: do linux_fail(concat("this program asks for the option ", name, ", and its program_options has no line for that")) end
+    return i
+end
+
+-- Whether the option was typed.
+func program_given(o, name): return get(o.given, program_asked(o, name)) end
+
+-- What stood behind the option, or other when it was not typed. (All of other as a new
+-- slice, which copies nothing: then one that is no text is refused with the caller's line.)
+func program_option(o, name, other):
+    let i = program_asked(o, name)
+    if get(o.wants, i) == "": do linux_fail(concat("this program asks what stands behind ", name, ", and its line in program_options has no word in capitals for that; whether it was typed says program_given")) end
+    if not get(o.given, i): return slice(other, 0, length(other)) end
+    return get(o.values, i)
+end
+
+-- The same as a whole number from least to most, with commas in it or without, or
+-- other when it was not typed. Anything else ends the program.
+func program_option_whole(o, name, other, least, most):
+    let s = program_option(o, name, "")
+    if not program_given(o, name): return other + 0 end
+    let digits = s
+    if text_begins(s, "-"): digits = slice(s, 1, length(s)) end
+    -- Only digits and their commas after the sign. Read with the sign still on,
+    -- for the smallest int would not fit without it.
+    let kind, n = text_read(s, 0)
+    if not text_grouped(digits) or kind != 1 or n < least or n > most: do linux_fail(concat(name, " wants a whole number from ", text_commas(least), " to ", text_commas(most), ", and not ", text_shown(s))) end
+    return n
+end
 
 -- Whether standard input comes from a file or another program, and not from
 -- someone's keyboard (which program_lines would wait for without a word).
