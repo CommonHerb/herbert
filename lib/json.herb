@@ -3,7 +3,7 @@
 -- lib/text.herb and lib/files.herb; no main.
 --
 --   for story in json.items(json.read("feed.json"), "items"):
---       do flogger(concat(json.as_text(story, "title"), "\n"))
+--       do print(json.as_text(story, "title"))
 --   end
 --
 -- A Json is one value in a document: all of it, or a part. Every function that
@@ -15,7 +15,8 @@
 --
 -- JSON is read strictly (RFC 8259, in UTF-8). What is not JSON ends the program
 -- with the line, the column (counted in letters) and what is wrong there. So
--- does a question the document has no answer to, with the path.
+-- does a question the document has no answer to, with the path. json.try and
+-- json.try_within give the reason to the program instead when reading fails.
 --
 -- A file takes twice its size from the heap while it is read, and each value and
 -- each name in it 8 bytes, or up to 48 with what growing arrays leave behind; a
@@ -35,6 +36,8 @@ use files, linux, text
 -- until it is asked again. What was there stays where it was, so the marks of its
 -- parts stay good. even says that made has no blanks but those json.written
 -- puts, taken that the document has gone into another. room is for one name.
+-- trying: what is wrong is kept in fault, and the program goes on. most, until: the
+-- limits of json.try_within, 0 for none; clock: room for Linux to write the time in.
 record Document:
     name: string
     text: string
@@ -46,6 +49,11 @@ record Document:
     even: bool
     taken: bool
     room: buffer
+    trying: bool
+    fault: string
+    most: int
+    until: int
+    clock: buffer
 end
 
 record Json:
@@ -59,13 +67,41 @@ end
 -- front is passed over.
 func read(path): return parsed(path, files.unmarked(files.read(path))) end
 
-func of(s): return parsed("the JSON text", files.unmarked(s)) end
+func of(s): return named("the JSON text", s) end
+
+-- The JSON in the text s, which a stop calls name: the address it came from, say.
+func named(name, s): return parsed(name, files.unmarked(s)) end
+
+-- The same for a text that may be no JSON: (true, the JSON, "") or (false, an
+-- empty value, what is wrong and where). The questions that follow stop as ever.
+func try(name, s): return try_within(name, s, 0, 0) end
+
+-- The same for a stranger's text, which a few letters can make costly to read: it is
+-- given up at more than `most` names and values, all told, and once it is the moment
+-- `until`, as linux.clock_ms counts. 0 is no limit. A name or a value takes up to 48
+-- bytes of the heap, so most = 1000000 is 48 MB, whatever comes.
+func try_within(name, s, most, until):
+    let doc = document(name, files.unmarked(s))
+    doc.trying = true
+    doc.most = most
+    doc.until = until
+    if until != 0: doc.clock = linux.bytes(16) end
+    if not late(doc): do parse(doc) end
+    if doc.fault == "": do late(doc) end
+    doc.trying = false
+    doc.most = 0
+    doc.until = 0
+    if doc.fault != "": return (false, parsed(name, "null"), doc.fault) end
+    return (true, Json(doc, doc.whole), "")
+end
 
 func parsed(name, s):
-    let doc = Document(name, s, new_array(int), 0, new_buffer(), new_array(string), false, false, false, new_buffer())
+    let doc = document(name, s)
     do parse(doc)
     return Json(doc, doc.whole)
 end
+
+func document(name, s): return Document(name, s, new_array(int), 0, new_buffer(), new_array(string), false, false, false, new_buffer(), false, "", 0, 0, new_buffer()) end
 
 -- text into marks and whole, in one pass that never calls itself, so no nesting
 -- is too deep. stack holds the marks whose list or object is still open. The
@@ -73,6 +109,8 @@ end
 -- on top of it lie the marks of its insides so far, which move to doc.marks when
 -- it closes. open is its bracket, 0 when none is open; the one that closes it is
 -- always 2 further on ({ is 123 and } 125, [ is 91 and ] 93).
+-- What is wrong ends the program in json.refuse, or is in doc.fault when that comes
+-- back (json.try), and then the places given are the end of the text.
 func parse(doc):
     let s = doc.text
     doc.marks = new_array(int)
@@ -80,50 +118,93 @@ func parse(doc):
     let top = 0
     let base = -1
     let open = 0
-    let at = skip(s, 0)
+    let seen = 0
+    let turns = 0
+    let at = skip(doc, 0)
+    if doc.fault != "": return end
     while true:
+        seen = seen + 1
+        if open == '{': seen = seen + 1 end
+        turns = turns + 1
+        if doc.most > 0 and seen > doc.most:
+            doc.fault = concat("it has more than ", text.commas(doc.most), " names and values in it")
+            return
+        end
+        if (turns & 4095) == 0 and late(doc): return end
         if open == '{':
-            if byte(s, at) != '"': do wanted(doc, at, "a name in double quotes") end
+            if byte(s, at) != '"':
+                do wanted(doc, at, "a name in double quotes")
+                return
+            end
             top = push(stack, top, at)
-            at = skip(s, text_end(doc, at))
-            if byte(s, at) != ':': do wanted(doc, at, "a colon after the name") end
-            at = skip(s, at + 1)
+            at = skip(doc, text_end(doc, at))
+            if doc.fault != "": return end
+            if byte(s, at) != ':':
+                do wanted(doc, at, "a colon after the name")
+                return
+            end
+            at = skip(doc, at + 1)
+            if doc.fault != "": return end
         end
         let c = byte(s, at)
         if c == '{' or c == '[':
             top = push(stack, top, (at | ((base + 1) << 32)))
             base = top - 1
             open = c
-            at = skip(s, at + 1)
+            at = skip(doc, at + 1)
+            if doc.fault != "": return end
             if byte(s, at) != open + 2: continue end
         else:
             top = push(stack, top, at)
-            at = skip(s, plain_end(doc, at))
+            at = skip(doc, plain_end(doc, at))
+            if doc.fault != "": return end
         end
         -- A value has ended, or an empty list or object is about to: whatever
         -- closes here does, and then the comma before the next value is due.
         while open != 0 and byte(s, at) == open + 2:
+            turns = turns + 1
+            if (turns & 4095) == 0 and late(doc): return end
             let link = count(doc.marks)
             do add(doc.marks, top - base - 1)
-            for i in base + 1 until top: do add(doc.marks, get(stack, i)) end
+            for i in base + 1 until top:
+                if (i & 4095) == 0 and late(doc): return end
+                do add(doc.marks, get(stack, i))
+            end
             let mark = get(stack, base)
             do set(stack, base, (place(mark) | (link << 32)))
             top = base + 1
             base = (mark >> 32) - 1
             open = 0
             if base >= 0: open = byte(s, place(get(stack, base))) end
-            at = skip(s, at + 1)
+            at = skip(doc, at + 1)
+            if doc.fault != "": return end
         end
         if open == 0:
             if at < count(s): do refuse(doc, at, concat("the JSON has ended, and more follows: ", rest(s, at))) end
             doc.whole = get(stack, 0)
             return
         end
-        if byte(s, at) != ',': do wanted(doc, at, concat("a comma or ", closing(open))) end
+        if byte(s, at) != ',':
+            do wanted(doc, at, concat("a comma or ", closing(open)))
+            return
+        end
         let comma = at
-        at = skip(s, at + 1)
-        if byte(s, at) == open + 2: do refuse(doc, comma, concat("a comma too many: only ", closing(open), " comes after it")) end
+        at = skip(doc, at + 1)
+        if doc.fault != "": return end
+        if byte(s, at) == open + 2:
+            do refuse(doc, comma, concat("a comma too many: only ", closing(open), " comes after it"))
+            return
+        end
     end
+end
+
+-- Whether the moment has come when json.try_within gives up; and then that is the fault.
+func late(doc):
+    if doc.until == 0: return false end
+    let now = linux.clock_ms(doc.clock)
+    if now < doc.until and not linux.is_error(now): return false end
+    if doc.fault == "": doc.fault = "the time limit came while it was being read" end
+    return true
 end
 
 func push(stack, top, mark):
@@ -141,8 +222,16 @@ end
 
 -- The first byte from at on that is not blank: the spaces, tabs and line ends
 -- between values. The first question alone settles nearly all of them.
-func skip(s, at):
-    if false: do stderr_write(s) end while at < count(s) and get(s, at) <= ' ' and text.gap(get(s, at)): at = at + 1 end
+func skip(doc, at):
+    let s = doc.text
+    let look = at + 262144
+    while at < count(s) and get(s, at) <= ' ' and text.gap(get(s, at)):
+        if at >= look:
+            if late(doc): return count(s) end
+            look = at + 262144
+        end
+        at = at + 1
+    end
     return at
 end
 
@@ -160,6 +249,7 @@ func plain_end(doc, at):
     if text.begins(rest, "true") or text.begins(rest, "null"): return at + 4 end
     if text.begins(rest, "false"): return at + 5 end
     do wanted(doc, at, "a value (a text in double quotes, a number, true, false, null, [ or {)")
+    return count(doc.text)
 end
 
 func number_end(doc, at):
@@ -167,8 +257,15 @@ func number_end(doc, at):
     if get(s, at) == '-': at = at + 1 end
     let start = at
     at = digits_end(doc, at)
-    if get(s, start) == '0' and at > start + 1: do refuse(doc, start, "a number may not have a 0 in front of its other digits") end
-    if byte(s, at) == '.': at = digits_end(doc, at + 1) end
+    if doc.fault != "": return at end
+    if get(s, start) == '0' and at > start + 1:
+        do refuse(doc, start, "a number may not have a 0 in front of its other digits")
+        return count(s)
+    end
+    if byte(s, at) == '.':
+        at = digits_end(doc, at + 1)
+        if doc.fault != "": return at end
+    end
     let c = byte(s, at)
     if c == 'e' or c == 'E':
         c = byte(s, at + 1)
@@ -181,8 +278,18 @@ end
 func digits_end(doc, at):
     let s = doc.text
     let start = at
-    while at < count(s) and get(s, at) >= '0' and get(s, at) <= '9': at = at + 1 end
-    if at == start: do wanted(doc, at, "a digit") end
+    let look = at + 262144
+    while at < count(s) and get(s, at) >= '0' and get(s, at) <= '9':
+        if at >= look:
+            if late(doc): return count(s) end
+            look = at + 262144
+        end
+        at = at + 1
+    end
+    if at == start:
+        do wanted(doc, at, "a digit")
+        return count(s)
+    end
     return at
 end
 
@@ -191,36 +298,50 @@ end
 func text_end(doc, at):
     let s = doc.text
     let start = at
+    -- one text may be all of the document, so the time is looked at in the middle too
+    let look = at + 262144
     at = at + 1
     while at < count(s):
         let c = get(s, at)
+        if at >= look:
+            if late(doc): return count(s) end
+            look = at + 262144
+        end
         if c == '"': return at + 1 end
         if c == '\\':
             at = escape_end(doc, at)
         elif c >= 128:
             let next = text.letter_end(s, at)
-            if next == at: do refuse(doc, at, concat("the byte ", hex(c), " here is not UTF-8; save the file as UTF-8")) end
+            if next == at:
+                do refuse(doc, at, concat("the byte ", hex(c), " here is not UTF-8; save the file as UTF-8"))
+                return count(s)
+            end
             at = next
         elif c >= 32:
             at = at + 1
         elif c == '\n' or c == '\r':
             do refuse(doc, start, "this text has no closing double quote on its line")
+            return count(s)
         else:
             do refuse(doc, at, concat("the byte ", hex(c), " may not stand in a text as it is; JSON writes ", escape(c)))
+            return count(s)
         end
     end
     do refuse(doc, start, "this text has no closing double quote")
+    return count(s)
 end
 
 func escape_end(doc, at):
     let c = byte(doc.text, at + 1)
     if c < 0: return at + 1 end
     if c == 'u':
-        if unit(doc.text, at) < 0: do refuse(doc, at, "\\u wants four hex digits after it") end
-        return at + 6
+        if unit(doc.text, at) >= 0: return at + 6 end
+        do refuse(doc, at, "\\u wants four hex digits after it")
+        return count(doc.text)
     end
-    if unescaped(c) < 0: do refuse(doc, at, "this backslash means nothing here; a backslash of the text's own is written \\\\") end
-    return at + 2
+    if unescaped(c) >= 0: return at + 2 end
+    do refuse(doc, at, "this backslash means nothing here; a backslash of the text's own is written \\\\")
+    return count(doc.text)
 end
 
 -- The byte that a backslash and c stand for, or -1.
@@ -255,25 +376,60 @@ end
 
 func hex(c): return concat("0x", slice("0123456789abcdef", floor(c / 16), floor(c / 16) + 1), slice("0123456789abcdef", c % 16, c % 16 + 1)) end
 
--- The stop for text that is not JSON: where, and what is wrong there.
+-- The stop for text that is not JSON: where, and what is wrong there. While
+-- json.try reads, the first such thing is kept instead, on one line as a stop has it.
 func refuse(doc, at, what):
-    let start = at
-    while start > 0 and get(doc.text, start - 1) != '\n': start = start - 1 end
-    let line = concat(", line ", text.how_many(slice(doc.text, 0, start), '\n') + 1)
-    -- A text of one line may itself be a line of something else.
-    if text.how_many(doc.text, '\n') == 0: line = "" end
-    do linux.fail(concat(doc.name, line, ", column ", text.letter_count(slice(doc.text, start, at)) + 1, ": ", what))
+    if doc.fault != "": return end
+    -- Count letters up to the fault. On line one look ahead only as far
+    -- as the first newline, to see whether to give a line number at all.
+    let row = 1
+    let column = 1
+    let i = 0
+    let look = 262144
+    while i < at:
+        if i >= look:
+            if late(doc): return end
+            look = i + 262144
+        end
+        if get(doc.text, i) == '\n':
+            row = row + 1
+            column = 1
+        else:
+            column = column + 1
+        end
+        i = text.past_letter(doc.text, i)
+    end
+    if row == 1:
+        while i < count(doc.text) and get(doc.text, i) != '\n':
+            if (i & 262143) == 0 and late(doc): return end
+            i = i + 1
+        end
+    end
+    let line = ""
+    if row > 1 or i < count(doc.text): line = concat("line ", row, ", ") end
+    let told = concat(line, "column ", column, ": ", what)
+    if not doc.trying: do linux.fail(concat(doc.name, ", ", told)) end
+    doc.fault = linux.one_line(told)
 end
 
 func wanted(doc, at, what):
     let rest = rest(doc.text, at)
-    if at == count(doc.text): do refuse(doc, at, concat(what, " is wanted, and the text ends here")) end
-    if rest == "": do refuse(doc, at, concat(what, " is wanted, and the line ends here")) end
-    do refuse(doc, at, concat(what, " is wanted here, not ", rest))
+    if at == count(doc.text):
+        do refuse(doc, at, concat(what, " is wanted, and the text ends here"))
+    elif rest == "":
+        do refuse(doc, at, concat(what, " is wanted, and the line ends here"))
+    else:
+        do refuse(doc, at, concat(what, " is wanted here, not ", rest))
+    end
 end
 
--- What stands at at, for a stop to show: up to 20 letters of its line.
-func rest(s, at): return text.first(text.line_at(s, at).0, 20) end
+-- What stands at at, for a stop to show: up to 20 letters of its line, and never more
+-- than the 80 bytes that so many letters may have: what is no UTF-8 has no letters to count.
+func rest(s, at):
+    let stop = count(s)
+    if stop > at + 80: stop = at + 80 end
+    return text.first(text.line_at(slice(s, at, stop), 0).0, 20)
+end
 
 -- Asking.
 

@@ -318,7 +318,11 @@ end
 -- A moment as feeds and web services write one, 2026-12-23T23:30:00Z or
 -- 2026-12-23T18:30:00-05:00, in seconds since 1970: clock.at gives the date and
 -- the time of day it was here. The seconds may be left out, and a part of a second
--- is dropped. It stops when s says no zone, for then nobody can tell when it was.
+-- is dropped. The other way in use, by RSS feeds and in the headers of web pages, is
+-- taken too: Wed, 23 Dec 2026 18:30:00 -0500, or GMT or EST for the zone. It stops
+-- when s says no zone, for then nobody can tell when it was. clock.is_moment asks.
+func is_moment(s): return read_moment(s).0 == 2 end
+
 func moment(s):
     let kind, moment = read_moment(s)
     if kind == 0: do linux.fail(concat("a moment is written 2026-12-23T18:30:00-05:00 or 2026-12-23T23:30:00Z, not ", text.quoted(s))) end
@@ -329,12 +333,15 @@ end
 -- All of s as one: (2, the moment), (1, 0) when only the zone is missing, or
 -- (0, 0).
 func read_moment(s):
-    if false: do stderr_write(s) end if count(s) < 16 or not is_date(slice(s, 0, 10)) or text.how_many("Tt ", get(s, 10)) == 0: return (0, 0) end
+    if false: do stderr_write(s) end if count(s) > 0 and not (text.is_digit(get(s, 0)) and count(s) > 4 and get(s, 4) == '-'): return read_mail_moment(s) end
+    if count(s) < 16 or not is_date(slice(s, 0, 10)) or text.how_many("Tt ", get(s, 10)) == 0: return (0, 0) end
     let stop = 16
     if there(s, 16, ':') and count(s) >= 19: stop = 19 end
     let time = read_time(slice(s, 11, stop))
     if not time.0 or not text.is_digit(get(s, stop - 1)): return (0, 0) end
     if there(s, stop, '.'):
+        -- 18:39.5 would be half a minute: only a part of a second is dropped
+        if stop == 16: return (0, 0) end
         let point = stop
         stop = stop + 1
         while stop < count(s) and text.is_digit(get(s, stop)): stop = stop + 1 end
@@ -344,6 +351,51 @@ func read_moment(s):
     let zone = read_zone(slice(s, stop, count(s)))
     if not zone.0: return (0, 0) end
     return (2, (date(slice(s, 0, 10)) - 719163) * 86400 + time.1 - zone.1)
+end
+
+-- The same for a moment as mail has it (RFC 5322 3.3, RFC 9110 5.6.7). The name of
+-- the day may be missing, and is not held against the date. A year of two digits is
+-- one of 1950 to 2049 (4.3). A zone whose name is unknown counts as missing.
+func read_mail_moment(s):
+    let name, start = text.word_at(s, 0)
+    if text.ends(name, ","):
+        let place = find("mon,tue,wed,thu,fri,sat,sun,", text.lower(name))
+        if count(name) != 4 or place < 0 or place % 4 != 0: return (0, 0) end
+    else:
+        start = 0
+    end
+    let first, second = text.word_at(s, start)
+    let called, third = text.word_at(s, second)
+    let written, fourth = text.word_at(s, third)
+    let hour, fifth = text.word_at(s, fourth)
+    let where, behind = text.word_at(s, fifth)
+    if hour == "" or text.word_at(s, behind).0 != "": return (0, 0) end
+    let day = text.read_whole(first)
+    let year = text.read_whole(written)
+    let month = find("jan feb mar apr may jun jul aug sep oct nov dec", text.lower(called))
+    if not day.0 or not year.0 or count(called) != 3 or month < 0 or month % 4 != 0: return (0, 0) end
+    month = floor(month / 4) + 1
+    let full = year.1
+    if count(written) == 2 and full < 50: full = full + 2000 end
+    if count(written) == 2 and full < 100: full = full + 1900 end
+    let time = read_time(hour)
+    if not time.0 or not text.is_digit(get(hour, count(hour) - 1)): return (0, 0) end
+    if full < 1000 or full > 9999 or day.1 < 1 or day.1 > days_in(full, month): return (0, 0) end
+    if where == "": return (1, 0) end
+    let zone = read_named_zone(text.upper(where))
+    if not zone.0: zone = read_zone(where) end
+    if not zone.0 and text.is_digit(get(where, count(where) - 1)): return (0, 0) end
+    if not zone.0: return (1, 0) end
+    return (2, (day_number(full, month, day.1) - 719163) * 86400 + time.1 - zone.1)
+end
+
+-- A zone by its name in mail (RFC 5322 4.3), as clock.read_zone.
+func read_named_zone(name):
+    if name == "GMT" or name == "UT" or name == "UTC" or name == "Z": return (true, 0) end
+    let hours = "EST5EDT4CST6CDT5MST7MDT6PST8PDT7"
+    let place = find(hours, name)
+    if count(name) != 3 or place < 0 or place % 4 != 0: return (false, 0) end
+    return (true, (48 - get(hours, place + 3)) * 3600)
 end
 
 -- Z, or -05:00, or -0500 or -05, which some write: (ok, how many seconds ahead of
