@@ -12,7 +12,7 @@ chance, in calls that stop by themselves and say why.
 
 - `linux.herb`: fixed byte buffers and endian fields; bounded file/environment
   reading; startup command-line arguments and their count; printing all of a buffer, and ending the program with a
-  last line or an error message; numbers in decimal, below zero too; hostname; monotonic clock;
+  last line or an error message; numbers in digits, below zero too; hostname; monotonic clock;
   polling one descriptor or several at once; complete socket transfers with
   partial-transfer, EINTR, EOF, broken-peer and deadline handling; and the system calls and flags the programs here
   use most, by name (`linux_open`, `linux_read`, `linux_statfs`, `linux_socket`, `linux_o_cloexec()`, ...). Files are
@@ -20,11 +20,11 @@ chance, in calls that stop by themselves and say why.
 - `text.herb`: text in and out, [tabled below](#textherb): a string read by lines, by the fields between a separator,
   by words, or whole as a number; trimmed, cut to its first letters, made capitals; columns filled with a
   text, by the room it takes on a screen, or with a number; a span of a buffer read for a byte, a field or a number
-  with the 2^63 check; and text, numbers and tenths written into a fixed buffer at an offset. And, for [the everyday
+  with the 2^63 check; and text and numbers written into a fixed buffer at an offset. And, for [the everyday
   library](#the-everyday-library), text looked for in a text and replaced, taken apart into arrays of pieces, lines, words
   or letters, parted into lines that fit a width, set in a table, and made in columns, small letters, with commas or for a
-  web page; and numbers with a point, held without it. Requires `linux.herb`. Used by the everyday programs, knock, Scope
-  and Scope's helper, by the `herbert` command, the seed maker, the allowlist scanner and the checks, and by `net.herb`,
+  web page; and numbers with a point. Requires `linux.herb`. Used by the everyday programs, knock, Scope and Scope's
+  helper, by the `herbert` command, the seed maker, the allowlist scanner and the checks, and by `net.herb`,
   `figures.herb` and the everyday units, which need it.
 - `files.herb`: files by name, whole: read as text or as lines, saved whole or not at all, added to, looked for,
   listed, and checksummed, [tabled below](#filesherb); folders made, things renamed, the home folder. A file it cannot
@@ -364,22 +364,23 @@ instead, with `use files` as well:
   for line in lines: do extend(page, line, "\n") end
   do files_save("todo.txt", freeze(page))
   ```
-- **Money and shares.** This library does not read numbers with a point yet, so money is counted in cents and a share in
-  tenths of a percent. `text_rounded("$1,249.50", 2)` is 124950, with or without the `$` and the comma; `text_dollars(124950)` is
-  `$1,249.50` and `text_with_point(124950, 2)` is `1249.50`. Cents parted by hand, with `floor(n / 100)` and `n % 100`, go
-  wrong below zero, where `floor` rounds down.
-  `csv_rounded` and `json_rounded` read a cell and a value so.
-  The share that `part` has of `all`, once `all` is known not to be 0, is
-  `concat(text_with_point(floor((part * 1000 + floor(all / 2)) / all), 1), "%")`. The `+ floor(all / 2)` is what rounds it to the nearest
-  tenth: without it 2,249 of 4,934 is 45.5% and not 45.6%.
+- **Money and shares.** `text_to_number("$1,249.50")` is 1249.5, a decimal, with or without the `$` and the comma, and
+  `csv_number` and `json_number` read a cell and a value so. Sums of decimals are right to the cent up to a hundred trillion, and
+  `places(total, 2)` writes one, `1249.50`; with its commas it is `text_dollars(round(total * 100))`, `$1,249.50`, which
+  takes cents. The share that `part` has of `all`, once `all` is known not to be 0, is
+  `concat(places(100 * part / all, 1), "%")`; shares that are each rounded may add up to 99.9% or 100.1%. That rounds
+  twice, `/` to 16 digits and `places` to a tenth, and can be a tenth out once `all` is more than ten trillion. To round
+  once, on the exact numbers, count the tenths as a whole number, with half of `all` put in before `floor` rounds down:
+  `places(floor((1000 * part + floor(all / 2)) / all) / 10, 1)`, for a `part` from 0 up and numbers of up to nine quadrillion.
+- **Cents as whole numbers** are what a map can have for a key: `text_rounded("$1,249.50", 2)` is 124950, as `csv_rounded`
+  and `json_rounded` read a cell and a value, and `text_with_point(124950, 2)` is `1249.50`.
 - **Below zero.** 500 - 620 is -120: `< 0` asks, and `text_commas`, `clock_duration_text`, `text_add_number` and the rest
-  write it with its minus sign. `text_rounded` and `csv_rounded` read one. The readers of a whole number (`text_number`,
-  `text_to_whole`, `csv_whole`) take none, for what is counted is not below 0; where one may stand all the same, a
-  function of your own takes it off first:
-  `if text_begins(s, "-"): return -text_to_whole(slice(s, 1, count(s))) end`. Behind an option it is read, by
-  [`program_option_whole`](#programherb). A width or a count worked out below zero does no harm in this library ([the
-  rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy` stop the program. A place below zero is
-  not the beginning: for the last 80 bytes of a text write `let at = count(s) - 80` and then `if at < 0: at = 0 end`.
+  write it with its minus sign. `text_to_whole`, `text_to_number`, `text_rounded` and what reads as they do (`csv_whole`,
+  `csv_number`, `csv_rounded`, `json_whole`, `json_number`, `json_rounded`, [`program_option_whole`](#programherb)) read
+  one. The span readers (`text_number`, `text_whole`) read digits alone, from 0 up. A width or a count worked out below
+  zero does no harm in this library ([the rule](#function-tables)); the language's own `buffer_fill` and `buffer_copy`
+  stop the program. A place below zero is not the beginning: for the last 80 bytes of a text write `let at = count(s) - 80`
+  and then `if at < 0: at = 0 end`.
 - **Memory** that a program can no longer reach is used again, and there is nothing to write for it: a clock that writes
   date and time every second comes to some 140 MB in its first days and stays there. What a program holds at once has
   3.5 GiB in all. A file read as text takes twice its size while it is read, and its lines 16 bytes and more for each
@@ -392,7 +393,6 @@ instead, with `use files` as well:
   `linux_input(stdin_read(), "cannot read the input\n")` in its `main`. One that only goes through its input, however
   large, reads it in steps, as [the program that reads for ever](#textherb) does. For a file that one opens it first,
   `let file = linux_open(linux_cstring(path), linux_o_cloexec(), 0)`, and reads from `file` instead of 0.
-- **Not here yet,** and coming to this library: reading a number with a point.
 
 Programs written on it, to read or to start from: [election](../examples/election.md), [overdue](../examples/overdue.md)
 (a spreadsheet and dates), [feedsheet](../examples/feedsheet.md) and [weather](../examples/weather.md) (JSON),
@@ -446,7 +446,7 @@ a cell is no text, or a row no array.
 | `linux_copy(dst, offset, src, from, n)` | nothing: moves `n` bytes, overlap-safe |
 | `linux_text(dst, offset, s)` | nothing: the bytes of string `s` into `dst` at `offset` (`text_put` also gives the offset after) |
 | `linux_cstring(s)` | a path: `s` and a NUL |
-| `linux_decimal(b, offset, n)` | the offset after `n` written in decimal, a minus sign first when it is below zero (the same as `text_put_whole`) |
+| `linux_decimal(b, offset, n)` | the offset after `n` written in digits, a minus sign first when it is below zero (the same as `text_put_whole`) |
 | `linux_nul_end(b, from, limit)` | the first NUL at or after `from`, or `limit` |
 | `linux_read_file(name, cap)` | (status, buffer, count): the whole file called `name`, a plain string and not a *path*, of at most `cap` bytes; status 0, -errno (-22 for a name with a NUL in it), or -27 when larger. The buffer holds the file's `count` bytes and no more: `linux_print(f.1)` prints it, `text_string(f.1, 0, f.2)` makes it a string for `text_line`. It takes `cap` bytes, however small the file |
 | `linux_environment()` | the environment as a buffer, read once; it takes 1 MiB, and one that is larger stops the program |
@@ -537,14 +537,16 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_replace(s, old, new)` | `s` with `new` in the place of each `old`, from the left; what it has put in is not looked at again. `s` itself stays as it was: `s = text_replace(s, old, new)`. Stops when `old` is empty |
 | `text_before(s, mark)`, `text_after(s, mark)` | what stands before, after the first mark; stops when it is not in `s` |
 | `text_trim_end(s)` | `s` without the spaces and tabs at its end |
-| `text_is_whole(s)` | true when all of `s` is a whole number from 0 up and below 2^63, with commas at its thousands (`1,500`), where `text_commas` puts them, or with none |
+| `text_is_whole(s)` | true when all of `s` is a whole number that fits in an int (-2^63 to 2^63 - 1), with commas at its thousands (`1,500`, `-1,500`), where `text_commas` puts them, or with none |
 | `text_to_whole(s)` | that number; stops when it is not one, or too large. Where a program can name the line, it asks `text_is_whole` first; for a cell of a table there is `csv_whole` |
-| `text_rounded(s, places)` | the number written in `s` (`1,249.50`, `-30.25`, `880`) to the nearest with `places` digits behind its point, and without the point: cents with 2, tenths with 1. A half goes away from 0. `places` must be from 0 to 18 or the program stops. A `$` in front (`$1,249.50`, `-$30.25`) is passed over. Stops when `s` is no number, and `48%` and `(30.25)` are none |
+| `text_is_number(s)` | true when all of `s` is a number, with a point in it or none: `1,249.50`, `-30.25`, `.5`, `880`. A `$` in front (`$1,249.50`, `-$30.25`) is passed over; `48%` and `(30.25)` are none, nor is one of 10^143 or more |
+| `text_to_number(s)` | that number, a decimal, rounded to 16 digits when it has more; stops when it is none. Every decimal reads back from its own text; for a cell of a table there is `csv_number` |
+| `text_rounded(s, places)` | the same number to the nearest with `places` digits behind its point, as an int without the point: cents with 2, tenths with 1. A half goes away from 0. `places` must be from 0 to 18 or the program stops |
 | `text_with_point(n, places)` | the other way: `1249.50` for 124950 and 2, `-0.05` for -5 and 2 |
 | `text_dollars(cents)` | cents as money is written: `$1,249.50` for 124950, `-$0.05` for -5 |
 | `text_lower(s)` | `s` in small letters, the letters `text_upper` knows; a Greek `Σ` at a word's end is `ς` by [Unicode’s rule](../docs/UNICODE.md), so `Α.Σ.` becomes `α.ς.` and `ΑΣ’Α` becomes `ασ’α` |
 | `text_key(s)` | what `s` is when capitals do not count, for telling whether two names are the same, `text_key(a) == text_key(b)`, or for counting by name in a map, `do set(votes, key, get(votes, key, 0) + 1)` with `let key = text_key(name)`: `DVOŘÁK` and `Dvořák` have one key. Accents and blanks count, and `ß` is not `ss` ([how](../docs/UNICODE.md)). Show the name itself and not its key |
-| `text_commas(n)` | `n` with its commas: `1,234,567`, `-1,234` |
+| `text_commas(n)` | `n` with its commas: `1,234,567`, `-1,234`; of a decimal too, in front of its point: `1,234,567.8` |
 | `text_counted(n, one, many)` | a count with its word: `text_counted(n, "file", "files")` is `1 file`, `0 files`, `2,000 files` |
 | `text_repeat(s, n)` | `s` `n` times over; stops when that could never be held |
 | `text_left(s, width)`, `text_right(s, width)` | `s` with spaces after it (a name), before it (a figure), to `width` columns as `text_width` counts them; a longer `s` is whole |
@@ -561,8 +563,8 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | --- | --- |
 | `text_add_left(b, s, width)` | the new length of buffer `b`; the string `s` added at the left of a column of `width`, as `text_width` counts, the spaces after it; a longer `s` is whole |
 | `text_add_right(b, s, width)` | the same with `s` at the column's right, the spaces before it |
-| `text_add_number(b, n, width)` | the same with the number `n` in decimal at the column's right, as figures stand |
-| `text_add(out, s)`, `text_add_span(out, b, from, count)`, `text_add_whole(out, n)` | nothing: `s`, `count` bytes of buffer `b`, or `n` in decimal added to the end of `out` |
+| `text_add_number(b, n, width)` | the same with the number `n` in digits at the column's right, as figures stand |
+| `text_add(out, s)`, `text_add_span(out, b, from, count)`, `text_add_whole(out, n)` | nothing: `s`, `count` bytes of buffer `b`, or `n` in digits added to the end of `out` |
 
 **Reading a span of a buffer**
 
@@ -584,9 +586,8 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | Function | Gives |
 | --- | --- |
 | `text_put(b, at, s)` | the offset after string `s`, written at `at` |
-| `text_put_whole(b, at, n)` | the offset after `n` in decimal |
+| `text_put_whole(b, at, n)` | the offset after `n` in digits |
 | `text_put_padded(b, at, n, width)` | the offset after `n` with zeros in front to `width` digits (`07`) |
-| `text_put_tenths(b, at, n, unit)` | the offset after `n / unit` to the nearest tenth, `12.3`, `-0.1` and never `-0.0` (`unit` 1 to 2^59; any other stops the program) |
 
 `text_gap`, `text_continues`, `text_past_letter`, `text_previous_letter`, `text_letter_end`, `text_letter_number`,
 `text_letter_width`, `text_fitting`, `text_step`, `text_emoji_sign`, `text_code_step`, `text_fold`, `text_folds`,
@@ -594,8 +595,8 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 `text_digits`, `text_columns`, `text_spaces`, `text_case_letter`, `text_put_case`, `text_ends_word`,
 `text_letter_back`, `text_beside_has_case`, `text_case_ignorable`, `text_with_case`, `text_small_behind`,
 `text_letter_capital`, `text_zeros`, `text_wrap_break`, `text_wrap_part`, `text_only`, `text_table_cell`,
-`text_plain_cell`, `text_table_break`, `text_search`, `text_thousands`, `text_marked`, `text_read`, `text_grouped` and
-`text_kept` are its internal steps.
+`text_plain_cell`, `text_table_break`, `text_search`, `text_marked`, `text_read`, `text_decimal`, `text_power`,
+`text_grouped` and `text_kept` are its internal steps.
 
 A letter is a UTF-8 code point: é is one, an accent typed on its own one more, an emoji one (a flag two).
 Each byte outside a whole letter counts as one letter too, in a list, a count or a cut. A `width` is
@@ -707,19 +708,22 @@ the carriage return of a line that ends CR LF is taken off by hand. The column w
 span: here the name goes last on its row, where it needs no column. To put a name in a column, give
 `linux_one_line(text_string(input, at, bar))` to `text_add_left`.
 
-**Tenths in a column**: `votes` of `total`, in percent, right for a swing below zero too (`/ 10` and `% 10` by hand would
-make -6.8 of -5.2, for `floor` rounds down). `b` is made once, `let b = linux_buffer(24)` before the loop:
+**Tenths in a column**: `votes` of `total`, in percent, for a total of up to ten trillion (above that, [Money and
+shares](#the-everyday-library) has the exact form). A program that runs once writes
+`text_right(places(100 * votes / total, 1), 6)`. For one that goes on, `b` is made once, `let b = linux_buffer(24)` before
+the loop, and a row then takes nothing from the heap:
 
 ```
-    let stop = text_put_tenths(b, 0, votes * 100, total)
+    do shorten(b, 0)
+    let stop = extend(b, places(100 * votes / total, 1))
     if stop < 6: do buffer_fill(out, 6 - stop, ' ') end
     do text_add_span(out, b, 0, stop)
     do extend(out, "%\n")
 ```
 
-A line made of strings and whole numbers is shorter with the language's own `extend` and `concat` ([the language
-guide](../docs/LANGUAGE.md), Text). The `text_put` writers are for a buffer written at fixed offsets, for tenths, and
-for a padding width the program works out. A line is built by passing each writer's result on, then printed:
+A line made of strings and numbers is shorter with the language's own `extend` and `concat` ([the language
+guide](../docs/LANGUAGE.md), Text). The `text_put` writers are for a buffer written at fixed offsets and for a padding
+width the program works out. A line is built by passing each writer's result on, then printed:
 
 ```herbert
 use linux, text
@@ -922,7 +926,7 @@ Total            7,874
 ```
 
 With `1.204` for a county's votes it prints the rows before that one and stops: `tally: results.csv, row 3: "Votes" is
-"1.204", and a whole number from 0 up is wanted there`.
+"1.204", and a whole number is wanted there`.
 
 | Function | Gives |
 | --- | --- |
@@ -931,7 +935,8 @@ With `1.204` for a county's votes it prints the rows before that one and stops: 
 | `csv_there(t, name)` | whether there is a column of that name, for a program that asks before it adds one; stops when there are two |
 | `csv_column(t, name)` | the place of the column of that name, for `get(row, place)`; blanks round the name and capitals (as `text_key` compares them) make no difference, so `Σ`, `σ` and `ς` are one name, as `A` and `a` are. Stops when there is none, and says which there are, or when there are two. Ask once, before the loop |
 | `csv_whole(t, i, place)` | the whole number in row `i` of `t.rows`, as [`text_to_whole`](#textherb) reads it, blanks round it aside; its stop names the file, the row and the column, and it stops for a row or a column that is not there |
-| `csv_rounded(t, i, place, places)` | any number there, as `text_rounded` reads it: `csv_rounded(t, i, paid, 2)` is an amount in cents |
+| `csv_number(t, i, place)` | any number there, a decimal, as `text_to_number` reads it |
+| `csv_rounded(t, i, place, places)` | the same as `text_rounded` reads it: `csv_rounded(t, i, paid, 2)` is an amount in cents |
 | `csv_where(t, i)` | where row `i` of `t.rows` was read, for a stop of your own: `results.csv, row 7`, the number a spreadsheet shows beside it, and `results.csv, new row 1` for one added since. The number alone is `get(t.numbers, i)`, for a row that was read. Both go by the place, so ask before rows are taken out or put in another order |
 | `csv_save(path, t)` | nothing: the table as the whole of the file, new or in place of an old one, [as `files_save` does it](#filesherb). Stops, and leaves the old file as it is, at a row with more cells than there are names, at a name or a row that is not in UTF-8, at two columns of one name (as `csv_column` compares them), when no column has a name, and at a `t.mark` that is none of the three |
 | `csv_written(t)` | the same as a text, to print or to send on |
@@ -965,7 +970,7 @@ a file that is there, read it, add to `t.rows` and save it:
 - **A file cut off** on its way, or while another program was writing it, is found when the last row has too few cells
   and no line end behind it: that stops. One cut inside its last cell, or right behind a row, looks whole.
 - **Numbers where semicolons part the cells.** People who save such files write 3,5 for three and a half, so `3,500` could
-  be either, and `csv_whole` and `csv_rounded` stop at a comma there.
+  be either, and `csv_whole`, `csv_number` and `csv_rounded` stop at a comma there.
 - **Where it stops,** with the file and the row, rather than guess: a quote mark that is never closed, something behind a
   closing one, a blank in front of one (`Council, "Lee, Ann"`), something in a cell behind the last name, letters that are
   not UTF-8 (Excel's plain `CSV` has them: save it as `CSV UTF-8`), a file with nothing in it.
@@ -1283,6 +1288,7 @@ stops: `headlines: feed.json: there is no "titel" in items.0, which is an object
 | `json_of(s)` | the JSON in the text `s`; `json_of(program_input())` is what is piped in, and `json_of("{}")` and `json_of("[]")` are a new object and a new list |
 | `json_as_text(v, path)` | the text there, or a number the way it is written, `72.40` |
 | `json_whole(v, path)` | the whole number there; `5.0` and `1e3` are whole, `72.4` stops the program |
+| `json_number(v, path)` | the number there, a decimal: `72.4`, and 5.0 for `5`; 16 digits of it, and `1e400` is too large and stops the program |
 | `json_rounded(v, path, places)` | the number there to the nearest with `places` digits after its point, without the point, [as `text_rounded` gives it](#textherb): of `72.46`, 72 with 0 places, 7246 with 2 (cents) |
 | `json_is_true(v, path)` | true when `true` is there, false when `false` is |
 | `json_items(v, path)` | an array of the values in the list there, or in the object there, to go through with `for` |
@@ -1291,8 +1297,8 @@ stops: `headlines: feed.json: there is no "titel" in items.0, which is an object
 | `json_kind(v, path)` | `"text"`, `"number"`, `"list"`, `"object"`, `"bool"` or `"null"` |
 | `json_at(v, path)` | the value there, to ask further: `let now = json_at(all, "properties.periods.0")` |
 | `json_put_text(v, name, s)` | nothing: the text `s` goes in at the end of `v`, its quotes and line ends written as JSON has them |
-| `json_put_whole(v, name, n)` | nothing: the same with the whole number `n` |
-| `json_put(v, name, value)` | nothing: the same with any other value: one made here, one from a file that was read, or one written out, `json_of("12.99")`, `json_of("true")`, `json_of("null")`. Not a bare `40` or `"Ann"`: those go in with `json_put_whole` and `json_put_text` |
+| `json_put_whole(v, name, n)`, `json_put_number(v, name, x)` | nothing: the same with the whole number `n`, with `x`, a decimal or a whole number |
+| `json_put(v, name, value)` | nothing: the same with any other value: one made here, one from a file that was read, or one written out, `json_of("true")`, `json_of("null")`. Not a bare `40`, `12.99` or `"Ann"`: those go in with the three above |
 | `json_save(path, v)` | nothing: `v` as the whole of the file, on one line, [as `files_save` does it](#filesherb) |
 | `json_written(v)` | the same as a text, to print or to send on; of what was read, the numbers and texts are as they stood in the file |
 
@@ -1444,6 +1450,7 @@ Linux gives them.
 | `figures_read_meminfo(scan, path)` | (usable, MemTotal, MemAvailable) in KiB from a `/proc/meminfo` file; a total of zero is unusable |
 | `figures_read_name(scan, path)` | the length of the name file's first line, cut at 64 bytes, into `scan.name`; 0 when unreadable |
 | `figures_percent(part, whole)` | `part / whole` as a whole percent, a half rounding up, exact however large they are (`whole` above 0, `part` from 0 to `whole`) |
+| `figures_tenths(n, unit)` | `n / unit` to a tenth, a half rounding up, for `places(x, 1)`: with 1048576, `n` KiB in GiB. Rounded once, on the exact numbers (`n` from 0 up, less than 10^15 units) |
 | `figures_disk_new(path)` | a `FiguresDisk` for the disk holding `path` (`""` for none: statfs refuses it) |
 | `figures_statfs(disk)` | (asked, blocks, bfree, bavail, frsize) from statfs, f_bsize for an f_frsize of 0 |
 | `figures_disk_figures(disk, ok, blocks, bfree, bavail, frsize)` | nothing: sets `disk.state` (1 shown, 2 not), `used` and `avail` (blocks), `percent`, `size` and `free` (KiB), as `df` works them out |

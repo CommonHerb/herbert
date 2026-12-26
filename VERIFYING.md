@@ -17,7 +17,7 @@ none of them would notice.
 | `make hands` | Notes, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
-| `make player` | the everyday programs' command lines; snake, countdown and prompter used at a terminal, and the terminal left as it was, with nothing running behind | `checks/player.herb` |
+| `make player` | the everyday programs' command lines; snake, countdown and prompter used at a terminal, and the terminal left as it was, with nothing running behind; the sizes Scope shows, however large | `checks/player.herb` |
 
 ## Which to run
 

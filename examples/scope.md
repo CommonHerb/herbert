@@ -84,8 +84,8 @@ with **Escape**, **Q** or the window's close button. It is 552 pixels tall plus 
 - A small light at the top right changes at every reading of the processor, so you can see that the window is
   still working.
 
-Percents are rounded to the nearest whole number, a half upward, exactly, however large the counts: 0.4 % shows as
-0 % and 99.5 % as 100 %. A bar is 400 pixels long, four for each percent shown.
+Percents are rounded to the nearest whole number and sizes to the nearest tenth, a half upward, exactly, however large
+the counts: 0.4 % shows as 0 % and 99.5 % as 100 %. A bar is 400 pixels long, four for each percent shown.
 
 When a file cannot be read, or what it says does not make sense, that line says **unavailable** in amber and the
 window goes on; the disk does too when Linux will not say how full it is. Each figure comes back by itself when its
@@ -283,6 +283,7 @@ graphics library is linked in.
 ```sh
 make hands
 make answers
+make player
 ```
 
 `make hands` runs Scope on a display nobody sees, with a home of the check's own so it never reads its owner's list,
@@ -294,9 +295,10 @@ that never answers), where it must never send a byte, give the silent one up at 
 Escape; and for half a minute reading every 10 ms through files the check turns among the real `/proc`, short,
 missing and malformed ones, stand-in temperatures and the disk, while knocking every 20 ms, with the same size, its
 memory within 64 KiB, at most one file open and no knock left open. The cases of `make answers`
-(`checks/libraries.cases`) hold its arithmetic: the processor and memory figures, percents rounded at their edges, the
-disk, the drive's temperature and shade, the sensors found by name, the helper's line written and read back, the reply
-reader's verdicts, an empty reply, and the knock library.
+(`checks/libraries.cases`) hold its arithmetic: the processor and memory figures, percents and sizes rounded at their
+edges, the disk, the drive's temperature and shade, the sensors found by name, the helper's line written and read back,
+the reply reader's verdicts, an empty reply, and the knock library. `make player` holds the sizes it shows, by
+`--sample` and `--disk-figures`, to a tenth that is rounded once.
 
 Not checked: anything drawn (its figures, colours, rows and light), its many readings of unusual `/proc`, sensor and
 list files against hand-written answers, and its knocks' exact timing and system calls. Those were the Python checks',

@@ -109,10 +109,10 @@ helper: $(BUILD)/scope-helper $(BUILD)/helper
 # Herbert (checks/player.herb). The committed seed builds them and the check; the
 # check asks Linux for a terminal of its own, starts them on it with arguments,
 # plays Snake by its arrow keys until it scores, and looks at how each leaves
-# the terminal. It writes nothing on the disk. VERIFYING.md says what it holds
-# them to.
+# the terminal. Scope is here for the sizes it prints, which need no window. It
+# writes nothing on the disk. VERIFYING.md says what it holds them to.
 .PHONY: player
-player: $(EVERYDAY_APPS) $(BUILD)/player
+player: $(EVERYDAY_APPS) scope $(BUILD)/player
 	@$(BUILD)/player "$(CURDIR)/$(BUILD)" "$(CURDIR)/examples"
 
 # The seed maker's checks, written in Herbert (checks/seeds.herb). The committed

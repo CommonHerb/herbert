@@ -34,9 +34,9 @@
 --
 -- Times and lengths of time are lib/clock.herb's.
 --
--- Where a parameter is an int, a decimal is refused in the call, but where it is only
--- compared, as a byte or an end is, and compares right. One that would be counted down,
--- written out or held to a limit stands as (n | 0) once, for | takes ints alone.
+-- A parameter takes its own kind alone, but an int that is only compared, as a byte or an
+-- end is, may be a decimal, and compares right. One held to a range stands as (n | 0) once,
+-- and a text only written as slice(s, 0, length(s)): | takes ints alone, length texts alone.
 --
 -- A letter is a UTF-8 code point: each byte outside a whole one counts
 -- as a letter too. So é is one letter, an accent typed on its own is one
@@ -433,12 +433,12 @@ func text_put(b, at, s):
     return at + length(s)
 end
 
--- n in decimal, no zero in front and a minus sign when it is below zero, into b
+-- n in digits, no zero in front and a minus sign when it is below zero, into b
 -- at at: the offset after it. The same as linux_decimal, by the name the other
 -- writers share.
 func text_put_whole(b, at, n): return linux_decimal(b, at, n) end
 
--- How many digits n has in decimal: 1 for 0. A minus sign is not one.
+-- How many digits n has: 1 for 0. A minus sign is not one.
 func text_digits(n):
     if n < 0: n = 0 - n end
     let digits = 1
@@ -451,7 +451,7 @@ func text_digits(n):
     return digits
 end
 
--- n in decimal with zeros in front to make at least width digits ("07" for 7
+-- n in digits with zeros in front to make at least width digits ("07" for 7
 -- and width 2, "-07" for 0 - 7; a longer number is written whole): the offset
 -- after it.
 func text_put_padded(b, at, n, width):
@@ -467,37 +467,11 @@ func text_put_padded(b, at, n, width):
     return linux_digits(b, at, n)
 end
 
--- n / unit to the nearest tenth, a half rounding away from zero, as "12.3",
--- worked out in whole numbers: ten tenths carry into the whole part (9.96 is
--- "10.0"). A number below zero has a minus sign, but not one that rounds to
--- nothing: 0 - 4 of 100 is "0.0". unit is 1 to 2^59 (1024 turns KiB into MiB);
--- any other stops the program. The offset after it.
-func text_put_tenths(b, at, n, unit):
-    if (unit | 0) < 1 or unit > 576460752303423488: do linux_fail(concat("text_put_tenths wants a unit from 1 to 576460752303423488, not ", unit)) end
-    let size = n
-    if n < 0: size = 0 - n end
-    -- size / unit, worked out from half of it for the reason linux_digits gives.
-    let whole = floor((size >> 1) / unit) * 2
-    let rest = size - whole * unit
-    if rest >= unit:
-        whole = whole + 1
-        rest = rest - unit
-    end
-    let tenths = floor((rest * 10 + floor(unit / 2)) / unit)
-    if tenths == 10:
-        whole = whole + 1
-        tenths = 0
-    end
-    if n < 0 and (whole != 0 or tenths != 0): at = text_put(b, at, "-") end
-    at = text_put(b, linux_digits(b, at, whole), ".")
-    return linux_decimal(b, at, tenths)
-end
-
 -- The writers at a buffer's end; the first three give nothing.
 
 -- s, as extend(out, s) does.
 func text_add(out, s):
-    do extend(out, s)
+    do extend(out, slice(s, 0, length(s)))
 end
 
 -- count bytes of b from from. They must lie inside b, or the program stops with
@@ -509,12 +483,12 @@ func text_add_span(out, b, from, count):
     do buffer_copy(out, at, b, from, count)
 end
 
--- n in decimal, no zero in front and a minus sign when it is below zero.
+-- n in digits, no zero in front and a minus sign when it is below zero.
 func text_add_whole(out, n):
     do extend(out, n | 0)
 end
 
--- How many columns n takes in decimal: its digits and its minus sign.
+-- How many columns n takes: its digits and its minus sign.
 func text_columns(n):
     if n < 0: return text_digits(n) + 1 end
     return text_digits(n)
@@ -522,7 +496,7 @@ end
 
 -- A column of width, as text_width counts, at b's end: text_add_left puts the
 -- string s at the column's left, the spaces after it (a name); text_add_right at its
--- right, the spaces before it (a time); text_add_number the number n in decimal at
+-- right, the spaces before it (a time); text_add_number the number n in digits at
 -- its right (a figure), with no string made of it first. One as wide or
 -- wider is written whole, never cut, so a figure is never wrong; a name is cut
 -- first, with text_cut. b's new length.
@@ -854,22 +828,39 @@ func text_trim_end(s):
     return slice(s, 0, stop)
 end
 
--- Whether all of s is a whole number from 0 up that fits, and that number. It may
--- have commas at its thousands, where text_commas puts them: "1,500" is 1500, and
--- "1,50" and "0,500" are no numbers. text_to_whole stops the program when s is
--- not one, a minus sign in front included.
-func text_is_whole(s): return text_grouped(s) and text_read(s, 0).0 == 1 end
+-- Whether all of s is a whole number that fits (-2^63 to 2^63 - 1), and that number.
+-- It may have commas at its thousands, where text_commas puts them: "1,500" is 1500
+-- and "-1,500" is -1500, and "1,50" and "0,500" are no numbers. text_to_whole stops
+-- the program when s is not one, or is too large.
+func text_is_whole(s):
+    let digits = s
+    if text_begins(s, "-"): digits = slice(s, 1, length(s)) end
+    return text_grouped(digits) and text_read(s, 0).0 == 1
+end
 
 func text_to_whole(s):
-    if not text_grouped(s): do linux_fail(concat("this is not a whole number from 0 up: ", text_shown(s))) end
+    let digits = s
+    if text_begins(s, "-"): digits = slice(s, 1, length(s)) end
+    if not text_grouped(digits): do linux_fail(concat("this is not a whole number: ", text_shown(s))) end
     return text_rounded(s, 0)
 end
 
--- Money is counted in cents here, and a share in tenths, as an int. This is the
--- number written in s, "1,249.50", "-30.25" or "880", to the nearest with places
--- digits behind its point, and without the point: 124950 with 2 places. A half goes
--- away from 0. A $ in front, "-$30.25", is passed over. It stops when s is no such
--- number.
+-- Whether all of s is a number, with a point in it or none, "1,249.50", "-30.25" or
+-- "880", and that number, a decimal: it keeps 16 digits, as every decimal does.
+-- text_to_number stops when s is none. Commas stand at the thousands or not at all,
+-- and a $ in front, "-$30.25", is passed over.
+func text_is_number(s): return text_read(s, 0).0 != 0 and text_decimal(s, 0).0 end
+
+func text_to_number(s):
+    if text_read(s, 0).0 == 0: do linux_fail(concat("this is not a number: ", text_shown(s))) end
+    let fits, x = text_decimal(s, 0)
+    if not fits: do linux_fail(concat("this number is too large: ", text_shown(s))) end
+    return x
+end
+
+-- The same number counted in cents, or tenths, as an int: to the nearest with
+-- places digits behind its point, and without the point: 124950 with 2 places. A
+-- half goes away from 0. It stops when s is no number.
 func text_rounded(s, places):
     if (places | 0) < 0 or places > 18: do linux_fail(concat("text_rounded takes 0 to 18 places after the point, not ", places)) end
     let kind, n = text_read(s, places)
@@ -901,7 +892,7 @@ func text_dollars(cents):
         cents = -cents
     end
     let dollars = floor((cents >> 1) / 50)
-    return concat(sign, text_thousands(dollars), ".", text_zeros(cents - dollars * 100, 2), cents - dollars * 100)
+    return concat(sign, text_commas(dollars), ".", text_zeros(cents - dollars * 100, 2), cents - dollars * 100)
 end
 
 -- For the readers of a number: (0, 0) when s is none, (1, the number as
@@ -921,6 +912,53 @@ func text_read(s, places):
     let n = text_kept(s, length(whole.0) - text_count(whole.0, ',') + places)
     if not n.0: return (2, 0) end
     return (1, n.1)
+end
+
+-- The number that the digits of s make, with a point among them or none, times 10
+-- to the power: (whether it fits, that number as a decimal). It has the minus sign s
+-- begins with. n takes the first 18 digits that count, and power goes by the point;
+-- when more than zeros stand behind those, n ends in no 0 and no 5, so that the one
+-- rounding, to 16 digits, does not take it for a half. A number under 10 to the -112th
+-- keeps fewer than 16: n goes down to 16 for it, and is rounded at the last division.
+func text_decimal(s, power):
+    let n = 0
+    let more = false
+    let places = false
+    for c in s:
+        if c == '.': places = true end
+        if not text_digit(c): continue end
+        if n < 100000000000000000:
+            n = n * 10 + c - '0'
+            if places: power = power - 1 end
+        else:
+            if c != '0': more = true end
+            if not places: power = power + 1 end
+        end
+    end
+    while n >= 10000000000000000 and text_digits(n) + power < -112:
+        if n % 10 != 0: more = true end
+        n = floor(n / 10)
+        power = power + 1
+    end
+    if more and n % 5 == 0: n = n + 1 end
+    if n == 0 or power < -200: return (true, 0.0) end
+    let x = decimal(n)
+    if text_digits(floor(x)) + power > 143: return (false, 0.0) end
+    if power > 0: x = x * text_power(power) end
+    if power < -100:
+        x = x / text_power(100)
+        power = power + 100
+    end
+    if power < 0: x = x / text_power(-power) end
+    if text_begins(s, "-"): x = -x end
+    return (true, x)
+end
+
+-- 10 to the power n, n from 0 to 142.
+func text_power(n):
+    let x = 1.0
+    for i in 0 until n: x = x * 10 end
+    return x
 end
 
 -- Whether s is digits, one or more, with a comma at every thousand or with none.
@@ -1154,19 +1192,19 @@ func text_counted(n, one, many):
     return concat("1 ", text_only(one))
 end
 
--- n with a comma at each thousand: 1,234,567, and -1,234 for 0 - 1234.
+-- n with a comma at each thousand: 1,234,567, and -1,234 for 0 - 1234; of a decimal in
+-- front of its point, 1,234,567.8.
 func text_commas(n):
-    if n < 0: return concat("-", text_thousands(0 - n)) end
-    return text_thousands(n)
-end
-
--- The same for a size. A thousand is taken as half of it by 500, for the reason
--- linux_digits gives.
-func text_thousands(size):
-    let more = floor((size >> 1) / 500)
-    if more == 0: return concat(size) end
-    let rest = size - more * 1000
-    return concat(text_thousands(more), ",", text_zeros(rest, 3), rest)
+    let s = concat(n)
+    let from = 0
+    if n < 0: from = 1 end
+    let point = length(text_piece(s, 0, '.').0)
+    let out = new_buffer()
+    for i, c in s:
+        if i > from and i < point and (point - i) % 3 == 0: do append(out, ',') end
+        do append(out, c)
+    end
+    return freeze(out)
 end
 
 -- Step over a whole letter, or one stray byte.
