@@ -118,7 +118,7 @@ To add a message:
    numbered 6, held against the value's type (or what `say_what` calls the value), the word and the type that belongs
    there.
 3. Take out or mend every row your change makes false: search the table for the words you replace. What the library does
-   under a name of its own, `text_middle` for `center`, is a row of `say_library_rows`: 419 for a call, and 1484 for a
+   under a name of its own, `text.middle` for `center`, is a row of `say_library_rows`: 419 for a call, and 1484 for a
    name asked of a file of the library, `random.choice`. A new builtin
    or word goes into `say_builtins` too, written as it is called: near names and the refusals of a wrong call are read
    from there. What a word takes, when more than one type will do, is a number of its own beside the types
@@ -143,7 +143,7 @@ gives every name in it its meaning. After that no stage knows of files:
 - A function or a record that a part makes is called `PART`, a byte 1 and `NAME`, which no source can spell; what the
   program's own file makes keeps its name. A call has that name, and so has a type.
 - A call that names nothing in its file is a word of the language, `.find` for `find`, or it is looked for in the older way
-  (`names_old_way`), which the library needs as long as its functions have names like `text_split`. One that is still
+  (`names_old_way`), which the library needs as long as its functions have names like `text.split`. One that is still
   nothing gets the name it would have in its own file, and is refused if the program comes to it (419).
 - A constant is worked out here, and where it is used its value stands, as a node like that of one written out, with the
   constant's name behind the number for the refusals. The nodes of an expression stand behind what they are made of, so one

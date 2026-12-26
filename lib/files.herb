@@ -1,19 +1,19 @@
 -- Files by name, whole: read, saved, added to, listed; and folders made, things
 -- renamed, the home folder. Requires lib/linux.herb and lib/text.herb, and
--- files_checksum lib/sha256.herb too; no main.
+-- files.checksum lib/sha256.herb too; no main.
 --
 -- A path and a file's text are strings, and each call takes heap for what it
 -- gives. Every function that cannot do its work ends the program with status 1 and
 -- one line on standard error that names the file and says why:
 --   election: cannot read results.csv: there is no such file or folder
 -- A program that must go on, with a window open or work that is not saved yet, calls
--- files_try_save, files_try_add_to or files_save_trouble, which give that line back.
+-- files.try_save, files.try_add_to or files.save_trouble, which give that line back.
 -- For the rest it uses lib/linux.herb's calls, which give Linux's error.
 
 use linux, sha256, text
 
 -- Why Linux refused, in words, for its raw -errno.
-func files_reason(error):
+func reason(error):
     let n = 0 - error
     if n == 1 or n == 13: return "you are not allowed to" end
     if n == 2: return "there is no such file or folder" end
@@ -36,71 +36,71 @@ func files_reason(error):
 end
 
 -- The same for a file that is to be made: 2 and 13 are then its folder's.
-func files_new_reason(error):
+func new_reason(error):
     if error == 0 - 2: return "the folder it should go in is not there" end
     if error == 0 - 13: return "you may not make files in its folder" end
-    return files_reason(error)
+    return reason(error)
 end
 
 -- The same for a new name at path. /proc says 2 to every one, and its folder is there.
-func files_unmade(path, error):
-    if error == 0 - 2 and files_look(4, linux_cstring(concat(files_folder(path), ".")), linux_buffer(144)) == 0: return "nothing can be made in its folder" end
-    return files_new_reason(error)
+func unmade(path, error):
+    if error == 0 - 2 and look(4, linux.cstring(concat(folder_of(path), ".")), linux.bytes(144)) == 0: return "nothing can be made in its folder" end
+    return new_reason(error)
 end
 
 -- What a program says that cannot DOING (read, save, ...) the file at path, on one
 -- line whatever is in the name; and the end of the program with that.
-func files_cannot(doing, path, why): return linux_one_line(concat("cannot ", doing, " ", path, ": ", why)) end
+func cannot(doing, path, why): return linux.one_line(concat("cannot ", doing, " ", path, ": ", why)) end
 
-func files_refuse(doing, path, why): do linux_fail(files_cannot(doing, path, why)) end
+func refuse(doing, path, why): do linux.fail(cannot(doing, path, why)) end
 
-func files_fail(doing, path, error): do files_refuse(doing, path, files_reason(error)) end
+func fail(doing, path, error): do refuse(doing, path, reason(error)) end
 
 -- What is wrong with path as a name, or "": it is empty, or has a NUL inside,
 -- where Linux would cut it short and take it for another file.
-func files_unfit(doing, path):
+func unfit(doing, path):
     if length(path) == 0 and doing == "list": return "cannot list a folder with no name" end
     if length(path) == 0: return concat("cannot ", doing, " a file with no name") end
-    if text_count(path, 0) > 0: return files_cannot(doing, path, "a name cannot have the byte 0 in it") end
+    if text.how_many(path, 0) > 0: return cannot(doing, path, "a name cannot have the byte 0 in it") end
     return ""
 end
 
 -- path as Linux wants it, ended by a NUL. One that is unfit ends the program.
-func files_path(doing, path):
-    let why = files_unfit(doing, path)
-    if why != "": do linux_fail(why) end
-    return linux_cstring(path)
+func path(doing, path):
+    let why = unfit(doing, path)
+    if why != "": do linux.fail(why) end
+    return linux.cstring(path)
 end
 
 -- What Linux says of path, into facts (144 bytes): of the link itself when it
 -- is one (6, lstat), or of what it leads to (4, stat). 0 or raw -errno.
-func files_look(call, path, facts):
+func look(call, path, facts):
     return linux_syscall6(call, buffer_address(path), buffer_address(facts), 0, 0, 0, 0)
 end
 
 -- What facts tell of: 32768 a plain file, 16384 a folder, 40960 a link.
-func files_kind(facts): return linux_u32(facts, 24) & 61440 end
+func facts_kind(facts): return linux.u32(facts, 24) & 61440 end
 
-func files_size(facts): return linux_u64(facts, 48) end
+func size(facts): return linux.u64(facts, 48) end
 
-func files_open(doing, path, flags):
-    let name = files_path(doing, path)
-    let fd = linux_open(name, flags | linux_o_cloexec(), 0)
-    if fd == 0 - 20 and files_look(4, name, linux_buffer(144)) == 0: do files_refuse(doing, path, "it is not a folder") end
-    if linux_error(fd): do files_fail(doing, path, fd) end
+func open(doing, path, flags):
+    let name = path(doing, path)
+    let fd = linux.open(name, flags | linux.o_cloexec(), 0)
+    if fd == 0 - 20 and look(4, name, linux.bytes(144)) == 0: do refuse(doing, path, "it is not a folder") end
+    if linux.is_error(fd): do fail(doing, path, fd) end
     return fd
 end
 
 -- Reading.
 
--- As linux_read, but one that a signal interrupts (4) is tried again, and when
+-- As linux.read, but one that a signal interrupts (4) is tried again, and when
 -- nothing has come yet (11: another program left this input set not to wait)
 -- it waits for what comes.
-func files_await(fd, b, at, most):
-    let got = linux_read(fd, b, at, most)
+func await(fd, b, at, most):
+    let got = linux.read(fd, b, at, most)
     while got == 0 - 4 or got == 0 - 11:
-        if got == 0 - 11: do linux_poll(fd, linux_buffer(8), 1, 0 - 1) end
-        got = linux_read(fd, b, at, most)
+        if got == 0 - 11: do linux.poll(fd, linux.bytes(8), 1, 0 - 1) end
+        got = linux.read(fd, b, at, most)
     end
     return got
 end
@@ -110,20 +110,20 @@ end
 -- its end; anything else (a pipe, /proc) gets more room as it needs it. The
 -- text is a copy, so a file takes twice its size from the heap while it is read:
 -- the most is half of the heap, but for a little that everything else takes.
-func files_take(fd, name):
-    let facts = linux_buffer(144)
+func take(fd, name):
+    let facts = linux.bytes(144)
     let size = 0
-    if linux_fstat(fd, facts) == 0 and files_kind(facts) == linux_s_ifreg(): size = files_size(facts) end
-    if size > 1878000000: do files_refuse("read", name, concat("it is too large, ", text_commas(size), " bytes, and only 1,878,000,000 can be held")) end
+    if linux.fstat(fd, facts) == 0 and facts_kind(facts) == linux.s_ifreg(): size = size(facts) end
+    if size > 1878000000: do refuse("read", name, concat("it is too large, ", text.commas(size), " bytes, and only 1,878,000,000 can be held")) end
     let room = 4096
     if size > 0: room = size + 1 end
-    let b = linux_buffer(room)
+    let b = linux.bytes(room)
     let used = 0
     let got = 1
     while got != 0:
         if used == buffer_length(b): do buffer_fill(b, used, 0) end
-        got = files_await(fd, b, used, buffer_length(b) - used)
-        if linux_error(got): do files_fail("read", name, got) end
+        got = await(fd, b, used, buffer_length(b) - used)
+        if linux.is_error(got): do fail("read", name, got) end
         used = used + got
     end
     do shorten(b, used)
@@ -131,22 +131,22 @@ func files_take(fd, name):
 end
 
 -- All of the file at path as text, byte for byte. A link is followed.
-func files_read(path):
-    let fd = files_open("read", path, 0)
-    let s = files_take(fd, path)
-    do linux_close(fd)
+func read(path):
+    let fd = open("read", path, 0)
+    let s = take(fd, path)
+    do linux.close(fd)
     return s
 end
 
--- Its lines, as text_line reads them: without their newlines (or a carriage
+-- Its lines, as text.line_at reads them: without their newlines (or a carriage
 -- return just before one), and no empty line after a last newline.
-func files_lines(path): return text_lines(files_unmarked(files_read(path))) end
+func lines(path): return text.split_lines(unmarked(read(path))) end
 
 -- s without a byte order mark, the three bytes a spreadsheet puts in front of
 -- its text ("CSV UTF-8"). Nobody sees them, and left on they would make the
 -- first name in a file equal to no other.
-func files_unmarked(s):
-    if text_begins(s, "\xef\xbb\xbf"): return slice(s, 3, length(s)) end
+func unmarked(s):
+    if text.begins(s, "\xef\xbb\xbf"): return slice(s, 3, length(s)) end
     return s
 end
 
@@ -154,25 +154,25 @@ end
 -- says that nothing is there; when it will not say, the program ends, so that
 -- a file that cannot be looked at is never taken for one that is not there.
 -- Nothing has an empty name.
-func files_there(path):
+func there(path):
     if length(path) == 0: return false end
-    let looked = files_look(4, files_path("look for", path), linux_buffer(144))
+    let looked = look(4, path("look for", path), linux.bytes(144))
     if looked == 0 - 2 or looked == 0 - 20: return false end
-    if linux_error(looked): do files_fail("look for", path, looked) end
+    if linux.is_error(looked): do fail("look for", path, looked) end
     return true
 end
 
 -- What is at path: "file", "folder", "link", "other" (a pipe, a device) or
 -- "nothing", also for an empty name. A link is told as a link and not followed.
-func files_kind_of(path):
+func kind(path):
     if length(path) == 0: return "nothing" end
-    let facts = linux_buffer(144)
-    let looked = files_look(6, files_path("look at", path), facts)
+    let facts = linux.bytes(144)
+    let looked = look(6, path("look at", path), facts)
     if looked == 0 - 2 or looked == 0 - 20: return "nothing" end
-    if linux_error(looked): do files_fail("look at", path, looked) end
-    if files_kind(facts) == linux_s_ifreg(): return "file" end
-    if files_kind(facts) == 16384: return "folder" end
-    if files_kind(facts) == 40960: return "link" end
+    if linux.is_error(looked): do fail("look at", path, looked) end
+    if facts_kind(facts) == linux.s_ifreg(): return "file" end
+    if facts_kind(facts) == 16384: return "folder" end
+    if facts_kind(facts) == 40960: return "link" end
     return "other"
 end
 
@@ -183,42 +183,42 @@ end
 -- may write is written to. A link is refused, not followed: it may lead anywhere,
 -- and a save would put a file in the link's place and leave what it leads to as it
 -- was.
-func files_target(doing, path):
-    let facts = linux_buffer(144)
-    let why = files_unfit(doing, path)
+func target(doing, path):
+    let facts = linux.bytes(144)
+    let why = unfit(doing, path)
     if why != "": return (why, facts) end
-    let name = linux_cstring(path)
-    let looked = files_look(6, name, facts)
+    let name = linux.cstring(path)
+    let looked = look(6, name, facts)
     if looked == 0 - 2:
-        if text_count(path, '\n') > 0: why = "a new file's name cannot have a line break in it; the path comes first, and then the text" end
-        if text_ends(path, "/"): why = "a name that ends in / is a folder's" end
-    elif linux_error(looked):
-        why = files_reason(looked)
-    elif files_kind(facts) == 40960:
+        if text.how_many(path, '\n') > 0: why = "a new file's name cannot have a line break in it; the path comes first, and then the text" end
+        if text.ends(path, "/"): why = "a name that ends in / is a folder's" end
+    elif linux.is_error(looked):
+        why = reason(looked)
+    elif facts_kind(facts) == 40960:
         why = "it is a link; give the name of the file it leads to"
-    elif files_kind(facts) == 16384:
+    elif facts_kind(facts) == 16384:
         why = "it is a folder"
-    elif files_kind(facts) != linux_s_ifreg():
+    elif facts_kind(facts) != linux.s_ifreg():
         why = "it is not a plain file"
     else:
         let allowed = linux_syscall6(21, buffer_address(name), 2, 0, 0, 0, 0)
-        if linux_error(allowed): why = files_reason(allowed) end
+        if linux.is_error(allowed): why = reason(allowed) end
     end
-    if why != "": why = files_cannot(doing, path, why) end
+    if why != "": why = cannot(doing, path, why) end
     return (why, facts)
 end
 
 -- From here on a file past the size this program is allowed is an error
 -- (EFBIG) like a full disk, not the signal SIGXFSZ (25), which would end the
 -- program half way: the signal's action is set to 1, ignore.
-func files_no_signal():
-    let action = linux_buffer(32)
-    do linux_put64(action, 0, 1)
+func no_signal():
+    let action = linux.bytes(32)
+    do linux.put64(action, 0, 1)
     return linux_syscall6(13, 25, buffer_address(action), 0, 8, 0, 0)
 end
 
 -- path up to and with its last slash, or "" when it has none.
-func files_folder(path):
+func folder_of(path):
     let at = length(path)
     while at > 0 and index(path, at - 1) != '/': at = at - 1 end
     return slice(path, 0, at)
@@ -226,7 +226,7 @@ end
 
 -- All of s into fd, at most 1 MiB at a time, so that a large text takes 1 MiB
 -- of heap and not its own size: (how many bytes went in, 0 or raw -errno).
-func files_put(fd, s):
+func put(fd, s):
     let b = new_buffer()
     let done = 0
     while done < length(s):
@@ -234,9 +234,9 @@ func files_put(fd, s):
         if stop - done > 1048576: stop = done + 1048576 end
         do shorten(b, 0)
         do extend(b, slice(s, done, stop))
-        let put = linux_write(fd, b, 0, stop - done)
+        let put = linux.write_some(fd, b, 0, stop - done)
         if put == 0: return (done, 0 - 5) end
-        if not linux_error(put):
+        if not linux.is_error(put):
             done = done + put
         elif put != 0 - 4:
             return (done, put)
@@ -259,84 +259,84 @@ end
 -- another program has changed them in between, or taken the file away, or made
 -- one where there was none, that is left alone and the program ends. Between the
 -- last look and the last step lies an instant in which it is not seen.
-func files_save(path, s):
-    let why = files_try_save(path, s)
-    if why != "": do linux_fail(why) end
+func save(path, s):
+    let why = try_save(path, s)
+    if why != "": do linux.fail(why) end
 end
 
 -- The same save for a program that must go on: "" when it is done, or else the line
--- that files_save ends the program with.
-func files_try_save(path, s): return files_replace(path, s, true) end
+-- that files.save ends the program with.
+func try_save(path, s): return save_steps(path, s, true) end
 
 -- That line without a save, or "" when one would go well as things are: for asking
 -- before a long piece of work. The steps of a save are taken with an empty file, but not
 -- the last ones, so nothing is there afterwards. A full disk shows only when s is written.
-func files_save_trouble(path): return files_replace(path, "", false) end
+func save_trouble(path): return save_steps(path, "", false) end
 
 -- The steps of both; the last ones, the disk, the second look and the name, only when
 -- the save is meant. "" or why not.
-func files_replace(path, s, meant):
-    let trouble, old = files_target("save", path)
+func save_steps(path, s, meant):
+    let trouble, old = target("save", path)
     if trouble != "": return trouble end
-    do files_no_signal()
+    do no_signal()
     -- The folder is held open (2162688, a folder and only its path) and all is
     -- done in it, by names that are short however long the path is.
-    let folder = files_folder(path)
-    let dir = linux_open(linux_cstring(concat(folder, ".")), 2162688 | linux_o_cloexec(), 0)
-    if linux_error(dir): return files_cannot("save", path, files_new_reason(dir)) end
-    let name = linux_cstring(slice(path, length(folder), length(path)))
-    let fresh = linux_cstring(concat(".herbert-save-", linux_syscall6(39, 0, 0, 0, 0, 0, 0), "-", linux_clock_us(linux_buffer(16)), ".tmp"))
+    let folder = folder_of(path)
+    let dir = linux.open(linux.cstring(concat(folder, ".")), 2162688 | linux.o_cloexec(), 0)
+    if linux.is_error(dir): return cannot("save", path, new_reason(dir)) end
+    let name = linux.cstring(slice(path, length(folder), length(path)))
+    let fresh = linux.cstring(concat(".herbert-save-", linux_syscall6(39, 0, 0, 0, 0, 0, 0), "-", linux.clock_us(linux.bytes(16)), ".tmp"))
     -- In an old file's place the new one is private until it has its permissions.
-    let replacing = files_kind(old) != 0
+    let replacing = facts_kind(old) != 0
     let mode = 438
     if replacing: mode = 384 end
-    let fd = linux_syscall6(257, dir, buffer_address(linux_cstring(".")), 4259841 | linux_o_cloexec(), mode, 0, 0)
-    let named = linux_error(fd)
-    if named: fd = linux_syscall6(257, dir, buffer_address(fresh), 131265 | linux_o_cloexec(), mode, 0, 0) end
-    if linux_error(fd):
-        do linux_close(dir)
-        return files_cannot("save", path, files_unmade(path, fd))
+    let fd = linux_syscall6(257, dir, buffer_address(linux.cstring(".")), 4259841 | linux.o_cloexec(), mode, 0, 0)
+    let named = linux.is_error(fd)
+    if named: fd = linux_syscall6(257, dir, buffer_address(fresh), 131265 | linux.o_cloexec(), mode, 0, 0) end
+    if linux.is_error(fd):
+        do linux.close(dir)
+        return cannot("save", path, unmade(path, fd))
     end
     let why = ""
-    let error = files_put(fd, s).1
+    let error = put(fd, s).1
     if error == 0 and meant: error = linux_syscall6(74, fd, 0, 0, 0, 0, 0) end
     let rights = (0, old, "")
     if error == 0 and replacing:
-        rights = files_rights(dir, name)
-        let kept = files_permit(fd, rights)
+        rights = rights(dir, name)
+        let kept = permit(fd, rights)
         error = kept.0
         why = kept.1
     end
     if error == 0 and meant and not named:
-        error = linux_syscall6(265, 0 - 100, buffer_address(files_self(fd)), dir, buffer_address(fresh), 1024, 0)
+        error = linux_syscall6(265, 0 - 100, buffer_address(self(fd)), dir, buffer_address(fresh), 1024, 0)
         named = error == 0
     end
-    let closed = linux_close(fd)
+    let closed = linux.close(fd)
     if error == 0: error = closed end
     if error == 0 and meant:
-        let now = files_rights(dir, name)
+        let now = rights(dir, name)
         error = now.0
-        if error == 0 and not files_same(rights, now):
+        if error == 0 and not same(rights, now):
             error = 0 - 17
-            why = files_meanwhile()
+            why = meanwhile()
         end
     end
     if error == 0 and meant: error = linux_syscall6(264, dir, buffer_address(fresh), dir, buffer_address(name), 0, 0) end
     if named and (error != 0 or not meant): do linux_syscall6(263, dir, buffer_address(fresh), 0, 0, 0, 0) end
-    do linux_close(dir)
+    do linux.close(dir)
     if error == 0: return "" end
-    if why == "": why = files_reason(error) end
-    return files_cannot("save", path, why)
+    if why == "": why = reason(error) end
+    return cannot("save", path, why)
 end
 
-func files_meanwhile(): return "another program made it, took it away or changed its rights meanwhile, so it was left alone; save again" end
+func meanwhile(): return "another program made it, took it away or changed its rights meanwhile, so it was left alone; save again" end
 
 -- The path that leads to what is open as fd, whatever its name is now.
-func files_self(fd): return linux_cstring(concat("/proc/self/fd/", fd)) end
+func self(fd): return linux.cstring(concat("/proc/self/fd/", fd)) end
 
 -- The name Linux keeps the rights under that were given to people by name
 -- (setfacl), beside the nine letters of ls -l: an ACL.
-func files_people(): return linux_cstring("system.posix_acl_access") end
+func people(): return linux.cstring("system.posix_acl_access") end
 
 -- Who may do what with the file called name in the folder open as dir, now: (0
 -- or raw -errno, its facts, its ACL or ""). The facts are all 0 when nothing is
@@ -345,53 +345,53 @@ func files_people(): return linux_cstring("system.posix_acl_access") end
 -- at (2752512, O_PATH, a link not followed), which needs no leave and goes for a
 -- program that is running too. 61 says that it has no ACL, 95 that this disk
 -- keeps none.
-func files_rights(dir, name):
-    let facts = linux_buffer(144)
+func rights(dir, name):
+    let facts = linux.bytes(144)
     let fd = linux_syscall6(257, dir, buffer_address(name), 2752512, 0, 0, 0)
     if fd == 0 - 2: return (0, facts, "") end
-    if linux_error(fd): return (fd, facts, "") end
-    let self = files_self(fd)
+    if linux.is_error(fd): return (fd, facts, "") end
+    let self = self(fd)
     let people = new_buffer()
-    let size = linux_fstat(fd, facts)
+    let size = linux.fstat(fd, facts)
     if size == 0: size = linux_syscall6(21, buffer_address(self), 2, 0, 0, 0, 0) end
-    if size == 0: size = linux_syscall6(191, buffer_address(self), buffer_address(files_people()), 0, 0, 0, 0) end
-    if not linux_error(size):
+    if size == 0: size = linux_syscall6(191, buffer_address(self), buffer_address(people()), 0, 0, 0, 0) end
+    if not linux.is_error(size):
         do buffer_fill(people, size, 0)
-        size = linux_syscall6(191, buffer_address(self), buffer_address(files_people()), buffer_address(people), size, 0, 0)
+        size = linux_syscall6(191, buffer_address(self), buffer_address(people()), buffer_address(people), size, 0, 0)
     end
-    do linux_close(fd)
+    do linux.close(fd)
     if size == 0 - 61 or size == 0 - 95: size = 0 end
-    if linux_error(size): return (size, facts, "") end
+    if linux.is_error(size): return (size, facts, "") end
     do shorten(people, size)
     return (0, facts, freeze(people))
 end
 
 -- Whether two of those say the same: kind and permissions, owner, group, ACL.
-func files_same(a, b):
-    return linux_u64(a.1, 24) == linux_u64(b.1, 24) and linux_u32(a.1, 32) == linux_u32(b.1, 32) and equal(a.2, b.2)
+func same(a, b):
+    return linux.u64(a.1, 24) == linux.u64(b.1, 24) and linux.u32(a.1, 32) == linux.u32(b.1, 32) and equal(a.2, b.2)
 end
 
--- The rights of the old file, from files_rights, onto the new one, fd: (0 or raw
+-- The rights of the old file, from files.rights, onto the new one, fd: (0 or raw
 -- -errno, why in words or ""). 93 gives the owner and the group, 190 the ACL, 91
 -- the permissions. Without an ACL the new file must have none (199), since a
 -- folder may give every new file one of its own.
-func files_permit(fd, rights):
+func permit(fd, rights):
     if rights.0 != 0: return (rights.0, "") end
-    if files_kind(rights.1) != linux_s_ifreg(): return (0 - 17, files_meanwhile()) end
-    let mode = linux_u32(rights.1, 24)
+    if facts_kind(rights.1) != linux.s_ifreg(): return (0 - 17, meanwhile()) end
+    let mode = linux.u32(rights.1, 24)
     let people = rights.2
-    let error = linux_syscall6(93, fd, linux_u32(rights.1, 28), linux_u32(rights.1, 32), 0, 0, 0)
+    let error = linux_syscall6(93, fd, linux.u32(rights.1, 28), linux.u32(rights.1, 32), 0, 0, 0)
     if error == 0 - 1: return (error, "it belongs to another user or group, and a save could not keep that; save under another name") end
-    if error == 0 and length(people) > 0: error = linux_syscall6(190, fd, buffer_address(files_people()), buffer_address(linux_cstring(people)), length(people), 0, 0) end
+    if error == 0 and length(people) > 0: error = linux_syscall6(190, fd, buffer_address(people()), buffer_address(linux.cstring(people)), length(people), 0, 0) end
     if error == 0 and length(people) == 0:
-        error = linux_syscall6(199, fd, buffer_address(files_people()), 0, 0, 0, 0)
+        error = linux_syscall6(199, fd, buffer_address(people()), 0, 0, 0, 0)
         if error == 0 - 61 or error == 0 - 95: error = 0 end
     end
     if error == 0: error = linux_syscall6(91, fd, mode & 4095, 0, 0, 0, 0) end
     -- Linux takes some permissions back without a word (that of a group this user is not in, 1024).
-    let now = linux_buffer(144)
-    do linux_fstat(fd, now)
-    if error == 0 and linux_u32(now, 24) != mode: return (0 - 1, "a save could not keep its permissions; save under another name") end
+    let now = linux.bytes(144)
+    do linux.fstat(fd, now)
+    if error == 0 and linux.u32(now, 24) != mode: return (0 - 1, "a save could not keep its permissions; save under another name") end
     return (error, "")
 end
 
@@ -402,51 +402,51 @@ end
 -- added. When only a part fits, the program ends and the stop says that the
 -- part is there. It is not taken out again: another program's text may have
 -- come behind it, and would go too. Not waited onto the disk.
-func files_add_to(path, s):
-    let why = files_try_add_to(path, s)
-    if why != "": do linux_fail(why) end
+func add_to(path, s):
+    let why = try_add_to(path, s)
+    if why != "": do linux.fail(why) end
 end
 
 -- The same for a program that must go on: "" when s is in the file, or else the line
--- that files_add_to ends the program with.
-func files_try_add_to(path, s):
-    let trouble, old = files_target("add to", path)
+-- that files.add_to ends the program with.
+func try_add_to(path, s):
+    let trouble, old = target("add to", path)
     if trouble != "": return trouble end
-    do files_no_signal()
-    let fd = linux_open(linux_cstring(path), 132161 | linux_o_cloexec(), 438)
-    if linux_error(fd) and files_kind(old) == 0: return files_cannot("add to", path, files_unmade(path, fd)) end
-    if linux_error(fd): return files_cannot("add to", path, files_reason(fd)) end
+    do no_signal()
+    let fd = linux.open(linux.cstring(path), 132161 | linux.o_cloexec(), 438)
+    if linux.is_error(fd) and facts_kind(old) == 0: return cannot("add to", path, unmade(path, fd)) end
+    if linux.is_error(fd): return cannot("add to", path, reason(fd)) end
     let why = ""
     let locked = 0 - 4
     while locked == 0 - 4: locked = linux_syscall6(73, fd, 2, 0, 0, 0, 0) end
     if locked != 0:
         why = "Linux gives no lock on it, and without one the texts of two programs could mix; nothing was added"
     else:
-        let put = files_put(fd, s)
-        if put.1 != 0: why = files_reason(put.1) end
+        let put = put(fd, s)
+        if put.1 != 0: why = reason(put.1) end
         if put.1 != 0 and put.0 > 0: why = concat(why, "; a part of the text is in it") end
     end
-    let closed = linux_close(fd)
-    if closed != 0 and why == "": why = concat(files_reason(closed), "; some or all of the text may be in it") end
+    let closed = linux.close(fd)
+    if closed != 0 and why == "": why = concat(reason(closed), "; some or all of the text may be in it") end
     if why == "": return "" end
-    return files_cannot("add to", path, why)
+    return cannot("add to", path, why)
 end
 
 -- Folders and names.
 
 -- The folder at path made, and those above it that are not there yet. One that is
 -- there already stays as it is, with all that is in it.
-func files_make_folder(path):
-    if length(path) == 0: do linux_fail("cannot make a folder with no name") end
-    let facts = linux_buffer(144)
-    if files_look(4, files_path("make the folder", path), facts) != 0 and text_count(path, '\n') > 0: do files_refuse("make the folder", path, "a new folder's name cannot have a line break in it") end
+func make_folder(path):
+    if length(path) == 0: do linux.fail("cannot make a folder with no name") end
+    let facts = linux.bytes(144)
+    if look(4, path("make the folder", path), facts) != 0 and text.how_many(path, '\n') > 0: do refuse("make the folder", path, "a new folder's name cannot have a line break in it") end
     for i in 1 until length(path) + 1:
         if i < length(path) and index(path, i) != '/': continue end
         let part = slice(path, 0, i)
         -- 83 is mkdir; -17 says that something has that name.
-        let made = linux_syscall6(83, buffer_address(linux_cstring(part)), 511, 0, 0, 0, 0)
-        if made == 0 - 17 and (files_look(4, linux_cstring(part), facts) != 0 or files_kind(facts) != 16384): do files_refuse("make the folder", part, "something of that name is in the way, and it is no folder") end
-        if linux_error(made) and made != 0 - 17: do files_refuse("make the folder", part, files_unmade(part, made)) end
+        let made = linux_syscall6(83, buffer_address(linux.cstring(part)), 511, 0, 0, 0, 0)
+        if made == 0 - 17 and (look(4, linux.cstring(part), facts) != 0 or facts_kind(facts) != 16384): do refuse("make the folder", part, "something of that name is in the way, and it is no folder") end
+        if linux.is_error(made) and made != 0 - 17: do refuse("make the folder", part, unmade(part, made)) end
     end
 end
 
@@ -455,52 +455,52 @@ end
 -- stay as they were and the program ends. Linux sees to that itself (316, renameat2;
 -- 1, do not replace). On a disk that cannot (22; some network disks) it is looked at
 -- first (82 is rename): between the two lies an instant that is not seen.
-func files_rename(path, to):
-    let name = files_path("rename", path)
+func rename(path, to):
+    let name = path("rename", path)
     let doing = concat("rename ", path, " to")
-    let new = files_path(doing, to)
-    let facts = linux_buffer(144)
+    let new = path(doing, to)
+    let facts = linux.bytes(144)
     -- What is wrong with the old name is said of that alone, and the rest with both.
-    let error = files_look(6, name, facts)
-    if linux_error(error): do files_fail("rename", path, error) end
-    if text_count(to, '\n') > 0: do files_refuse(doing, to, "a new name cannot have a line break in it") end
+    let error = look(6, name, facts)
+    if linux.is_error(error): do fail("rename", path, error) end
+    if text.how_many(to, '\n') > 0: do refuse(doing, to, "a new name cannot have a line break in it") end
     error = linux_syscall6(316, 0 - 100, buffer_address(name), 0 - 100, buffer_address(new), 1, 0)
     if error == 0 - 22:
-        error = files_look(6, new, facts)
+        error = look(6, new, facts)
         if error == 0: error = 0 - 17 elif error == 0 - 2: error = linux_syscall6(82, buffer_address(name), buffer_address(new), 0, 0, 0, 0) end
     end
     if error == 0: return end
-    let why = files_reason(error)
+    let why = reason(error)
     if error == 0 - 17: why = "something has that name already, and it was left alone" end
     if error == 0 - 22: why = "a folder cannot go into itself" end
-    if error == 0 - 2: why = files_unmade(to, error) end
-    do files_refuse(doing, to, why)
+    if error == 0 - 2: why = unmade(to, error) end
+    do refuse(doing, to, why)
 end
 
 -- The home folder of whoever started the program, where it keeps a file of its own:
--- concat(files_home(), "/.blocks-best"). Nobody has said where that is when the
+-- concat(files.home(), "/.blocks-best"). Nobody has said where that is when the
 -- variable HOME is not set, and the program ends.
-func files_home():
-    let home = linux_env(linux_environment(), "HOME")
-    if home == "": do linux_fail("there is no home folder to keep a file in: the variable HOME is not set") end
+func home():
+    let home = linux.env(linux.environment(), "HOME")
+    if home == "": do linux.fail("there is no home folder to keep a file in: the variable HOME is not set") end
     return home
 end
 
 -- The names in the folder open as fd, "." and ".." left out. room is 32 KiB
 -- for Linux to answer in (217, getdents64). 2 says that the folder itself has
 -- gone since it was opened: it was empty by then.
-func files_list(fd, path, room):
+func list(fd, path, room):
     let names = new_array(string)
     let got = 1
     while got != 0:
         got = linux_syscall6(217, fd, buffer_address(room), buffer_length(room), 0, 0, 0)
         if got == 0 - 2: got = 0 end
-        if linux_error(got): do files_fail("list", path, got) end
+        if linux.is_error(got): do fail("list", path, got) end
         let at = 0
         while at < got:
-            let stop = linux_nul_end(room, at + 19, got)
-            if not text_is(room, at + 19, stop, ".") and not text_is(room, at + 19, stop, ".."): do add(names, text_string(room, at + 19, stop)) end
-            at = at + linux_u16(room, at + 16)
+            let stop = linux.nul_end(room, at + 19, got)
+            if not text.is_exactly(room, at + 19, stop, ".") and not text.is_exactly(room, at + 19, stop, ".."): do add(names, text.of(room, at + 19, stop)) end
+            at = at + linux.u16(room, at + 16)
         end
     end
     return names
@@ -508,28 +508,28 @@ end
 
 -- The names of all that is in the folder at path, files, folders and links, in
 -- the order Linux gives them, which is no order.
-func files_names(path):
-    let fd = files_open("list", path, 65536)
-    let names = files_list(fd, path, linux_buffer(32768))
-    do linux_close(fd)
+func names(path):
+    let fd = open("list", path, 65536)
+    let names = list(fd, path, linux.bytes(32768))
+    do linux.close(fd)
     return names
 end
 
 -- One file under a folder: the path to open it by, and its size in bytes.
-record FilesFound:
+record Found:
     path: string
     size: int
 end
 
 -- Every plain file in the folder at path and in the folders inside it, in no
--- order: an array of FilesFound. Links are neither followed nor listed (path
+-- order: an array of files.Found. Links are neither followed nor listed (path
 -- itself may be one). What goes away meanwhile, or is no longer a folder, is
 -- left out; a folder that cannot be read ends the program. So does one that lies
 -- deeper than this program may have files open, 1,024 as a rule, since every
 -- folder on the way down to it stays open.
-func files_under(path):
-    let found = new_array(FilesFound)
-    do files_walk(files_open("list", path, 65536), path, found, linux_buffer(32768))
+func under(path):
+    let found = new_array(Found)
+    do walk(open("list", path, 65536), path, found, linux.bytes(32768))
     return found
 end
 
@@ -538,57 +538,57 @@ end
 -- and each folder opened (257, openat; 720896, a folder and no link) by its bare
 -- name in the open folder it is in, never by its path. So no link is followed,
 -- also not one that takes a folder's place meanwhile (20 or 40 here).
-func files_walk(fd, path, found, room):
-    let names = files_list(fd, path, room)
-    let facts = linux_buffer(144)
-    if not text_ends(path, "/"): path = concat(path, "/") end
+func walk(fd, path, found, room):
+    let names = list(fd, path, room)
+    let facts = linux.bytes(144)
+    if not text.ends(path, "/"): path = concat(path, "/") end
     let i = 0
     while i < count(names):
-        let name = linux_cstring(get(names, i))
+        let name = linux.cstring(get(names, i))
         let whole = concat(path, get(names, i))
         let looked = linux_syscall6(262, fd, buffer_address(name), buffer_address(facts), 256, 0, 0)
-        if linux_error(looked) and looked != 0 - 2: do files_fail("look at", whole, looked) end
-        if looked == 0 and files_kind(facts) == linux_s_ifreg(): do add(found, FilesFound(whole, files_size(facts))) end
-        if looked == 0 and files_kind(facts) == 16384:
+        if linux.is_error(looked) and looked != 0 - 2: do fail("look at", whole, looked) end
+        if looked == 0 and facts_kind(facts) == linux.s_ifreg(): do add(found, Found(whole, size(facts))) end
+        if looked == 0 and facts_kind(facts) == 16384:
             let inside = linux_syscall6(257, fd, buffer_address(name), 720896, 0, 0, 0)
             if inside != 0 - 2 and inside != 0 - 20 and inside != 0 - 40:
-                if linux_error(inside): do files_fail("list", whole, inside) end
-                do files_walk(inside, whole, found, room)
+                if linux.is_error(inside): do fail("list", whole, inside) end
+                do walk(inside, whole, found, room)
             end
         end
         i = i + 1
     end
-    return linux_close(fd)
+    return linux.close(fd)
 end
 
 -- The SHA-256 checksum of the file at path, 64 hex digits as the tool
 -- sha256sum prints them: the same for two files only when they hold the same
 -- bytes. Read 16 KiB at a time, so a file of any size takes little heap.
-func files_checksum(path):
-    let fd = files_open("read", path, 0)
-    let sum = sha256_new()
-    let b = linux_buffer(16384)
+func checksum(path):
+    let fd = open("read", path, 0)
+    let sum = sha256.new()
+    let b = linux.bytes(16384)
     let total = 0
     let used = 0
     let got = 1
-    do sha256_start(sum)
+    do sha256.start(sum)
     while got != 0:
-        got = files_await(fd, b, used, 16384 - used)
-        if linux_error(got): do files_fail("read", path, got) end
+        got = await(fd, b, used, 16384 - used)
+        if linux.is_error(got): do fail("read", path, got) end
         total = total + got
-        used = files_digest(sum, b, used + got)
+        used = digest(sum, b, used + got)
     end
-    do linux_close(fd)
-    do sha256_finish(sum, b, 0, used, total)
-    return sha256_hex(sum)
+    do linux.close(fd)
+    do sha256.finish(sum, b, 0, used, total)
+    return sha256.hex(sum)
 end
 
 -- The whole blocks of the first used bytes of b into sum; the bytes left over,
 -- under 64, are moved to b's start: how many they are.
-func files_digest(sum, b, used):
+func digest(sum, b, used):
     let at = 0
     while used - at >= 64:
-        do sha256_block(sum, b, at)
+        do sha256.block(sum, b, at)
         at = at + 64
     end
     do buffer_copy(b, 0, b, at, used - at)

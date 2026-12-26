@@ -1,21 +1,21 @@
 -- A terminal of its own for a check, and a program on it. Requires
 -- lib/linux.herb and lib/text.herb; no main. Used only by checks.
 --
---   let s = stage_new(20, 3)
+--   let s = stage.new(20, 3)
 --   if s.on:
 --       ... the program: it has a terminal of 20 letters by 3 lines
---       do linux_done("bye\n")
+--       do linux.done("bye\n")
 --   end
---   do stage_wait(s, "Name:")
---   do stage_press(s, "Ben\r")
---   do stage_finish(s)
+--   do stage.wait(s, "Name:")
+--   do stage.press(s, "Ben\r")
+--   do stage.finish(s)
 --
--- stage_new splits the check in two (57, fork): in the new process on is true,
+-- stage.new splits the check in two (57, fork): in the new process on is true,
 -- and that one is the program, started as from a shell: the terminal is its
 -- own (/dev/tty), and its input, output and error output. The other one is the
 -- check, with the terminal's other end in its hand. It keeps the screen as a
 -- person would see it, from the codes lib/terminal.herb writes, and prints what
--- it is asked to. Any other code is an answer too: stage_finish names it.
+-- it is asked to. Any other code is an answer too: stage.finish names it.
 
 use linux, text
 
@@ -47,22 +47,22 @@ record Stage:
     room: buffer
 end
 
-func stage_lost(why): do linux_die(concat("stage: ", why, "\n")) end
+func lost(why): do linux.die(concat("stage: ", why, "\n")) end
 
-func stage_control(fd, number, b): return linux_syscall6(16, fd, number, buffer_address(b), 0, 0, 0) end
+func control(fd, number, b): return linux_syscall6(16, fd, number, buffer_address(b), 0, 0, 0) end
 
 -- 1074025521 unlocks the end a program uses, 2147767344 gives its number, 21524
 -- sets the size, 21505 reads the settings, 21518 makes it the program's own.
-func stage_new(wide, high):
-    let s = Stage(false, 0, 0, 0, wide, high, new_buffer(), new_buffer(), 0, 0, 0, new_buffer(), new_buffer(), false, false, false, false, false, linux_buffer(60), linux_buffer(4096))
-    s.ours = linux_open(linux_cstring("/dev/ptmx"), 258 | linux_o_cloexec(), 0)
-    do linux_put64(s.room, 0, 0)
-    if linux_error(stage_control(s.ours, 1074025521, s.room)) or linux_error(stage_control(s.ours, 2147767344, s.room)): do stage_lost("Linux gives no terminal") end
-    s.theirs = linux_open(linux_cstring(concat("/dev/pts/", linux_u32(s.room, 0))), 258 | linux_o_cloexec(), 0)
-    do stage_size(s, wide, high)
-    if linux_error(stage_control(s.theirs, 21505, s.before)): do stage_lost("the terminal cannot be read") end
+func new(wide, high):
+    let s = Stage(false, 0, 0, 0, wide, high, new_buffer(), new_buffer(), 0, 0, 0, new_buffer(), new_buffer(), false, false, false, false, false, linux.bytes(60), linux.bytes(4096))
+    s.ours = linux.open(linux.cstring("/dev/ptmx"), 258 | linux.o_cloexec(), 0)
+    do linux.put64(s.room, 0, 0)
+    if linux.is_error(control(s.ours, 1074025521, s.room)) or linux.is_error(control(s.ours, 2147767344, s.room)): do lost("Linux gives no terminal") end
+    s.theirs = linux.open(linux.cstring(concat("/dev/pts/", linux.u32(s.room, 0))), 258 | linux.o_cloexec(), 0)
+    do resize(s, wide, high)
+    if linux.is_error(control(s.theirs, 21505, s.before)): do lost("the terminal cannot be read") end
     s.program = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
-    if linux_error(s.program): do stage_lost("Linux starts no new process") end
+    if linux.is_error(s.program): do lost("Linux starts no new process") end
     if s.program == 0:
         s.on = true
         -- 112 is setsid, 157 with 1 and 9 an end with the check's, 33 dup2.
@@ -72,47 +72,47 @@ func stage_new(wide, high):
         for fd in 0 until 3: do linux_syscall6(33, s.theirs, fd, 0, 0, 0, 0) end
         -- Every signal is Linux's own in it (13), also one that this check was started
         -- with ignored, as nohup does it and a script's &.
-        let own = linux_buffer(32)
+        let own = linux.bytes(32)
         for signal in 1 until 32: do linux_syscall6(13, signal, buffer_address(own), 0, 8, 0, 0) end
-        do linux_close(s.ours)
-        do linux_close(s.theirs)
+        do linux.close(s.ours)
+        do linux.close(s.theirs)
     end
     return s
 end
 
 -- Another size, both pages wiped.
-func stage_size(s, wide, high):
-    do linux_put64(s.room, 0, 0)
-    do linux_put16(s.room, 0, high)
-    do linux_put16(s.room, 2, wide)
-    if linux_error(stage_control(s.theirs, 21524, s.room)): do stage_lost("the terminal's size cannot be set") end
+func resize(s, wide, high):
+    do linux.put64(s.room, 0, 0)
+    do linux.put16(s.room, 0, high)
+    do linux.put16(s.room, 2, wide)
+    if linux.is_error(control(s.theirs, 21524, s.room)): do lost("the terminal's size cannot be set") end
     s.wide = wide
     s.high = high
-    s.other = linux_buffer(4 * wide * high)
-    do stage_blank(s.other, 0, wide * high)
-    s.cells = linux_buffer(4 * wide * high)
-    do stage_blank(s.cells, 0, wide * high)
+    s.other = linux.bytes(4 * wide * high)
+    do blank(s.other, 0, wide * high)
+    s.cells = linux.bytes(4 * wide * high)
+    do blank(s.cells, 0, wide * high)
     s.row = 0
     s.column = 0
 end
 
-func stage_least(a, b):
+func least(a, b):
     if a < b: return a end
     return b
 end
 
-func stage_blank(cells, from, stop):
-    for i in from until stop: do linux_put32(cells, 4 * i, ' ') end
+func blank(cells, from, stop):
+    for i in from until stop: do linux.put32(cells, 4 * i, ' ') end
 end
 
-func stage_press(s, keys): do linux_write_all(s.ours, linux_cstring(keys), 0, length(keys)) end
+func press(s, keys): do linux.write_all(s.ours, linux.cstring(keys), 0, length(keys)) end
 
--- A signal to the program that was started (which a terminal_open has made the
+-- A signal to the program that was started (which a terminal.open has made the
 -- keeper).
-func stage_signal(s, signal): do linux_syscall6(62, s.program, signal, 0, 0, 0, 0) end
+func signal(s, signal): do linux_syscall6(62, s.program, signal, 0, 0, 0, 0) end
 
 -- One line of the page in sight, blanks at its end too.
-func stage_line(s, row):
+func line(s, row):
     let line = new_buffer()
     for i in 4 * s.wide * row until 4 * s.wide * (row + 1):
         if buffer_get(s.cells, i) != 0: do append(line, buffer_get(s.cells, i)) end
@@ -121,80 +121,80 @@ func stage_line(s, row):
 end
 
 -- The page in sight, printed, each line between two bars.
-func stage_look(s):
-    for row in 0 until s.high: do flogger(concat("|", stage_line(s, row), "|\n")) end
+func look(s):
+    for row in 0 until s.high: do flogger(concat("|", line(s, row), "|\n")) end
 end
 
 -- Reads for at most ms milliseconds, up to the first of what comes: false when
 -- nothing does.
-func stage_read(s, ms):
-    let ready = linux_poll(s.ours, s.room, 1, ms)
-    if ready == 0 or linux_error(ready): return false end
-    let got = linux_read(s.ours, s.room, 0, 4096)
-    if linux_error(got): return false end
-    for i in 0 until got: do stage_see(s, buffer_get(s.room, i)) end
+func read(s, ms):
+    let ready = linux.poll(s.ours, s.room, 1, ms)
+    if ready == 0 or linux.is_error(ready): return false end
+    let got = linux.read(s.ours, s.room, 0, 4096)
+    if linux.is_error(got): return false end
+    for i in 0 until got: do see(s, buffer_get(s.room, i)) end
     return got > 0
 end
 
 -- Reads until words stand on a line of the page and the page is done. After 20
 -- seconds the check ends with what it sees instead.
-func stage_wait(s, words):
-    let clock = linux_buffer(16)
-    let stop = linux_clock_ms(clock) + 20000
-    while linux_clock_ms(clock) < stop:
+func wait(s, words):
+    let clock = linux.bytes(16)
+    let stop = linux.clock_ms(clock) + 20000
+    while linux.clock_ms(clock) < stop:
         if not s.halfway:
             for row in 0 until s.high:
-                let line = stage_line(s, row)
-                if text_place(line, words, 0) < length(line): return end
+                let line = line(s, row)
+                if text.place(line, words, 0) < length(line): return end
             end
         end
-        do stage_read(s, 100)
+        do read(s, 100)
     end
-    do stage_look(s)
+    do look(s)
     do linux_syscall6(62, s.program, 9, 0, 0, 0, 0)
-    do stage_lost(concat("this was never seen: ", words))
+    do lost(concat("this was never seen: ", words))
 end
 
 -- Waits for the program's end and prints it: its exit status or signal, what it
 -- left other than it was, and the page. After 20 seconds it is ended.
-func stage_finish(s):
-    let clock = linux_buffer(16)
-    let stop = linux_clock_ms(clock) + 20000
-    let status = linux_buffer(8)
+func finish(s):
+    let clock = linux.bytes(16)
+    let stop = linux.clock_ms(clock) + 20000
+    let status = linux.bytes(8)
     while linux_syscall6(61, s.program, buffer_address(status), 1, 0, 0, 0) == 0:
-        do stage_read(s, 10)
-        if linux_clock_ms(clock) > stop:
+        do read(s, 10)
+        if linux.clock_ms(clock) > stop:
             do linux_syscall6(62, s.program, 9, 0, 0, 0, 0)
             do flogger("it did not end; ")
-            stop = linux_largest()
+            stop = linux.largest()
         end
     end
     let more = true
-    while more: more = stage_read(s, 0) end
-    let n = linux_u32(status, 0)
+    while more: more = read(s, 0) end
+    let n = linux.u32(status, 0)
     if (n & 127) != 0: do flogger(concat("ended by signal ", (n & 127))) else: do flogger(concat("ended with status ", n >> 8)) end
-    let after = linux_buffer(60)
-    do stage_control(s.theirs, 21505, after)
-    if text_string(after, 0, 60) != text_string(s.before, 0, 60): do flogger(", the settings changed") end
+    let after = linux.bytes(60)
+    do control(s.theirs, 21505, after)
+    if text.of(after, 0, 60) != text.of(s.before, 0, 60): do flogger(", the settings changed") end
     if s.beside: do flogger(", the other page still up") end
     if s.hidden: do flogger(", no cursor") end
     if s.unwrapped: do flogger(", lines cut") end
     if s.coloured: do flogger(", a colour on") end
     if s.halfway: do flogger(", a page half done") end
-    if buffer_length(s.odd) > 0: do flogger(concat(", codes not known: ", linux_one_line(freeze(s.odd)))) end
+    if buffer_length(s.odd) > 0: do flogger(concat(", codes not known: ", linux.one_line(freeze(s.odd)))) end
     do flogger("\n")
-    do linux_close(s.ours)
-    do linux_close(s.theirs)
-    do stage_look(s)
+    do linux.close(s.ours)
+    do linux.close(s.theirs)
+    do look(s)
 end
 
 -- One byte the program wrote, done as a terminal does it.
-func stage_see(s, c):
+func see(s, c):
     let size = buffer_length(s.code)
     if size > 0:
         do append(s.code, c)
         if (size == 1 and c != '[') or (size > 1 and c >= '@'):
-            do stage_obey(s, freeze(s.code))
+            do obey(s, freeze(s.code))
             do shorten(s.code, 0)
         end
     elif c == 27:
@@ -206,11 +206,11 @@ func stage_see(s, c):
             s.row = s.row + 1
         else:
             do buffer_copy(s.cells, 0, s.cells, 4 * s.wide, 4 * s.wide * (s.high - 1))
-            do stage_blank(s.cells, s.wide * (s.high - 1), s.wide * s.high)
+            do blank(s.cells, s.wide * (s.high - 1), s.wide * s.high)
         end
     elif c < ' ' or c == 127:
         do append(s.odd, c)
-    elif text_continues(c) or c == 204:
+    elif text.continues(c) or c == 204:
         -- More of the letter just put down, which is left of the column unless that
         -- is past the window's edge already; so is an accent of its own, as those
         -- are that begin with 204.
@@ -221,22 +221,22 @@ func stage_see(s, c):
         if s.column == s.wide:
             s.column = s.column - 1
             if not s.unwrapped:
-                do stage_see(s, '\n')
+                do see(s, '\n')
                 s.column = 0
             end
         end
-        do linux_put32(s.cells, 4 * (s.row * s.wide + s.column), c)
+        do linux.put32(s.cells, 4 * (s.row * s.wide + s.column), c)
         s.column = s.column + 1
     end
 end
 
 -- A whole code. Past the window's edge the cursor stands on the last letter,
 -- which a wipe takes with it.
-func stage_obey(s, code):
+func obey(s, code):
     let last = s.wide * s.high
     let at = s.row * s.wide + s.column
     if s.column == s.wide: at = at - 1 end
-    let on = text_ends(code, "h")
+    let on = text.ends(code, "h")
     if code == "\x1b[?25h" or code == "\x1b[?25l":
         s.hidden = not on
     elif code == "\x1b[?7h" or code == "\x1b[?7l":
@@ -250,7 +250,7 @@ func stage_obey(s, code):
         s.cells = s.other
         s.other = cells
         s.beside = on
-        if on: do stage_blank(s.cells, 0, last) end
+        if on: do blank(s.cells, 0, last) end
         s.row = 0
         s.column = 0
         if not on:
@@ -258,16 +258,16 @@ func stage_obey(s, code):
             s.column = s.place % s.wide
         end
     elif code == "\x1b[K":
-        do stage_blank(s.cells, at, s.wide * (s.row + 1))
+        do blank(s.cells, at, s.wide * (s.row + 1))
     elif code == "\x1b[J":
-        do stage_blank(s.cells, at, last)
+        do blank(s.cells, at, last)
     elif code == "\x1b[2J":
-        do stage_blank(s.cells, 0, last)
-    elif text_ends(code, "m"):
+        do blank(s.cells, 0, last)
+    elif text.ends(code, "m"):
         s.coloured = code != "\x1b[0m"
-    elif text_ends(code, "H"):
+    elif text.ends(code, "H"):
         s.row = 0
-        if text_ends(code, ";1H"): s.row = stage_least(text_to_whole(slice(code, 2, length(code) - 3)), s.high) - 1 end
+        if text.ends(code, ";1H"): s.row = least(text.whole(slice(code, 2, length(code) - 3)), s.high) - 1 end
         s.column = 0
     else:
         do extend(s.odd, code)

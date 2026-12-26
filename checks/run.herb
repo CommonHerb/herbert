@@ -152,8 +152,8 @@ end
 func check_fill(fd, b, cap):
     let used = 0
     while used < cap:
-        let r = linux_read(fd, b, used, cap - used)
-        if linux_error(r):
+        let r = linux.read(fd, b, used, cap - used)
+        if linux.is_error(r):
             if r != 0 - 4: return (false, used) end
         elif r == 0:
             return (true, used)
@@ -168,10 +168,10 @@ end
 -- name is removed first.
 func check_write(path, b, from, count):
     do linux_syscall6(87, buffer_address(path), 0, 0, 0, 0, 0)
-    let fd = linux_open(path, 577, 384)
-    if linux_error(fd): return false end
-    let ok = linux_write_all(fd, b, from, count) == 0
-    do linux_close(fd)
+    let fd = linux.open(path, 577, 384)
+    if linux.is_error(fd): return false end
+    let ok = linux.write_all(fd, b, from, count) == 0
+    do linux.close(fd)
     return ok
 end
 
@@ -205,18 +205,18 @@ end
 -- or a link, even one that leads nowhere (lstat looks at the name itself and
 -- opens nothing, so a pipe of that name does not hold the runner up).
 func check_named(c, path):
-    return not linux_error(linux_syscall6(6, buffer_address(path), buffer_address(c.stat), 0, 0, 0, 0))
+    return not linux.is_error(linux_syscall6(6, buffer_address(path), buffer_address(c.stat), 0, 0, 0, 0))
 end
 
 -- Whether path names a plain file, not a link, whose first 20 bytes start as
 -- a Linux x86-64 program's do: the ELF mark, 64-bit and low byte first (bytes
 -- 0 to 5: 127 69 76 70 2 1) and processor 62, x86-64 (bytes 18 and 19: 62 0).
 func check_program(c, path):
-    if not check_named(c, path) or (linux_u32(c.stat, 24) & 61440) != 32768: return false end
-    let fd = linux_open(path, 131072, 0)
-    if linux_error(fd): return false end
+    if not check_named(c, path) or (linux.u32(c.stat, 24) & 61440) != 32768: return false end
+    let fd = linux.open(path, 131072, 0)
+    if linux.is_error(fd): return false end
     let r = check_fill(fd, c.got, 20)
-    do linux_close(fd)
+    do linux.close(fd)
     if not r.0 or r.1 != 20: return false end
     return check_is(c.got, 0, 6, "\x7fELF\x02\x01") and check_is(c.got, 18, 20, "\x3e\x00")
 end
@@ -233,8 +233,8 @@ end
 func check_file_same(c, path, from, count):
     c.show = true
     c.count = 0
-    let fd = linux_open(path, 0, 0)
-    if linux_error(fd): do check_die("a result file in WORK cannot be opened") end
+    let fd = linux.open(path, 0, 0)
+    if linux.is_error(fd): do check_die("a result file in WORK cannot be opened") end
     let seen = 0
     let same = true
     let more = true
@@ -250,7 +250,7 @@ func check_file_same(c, path, from, count):
         end
         if r.1 < c.cap or not same: more = false end
     end
-    do linux_close(fd)
+    do linux.close(fd)
     if same and seen != count: same = false end
     if same: c.show = false end
     return same
@@ -260,10 +260,10 @@ end
 func check_file_text(c, path, s):
     c.show = true
     c.count = 0
-    let fd = linux_open(path, 0, 0)
-    if linux_error(fd): do check_die("a result file in WORK cannot be opened") end
+    let fd = linux.open(path, 0, 0)
+    if linux.is_error(fd): do check_die("a result file in WORK cannot be opened") end
     let r = check_fill(fd, c.got, c.cap)
-    do linux_close(fd)
+    do linux.close(fd)
     if not r.0: do check_die("a result file in WORK cannot be read") end
     do check_keep(c, r.1)
     if not check_is(c.got, 0, r.1, s): return false end
@@ -276,11 +276,11 @@ end
 -- (missing says why the runner stops when it is not): the file the case names,
 -- or COMPILER's program set aside (--same).
 func check_files_same(c, made, named, missing):
-    let fn = linux_open(named, 0, 0)
-    if linux_error(fn): do check_die(missing) end
-    let fm = linux_open(made, 131072, 0)
-    if linux_error(fm):
-        do linux_close(fn)
+    let fn = linux.open(named, 0, 0)
+    if linux.is_error(fn): do check_die(missing) end
+    let fm = linux.open(made, 131072, 0)
+    if linux.is_error(fm):
+        do linux.close(fn)
         return false
     end
     let same = true
@@ -292,8 +292,8 @@ func check_files_same(c, made, named, missing):
         same = x.1 == y.1 and check_spans_same(c.got, 0, c.want, 0, x.1)
         if x.1 < c.cap or not same: more = false end
     end
-    do linux_close(fm)
-    do linux_close(fn)
+    do linux.close(fm)
+    do linux.close(fn)
     return same
 end
 
@@ -310,27 +310,27 @@ end
 -- runner. The output files are removed first, so nothing an earlier program
 -- did to them carries over. c.peak is then its peak memory in KiB.
 func check_spawn(c, path, in_path, out_path, err_path, limit):
-    do linux_put64(c.argv, 0, buffer_address(path))
-    do linux_put64(c.argv, 8, 0)
+    do linux.put64(c.argv, 0, buffer_address(path))
+    do linux.put64(c.argv, 8, 0)
     do linux_syscall6(87, buffer_address(out_path), 0, 0, 0, 0, 0)
     do linux_syscall6(87, buffer_address(err_path), 0, 0, 0, 0, 0)
-    if linux_error(linux_syscall6(293, buffer_address(c.pipe), 524288, 0, 0, 0, 0)): do check_die("Linux gave no pipe") end
-    let reader = linux_u32(c.pipe, 0)
-    let writer = linux_u32(c.pipe, 4)
+    if linux.is_error(linux_syscall6(293, buffer_address(c.pipe), 524288, 0, 0, 0, 0)): do check_die("Linux gave no pipe") end
+    let reader = linux.u32(c.pipe, 0)
+    let writer = linux.u32(c.pipe, 4)
     let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
-    if linux_error(pid): do check_die("Linux started no new process") end
+    if linux.is_error(pid): do check_die("Linux started no new process") end
     if pid == 0:
         do buffer_set(c.pipe, 0, 1)
-        let i = linux_open(in_path, 0, 0)
-        let o = linux_open(out_path, 577, 384)
-        let e = linux_open(err_path, 577, 384)
-        if not linux_error(i) and not linux_error(o) and not linux_error(e):
+        let i = linux.open(in_path, 0, 0)
+        let o = linux.open(out_path, 577, 384)
+        let e = linux.open(err_path, 577, 384)
+        if not linux.is_error(i) and not linux.is_error(o) and not linux.is_error(e):
             do linux_syscall6(33, i, 0, 0, 0, 0, 0)
             do linux_syscall6(33, o, 1, 0, 0, 0, 0)
             do linux_syscall6(33, e, 2, 0, 0, 0, 0)
-            do linux_close(i)
-            do linux_close(o)
-            do linux_close(e)
+            do linux.close(i)
+            do linux.close(o)
+            do linux.close(e)
             do linux_syscall6(160, 4, buffer_address(c.core), 0, 0, 0, 0)
             do linux_syscall6(37, limit, 0, 0, 0, 0, 0)
             do linux_syscall6(59, buffer_address(path), buffer_address(c.argv), 0, 0, 0, 0)
@@ -339,21 +339,21 @@ func check_spawn(c, path, in_path, out_path, err_path, limit):
         do linux_syscall6(1, writer, buffer_address(c.pipe), 1, 0, 0, 0)
         do process_exit(127)
     end
-    do linux_close(writer)
+    do linux.close(writer)
     let told = linux_syscall6(0, reader, buffer_address(c.pipe), 1, 0, 0, 0)
     while told == 0 - 4:
         told = linux_syscall6(0, reader, buffer_address(c.pipe), 1, 0, 0, 0)
     end
-    do linux_close(reader)
+    do linux.close(reader)
     let w = linux_syscall6(61, pid, buffer_address(c.status), 0, buffer_address(c.usage), 0, 0)
     while w == 0 - 4:
         w = linux_syscall6(61, pid, buffer_address(c.status), 0, buffer_address(c.usage), 0, 0)
     end
-    if linux_error(w): do check_die("Linux lost a process the runner started") end
+    if linux.is_error(w): do check_die("Linux lost a process the runner started") end
     if told == 1 and buffer_get(c.pipe, 0) == 2: return (2, 0) end
     if told != 0: do check_die("the files a program reads and writes in WORK cannot be opened") end
-    c.peak = linux_u64(c.usage, 32)
-    let st = linux_u32(c.status, 0)
+    c.peak = linux.u64(c.usage, 32)
+    let st = linux.u32(c.status, 0)
     if (st & 127) != 0: return (1, (st & 127)) end
     return (0, ((st >> 8) & 255))
 end
@@ -362,23 +362,23 @@ end
 -- closed by its "until" line: (true, where its bytes start, how many, the
 -- offset after it), or (false, 0, 0, at) when the line at at is not that field.
 func check_field(c, at, name):
-    let stop = text_until(c.data, at, c.size, '\n')
-    if not text_starts(c.data, at, stop, name): return (false, 0, 0, at) end
+    let stop = text.up_to(c.data, at, c.size, '\n')
+    if not text.starts(c.data, at, stop, name): return (false, 0, 0, at) end
     let value = at + length(name)
     let from = stop + 1
-    if text_starts(c.data, value, stop, "until "):
+    if text.starts(c.data, value, stop, "until "):
         let mark = value + 6
         let size = stop - mark
         if size == 0: do check_die("cases file: 'until' needs the line that closes the field") end
         let line = from
         while line < c.size:
-            let stops = text_until(c.data, line, c.size, '\n')
+            let stops = text.up_to(c.data, line, c.size, '\n')
             if stops - line == size and check_spans_same(c.data, line, c.data, mark, size): return (true, from, line - from, stops + 1) end
             line = stops + 1
         end
         do check_die("cases file: a field's closing line is missing")
     end
-    let n = text_whole(c.data, value, stop)
+    let n = text.read_whole_at(c.data, value, stop)
     if not n.0 or n.2 != stop: do check_die("cases file: a field's count is not a number") end
     if from >= c.size or n.1 >= c.size - from: do check_die("cases file: a count runs past the end of the file") end
     if buffer_get(c.data, from + n.1) != 10: do check_die("cases file: a field's bytes do not end where its count says") end
@@ -389,64 +389,64 @@ end
 -- (true, where the value starts, where it stops, the offset after the line),
 -- or (false, 0, 0, at).
 func check_line(c, at, name):
-    let stop = text_until(c.data, at, c.size, '\n')
-    if not text_starts(c.data, at, stop, name): return (false, 0, 0, at) end
+    let stop = text.up_to(c.data, at, c.size, '\n')
+    if not text.starts(c.data, at, stop, name): return (false, 0, 0, at) end
     return (true, at + length(name), stop, stop + 1)
 end
 
 -- The number that is the whole value of a one-line field.
 func check_number(c, line):
-    let n = text_whole(c.data, line.1, line.2)
+    let n = text.read_whole_at(c.data, line.1, line.2)
     if not n.0 or n.2 != line.2: do check_die("cases file: a number is expected after status, memory, limit or cases") end
     return n.1
 end
 
 -- ROOT/before + the name at from..stop in c.data + after, NUL-terminated.
 func check_root_path(c, before, from, stop, after):
-    return linux_cstring(concat(c.root, "/", before, text_string(c.data, from, stop), after))
+    return linux.cstring(concat(c.root, "/", before, text.of(c.data, from, stop), after))
 end
 
 -- All of the file at path, which must be there, added to fd.
 func check_copy(c, fd, path, missing):
-    let from = linux_open(path, 0, 0)
-    if linux_error(from): do check_die(missing) end
+    let from = linux.open(path, 0, 0)
+    if linux.is_error(from): do check_die(missing) end
     let more = true
     while more:
         let r = check_fill(from, c.got, c.cap)
-        if not r.0 or linux_write_all(fd, c.got, 0, r.1) != 0: do check_die("a file could not be copied into WORK") end
+        if not r.0 or linux.write_all(fd, c.got, 0, r.1) != 0: do check_die("a file could not be copied into WORK") end
         if r.1 < c.cap: more = false end
     end
-    do linux_close(from)
+    do linux.close(from)
 end
 
 -- The line in front of a file of a source made of several.
 func check_part_line(fd, path):
-    let line = linux_cstring(concat("-- part: ", path, "\n"))
-    if linux_write_all(fd, line, 0, buffer_length(line) - 1) != 0: do check_die("WORK cannot be written in") end
+    let line = linux.cstring(concat("-- part: ", path, "\n"))
+    if linux.write_all(fd, line, 0, buffer_length(line) - 1) != 0: do check_die("WORK cannot be written in") end
 end
 
 -- The source the compiler reads: each named unit, then the case's own source,
 -- which is count bytes of c.data from from, or the file named there (file).
 func check_put_source(c, libs, file, from, count):
     do linux_syscall6(87, buffer_address(c.p_source), 0, 0, 0, 0, 0)
-    let fd = linux_open(c.p_source, 577, 384)
-    if linux_error(fd): do check_die("WORK cannot be written in") end
-    let unit = text_field(c.data, libs.1, libs.2)
+    let fd = linux.open(c.p_source, 577, 384)
+    if linux.is_error(fd): do check_die("WORK cannot be written in") end
+    let unit = text.field(c.data, libs.1, libs.2)
     let name = "case.herb"
-    if file: name = text_string(c.data, from, from + count) end
+    if file: name = text.of(c.data, from, from + count) end
     let parted = unit.0 < unit.1
     while unit.0 < unit.1:
-        do check_part_line(fd, concat("lib/", text_string(c.data, unit.0, unit.1), ".herb"))
+        do check_part_line(fd, concat("lib/", text.of(c.data, unit.0, unit.1), ".herb"))
         do check_copy(c, fd, check_root_path(c, "lib/", unit.0, unit.1, ".herb"), "cases file: 'libs' names a unit that cannot be read")
-        unit = text_field(c.data, unit.1, libs.2)
+        unit = text.field(c.data, unit.1, libs.2)
     end
     if parted: do check_part_line(fd, name) end
     if file:
         do check_copy(c, fd, check_root_path(c, "", from, from + count, ""), "cases file: 'source-file' names a file that cannot be read")
-    elif linux_write_all(fd, c.data, from, count) != 0:
+    elif linux.write_all(fd, c.data, from, count) != 0:
         do check_die("WORK cannot be written in")
     end
-    do linux_close(fd)
+    do linux.close(fd)
 end
 
 -- With --same: OTHER compiles the source too, into a WORK with no a.out, since
@@ -454,11 +454,11 @@ end
 -- COMPILER's program byte for byte, or what the runner found. When OTHER did
 -- not build it, what it said on standard error is shown.
 func check_same(c):
-    if linux_error(linux_syscall6(82, buffer_address(c.p_aout), buffer_address(c.p_first), 0, 0, 0, 0)): do check_die("a program in WORK cannot be set aside") end
+    if linux.is_error(linux_syscall6(82, buffer_address(c.p_aout), buffer_address(c.p_first), 0, 0, 0, 0)): do check_die("a program in WORK cannot be set aside") end
     let built = check_spawn(c, c.other, c.p_source, c.p_cout, c.p_cerr, 60)
     if built.0 == 2: do check_die("the other compiler cannot be started") end
     let why = ""
-    if built.0 != 0 or built.1 != 0 or not check_named(c, c.p_aout) or (linux_u32(c.stat, 24) & 61440) != 32768 or linux_u64(c.stat, 16) != 1:
+    if built.0 != 0 or built.1 != 0 or not check_named(c, c.p_aout) or (linux.u32(c.stat, 24) & 61440) != 32768 or linux.u64(c.stat, 16) != 1:
         do check_file_text(c, c.p_cerr, "")
         why = "the other compiler did not build it"
     else:
@@ -471,15 +471,15 @@ func check_same(c):
     -- An empty folder OTHER made as a.out goes (the rename below replaces a
     -- file or a link, not a folder).
     do linux_syscall6(84, buffer_address(c.p_aout), 0, 0, 0, 0, 0)
-    if linux_error(linux_syscall6(82, buffer_address(c.p_first), buffer_address(c.p_aout), 0, 0, 0, 0)): do check_die("a program in WORK cannot be put back") end
+    if linux.is_error(linux_syscall6(82, buffer_address(c.p_first), buffer_address(c.p_aout), 0, 0, 0, 0)): do check_die("a program in WORK cannot be put back") end
     return why
 end
 
 -- All of the file at path.
 func check_whole(c, path):
     let out = new_buffer()
-    let fd = linux_open(path, 0, 0)
-    if linux_error(fd): do check_die("a result file in WORK cannot be opened") end
+    let fd = linux.open(path, 0, 0)
+    if linux.is_error(fd): do check_die("a result file in WORK cannot be opened") end
     let more = true
     while more:
         let r = check_fill(fd, c.got, c.cap)
@@ -487,7 +487,7 @@ func check_whole(c, path):
         for i in 0 until r.1: do append(out, buffer_get(c.got, i)) end
         more = r.1 == c.cap
     end
-    do linux_close(fd)
+    do linux.close(fd)
     return freeze(out)
 end
 
@@ -716,9 +716,9 @@ end
 -- comparison of text failed (the first 400 bytes of it at most).
 func check_say_fail(c, from, stop, why, more):
     let line = new_buffer()
-    do extend(line, "FAIL ", text_string(c.data, from, stop), ": ", why, more, "\n")
+    do extend(line, "FAIL ", text.of(c.data, from, stop), ": ", why, more, "\n")
     if c.show:
-        do extend(line, "  it gave: ", text_string(c.first, 0, c.count))
+        do extend(line, "  it gave: ", text.of(c.first, 0, c.count))
         if c.count == 0 or buffer_get(c.first, c.count - 1) != '\n': do append(line, '\n') end
     end
     do flogger(freeze(line))
@@ -758,8 +758,8 @@ func check_case(c, at):
     let exact = check_line(c, limit.3, "exact ")
     let ceiling = 0
     if memory.0: ceiling = check_number(c, memory) end
-    let stop = text_until(c.data, exact.3, c.size, '\n')
-    if not text_is(c.data, exact.3, stop, "end"): do check_die("cases file: 'end' expected, or a field out of order") end
+    let stop = text.up_to(c.data, exact.3, c.size, '\n')
+    if not text.is_exactly(c.data, exact.3, stop, "end"): do check_die("cases file: 'end' expected, or a field out of order") end
     if refused.0 and refused.2 == 0: do check_die("cases file: a refusal is never without words") end
     if refused.0 and (input.0 or out.0 or err.0 or wanted.0 or builds.0 or memory.0 or limit.0 or exact.0): do check_die("cases file: a refused case names its source and the refusal, nothing else") end
     if not refused.0 and not out.0 and not builds.0: do check_die("cases file: a case needs refused, stdout or builds") end
@@ -788,7 +788,7 @@ end
 
 -- Run every case of the cases file at path.
 func check_file(c, path):
-    let file = linux_read_file(path, 16777216)
+    let file = linux.read_file(path, 16777216)
     if file.0 != 0: do check_die("a cases file cannot be read, or is larger than 16 MiB") end
     c.data = file.1
     c.size = file.2
@@ -811,42 +811,42 @@ end
 
 -- An argument that must be an absolute path.
 func check_path(args, k):
-    let s = linux_argument(args, k)
+    let s = linux.argument(args, k)
     if length(s) == 0 or index(s, 0) != 47: do check_die("usage: run [--same OTHER] [--stress] COMPILER WORK ROOT CASES... (absolute paths)") end
     return s
 end
 
 func main():
-    let args = linux_arguments()
-    let given = linux_argument_count(args)
+    let args = linux.arguments()
+    let given = linux.argument_count(args)
     -- first is where COMPILER is among the arguments: 3 after --same OTHER, and one
     -- further behind --stress.
     let first = 1
-    if equal(linux_argument(args, 1), "--same"): first = 3 end
-    let stress = equal(linux_argument(args, first), "--stress")
+    if equal(linux.argument(args, 1), "--same"): first = 3 end
+    let stress = equal(linux.argument(args, first), "--stress")
     if stress: first = first + 1 end
     if given < first + 4: do check_die("usage: run [--same OTHER] [--stress] COMPILER WORK ROOT CASES... (absolute paths)") end
     let other = new_buffer()
     let same = first > 2
-    if same: other = linux_cstring(check_path(args, 2)) end
-    let c = Check(linux_cstring(check_path(args, first)), same, other, 0, 0, stress, 0, check_path(args, first + 2), new_buffer(), 0,
-                  linux_buffer(65536), linux_buffer(65536), 65536, linux_buffer(400), 0, false,
-                  linux_buffer(16), linux_buffer(8), linux_buffer(144), linux_buffer(16), linux_buffer(8), linux_buffer(144), 0, 0, 0,
-                  linux_cstring("in.herb"), linux_cstring("compile.out"), linux_cstring("compile.err"),
-                  linux_cstring("a.out"), linux_cstring("./a.out"), linux_cstring("program.in"),
-                  linux_cstring("program.out"), linux_cstring("program.err"), linux_cstring("first.out"))
-    do linux_put64(c.core, 0, 1)
-    do linux_put64(c.core, 8, 1)
+    if same: other = linux.cstring(check_path(args, 2)) end
+    let c = Check(linux.cstring(check_path(args, first)), same, other, 0, 0, stress, 0, check_path(args, first + 2), new_buffer(), 0,
+                  linux.bytes(65536), linux.bytes(65536), 65536, linux.bytes(400), 0, false,
+                  linux.bytes(16), linux.bytes(8), linux.bytes(144), linux.bytes(16), linux.bytes(8), linux.bytes(144), 0, 0, 0,
+                  linux.cstring("in.herb"), linux.cstring("compile.out"), linux.cstring("compile.err"),
+                  linux.cstring("a.out"), linux.cstring("./a.out"), linux.cstring("program.in"),
+                  linux.cstring("program.out"), linux.cstring("program.err"), linux.cstring("first.out"))
+    do linux.put64(c.core, 0, 1)
+    do linux.put64(c.core, 8, 1)
     -- OTHER is looked at now, not only when a case first asks it for a
     -- program (a run whose every case is refused never does): it must be a
     -- plain file, or a link to one (stat follows links), that the runner may
     -- run (access, X_OK, which a folder also passes).
     if c.same:
         let looked = linux_syscall6(4, buffer_address(c.other), buffer_address(c.stat), 0, 0, 0, 0)
-        if linux_error(looked) or (linux_u32(c.stat, 24) & 61440) != 32768 or linux_error(linux_syscall6(21, buffer_address(c.other), 1, 0, 0, 0, 0)): do check_die("the other compiler cannot be started") end
+        if linux.is_error(looked) or (linux.u32(c.stat, 24) & 61440) != 32768 or linux.is_error(linux_syscall6(21, buffer_address(c.other), 1, 0, 0, 0, 0)): do check_die("the other compiler cannot be started") end
     end
-    let work = linux_cstring(check_path(args, first + 1))
-    if linux_error(linux_syscall6(80, buffer_address(work), 0, 0, 0, 0, 0)): do check_die("cannot enter WORK") end
+    let work = linux.cstring(check_path(args, first + 1))
+    if linux.is_error(linux_syscall6(80, buffer_address(work), 0, 0, 0, 0, 0)): do check_die("cannot enter WORK") end
     let k = first + 3
     while k < given:
         do check_file(c, check_path(args, k))

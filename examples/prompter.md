@@ -19,5 +19,5 @@ lines are parted to fit the window, and again when the window or its font gets a
 terminal's font larger (Ctrl and `+` in most terminals). A letter of Chinese, Japanese or Korean, and most emoji, count as
 the two columns that they take.
 
-`prompter.herb` is 50 lines of code on [the everyday library](../lib/README.md#the-everyday-library): `text_wrapped` parts
-the lines, and `terminal_key_until` keeps it rolling while keys are pressed. `make player` holds it to that.
+`prompter.herb` is 50 lines of code on [the everyday library](../lib/README.md#the-everyday-library): `text.wrapped` parts
+the lines, and `terminal.key_until` keeps it rolling while keys are pressed. `make player` holds it to that.

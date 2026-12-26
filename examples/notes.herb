@@ -25,8 +25,8 @@
 use file_io, linux, pixel_text, session_recovery, text_buffer, unicode_display, unicode_grapheme, utf8, x11, x11_clipboard
 
 record NotesState:
-    doc: File
-    spare: File
+    doc: file_io.File
+    spare: file_io.File
     top: int
     dirty: bool
     confirming: bool
@@ -58,7 +58,7 @@ record NotesState:
     going: bool
     line_value: int
     line_digits: int
-    scan: FileScan
+    scan: file_io.Scan
     found: int
     found_differs: bool
 end
@@ -86,7 +86,7 @@ end
 
 func notes_checkpoint(recovery, f, t, s):
     if not s.checkpoint_pending: return end
-    let checkpoint = recovery_save(recovery, f, text_file_bytes(t), text_file_length(t))
+    let checkpoint = session_recovery.save(recovery, f, text_buffer.file_bytes(t), text_buffer.file_size(t))
     s.recovery_result = checkpoint
     s.recovery_attempted = true
     s.checkpoint_pending = false
@@ -99,10 +99,10 @@ end
 
 func notes_quit(c, f, t, s, recovery):
     do notes_checkpoint(recovery, f, t, s)
-    do recovery_close(recovery)
-    do file_close(f)
-    do file_close(s.spare)
-    do x11_close(c)
+    do session_recovery.close(recovery)
+    do file_io.close(f)
+    do file_io.close(s.spare)
+    do x11.close(c)
     do process_exit(0)
 end
 
@@ -112,21 +112,21 @@ func notes_request_close(c, f, t, s, recovery):
     s.going = false
     s.dragging = false
     do notes_checkpoint(recovery, f, t, s)
-    do x11_ack_close(c)
+    do x11.ack_close(c)
     if not s.dirty: do notes_quit(c, f, t, s, recovery) end
     s.confirming = true
     do notes_message(s, 5)
 end
 
 -- An existing document whose owner write bit is off: as the file was when it
--- opened, then as the last Ctrl+S found it (file_recheck reads it again whenever
+-- opened, then as the last Ctrl+S found it (file_io.recheck reads it again whenever
 -- its stat works, also before a refusal for a second link, another owner, a
 -- symlink or a folder at its name; a file gone, or a stat that fails, keeps the
 -- mark it had). The exception: after a save that published but whose check
--- after the rename failed, file_recheck reads nothing until file_save's own
--- recovery confirms that save, so the mark stays as it was. file_save renames a
+-- after the rename failed, file_io.recheck reads nothing until file_io.save's own
+-- recovery confirms that save, so the mark stays as it was. file_io.save renames a
 -- new file over the old one, which only the folder's permission governs, so
--- Notes itself refuses to save over it (45) when file_recheck gave 0 or 116;
+-- Notes itself refuses to save over it (45) when file_io.recheck gave 0 or 116;
 -- any other result has already ended that Ctrl+S with its own sentence. A new
 -- document, not yet on disk, is never read-only.
 func notes_read_only(f): return f.state.exists and (f.state.mode & 128) == 0 end
@@ -148,26 +148,26 @@ func notes_save(f, t, s):
     -- The file as it is now, not as it opened: a permission changed since then is
     -- taken as it is, so a read-only file made writable saves on this Ctrl+S and
     -- a file made read-only is refused like one that opened read-only. Any result
-    -- of file_recheck but 0 and 116 ends this Ctrl+S with that result's own
-    -- sentence before file_save is called, read-only or not: a file gone 48; a
+    -- of file_io.recheck but 0 and 116 ends this Ctrl+S with that result's own
+    -- sentence before file_io.save is called, read-only or not: a file gone 48; a
     -- second link, a symlink or another kind of file at its name the general
     -- sentence and 31, 40 or 22; a folder that cannot be searched, or another
     -- owner, 47; a stat that failed (EIO, ENOMEM) the general sentence and its
     -- number. So nothing is written when the recheck's own stat fails though
-    -- file_save's stat a moment later might work. Only after 0 or 116 is a
+    -- file_io.save's stat a moment later might work. Only after 0 or 116 is a
     -- document recorded read-only refused as read-only (45).
     -- After a save whose check after the rename failed (message 6 with the
     -- baseline unconfirmed; a failed sync alone is not this) nothing is read here:
-    -- file_save's recovery checks the file against what it published, and a
+    -- file_io.save's recovery checks the file against what it published, and a
     -- permission changed since is a change by another program (46) there.
-    let current = file_recheck(f)
+    let current = file_io.recheck(f)
     if current != 0 and current != 0 - 116:
         s.save_result = current
         do notes_message(s, notes_save_error(f, current))
         return
     end
     if notes_read_only(f): do notes_message(s, 45) return end
-    let result = file_save(f, text_file_bytes(t), text_file_length(t))
+    let result = file_io.save(f, text_buffer.file_bytes(t), text_buffer.file_size(t))
     s.save_result = result
     if result == 0:
         s.dirty = false
@@ -185,7 +185,7 @@ func notes_save(f, t, s):
 end
 
 func notes_save_copy(f, t, s):
-    let result = file_save_copy(f, text_file_bytes(t), text_file_length(t))
+    let result = file_io.save_copy(f, text_buffer.file_bytes(t), text_buffer.file_size(t))
     s.save_result = result
     -- A rescue never adopts a new document or clears the original's dirty or
     -- close-confirmation state. Show the exact sibling basename by leaving any
@@ -208,7 +208,7 @@ func notes_find(t, s, query, backward, advance):
         do notes_message(s, 15)
         return
     end
-    let start = text_cursor(t)
+    let start = text_buffer.cursor(t)
     if advance:
         if backward:
             if start == 0: start = 0 - 1 else: start = start - 1 end
@@ -216,10 +216,10 @@ func notes_find(t, s, query, backward, advance):
             start = start + 1
         end
     end
-    let found = text_find(t, query, s.query_count, start, backward)
+    let found = text_buffer.search(t, query, s.query_count, start, backward)
     s.query_matched = false
     if found != 0 - 1:
-        do text_seek(t, found)
+        do text_buffer.seek(t, found)
         s.query_matched = true
         do notes_message(s, 12)
         return
@@ -230,12 +230,12 @@ end
 -- Text arrives as Unicode scalar values. Encode an entire scalar or reject it;
 -- query input and document input never expose a partial UTF-8 sequence.
 func notes_insert_scalar(t, s, query, ch):
-    if not utf8_text_allowed(ch): do notes_message(s, 18) return end
+    if not utf8.text_allowed(ch): do notes_message(s, 18) return end
     if s.opening:
         if ch == 9 or ch == 10: do notes_message(s, 18) return end
         let count = s.path_count
-        if utf8_width(ch) > 4095 - count: do notes_message(s, 29) return end
-        let next = utf8_store(s.path, count, ch)
+        if utf8.width(ch) > 4095 - count: do notes_message(s, 29) return end
+        let next = utf8.store(s.path, count, ch)
         s.path_count = next
         do notes_message(s, 19)
         return
@@ -243,36 +243,36 @@ func notes_insert_scalar(t, s, query, ch):
     if s.finding:
         if ch == 9 or ch == 10: do notes_message(s, 18) return end
         let count = s.query_count
-        let width = utf8_width(ch)
+        let width = utf8.width(ch)
         if width > 64 - count: do notes_message(s, 14) return end
-        let next = utf8_store(query, count, ch)
+        let next = utf8.store(query, count, ch)
         s.query_count = next
         do notes_find(t, s, query, false, false)
         return
     end
     if notes_selected(t, s):
-        let replaced = text_replace_scalar(t, notes_from(t, s), notes_to(t, s), ch)
+        let replaced = text_buffer.replace_scalar(t, notes_from(t, s), notes_to(t, s), ch)
         do notes_edited(s, replaced)
         return
     end
-    let changed = text_insert(t, ch)
+    let changed = text_buffer.insert_scalar(t, ch)
     if changed == 0: do notes_message(s, 3) return end
     do notes_changed(s)
 end
 
-func notes_selected(t, s): return s.anchor != 0 - 1 and s.anchor != text_cursor(t) end
+func notes_selected(t, s): return s.anchor != 0 - 1 and s.anchor != text_buffer.cursor(t) end
 
 func notes_from(t, s):
-    if s.anchor < text_cursor(t): return s.anchor end
-    return text_cursor(t)
+    if s.anchor < text_buffer.cursor(t): return s.anchor end
+    return text_buffer.cursor(t)
 end
 
 func notes_to(t, s):
-    if s.anchor > text_cursor(t): return s.anchor end
-    return text_cursor(t)
+    if s.anchor > text_buffer.cursor(t): return s.anchor end
+    return text_buffer.cursor(t)
 end
 
--- A text_buffer_replace result: 1 changed, 0 no room (notes_capacity), 2 too large to undo.
+-- A text_buffer.replace result: 1 changed, 0 no room (notes_capacity), 2 too large to undo.
 func notes_edited(s, result):
     if result == 1: do notes_changed(s) return end
     if result == 2: do notes_message(s, 35) return end
@@ -280,13 +280,13 @@ func notes_edited(s, result):
 end
 
 -- Copied text is offered whole from the clipboard's own buffer.
-func notes_fits_clipboard(c, t, s): return notes_to(t, s) - notes_from(t, s) <= buffer_length(x11_clip_data(c)) end
+func notes_fits_clipboard(c, t, s): return notes_to(t, s) - notes_from(t, s) <= buffer_length(x11_clipboard.data(c)) end
 
 func notes_copy(c, t, s):
     if not notes_selected(t, s): do notes_message(s, 32) return end
     if not notes_fits_clipboard(c, t, s): do notes_message(s, 41) return end
     let start = notes_from(t, s)
-    do x11_clip_own(c, t.bytes, start, notes_to(t, s) - start, s.time)
+    do x11_clipboard.own(c, t.bytes, start, notes_to(t, s) - start, s.time)
     do notes_message(s, 31)
 end
 
@@ -294,20 +294,20 @@ func notes_cut(c, t, s):
     if not notes_selected(t, s): do notes_message(s, 32) return end
     if not notes_fits_clipboard(c, t, s): do notes_message(s, 41) return end
     do notes_copy(c, t, s)
-    do notes_edited(s, text_buffer_replace(t, notes_from(t, s), notes_to(t, s), s.clip, 0, 0))
+    do notes_edited(s, text_buffer.replace(t, notes_from(t, s), notes_to(t, s), s.clip, 0, 0))
 end
 
 -- Pasted text follows the file rules: valid UTF-8, TAB and LF or CRLF (in any
 -- mix); each CRLF becomes LF. Returns the count copied to dst, or -1 to refuse.
 func notes_normalize(src, p, stop, dst, out):
     while p < stop:
-        let decoded = utf8_decode(src, p, stop)
-        if linux_error(decoded.0): return 0 - 1 end
+        let decoded = utf8.decode(src, p, stop)
+        if linux.is_error(decoded.0): return 0 - 1 end
         if decoded.0 == 13:
             if decoded.1 >= stop or buffer_get(src, decoded.1) != 10: return 0 - 1 end
         else:
-            if not utf8_text_allowed(decoded.0): return 0 - 1 end
-            do linux_copy(dst, out, src, p, decoded.1 - p)
+            if not utf8.text_allowed(decoded.0): return 0 - 1 end
+            do linux.copy(dst, out, src, p, decoded.1 - p)
             out = out + decoded.1 - p
         end
         p = decoded.1
@@ -318,8 +318,8 @@ end
 -- One line for the Open and Find fields: valid text without TAB or newline.
 func notes_line_valid(bytes, p, count):
     while p < count:
-        let decoded = utf8_decode(bytes, p, count)
-        if linux_error(decoded.0) or decoded.0 == 9 or decoded.0 == 10 or not utf8_text_allowed(decoded.0): return false end
+        let decoded = utf8.decode(bytes, p, count)
+        if linux.is_error(decoded.0) or decoded.0 == 9 or decoded.0 == 10 or not utf8.text_allowed(decoded.0): return false end
         p = decoded.1
     end
     return true
@@ -332,13 +332,13 @@ func notes_paste_field(t, s, query, bytes, count):
     if not notes_line_valid(bytes, 0, count): do notes_message(s, 34) return end
     if s.opening:
         if count > 4095 - s.path_count: do notes_message(s, 29) return end
-        do linux_copy(s.path, s.path_count, bytes, 0, count)
+        do linux.copy(s.path, s.path_count, bytes, 0, count)
         s.path_count = s.path_count + count
         do notes_message(s, 19)
         return
     end
     if count > 64 - s.query_count: do notes_message(s, 14) return end
-    do linux_copy(query, s.query_count, bytes, 0, count)
+    do linux.copy(query, s.query_count, bytes, 0, count)
     s.query_count = s.query_count + count
     do notes_find(t, s, query, false, false)
 end
@@ -347,13 +347,13 @@ end
 func notes_paste_text(t, s, query, bytes, count):
     if count == 0: do notes_message(s, 33) return end
     if s.opening or s.finding: do notes_paste_field(t, s, query, bytes, count) return end
-    let start = text_cursor(t)
+    let start = text_buffer.cursor(t)
     let stop = start
     if notes_selected(t, s):
         start = notes_from(t, s)
         stop = notes_to(t, s)
     end
-    do notes_edited(s, text_buffer_replace(t, start, stop, bytes, 0, count))
+    do notes_edited(s, text_buffer.replace(t, start, stop, bytes, 0, count))
 end
 
 -- Text this window copied is pasted directly once the X server confirms the copy
@@ -362,8 +362,8 @@ end
 -- seconds), the owner is asked too, and when that owner is Notes itself it answers
 -- only after this paste has stopped waiting, so the paste reports message 37.
 func notes_paste(c, t, s, query):
-    if x11_clip_owned(c): do notes_paste_text(t, s, query, x11_clip_data(c), x11_clip_count(c)) return end
-    let got = x11_clip_request(c, s.time, 2000)
+    if x11_clipboard.owned(c): do notes_paste_text(t, s, query, x11_clipboard.data(c), x11_clipboard.size(c)) return end
+    let got = x11_clipboard.request(c, s.time, 2000)
     if got == 0 - 1: do notes_message(s, 36) return end
     if got == 0 - 2: do notes_message(s, 37) return end
     if got == 0 - 3: do notes_message(s, 39) return end
@@ -400,7 +400,7 @@ func notes_unicode_key(t, s, query, key, mods):
     end
     if key == 65293 or key == 32:
         let value = s.unicode_value
-        if digits == 0 or not utf8_text_allowed(value): do notes_message(s, 18) return end
+        if digits == 0 or not utf8.text_allowed(value): do notes_message(s, 18) return end
         if (s.finding or s.opening) and (value == 9 or value == 10): do notes_message(s, 18) return end
         s.unicode_input = false
         do notes_insert_scalar(t, s, query, value)
@@ -445,7 +445,7 @@ func notes_line_key(t, s, key, mods):
         if line > 0: line = line - 1 end
         s.going = false
         s.anchor = 0 - 1
-        do text_seek(t, text_row_offset(t, line))
+        do text_buffer.seek(t, text_buffer.row_offset(t, line))
         do notes_message(s, 1)
         return
     end
@@ -469,12 +469,12 @@ func notes_search_key(t, s, query, key, mods):
     if (mods & 12) != 0: return end
     if key == 65288:
         let count = s.query_count
-        let previous = unicode_grapheme_previous(query, count, count)
+        let previous = unicode_grapheme.previous(query, count, count)
         s.query_count = previous
         do notes_find(t, s, query, false, false)
         return
     end
-    let ch = x11_text_scalar(key)
+    let ch = x11.text_scalar(key)
     if ch == 0 - 1: return end
     do notes_insert_scalar(t, s, query, ch)
 end
@@ -482,8 +482,8 @@ end
 -- Paths are bytes; offer only a prefix the Open field can show and edit.
 func notes_path_valid(bytes, p, count):
     while p < count:
-        let decoded = utf8_decode(bytes, p, count)
-        if linux_error(decoded.0) or decoded.0 == 9 or decoded.0 == 10 or not utf8_text_allowed(decoded.0): return false end
+        let decoded = utf8.decode(bytes, p, count)
+        if linux.is_error(decoded.0) or decoded.0 == 9 or decoded.0 == 10 or not utf8.text_allowed(decoded.0): return false end
         p = decoded.1
     end
     return true
@@ -493,13 +493,13 @@ end
 -- working directory is known, so a typed name opens beside that document.
 func notes_open_prefix(s):
     let f = s.doc
-    let count = linux_nul_end(f.path, 0, buffer_length(f.path))
+    let count = linux.nul_end(f.path, 0, buffer_length(f.path))
     -- Up to and with the last slash; with none that is 0 - 1, and folder 0.
-    let folder = file_path_scan(f.path, count, 0, 0 - 1) + 1
+    let folder = file_io.path_scan(f.path, count, 0, 0 - 1) + 1
     let at = 0
     if count == 0 or buffer_get(f.path, 0) != 47:
         let got = linux_syscall6(79, buffer_address(s.path), buffer_length(s.path), 0, 0, 0, 0)
-        if not linux_error(got) and got > 1:
+        if not linux.is_error(got) and got > 1:
             at = got - 1
             if buffer_get(s.path, at - 1) != 47:
                 do buffer_set(s.path, at, 47)
@@ -508,7 +508,7 @@ func notes_open_prefix(s):
         end
     end
     if at + folder > 4095: return 0 end
-    do linux_copy(s.path, at, f.path, 0, folder)
+    do linux.copy(s.path, at, f.path, 0, folder)
     if not notes_path_valid(s.path, 0, at + folder): return 0 end
     return at + folder
 end
@@ -533,7 +533,7 @@ end
 
 -- Session folders from earlier sessions beside the document just opened (at
 -- startup and after Ctrl+O): the .herbert-notes-* folders in its folder,
--- counted by one scan of the folder its File already holds (file_scan; a
+-- counted by one scan of the folder its File already holds (file_io.scan; a
 -- symlink or a plain file wearing the name is not one). Only the newest, by
 -- modification time, is read: its recovery.txt, loaded once into the spare File
 -- (free at open time; at most the document capacity) and compared byte for byte
@@ -544,14 +544,14 @@ func notes_recovery_scan(s):
     let g = s.spare
     s.found = 0
     s.found_differs = false
-    let found = file_scan(f, s.scan, ".herbert-notes-")
-    if linux_error(found) or found == 0: return end
+    let found = file_io.scan(f, s.scan, ".herbert-notes-")
+    if linux.is_error(found) or found == 0: return end
     s.found = found
-    let loaded = file_load_inside(g, f, file_scan_name(s.scan), "recovery.txt")
+    let loaded = file_io.load_inside(g, f, file_io.scan_name(s.scan), "recovery.txt")
     if loaded == 0 and g.state.exists:
-        s.found_differs = file_count(g) != file_count(f) or not file_bytes_same(g.bytes, f.bytes, file_count(f), 0)
+        s.found_differs = file_io.size(g) != file_io.size(f) or not file_io.bytes_same(g.bytes, f.bytes, file_io.size(f), 0)
     end
-    do file_close(g)
+    do file_io.close(g)
 end
 
 -- Load the typed path into the spare File, then its text, and swap. A refusal
@@ -560,16 +560,16 @@ func notes_open(t, s, recovery):
     if s.dirty: do notes_message(s, 22) return end
     do notes_checkpoint(recovery, s.doc, t, s)
     let g = s.spare
-    let loaded = file_load(g, s.path, s.path_count)
+    let loaded = file_io.load(g, s.path, s.path_count)
     if loaded != 0:
-        do file_close(g)
+        do file_io.close(g)
         s.open_result = loaded
         do notes_message(s, notes_open_error(loaded))
         return
     end
-    let text = text_load(t, g.bytes, file_count(g))
+    let text = text_buffer.load(t, g.bytes, file_io.size(g))
     if text != 0:
-        do file_close(g)
+        do file_io.close(g)
         s.open_result = text
         if text == 0 - 27: do notes_message(s, 23) return end
         do notes_message(s, 27)
@@ -578,8 +578,8 @@ func notes_open(t, s, recovery):
     let old = s.doc
     s.doc = g
     s.spare = old
-    do file_close(old)
-    do recovery_reset(recovery)
+    do file_io.close(old)
+    do session_recovery.reset(recovery)
     s.top = 0
     s.detached = false
     s.confirming = false
@@ -603,12 +603,12 @@ func notes_open_key(t, s, recovery, query, key, mods):
     if key == 65293: do notes_open(t, s, recovery) return end
     if (mods & 12) != 0: return end
     if key == 65288:
-        let previous = unicode_grapheme_previous(s.path, s.path_count, s.path_count)
+        let previous = unicode_grapheme.previous(s.path, s.path_count, s.path_count)
         s.path_count = previous
         do notes_message(s, 19)
         return
     end
-    let ch = x11_text_scalar(key)
+    let ch = x11.text_scalar(key)
     if ch == 0 - 1: return end
     do notes_insert_scalar(t, s, query, ch)
 end
@@ -668,11 +668,11 @@ func notes_key(c, t, s, recovery, query, key, mods):
         return
     end
     if (mods & 8) != 0: return end
-    let cursor = text_cursor(t)
+    let cursor = text_buffer.cursor(t)
     let changed = 0
     if control and (key == 97 or key == 65):
         s.anchor = 0
-        do text_seek(t, text_length(t))
+        do text_buffer.seek(t, text_buffer.size(t))
         do notes_redraw(s)
         return
     end
@@ -688,7 +688,7 @@ func notes_key(c, t, s, recovery, query, key, mods):
             let edge = notes_from(t, s)
             if key == 65363: edge = notes_to(t, s) end
             s.anchor = 0 - 1
-            do text_seek(t, edge)
+            do text_buffer.seek(t, edge)
             do notes_redraw(s)
             return
         else:
@@ -697,55 +697,55 @@ func notes_key(c, t, s, recovery, query, key, mods):
         end
     end
     if selected and (key == 65288 or key == 65535):
-        do notes_edited(s, text_buffer_replace(t, notes_from(t, s), notes_to(t, s), s.clip, 0, 0))
+        do notes_edited(s, text_buffer.replace(t, notes_from(t, s), notes_to(t, s), s.clip, 0, 0))
         return
     end
     if control and (key == 122 or key == 90):
-        if (mods & 1) != 0: changed = text_redo(t) else: changed = text_undo(t) end
+        if (mods & 1) != 0: changed = text_buffer.redo(t) else: changed = text_buffer.undo(t) end
         if changed == 0:
             if (mods & 1) != 0: do notes_message(s, 11) return end
             do notes_message(s, 10)
             return
         end
     elif control and (key == 121 or key == 89):
-        changed = text_redo(t)
+        changed = text_buffer.redo(t)
         if changed == 0: do notes_message(s, 11) return end
     elif key == 65361:
-        do text_seek(t, text_previous(t, cursor))
+        do text_buffer.seek(t, text_buffer.previous(t, cursor))
     elif key == 65363:
-        do text_seek(t, text_next(t, cursor))
+        do text_buffer.seek(t, text_buffer.next(t, cursor))
     elif key == 65362:
-        do text_wrap_vertical(t, false, 1)
+        do text_buffer.wrap_vertical(t, false, 1)
     elif key == 65364:
-        do text_wrap_vertical(t, true, 1)
+        do text_buffer.wrap_vertical(t, true, 1)
     elif key == 65360:
         -- Home and End keep to the screen row: its start, and its last place
         -- (where the line wraps belongs to the row below).
         let target = 0
-        if not control: target = text_wrap_start(t, cursor) end
-        do text_seek(t, target)
+        if not control: target = text_buffer.wrap_start(t, cursor) end
+        do text_buffer.seek(t, target)
     elif key == 65367:
-        let target = text_length(t)
-        if not control: target = text_wrap_last(t, text_wrap_start(t, cursor)) end
-        do text_seek(t, target)
+        let target = text_buffer.size(t)
+        if not control: target = text_buffer.wrap_last(t, text_buffer.wrap_start(t, cursor)) end
+        do text_buffer.seek(t, target)
     elif key == 65365:
-        do text_wrap_vertical(t, false, 20)
+        do text_buffer.wrap_vertical(t, false, 20)
     elif key == 65366:
-        do text_wrap_vertical(t, true, 20)
+        do text_buffer.wrap_vertical(t, true, 20)
     elif control:
         return
     elif key == 65288:
-        changed = text_backspace(t)
+        changed = text_buffer.backspace(t)
     elif key == 65535:
-        changed = text_delete(t)
+        changed = text_buffer.delete(t)
     else:
-        let ch = x11_text_scalar(key)
+        let ch = x11.text_scalar(key)
         if key == 65293: ch = 10 end
         if key == 65289: ch = 9 end
         if ch != 0 - 1: do notes_insert_scalar(t, s, query, ch) return end
     end
     if changed != 0: do notes_changed(s) return end
-    if cursor != text_cursor(t): do notes_redraw(s) end
+    if cursor != text_buffer.cursor(t): do notes_redraw(s) end
 end
 
 func notes_in_text(x, y): return x >= 26 and x < 874 and y >= 98 and y < 522 end
@@ -755,15 +755,15 @@ func notes_in_text(x, y): return x >= 26 and x < 874 and y >= 98 and y < 522 end
 -- scrolls; below the last row it is the text's end. Beside the text it is the
 -- row's start or its last place, and nothing scrolls sideways.
 func notes_point(t, s, x, y):
-    let top = text_wrap_start(t, s.top)
+    let top = text_buffer.wrap_start(t, s.top)
     let row = top
     if y < 100:
-        row = text_wrap_back(t, top, 1)
+        row = text_buffer.wrap_back(t, top, 1)
     else:
         let want = 21
         if y < 520: want = floor((y - 100) / 20) end
-        let ahead = text_wrap_ahead(t, top, want)
-        if ahead.1 != want: return text_length(t) end
+        let ahead = text_buffer.wrap_ahead(t, top, want)
+        if ahead.1 != want: return text_buffer.size(t) end
         row = ahead.0
     end
     let col = 0
@@ -772,7 +772,7 @@ func notes_point(t, s, x, y):
     elif x >= 28:
         col = floor((x - 28 + 6) / 12)
     end
-    return text_wrap_position(t, row, col)
+    return text_buffer.wrap_position(t, row, col)
 end
 
 -- A left press in the text places the cursor (with Shift, extends the
@@ -782,7 +782,7 @@ func notes_pointer(t, s, symbol, state, code):
     if symbol == 4294967043:
         -- A click (the cursor still where the press put the anchor) leaves no
         -- anchor behind; a drag or Shift+click that covered text keeps its selection.
-        if s.anchor == text_cursor(t): s.anchor = 0 - 1 end
+        if s.anchor == text_buffer.cursor(t): s.anchor = 0 - 1 end
         s.dragging = false
         return
     end
@@ -799,7 +799,7 @@ func notes_pointer(t, s, symbol, state, code):
         do notes_attach(s)
         let target = notes_point(t, s, x, y)
         if (state & 1) != 0:
-            if s.anchor == 0 - 1: s.anchor = text_cursor(t) end
+            if s.anchor == 0 - 1: s.anchor = text_buffer.cursor(t) end
         else:
             s.anchor = target
         end
@@ -808,7 +808,7 @@ func notes_pointer(t, s, symbol, state, code):
     if not s.dragging: return end
     s.drag_x = x
     s.drag_y = y
-    do text_seek(t, notes_point(t, s, x, y))
+    do text_buffer.seek(t, notes_point(t, s, x, y))
     do notes_redraw(s)
 end
 
@@ -824,9 +824,9 @@ func notes_wheel(t, s, upward, ticks):
     let rows = 3 * ticks
     let top = s.top
     if upward:
-        top = text_wrap_back(t, top, rows)
+        top = text_buffer.wrap_back(t, top, rows)
     else:
-        let ahead = text_wrap_ahead(t, top, rows)
+        let ahead = text_buffer.wrap_ahead(t, top, rows)
         top = notes_bottom(t, ahead.0)
     end
     if top == s.top: return end
@@ -839,8 +839,8 @@ end
 -- document that lost its rows below the cursor would otherwise show only its
 -- last row.
 func notes_bottom(t, top):
-    let below = text_wrap_ahead(t, top, 20)
-    if below.1 != 20: return text_wrap_back(t, top, 20 - below.1) end
+    let below = text_buffer.wrap_ahead(t, top, 20)
+    if below.1 != 20: return text_buffer.wrap_back(t, top, 20 - below.1) end
     return top
 end
 
@@ -860,14 +860,14 @@ func notes_modifier(key): return (key >= 65505 and key <= 65518) or key == 65027
 func notes_prompted(s): return s.opening or s.finding or s.going or s.unicode_input or s.confirming end
 
 func notes_keys(c, t, s, recovery, query, event):
-    while x11_next_key(c, event):
-        s.time = linux_u32(event, 12)
-        let symbol = linux_u32(event, 0)
+    while x11.next_key(c, event):
+        s.time = linux.u32(event, 12)
+        let symbol = linux.u32(event, 0)
         if symbol >= 4294967041:
-            do notes_pointer(t, s, symbol, linux_u32(event, 4), linux_u32(event, 8))
+            do notes_pointer(t, s, symbol, linux.u32(event, 4), linux.u32(event, 8))
         else:
             if not notes_modifier(symbol): do notes_attach(s) end
-            do notes_key(c, t, s, recovery, query, symbol, linux_u32(event, 4))
+            do notes_key(c, t, s, recovery, query, symbol, linux.u32(event, 4))
             -- A prompt this key opened ends a held drag, so its edge scroll never
             -- moves the cursor or the view under the prompt.
             if notes_prompted(s): s.dragging = false end
@@ -885,15 +885,15 @@ end
 -- into a long line an edit has just changed, may cost the whole line to find.
 func notes_view(t, s):
     if s.detached:
-        s.top = notes_bottom(t, text_wrap_start(t, s.top))
+        s.top = notes_bottom(t, text_buffer.wrap_start(t, s.top))
         return
     end
-    let cursor = text_wrap_start(t, text_cursor(t))
+    let cursor = text_buffer.wrap_start(t, text_buffer.cursor(t))
     let top = cursor
     if cursor > s.top:
-        top = text_wrap_start(t, s.top)
-        let reach = text_wrap_ahead(t, top, 20)
-        if reach.0 < cursor: top = text_wrap_back(t, cursor, 20) end
+        top = text_buffer.wrap_start(t, s.top)
+        let reach = text_buffer.wrap_ahead(t, top, 20)
+        if reach.0 < cursor: top = text_buffer.wrap_back(t, cursor, 20) end
     end
     s.top = notes_bottom(t, top)
 end
@@ -904,29 +904,29 @@ func notes_draw_line(c, t, s, p, stop, y):
     let col = 0
     while p < stop:
         let ch = buffer_get(t.bytes, p)
-        let next = text_next(t, p)
+        let next = text_buffer.next(t, p)
         if ch != 9:
-            if not unicode_display_supported(t.bytes, p, next):
+            if not unicode_display.supported(t.bytes, p, next):
                 s.missing_glyphs = true
             end
-            do pixel_unicode_cluster(c, t.bytes, p, next, 28 + col * 12, y, 2)
+            do unicode_display.draw_cluster(c, t.bytes, p, next, 28 + col * 12, y, 2)
         end
-        col = text_next_column(col, ch)
+        col = text_buffer.next_column(col, ch)
         p = next
     end
 end
 
--- The start of the screen row after the one text_wrap_end gave bound for, or
+-- The start of the screen row after the one text_buffer.wrap_end gave bound for, or
 -- the text's length past its last row.
 func notes_row_after(t, bound):
     if not bound.1: return bound.0 end
-    if bound.0 >= text_length(t): return text_length(t) + 1 end
+    if bound.0 >= text_buffer.size(t): return text_buffer.size(t) + 1 end
     return bound.0 + 1
 end
 
 func notes_draw_rows(c, t, s, p, row):
-    while row != 21 and p <= text_length(t):
-        let bound = text_wrap_end(t, p, 0)
+    while row != 21 and p <= text_buffer.size(t):
+        let bound = text_buffer.wrap_end(t, p, 0)
         do notes_draw_line(c, t, s, p, bound.0, 102 + row * 20)
         p = notes_row_after(t, bound)
         row = row + 1
@@ -937,11 +937,11 @@ end
 -- scroll it out of view).
 func notes_caret(c, t, p, cursor, row):
     if cursor < p: return end
-    while row != 21 and p <= text_length(t):
-        let bound = text_wrap_end(t, p, 0)
+    while row != 21 and p <= text_buffer.size(t):
+        let bound = text_buffer.wrap_end(t, p, 0)
         if cursor < bound.0 or (bound.1 and cursor == bound.0):
-            do x11_color(c, 16173151)
-            do x11_rect(c, 28 + text_column_loop(t, p, cursor, 0) * 12, 100 + row * 20, 2, 18)
+            do x11.color(c, 16173151)
+            do x11.rect(c, 28 + text_buffer.column_loop(t, p, cursor, 0) * 12, 100 + row * 20, 2, 18)
             return
         end
         p = notes_row_after(t, bound)
@@ -951,8 +951,8 @@ end
 
 func notes_draw_query(c, query, count, p, x):
     while p < count:
-        let next = unicode_grapheme_next(query, count, p)
-        do pixel_unicode_cluster(c, query, p, next, x, 578, 1)
+        let next = unicode_grapheme.next(query, count, p)
+        do unicode_display.draw_cluster(c, query, p, next, x, 578, 1)
         p = next
         x = x + 6
     end
@@ -962,8 +962,8 @@ end
 -- current in the same frame. Call only while the Find field is visible.
 func notes_query_missing(query, count, p):
     while p < count:
-        let next = unicode_grapheme_next(query, count, p)
-        if not unicode_display_supported(query, p, next): return true end
+        let next = unicode_grapheme.next(query, count, p)
+        if not unicode_display.supported(query, p, next): return true end
         p = next
     end
     return false
@@ -971,7 +971,7 @@ end
 
 func notes_graphemes(bytes, count, p, n):
     while p < count:
-        p = unicode_grapheme_next(bytes, count, p)
+        p = unicode_grapheme.next(bytes, count, p)
         n = n + 1
     end
     return n
@@ -979,7 +979,7 @@ end
 
 func notes_skip(bytes, count, p, n):
     while n != 0 and p < count:
-        p = unicode_grapheme_next(bytes, count, p)
+        p = unicode_grapheme.next(bytes, count, p)
         n = n - 1
     end
     return p
@@ -997,7 +997,7 @@ func notes_draw_hex(c, value, digits, x):
         let digit = value % 16
         let ch = 48 + digit
         if digit >= 10: ch = 65 + digit - 10 end
-        do pixel_letter(c, pixel_glyph(ch), x + (digits - 1) * 6, 580, 1, 0)
+        do pixel_text.draw_letter(c, pixel_text.glyph(ch), x + (digits - 1) * 6, 580, 1, 0)
         value = floor(value / 16)
         digits = digits - 1
     end
@@ -1017,22 +1017,22 @@ func notes_refusal(message): return message == 4 or message == 9 or (message >= 
 -- selected newline shows as a half-cell stub at the end of its line; nothing
 -- is highlighted past the row's 70 columns.
 func notes_draw_marks(c, t, p, row, a, b):
-    while row != 21 and p <= b and p <= text_length(t):
-        let bound = text_wrap_end(t, p, 0)
+    while row != 21 and p <= b and p <= text_buffer.size(t):
+        let bound = text_buffer.wrap_end(t, p, 0)
         let e = bound.0
         if b > p and a <= e:
             let from = a
             if from < p: from = p end
             let to = b
             if to > e: to = e end
-            let c0 = text_column_loop(t, p, from, 0)
-            let c1 = text_column_loop(t, from, to, c0)
+            let c0 = text_buffer.column_loop(t, p, from, 0)
+            let c1 = text_buffer.column_loop(t, from, to, c0)
             if c0 > 70: c0 = 70 end
             if c1 > 70: c1 = 70 end
             let width = 0
             if c1 > c0: width = (c1 - c0) * 12 end
-            if bound.1 and b > e and e < text_length(t): width = width + 6 end
-            if width > 0: do x11_rect(c, 28 + c0 * 12, 100 + row * 20, width, 20) end
+            if bound.1 and b > e and e < text_buffer.size(t): width = width + 6 end
+            if width > 0: do x11.rect(c, 28 + c0 * 12, 100 + row * 20, width, 20) end
         end
         p = notes_row_after(t, bound)
         row = row + 1
@@ -1040,33 +1040,33 @@ func notes_draw_marks(c, t, p, row, a, b):
 end
 
 func notes_status(c, f, t, s, query):
-    do x11_color(c, 11255503)
+    do x11.color(c, 11255503)
     -- The file's line and column (a column counts tabs from the line's start,
     -- so on a wrapped row it can differ from where the caret sits).
-    let place = text_wrap_file(t, text_cursor(t))
-    do pixel_text(c, "Line", 28, 542, 1)
-    do pixel_number(c, place.0 + 1, 62, 542, 1)
-    do pixel_text(c, "Column", 124, 542, 1)
-    do pixel_number(c, place.1 + 1, 170, 542, 1)
-    do pixel_text(c, "Bytes", 248, 542, 1)
-    let bytes = pixel_number(c, text_file_length(t), 288, 542, 1)
-    do pixel_text(c, "/", 336, 542, 1)
-    do pixel_number(c, notes_capacity(), 348, 542, 1)
+    let place = text_buffer.wrap_file(t, text_buffer.cursor(t))
+    do pixel_text.draw(c, "Line", 28, 542, 1)
+    do pixel_text.draw_whole(c, place.0 + 1, 62, 542, 1)
+    do pixel_text.draw(c, "Column", 124, 542, 1)
+    do pixel_text.draw_whole(c, place.1 + 1, 170, 542, 1)
+    do pixel_text.draw(c, "Bytes", 248, 542, 1)
+    let bytes = pixel_text.draw_whole(c, text_buffer.file_size(t), 288, 542, 1)
+    do pixel_text.draw(c, "/", 336, 542, 1)
+    do pixel_text.draw_whole(c, notes_capacity(), 348, 542, 1)
     let style = "LF"
-    if text_crlf(t): style = "CRLF" end
-    do pixel_text(c, style, 402, 542, 1)
+    if text_buffer.crlf(t): style = "CRLF" end
+    do pixel_text.draw(c, style, 402, 542, 1)
     let encoding = "UTF-8"
     if s.missing_glyphs: encoding = "UTF-8 | Boxed glyphs unavailable" end
-    do pixel_text(c, encoding, 450, 542, 1)
+    do pixel_text.draw(c, encoding, 450, 542, 1)
     let dirty = "Saved"
     if s.dirty: dirty = "UNSAVED" end
-    do pixel_text(c, dirty, 806, 542, 1)
+    do pixel_text.draw(c, dirty, 806, 542, 1)
     -- On a read-only document the sentence after an edit, the close prompt and the help row under it say
     -- that Ctrl+Shift+S saves a copy where they would say that Ctrl+S saves; Ctrl+O's refusal names the
     -- copy too, and still says that Ctrl+O opens another file only after Ctrl+S saves. The key list on
     -- row 580, drawn when no prompt is up, still lists Ctrl+S, which message 45 then refuses.
     let readonly = notes_read_only(f)
-    if readonly: do pixel_text(c, "read-only |", 734, 542, 1) end
+    if readonly: do pixel_text.draw(c, "read-only |", 734, 542, 1) end
     let message = s.message_id
     let status = "Ready. UTF-8 text; original bytes and newline style are preserved."
     if message == 1 and s.dirty:
@@ -1150,47 +1150,47 @@ func notes_status(c, f, t, s, query):
         if message == 48: status = "Not saved: the file was deleted or moved. Ctrl+Shift+S saves a copy." end
         if message == 49: status = "Rescue failed: no permission to write in this folder." end
     end
-    if notes_warning(message): do x11_color(c, 16173151) end
-    do pixel_text(c, status, 28, 560, 1)
+    if notes_warning(message): do x11.color(c, 16173151) end
+    do pixel_text.draw(c, status, 28, 560, 1)
     if pending:
         -- The instruction of the close prompt that is up (message 5), in its own words.
         let closing = " Close pending: Y discards edits; Esc returns."
         if not s.recovery_attempted: closing = " Close pending: Y closes; NO recovery copy; Esc returns." end
         if notes_recovery_current(s): closing = " Close pending: Y closes (recovery kept); Esc returns." end
-        do pixel_text(c, closing, 28 + 6 * count(status), 560, 1)
+        do pixel_text.draw(c, closing, 28 + 6 * count(status), 560, 1)
     end
     if message == 3 or message == 23 or message == 10:
         -- the limit's number (or the history budget, twice it) and the rest of the sentence follow the prefix, drawn in place
         let number = notes_capacity()
         if message == 10: number = 2 * notes_capacity() end
-        let after = pixel_number(c, number, 28 + 6 * count(status), 560, 1)
-        if message == 3: do pixel_text(c, "-byte limit). Delete text before inserting more.", after, 560, 1) end
-        if message == 23: do pixel_text(c, "-byte limit. This document is unchanged.", after, 560, 1) end
-        if message == 10: do pixel_text(c, " history bytes).", after, 560, 1) end
+        let after = pixel_text.draw_whole(c, number, 28 + 6 * count(status), 560, 1)
+        if message == 3: do pixel_text.draw(c, "-byte limit). Delete text before inserting more.", after, 560, 1) end
+        if message == 23: do pixel_text.draw(c, "-byte limit. This document is unchanged.", after, 560, 1) end
+        if message == 10: do pixel_text.draw(c, " history bytes).", after, 560, 1) end
     end
     if message == 4 or message == 9:
-        do pixel_number(c, 0 - s.save_result, 830, 560, 1)
+        do pixel_text.draw_whole(c, 0 - s.save_result, 830, 560, 1)
     end
     if message == 28:
-        do pixel_number(c, 0 - s.open_result, 830, 560, 1)
+        do pixel_text.draw_whole(c, 0 - s.open_result, 830, 560, 1)
     end
     if s.unicode_input and not s.confirming:
-        do pixel_text(c, "Unicode U+", 28, 580, 1)
+        do pixel_text.draw(c, "Unicode U+", 28, 580, 1)
         do notes_draw_hex(c, s.unicode_value, s.unicode_digits, 88)
     elif s.going and not s.confirming:
-        do pixel_text(c, "Go to line:", 28, 580, 1)
-        if s.line_digits > 0: do pixel_number(c, s.line_value, 100, 580, 1) end
+        do pixel_text.draw(c, "Go to line:", 28, 580, 1)
+        if s.line_digits > 0: do pixel_text.draw_whole(c, s.line_value, 100, 580, 1) end
     elif s.opening and not s.confirming:
-        do pixel_text(c, "Open:", 28, 580, 1)
+        do pixel_text.draw(c, "Open:", 28, 580, 1)
         do notes_draw_query(c, s.path, s.path_count, notes_path_start(s.path, s.path_count), 70)
     elif s.finding and not s.confirming:
-        do pixel_text(c, "Find:", 28, 580, 1)
+        do pixel_text.draw(c, "Find:", 28, 580, 1)
         do notes_draw_query(c, query, s.query_count, 0, 70)
-        do pixel_text(c, "Enter next | Shift+Enter previous | Esc done", 570, 580, 1)
+        do pixel_text.draw(c, "Enter next | Shift+Enter previous | Esc done", 570, 580, 1)
     elif message == 7 or message == 8:
-        do pixel_text(c, "Sibling file:", 28, 580, 1)
-        let name = file_copy_name(f)
-        do pixel_text_buffer(c, name, 0, linux_nul_end(name, 0, buffer_length(name)), 112, 580, 1)
+        do pixel_text.draw(c, "Sibling file:", 28, 580, 1)
+        let name = file_io.copy_name(f)
+        do pixel_text.draw_buffer(c, name, 0, linux.nul_end(name, 0, buffer_length(name)), 112, 580, 1)
     elif s.confirming and (message != 5 or readonly):
         -- The close prompt's three forms, as message 5 words them: after any other message replaces message 5,
         -- and under message 5 itself on a read-only document, where the key list would say that Ctrl+S saves.
@@ -1202,10 +1202,10 @@ func notes_status(c, f, t, s, query):
         end
         if notes_recovery_current(s): closehelp = "Close pending: Y closes (recovery kept)" end
         if readonly: tail = " | Esc returns | Ctrl+Shift+S saves a copy" end
-        do pixel_text(c, closehelp, 28, 580, 1)
-        do pixel_text(c, tail, 28 + 6 * count(closehelp), 580, 1)
+        do pixel_text.draw(c, closehelp, 28, 580, 1)
+        do pixel_text.draw(c, tail, 28 + 6 * count(closehelp), 580, 1)
     else:
-        do pixel_text(c, "Ctrl+S save | Ctrl+O open | Ctrl+G line | Ctrl+X/C/V cut, copy, paste | Ctrl+Z/Y undo, redo | Ctrl+F find | Ctrl+Shift+U Unicode | Ctrl+Q close", 28, 580, 1)
+        do pixel_text.draw(c, "Ctrl+S save | Ctrl+O open | Ctrl+G line | Ctrl+X/C/V cut, copy, paste | Ctrl+Z/Y undo, redo | Ctrl+F find | Ctrl+Shift+U Unicode | Ctrl+Q close", 28, 580, 1)
     end
 end
 
@@ -1213,7 +1213,7 @@ end
 func notes_text_cut(c, text, x, y, cells):
     let i = 0
     while i < count(text) and i < cells:
-        do pixel_letter(c, pixel_glyph(get(text, i)), x + i * 6, y, 1, 0)
+        do pixel_text.draw_letter(c, pixel_text.glyph(get(text, i)), x + i * 6, y, 1, 0)
         i = i + 1
     end
 end
@@ -1225,65 +1225,65 @@ end
 -- the row's end, so the line keeps to its 130 characters (Notes's own names
 -- fit).
 func notes_draw_found(c, s):
-    let name = file_scan_name(s.scan)
+    let name = file_io.scan_name(s.scan)
     let copies = "Recovery copies from earlier sessions sit beside this file ("
     let newest = "). Newest: "
     if s.found_differs:
-        do x11_color(c, 16173151)
+        do x11.color(c, 16173151)
         copies = "Recovery copies beside this file ("
         newest = "). The newest differs from this file. Open "
     end
-    do pixel_text(c, copies, 28, 85, 1)
-    let x = pixel_number(c, s.found, 28 + 6 * count(copies), 85, 1)
-    do pixel_text(c, newest, x, 85, 1)
+    do pixel_text.draw(c, copies, 28, 85, 1)
+    let x = pixel_text.draw_whole(c, s.found, 28 + 6 * count(copies), 85, 1)
+    do pixel_text.draw(c, newest, x, 85, 1)
     x = x + 6 * count(newest)
-    let count = linux_nul_end(name, 0, buffer_length(name))
+    let count = linux.nul_end(name, 0, buffer_length(name))
     if count > floor((808 - x) / 6): count = floor((808 - x) / 6) end
-    do pixel_text_buffer(c, name, 0, count, x, 85, 1)
+    do pixel_text.draw_buffer(c, name, 0, count, x, 85, 1)
     x = x + 6 * count
     do notes_text_cut(c, "/recovery.txt", x, 85, floor((808 - x) / 6))
 end
 
 func notes_draw(c, f, t, s, recovery, query, blink):
     do notes_view(t, s)
-    do x11_color(c, 1054759)
-    do x11_rect(c, 0, 0, 900, 600)
-    do x11_color(c, 15265527)
-    do pixel_text(c, "Herbert Notes", 28, 24, 3)
-    do x11_color(c, 8820395)
-    do pixel_text(c, "PLAIN TEXT", 688, 39, 2)
-    do pixel_text(c, "File:", 28, 72, 1)
-    let pathcount = linux_nul_end(f.path, 0, buffer_length(f.path))
+    do x11.color(c, 1054759)
+    do x11.rect(c, 0, 0, 900, 600)
+    do x11.color(c, 15265527)
+    do pixel_text.draw(c, "Herbert Notes", 28, 24, 3)
+    do x11.color(c, 8820395)
+    do pixel_text.draw(c, "PLAIN TEXT", 688, 39, 2)
+    do pixel_text.draw(c, "File:", 28, 72, 1)
+    let pathcount = linux.nul_end(f.path, 0, buffer_length(f.path))
     if pathcount > 130: pathcount = 130 end
-    do pixel_text_buffer(c, f.path, 0, pathcount, 70, 72, 1)
-    do x11_color(c, 8820395)
+    do pixel_text.draw_buffer(c, f.path, 0, pathcount, 70, 72, 1)
+    do x11.color(c, 8820395)
     let recoverylabel = "Recovery: created on first edit; copies are kept until you remove them."
     if s.recovery_attempted:
         recoverylabel = "Recovery copy kept beside this file:"
         if s.recovery_result != 0:
-            do x11_color(c, 16173151)
+            do x11.color(c, 16173151)
             recoverylabel = "RECOVERY INCOMPLETE. Save or rescue. Attempted path:"
         end
-        do pixel_text_buffer(c, recovery.2, 0, linux_nul_end(recovery.2, 0, buffer_length(recovery.2)), 352, 85, 1)
+        do pixel_text.draw_buffer(c, recovery.2, 0, linux.nul_end(recovery.2, 0, buffer_length(recovery.2)), 352, 85, 1)
     end
     if s.found > 0 and not s.recovery_attempted:
         do notes_draw_found(c, s)
     else:
-        do pixel_text(c, recoverylabel, 28, 85, 1)
+        do pixel_text.draw(c, recoverylabel, 28, 85, 1)
     end
-    do x11_color(c, 2767956)
-    do x11_rect(c, 24, 96, 852, 428)
-    do x11_color(c, 1384240)
-    do x11_rect(c, 26, 98, 848, 424)
+    do x11.color(c, 2767956)
+    do x11.rect(c, 24, 96, 852, 428)
+    do x11.color(c, 1384240)
+    do x11.rect(c, 26, 98, 848, 424)
     let first = s.top
     if notes_selected(t, s):
-        do x11_color(c, 3033707)
+        do x11.color(c, 3033707)
         do notes_draw_marks(c, t, first, 0, notes_from(t, s), notes_to(t, s))
     elif s.finding and s.query_matched and not s.unicode_input and not s.confirming:
-        do x11_color(c, 6969880)
-        do notes_draw_marks(c, t, first, 0, text_cursor(t), text_cursor(t) + s.query_count)
+        do x11.color(c, 6969880)
+        do notes_draw_marks(c, t, first, 0, text_buffer.cursor(t), text_buffer.cursor(t) + s.query_count)
     end
-    do x11_color(c, 15265527)
+    do x11.color(c, 15265527)
     s.missing_glyphs = false
     do notes_draw_rows(c, t, s, first, 0)
     if s.finding and not s.unicode_input and not s.confirming:
@@ -1296,81 +1296,81 @@ func notes_draw(c, f, t, s, recovery, query, blink):
             s.missing_glyphs = true
         end
     end
-    if blink: do notes_caret(c, t, first, text_cursor(t), 0) end
+    if blink: do notes_caret(c, t, first, text_buffer.cursor(t), 0) end
     do notes_status(c, f, t, s, query)
     s.needs_draw = false
-    do x11_present(c)
+    do x11.present(c)
 end
 
 func notes_loop(c, t, s, recovery, query, event, lastblink):
     while true:
-        do x11_events(c)
-        do x11_serve(c)
+        do x11.events(c)
+        do x11_clipboard.serve(c)
         -- Accepted typing belongs to the document before a batched WM close is
         -- considered. In particular, a queued ordinary Y must not confirm discard.
         do notes_keys(c, t, s, recovery, query, event)
         do notes_checkpoint(recovery, s.doc, t, s)
-        if x11_closed(c): do notes_request_close(c, s.doc, t, s, recovery) end
-        let now = linux_clock_ms(c.clock)
-        do x11_need(not linux_error(now), "notes: monotonic clock failed\n")
+        if x11.closed(c): do notes_request_close(c, s.doc, t, s, recovery) end
+        let now = linux.clock_ms(c.clock)
+        do x11.need(not linux.is_error(now), "notes: monotonic clock failed\n")
         -- A drag held above or below the text scrolls one screen row per 50 ms;
         -- beside it, it scrolls nothing (notes_point).
         let held = s.dragging and (s.drag_y < 98 or s.drag_y >= 522)
         if held and now - s.scrolled_at >= 50:
             s.scrolled_at = now
-            do text_seek(t, notes_point(t, s, s.drag_x, s.drag_y))
+            do text_buffer.seek(t, notes_point(t, s, s.drag_x, s.drag_y))
             do notes_redraw(s)
         end
         let blink = floor(now / 500) % 2
         if s.needs_draw or blink != lastblink:
             do notes_draw(c, s.doc, t, s, recovery, query, blink == 0)
-        elif x11_exposed(c):
+        elif x11.exposed(c):
             -- Refresh the retained pixmap after uncovering/expose without rebuilding
             -- all glyphs. Repainting and blinking allocate no new objects.
-            do x11_present(c)
+            do x11.present(c)
         end
-        do x11_ack_expose(c)
+        do x11.ack_expose(c)
         let wait = 500 - now % 500
         if held and wait > 50: wait = 50 end
-        let waited = linux_poll(c.state.fd, c.poll, 1, wait)
-        do x11_need(not linux_error(waited) or waited == 0 - 4, "notes: input wait failed\n")
+        let waited = linux.poll(c.state.fd, c.poll, 1, wait)
+        do x11.need(not linux.is_error(waited) or waited == 0 - 4, "notes: input wait failed\n")
         lastblink = blink
     end
 end
 
 func main():
-    let args = linux_arguments()
-    let path = linux_argument(args, 1)
+    let args = linux.arguments()
+    let path = linux.argument(args, 1)
     if path == "": path = "notes.txt" end
-    if linux_argument(args, 2) != "": do linux_die("usage: notes [plain-text-file]\n") end
-    let opened = file_open(path, notes_capacity())
-    if file_status(opened) != 0:
-        let status = file_status(opened)
-        do file_close(opened)
-        if status == 0 - 27: do linux_die(concat("notes: file exceeds the ", notes_capacity(), "-byte limit. No file changed.\n")) end
-        if status == 0 - 40: do linux_die("notes: symbolic-link documents are refused. Open the intended regular file directly.\n") end
-        if status == 0 - 31: do linux_die("notes: multiply hardlinked documents are refused to preserve their link structure.\n") end
-        if status == 0 - 116: do linux_die("notes: file changed while opening. Try again after the other writer finishes.\n") end
-        do linux_die("notes: cannot open a regular, singly linked file owned by you (or its parent). No file changed.\n")
+    if linux.argument(args, 2) != "": do linux.die("usage: notes [plain-text-file]\n") end
+    let opened = file_io.open(path, notes_capacity())
+    if file_io.status(opened) != 0:
+        let status = file_io.status(opened)
+        do file_io.close(opened)
+        if status == 0 - 27: do linux.die(concat("notes: file exceeds the ", notes_capacity(), "-byte limit. No file changed.\n")) end
+        if status == 0 - 40: do linux.die("notes: symbolic-link documents are refused. Open the intended regular file directly.\n") end
+        if status == 0 - 31: do linux.die("notes: multiply hardlinked documents are refused to preserve their link structure.\n") end
+        if status == 0 - 116: do linux.die("notes: file changed while opening. Try again after the other writer finishes.\n") end
+        do linux.die("notes: cannot open a regular, singly linked file owned by you (or its parent). No file changed.\n")
     end
-    let t = text_buffer_history(notes_capacity(), 2 * notes_capacity())
+    let t = text_buffer.new_with_history(notes_capacity(), 2 * notes_capacity())
     -- Screen rows of the window's 70 columns, every 32nd remembered.
-    do text_wrap(t, 70, 32)
-    let loaded = text_load(t, opened.bytes, file_count(opened))
+    do text_buffer.wrap(t, 70, 32)
+    let loaded = text_buffer.load(t, opened.bytes, file_io.size(opened))
     if loaded != 0:
-        do file_close(opened)
-        do linux_die("notes: expected valid UTF-8 text, TAB and uniform LF or CRLF. Invalid encoding, controls and mixed endings are refused unchanged.\n")
+        do file_io.close(opened)
+        do linux.die("notes: expected valid UTF-8 text, TAB and uniform LF or CRLF. Invalid encoding, controls and mixed endings are refused unchanged.\n")
     end
     let f = opened
-    let s = NotesState(f, file_new(notes_capacity()), 0, false, false, 0, 0, false, false, 0, false, false, 0, false, false, false, 0, 0, false, linux_buffer(4096), 0, 0, 0 - 1, linux_buffer(65536), 0, false, 0, 0, 0, false, false, 0, 0, file_scan_new(), 0, false)
+    let s = NotesState(f, file_io.new(notes_capacity()), 0, false, false, 0, 0, false, false, 0, false, false, 0, false, false, false, 0, 0, false, linux.bytes(4096), 0, 0, 0 - 1, linux.bytes(65536), 0, false, 0, 0, 0, false, false, 0, 0, file_io.new_scan(), 0, false)
     do notes_recovery_scan(s)
-    let recovery = recovery_new(notes_capacity())
-    let query = linux_buffer(64)
+    let recovery = session_recovery.new(notes_capacity())
+    let query = linux.bytes(64)
     s.needs_draw = true
-    let c = x11_open(900, 600, "Herbert - Notes")
-    do x11_enable_text(c)
-    do x11_enable_clipboard(c, 65536)
-    do x11_enable_pointer(c)
-    let event = linux_buffer(16)
+    let c = x11.open(900, 600, "Herbert - Notes")
+    do x11.enable_text(c)
+    do x11_clipboard.enable(c, 65536)
+    do x11.enable_pointer(c)
+    let event = linux.bytes(16)
     return notes_loop(c, t, s, recovery, query, event, 0 - 1)
 end

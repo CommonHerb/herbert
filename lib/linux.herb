@@ -8,18 +8,18 @@
 -- https://man7.org/linux/man-pages/man5/proc_pid_environ.5.html
 
 -- Whether r, a result from Linux, is an error: -4095 to -1.
-func linux_error(r):
+func is_error(r):
     return (r | 0) < 0 and r >= 0 - 4095
 end
 
 -- The largest number there is, 2^63 - 1: for "more than any" and for what a sum
 -- must not pass.
-func linux_largest(): return 9223372036854775807 end
+func largest(): return 9223372036854775807 end
 
 -- The caller includes any desired newline; messages must never contain secrets.
--- It never comes back, so do linux_die(message) may end a function or an arm that
--- gives anything. So for linux_done and linux_fail.
-func linux_die(message):
+-- It never comes back, so do linux.die(message) may end a function or an arm that
+-- gives anything. So for linux.done and linux.fail.
+func die(message):
     do stderr_write(message)
     do process_exit(1)
 end
@@ -27,69 +27,69 @@ end
 -- A new buffer of exactly size zero bytes, in one block (buffer_fill, not a byte
 -- at a time). Its size never changes unless the caller appends or shortens.
 -- Take buffer_address only after the last append; growth can relocate storage.
-func linux_buffer(size):
+func bytes(size):
     let b = new_buffer()
     do buffer_fill(b, size, 0)
     return b
 end
 
 -- Whether size bytes from offset lie inside b. Neither may be below zero.
-func linux_range(b, offset, size):
+func in_range(b, offset, size):
     return (offset | 0) >= 0 and (size | 0) >= 0 and size <= buffer_length(b) - offset
 end
 
-func linux_require_range(b, offset, size):
-    if linux_range(b, offset, size):
+func require_range(b, offset, size):
+    if in_range(b, offset, size):
         return
     end
-    do linux_die("linux: byte-buffer range is outside its allocation\n")
+    do die("linux: byte-buffer range is outside its allocation\n")
 end
 
-func linux_u16(b, o):
-    do linux_require_range(b, o, 2)
+func u16(b, o):
+    do require_range(b, o, 2)
     return buffer_get(b, o) | (buffer_get(b, o + 1) << 8)
 end
 
-func linux_u32(b, o):
-    do linux_require_range(b, o, 4)
-    return linux_u16(b, o) | (linux_u16(b, o + 2) << 16)
+func u32(b, o):
+    do require_range(b, o, 4)
+    return u16(b, o) | (u16(b, o + 2) << 16)
 end
 
-func linux_u64(b, o):
-    do linux_require_range(b, o, 8)
-    return linux_u32(b, o) | (linux_u32(b, o + 4) << 32)
+func u64(b, o):
+    do require_range(b, o, 8)
+    return u32(b, o) | (u32(b, o + 4) << 32)
 end
 
 -- Field stores keep the low 16/32/64 bits, in little-endian byte order.
-func linux_put16(b, o, v):
-    do linux_require_range(b, o, 2)
+func put16(b, o, v):
+    do require_range(b, o, 2)
     do buffer_set(b, o, v & 255)
     do buffer_set(b, o + 1, (v >> 8) & 255)
 end
 
-func linux_put32(b, o, v):
-    do linux_require_range(b, o, 4)
-    do linux_put16(b, o, v)
-    do linux_put16(b, o + 2, v >> 16)
+func put32(b, o, v):
+    do require_range(b, o, 4)
+    do put16(b, o, v)
+    do put16(b, o + 2, v >> 16)
 end
 
-func linux_put64(b, o, v):
-    do linux_require_range(b, o, 8)
-    do linux_put32(b, o, v)
-    do linux_put32(b, o + 4, v >> 32)
+func put64(b, o, v):
+    do require_range(b, o, 8)
+    do put32(b, o, v)
+    do put32(b, o + 4, v >> 32)
 end
 
 -- Byte copy between spans, overlap-safe in either direction (buffer_copy moves
 -- backward when the destination lies inside the source above it). The range
 -- checks in front keep this function's own message for a bad span.
-func linux_copy(dst, offset, src, from, n):
-    do linux_require_range(dst, offset, n)
-    do linux_require_range(src, from, n)
+func copy(dst, offset, src, from, n):
+    do require_range(dst, offset, n)
+    do require_range(src, from, n)
     do buffer_copy(dst, offset, src, from, n)
 end
 
-func linux_text(dst, offset, s):
-    do linux_require_range(dst, offset, length(s))
+func put_text(dst, offset, s):
+    do require_range(dst, offset, length(s))
     let i = 0
     while i < length(s):
         do buffer_set(dst, offset + i, index(s, i))
@@ -97,25 +97,25 @@ func linux_text(dst, offset, s):
     end
 end
 
-func linux_cstring(s):
-    let b = linux_buffer(length(s) + 1)
-    do linux_text(b, 0, s)
+func cstring(s):
+    let b = bytes(length(s) + 1)
+    do put_text(b, 0, s)
     return b
 end
 
 -- Scratch buffer must have at least 16 bytes. Error is a raw -errno value.
-func linux_clock_ms(clockbuf):
-    do linux_require_range(clockbuf, 0, 16)
+func clock_ms(clockbuf):
+    do require_range(clockbuf, 0, 16)
     let result = linux_syscall6(228, 1, buffer_address(clockbuf), 0, 0, 0, 0)
-    if linux_error(result):
+    if is_error(result):
         return result
     end
-    return linux_u64(clockbuf, 0) * 1000 + floor(linux_u64(clockbuf, 8) / 1000000)
+    return u64(clockbuf, 0) * 1000 + floor(u64(clockbuf, 8) / 1000000)
 end
 
 -- n, a time to wait, as it is given to Linux, which reads 32 bits of it and no
 -- more: any number below zero is -1, no limit, and one past 2^31 - 1 is that.
-func linux_timeout(n):
+func timeout(n):
     if n < 0: return 0 - 1 end
     if n > 2147483647: return 2147483647 end
     return n
@@ -124,50 +124,50 @@ end
 -- Scratch buffer must have at least 8 bytes. Returns revents, zero on timeout
 -- (below zero: it waits without end), or raw -errno. EINTR is returned to the
 -- caller, which owns its deadline.
-func linux_poll(fd, pollbuf, events, timeout):
-    do linux_require_range(pollbuf, 0, 8)
-    do linux_put32(pollbuf, 0, fd)
-    do linux_put16(pollbuf, 4, events)
-    do linux_put16(pollbuf, 6, 0)
-    let result = linux_syscall6(7, buffer_address(pollbuf), 1, linux_timeout(timeout), 0, 0, 0)
-    if linux_error(result):
+func poll(fd, pollbuf, events, timeout):
+    do require_range(pollbuf, 0, 8)
+    do put32(pollbuf, 0, fd)
+    do put16(pollbuf, 4, events)
+    do put16(pollbuf, 6, 0)
+    let result = linux_syscall6(7, buffer_address(pollbuf), 1, timeout(timeout), 0, 0, 0)
+    if is_error(result):
         return result
     elif result == 0:
         return 0
     end
-    return linux_u16(pollbuf, 6)
+    return u16(pollbuf, 6)
 end
 
--- Waiting on several descriptors at once. linux_poll_entry writes pollfd entry
+-- Waiting on several descriptors at once. linux.poll_entry writes pollfd entry
 -- i of pollbuf (fd, events, revents cleared) and returns i + 1, the count so
--- far; linux_poll_many waits on the first count entries for at most timeout
+-- far; linux.poll_many waits on the first count entries for at most timeout
 -- ms (below zero: without end) and returns how many are ready, zero on timeout,
 -- or raw -errno. EINTR is returned to the caller, which owns its deadline. No
 -- allocation. i and count are held to the buffer before they are taken times 8,
 -- which for a number large enough goes round and comes out small.
-func linux_poll_entry(pollbuf, i, fd, events):
-    do linux_require_range(pollbuf, i, 8)
-    do linux_require_range(pollbuf, i * 8, 8)
-    do linux_put32(pollbuf, i * 8, fd)
-    do linux_put16(pollbuf, i * 8 + 4, events)
-    do linux_put16(pollbuf, i * 8 + 6, 0)
+func poll_entry(pollbuf, i, fd, events):
+    do require_range(pollbuf, i, 8)
+    do require_range(pollbuf, i * 8, 8)
+    do put32(pollbuf, i * 8, fd)
+    do put16(pollbuf, i * 8 + 4, events)
+    do put16(pollbuf, i * 8 + 6, 0)
     return i + 1
 end
 
-func linux_poll_many(pollbuf, count, timeout):
+func poll_many(pollbuf, count, timeout):
     if count < 0: count = 0 end
-    do linux_require_range(pollbuf, 0, count)
-    do linux_require_range(pollbuf, 0, count * 8)
-    return linux_syscall6(7, buffer_address(pollbuf), count, linux_timeout(timeout), 0, 0, 0)
+    do require_range(pollbuf, 0, count)
+    do require_range(pollbuf, 0, count * 8)
+    return linux_syscall6(7, buffer_address(pollbuf), count, timeout(timeout), 0, 0, 0)
 end
 
 -- Shared exact socket transfer: every retry, including partial progress and
 -- EINTR, shares one five-second monotonic deadline. No heap allocation here.
 -- Send uses MSG_NOSIGNAL|MSG_DONTWAIT; receive uses MSG_DONTWAIT.
-func linux_transfer(fd, b, offset, remaining, pollbuf, clockbuf, started, sending):
+func transfer(fd, b, offset, remaining, pollbuf, clockbuf, started, sending):
     while remaining != 0:
-        let now = linux_clock_ms(clockbuf)
-        if linux_error(now):
+        let now = clock_ms(clockbuf)
+        if is_error(now):
             return now
         elif now - started >= 5000:
             return 0 - 110
@@ -182,14 +182,14 @@ func linux_transfer(fd, b, offset, remaining, pollbuf, clockbuf, started, sendin
         end
         let result = linux_syscall6(number, fd, buffer_address(b) + offset, remaining, flags, 0, 0)
         if result == 0 - 11:
-            let waited = linux_poll(fd, pollbuf, events, 5000 - (now - started))
-            if linux_error(waited) and waited != 0 - 4:
+            let waited = poll(fd, pollbuf, events, 5000 - (now - started))
+            if is_error(waited) and waited != 0 - 4:
                 return waited
             elif waited != 0 - 4 and (waited & 32) != 0:
                 return 0 - 9
             end
         elif result != 0 - 4:
-            if linux_error(result):
+            if is_error(result):
                 return result
             elif result == 0:
                 return 0 - 104
@@ -204,33 +204,33 @@ end
 -- Connected stream sockets only. Zero means ALL requested bytes transferred;
 -- failure may follow partial progress, so callers must abandon the transaction.
 -- EOF before completion maps to -ECONNRESET (104), timeout to -ETIMEDOUT (110).
-func linux_send_all(fd, b, offset, count, pollbuf, clockbuf):
-    if not linux_range(b, offset, count):
+func send_all(fd, b, offset, count, pollbuf, clockbuf):
+    if not in_range(b, offset, count):
         return 0 - 22
     end
-    let started = linux_clock_ms(clockbuf)
-    if linux_error(started):
+    let started = clock_ms(clockbuf)
+    if is_error(started):
         return started
     end
-    return linux_transfer(fd, b, offset, count, pollbuf, clockbuf, started, true)
+    return transfer(fd, b, offset, count, pollbuf, clockbuf, started, true)
 end
 
-func linux_read_exact(fd, b, offset, count, pollbuf, clockbuf):
-    if not linux_range(b, offset, count):
+func read_exact(fd, b, offset, count, pollbuf, clockbuf):
+    if not in_range(b, offset, count):
         return 0 - 22
     end
-    let started = linux_clock_ms(clockbuf)
-    if linux_error(started):
+    let started = clock_ms(clockbuf)
+    if is_error(started):
         return started
     end
-    return linux_transfer(fd, b, offset, count, pollbuf, clockbuf, started, false)
+    return transfer(fd, b, offset, count, pollbuf, clockbuf, started, false)
 end
 
-func linux_read_file_loop(fd, b, used, cap):
+func read_file_loop(fd, b, used, cap):
     while true:
         let result = linux_syscall6(0, fd, buffer_address(b) + used, cap + 1 - used, 0, 0, 0)
         if result != 0 - 4:
-            if linux_error(result):
+            if is_error(result):
                 return (result, used)
             elif result == 0:
                 return (0, used)
@@ -244,29 +244,29 @@ end
 
 -- Startup whole-file reader for regular files and /proc/self/environ; path is a
 -- string. Returns (status, buffer, count), the buffer holding the count bytes
--- read and no more, so linux_print and freeze give the file as it is. A file
+-- read and no more, so linux.write_out and freeze give the file as it is. A file
 -- that opens takes cap + 1 bytes of heap, however small it is: the spare byte
 -- probes EOF at exact capacity; oversize is -EFBIG (27), never truncation.
 -- Errors preserve count for diagnosis, but content is usable only on status 0.
 -- This bounds memory, not blocking duration; do not use it for sockets/FIFOs.
-func linux_read_file(path, cap):
+func read_file(path, cap):
     if cap < 0:
         return (0 - 22, new_buffer(), 0)
     end
-    let pathname = linux_cstring(path)
+    let pathname = cstring(path)
     -- Linux would take the name to end at a NUL in it, and open another file.
-    if linux_nul_end(pathname, 0, length(path)) < length(path): return (0 - 22, new_buffer(), 0) end
+    if nul_end(pathname, 0, length(path)) < length(path): return (0 - 22, new_buffer(), 0) end
     let fd = linux_syscall6(2, buffer_address(pathname), 524288, 0, 0, 0, 0)
-    if linux_error(fd):
+    if is_error(fd):
         return (fd, new_buffer(), 0)
     end
-    let b = linux_buffer(cap + 1)
-    let incoming = linux_read_file_loop(fd, b, 0, cap)
+    let b = bytes(cap + 1)
+    let incoming = read_file_loop(fd, b, 0, cap)
     do shorten(b, incoming.1)
     let closed = linux_syscall6(3, fd, 0, 0, 0, 0, 0)
     if incoming.0 != 0:
         return (incoming.0, b, incoming.1)
-    elif linux_error(closed):
+    elif is_error(closed):
         return (closed, b, incoming.1)
     end
     return (0, b, incoming.1)
@@ -274,15 +274,15 @@ end
 
 -- Read the exec-time environment once. Never print these potentially secret
 -- bytes.
-func linux_environment():
-    let incoming = linux_read_file("/proc/self/environ", 1048576)
+func environment():
+    let incoming = read_file("/proc/self/environ", 1048576)
     if incoming.0 != 0:
-        do linux_die("linux: cannot read the process environment\n")
+        do die("linux: cannot read the process environment\n")
     end
     return incoming.1
 end
 
-func linux_nul_end(b, from, limit):
+func nul_end(b, from, limit):
     if from < 0: return limit end
     while from < limit:
         if buffer_get(b, from) == 0: return from end
@@ -291,7 +291,7 @@ func linux_nul_end(b, from, limit):
     return limit
 end
 
-func linux_name_matches(b, offset, limit, name, i):
+func name_matches(b, offset, limit, name, i):
     while i < length(name):
         if offset + i >= limit: return false end
         if buffer_get(b, offset + i) != index(name, i): return false end
@@ -300,7 +300,7 @@ func linux_name_matches(b, offset, limit, name, i):
     return offset + i < limit and buffer_get(b, offset + i) == 61
 end
 
-func linux_string_loop(b, from, limit, out):
+func string_loop(b, from, limit, out):
     while from < limit:
         do append(out, buffer_get(b, from))
         from = from + 1
@@ -310,44 +310,44 @@ end
 
 -- Startup lookup only; absent and empty values both return the empty string.
 -- Scans without allocation, then copies only the first matching value.
-func linux_env(env, name):
+func env(env, name):
     let offset = 0
     while offset < buffer_length(env):
         if buffer_get(env, offset) == 0: return "" end
-        let limit = linux_nul_end(env, offset, buffer_length(env))
-        if linux_name_matches(env, offset, limit, name, 0):
-            return linux_string_loop(env, offset + length(name) + 1, limit, new_buffer())
+        let limit = nul_end(env, offset, buffer_length(env))
+        if name_matches(env, offset, limit, name, 0):
+            return string_loop(env, offset + length(name) + 1, limit, new_buffer())
         end
         offset = limit + 1
     end
     return ""
 end
 
-func linux_hostname():
-    let b = linux_buffer(390)
+func hostname():
+    let b = bytes(390)
     let result = linux_syscall6(63, buffer_address(b), 0, 0, 0, 0, 0)
-    if linux_error(result):
-        do linux_die("linux: cannot read the host name\n")
+    if is_error(result):
+        do die("linux: cannot read the host name\n")
     end
-    return linux_string_loop(b, 65, linux_nul_end(b, 65, 130), new_buffer())
+    return string_loop(b, 65, nul_end(b, 65, 130), new_buffer())
 end
 
 -- Startup-only argument access. Linux exposes NUL-separated argv in procfs.
 -- Read once and reuse; returned strings are allocated only for requested args.
-func linux_arguments():
-    let incoming = linux_read_file("/proc/self/cmdline", 65536)
+func arguments():
+    let incoming = read_file("/proc/self/cmdline", 65536)
     if incoming.0 != 0:
-        do linux_die("linux: cannot read program arguments\n")
+        do die("linux: cannot read program arguments\n")
     end
     return (incoming.1, incoming.2)
 end
 
-func linux_argument(args, wanted):
+func argument(args, wanted):
     let current = 0
     let offset = 0
     while offset < args.1:
-        let limit = linux_nul_end(args.0, offset, args.1)
-        if wanted == current: return linux_string_loop(args.0, offset, limit, new_buffer()) end
+        let limit = nul_end(args.0, offset, args.1)
+        if wanted == current: return string_loop(args.0, offset, limit, new_buffer()) end
         current = current + 1
         offset = limit + 1
     end
@@ -356,170 +356,170 @@ end
 
 -- Write n in digits, a minus sign first when it is below zero, into
 -- caller-owned storage; return the next offset.
-func linux_decimal(b, offset, n):
-    if n >= 0: return linux_digits(b, offset, n) end
-    do linux_require_range(b, offset, 1)
+func put_whole(b, offset, n):
+    if n >= 0: return digits(b, offset, n) end
+    do require_range(b, offset, 1)
     do buffer_set(b, offset, '-')
-    return linux_digits(b, offset + 1, 0 - n)
+    return digits(b, offset + 1, 0 - n)
 end
 
 -- The digits of a size: a number not below zero, or 0 - n for one that is. That
 -- of the smallest number, 2^63, is below zero as an int, so it is not divided by
 -- 10 as it stands: half of it by 5 is the same.
-func linux_digits(b, offset, size):
+func digits(b, offset, size):
     let tenth = floor((size >> 1) / 5)
     let at = offset
-    if tenth != 0: at = linux_digits(b, offset, tenth) end
-    do linux_require_range(b, at, 1)
+    if tenth != 0: at = digits(b, offset, tenth) end
+    do require_range(b, at, 1)
     do buffer_set(b, at, '0' + size - tenth * 10)
     return at + 1
 end
 
--- How many arguments args (as linux_arguments gives it) holds, the program's
--- own name included: 1 when it was given none. linux_argument(args, k) is ""
+-- How many arguments args (as linux.arguments gives it) holds, the program's
+-- own name included: 1 when it was given none. linux.argument(args, k) is ""
 -- both past the last argument and for an empty one; this tells them apart.
-func linux_argument_count(args):
+func argument_count(args):
     let total = 0
     let offset = 0
     while offset < args.1:
-        offset = linux_nul_end(args.0, offset, args.1) + 1
+        offset = nul_end(args.0, offset, args.1) + 1
         total = total + 1
     end
     return total
 end
 
 -- Microseconds on the monotonic clock, through clockbuf (at least 16 bytes),
--- or raw -errno: linux_clock_ms finer.
-func linux_clock_us(clockbuf):
-    do linux_require_range(clockbuf, 0, 16)
+-- or raw -errno: linux.clock_ms finer.
+func clock_us(clockbuf):
+    do require_range(clockbuf, 0, 16)
     let result = linux_syscall6(228, 1, buffer_address(clockbuf), 0, 0, 0, 0)
-    if linux_error(result): return result end
-    return linux_u64(clockbuf, 0) * 1000000 + floor(linux_u64(clockbuf, 8) / 1000)
+    if is_error(result): return result end
+    return u64(clockbuf, 0) * 1000000 + floor(u64(clockbuf, 8) / 1000)
 end
 
 -- Linux's numbers by name. Flags (x86-64 UAPI): open's (O_RDONLY is 0, so a
 -- file opened to read needs only these), socket's, send and receive's, the
 -- socket options used here, and the file-type bits of a stat's st_mode.
-func linux_o_nonblock(): return 2048 end
-func linux_o_cloexec(): return 524288 end
-func linux_af_inet(): return 2 end
-func linux_sock_stream(): return 1 end
-func linux_sock_nonblock(): return 2048 end
-func linux_sock_cloexec(): return 524288 end
-func linux_ipproto_tcp(): return 6 end
-func linux_sol_socket(): return 1 end
-func linux_so_reuseaddr(): return 2 end
-func linux_so_error(): return 4 end
-func linux_msg_dontwait(): return 64 end
-func linux_msg_nosignal(): return 16384 end
-func linux_s_ifmt(): return 61440 end
-func linux_s_ifreg(): return 32768 end
+func o_nonblock(): return 2048 end
+func o_cloexec(): return 524288 end
+func af_inet(): return 2 end
+func sock_stream(): return 1 end
+func sock_nonblock(): return 2048 end
+func sock_cloexec(): return 524288 end
+func ipproto_tcp(): return 6 end
+func sol_socket(): return 1 end
+func so_reuseaddr(): return 2 end
+func so_error(): return 4 end
+func msg_dontwait(): return 64 end
+func msg_nosignal(): return 16384 end
+func s_ifmt(): return 61440 end
+func s_ifreg(): return 32768 end
 
 -- The system calls, one each, by name (x86-64 numbers from the kernel's
 -- syscall_64.tbl), their arguments in the order of their man pages and passed
 -- through unchanged. Each returns what Linux returns: a count or descriptor,
--- or raw -errno (test it with linux_error). A buffer span given to Linux is
--- checked first, as linux_poll does; a path is a NUL-terminated buffer (see
--- linux_cstring). EINTR is returned to the caller. None allocates.
+-- or raw -errno (test it with linux.is_error). A buffer span given to Linux is
+-- checked first, as linux.poll does; a path is a NUL-terminated buffer (see
+-- linux.cstring). EINTR is returned to the caller. None allocates.
 -- https://man7.org/linux/man-pages/man2/syscalls.2.html
 
 -- open(2): a descriptor for path.
-func linux_open(path, flags, mode):
-    do linux_require_range(path, 0, 1)
+func open(path, flags, mode):
+    do require_range(path, 0, 1)
     return linux_syscall6(2, buffer_address(path), flags, mode, 0, 0, 0)
 end
 
 -- read(2): up to count bytes from fd into b at at; the count read, 0 at the end.
-func linux_read(fd, b, at, count):
-    do linux_require_range(b, at, count)
+func read(fd, b, at, count):
+    do require_range(b, at, count)
     return linux_syscall6(0, fd, buffer_address(b) + at, count, 0, 0, 0)
 end
 
 -- write(2): up to count bytes of b from at to fd; the count written.
-func linux_write(fd, b, at, count):
-    do linux_require_range(b, at, count)
+func write_some(fd, b, at, count):
+    do require_range(b, at, count)
     return linux_syscall6(1, fd, buffer_address(b) + at, count, 0, 0, 0)
 end
 
 -- close(2). Linux frees the descriptor even when it reports an error.
-func linux_close(fd): return linux_syscall6(3, fd, 0, 0, 0, 0, 0) end
+func close(fd): return linux_syscall6(3, fd, 0, 0, 0, 0, 0) end
 
 -- fstat(2): fd's struct stat (144 bytes) into answer; st_mode is the 32-bit
 -- field at 24.
-func linux_fstat(fd, answer):
-    do linux_require_range(answer, 0, 144)
+func fstat(fd, answer):
+    do require_range(answer, 0, 144)
     return linux_syscall6(5, fd, buffer_address(answer), 0, 0, 0, 0)
 end
 
 -- statfs(2): the struct statfs (120 bytes) of the file system holding path,
 -- into answer.
-func linux_statfs(path, answer):
-    do linux_require_range(path, 0, 1)
-    do linux_require_range(answer, 0, 120)
+func statfs(path, answer):
+    do require_range(path, 0, 1)
+    do require_range(answer, 0, 120)
     return linux_syscall6(137, buffer_address(path), buffer_address(answer), 0, 0, 0, 0)
 end
 
--- socket(2): a descriptor; kind is the type, with linux_sock_nonblock() and
--- linux_sock_cloexec() or-ed in as wanted.
-func linux_socket(domain, kind, protocol): return linux_syscall6(41, domain, kind, protocol, 0, 0, 0) end
+-- socket(2): a descriptor; kind is the type, with linux.sock_nonblock() and
+-- linux.sock_cloexec() or-ed in as wanted.
+func socket(domain, kind, protocol): return linux_syscall6(41, domain, kind, protocol, 0, 0, 0) end
 
 -- connect(2) and bind(2) to the first size bytes of address (a sockaddr_in is
--- 16; net_sockaddr fills one).
-func linux_connect(fd, address, size):
-    do linux_require_range(address, 0, size)
+-- 16; net.sockaddr fills one).
+func connect(fd, address, size):
+    do require_range(address, 0, size)
     return linux_syscall6(42, fd, buffer_address(address), size, 0, 0, 0)
 end
 
-func linux_bind(fd, address, size):
-    do linux_require_range(address, 0, size)
+func bind(fd, address, size):
+    do require_range(address, 0, size)
     return linux_syscall6(49, fd, buffer_address(address), size, 0, 0, 0)
 end
 
 -- listen(2), with a queue of backlog.
-func linux_listen(fd, backlog): return linux_syscall6(50, fd, backlog, 0, 0, 0, 0) end
+func listen(fd, backlog): return linux_syscall6(50, fd, backlog, 0, 0, 0, 0) end
 
 -- accept4(2): a descriptor for the next connection, its address into address
 -- and that address's length into size (4 bytes), which the caller first sets
--- to the room in address (linux_put32(size, 0, 16)).
-func linux_accept(fd, address, size, flags):
-    do linux_require_range(size, 0, 4)
-    do linux_require_range(address, 0, linux_u32(size, 0))
+-- to the room in address (linux.put32(size, 0, 16)).
+func accept(fd, address, size, flags):
+    do require_range(size, 0, 4)
+    do require_range(address, 0, u32(size, 0))
     return linux_syscall6(288, fd, buffer_address(address), buffer_address(size), flags, 0, 0)
 end
 
 -- send and receive on a connected socket, sendto(2) and recvfrom(2) with no
--- address: count bytes of b from at, with flags (linux_msg_dontwait(),
--- linux_msg_nosignal()). The count sent or received; 0 received at the end.
-func linux_send(fd, b, at, count, flags):
-    do linux_require_range(b, at, count)
+-- address: count bytes of b from at, with flags (linux.msg_dontwait(),
+-- linux.msg_nosignal()). The count sent or received; 0 received at the end.
+func send(fd, b, at, count, flags):
+    do require_range(b, at, count)
     return linux_syscall6(44, fd, buffer_address(b) + at, count, flags, 0, 0)
 end
 
-func linux_receive(fd, b, at, count, flags):
-    do linux_require_range(b, at, count)
+func receive(fd, b, at, count, flags):
+    do require_range(b, at, count)
     return linux_syscall6(45, fd, buffer_address(b) + at, count, flags, 0, 0)
 end
 
 -- setsockopt(2) of a 32-bit option: value is put into the first 4 bytes of b,
 -- which is passed as the option.
-func linux_set_option(fd, level, name, b, value):
-    do linux_put32(b, 0, value)
+func set_option(fd, level, name, b, value):
+    do put32(b, 0, value)
     return linux_syscall6(54, fd, level, name, buffer_address(b), 4, 0)
 end
 
 -- getsockopt(2) of a 32-bit option, through b (8 bytes): the option's room
 -- (zeroed first) at 0 and its length (set to 4 first) at 4. Then the value is
--- linux_u32(b, 0).
-func linux_get_option(fd, level, name, b):
-    do linux_put32(b, 0, 0)
-    do linux_put32(b, 4, 4)
+-- linux.u32(b, 0).
+func get_option(fd, level, name, b):
+    do put32(b, 0, 0)
+    do put32(b, 4, 4)
     return linux_syscall6(55, fd, level, name, buffer_address(b), buffer_address(b) + 4, 0)
 end
 
 -- nanosleep(2) for the struct timespec in timespec (16 bytes: seconds, then
 -- nanoseconds); 0, or raw -errno (EINTR when a signal ends it early).
-func linux_sleep(timespec):
-    do linux_require_range(timespec, 0, 16)
+func sleep(timespec):
+    do require_range(timespec, 0, 16)
     return linux_syscall6(35, buffer_address(timespec), 0, 0, 0, 0, 0)
 end
 
@@ -529,11 +529,11 @@ end
 -- it. A span outside b stops the program before a byte is written; a count
 -- of 0 writes nothing, asks nothing and is 0 wherever at is. Nothing is
 -- allocated.
-func linux_write_all(fd, b, at, count):
+func write_all(fd, b, at, count):
     while count != 0:
-        let n = linux_write(fd, b, at, count)
+        let n = write_some(fd, b, at, count)
         if n == 0: return 0 - 5 end
-        if not linux_error(n):
+        if not is_error(n):
             at = at + n
             count = count - n
         elif n != 0 - 4:
@@ -545,42 +545,42 @@ end
 
 -- All that buffer b holds to standard output, with no copy. A write that
 -- fails ends the program with status 1 and no message, as flogger's does.
-func linux_print(b):
-    if linux_write_all(1, b, 0, buffer_length(b)) != 0: do process_exit(1) end
+func write_out(b):
+    if write_all(1, b, 0, buffer_length(b)) != 0: do process_exit(1) end
 end
 
--- What stdin_read() gave, as its text: linux_input(stdin_read(), message) in
--- main. A read that failed ends the program as linux_die(message) does.
-func linux_input(read, message):
-    if read.0 != 0: do linux_die(message) end
+-- What stdin_read() gave, as its text: linux.input(stdin_read(), message) in
+-- main. A read that failed ends the program as linux.die(message) does.
+func input(read, message):
+    if read.0 != 0: do die(message) end
     return read.1
 end
 
--- text to standard output, then the end of the program with status 0: linux_die
+-- text to standard output, then the end of the program with status 0: linux.die
 -- for a program that is done. A write that fails ends the program with status 1
 -- and no message, as flogger's does.
-func linux_done(text):
+func done(text):
     do flogger(text)
     do process_exit(0)
 end
 
 -- The name this program was started by, without the folders in front of it:
 -- "election" for ./build/election. "" when Linux will not say. Allocates.
-func linux_program_name():
-    let b = linux_buffer(4096)
-    let fd = linux_open(linux_cstring("/proc/self/cmdline"), linux_o_cloexec(), 0)
-    do linux_read(fd, b, 0, 4096)
-    do linux_close(fd)
-    let stop = linux_nul_end(b, 0, 4096)
+func program_name():
+    let b = bytes(4096)
+    let fd = open(cstring("/proc/self/cmdline"), o_cloexec(), 0)
+    do read(fd, b, 0, 4096)
+    do close(fd)
+    let stop = nul_end(b, 0, 4096)
     let from = stop
     while from > 0 and buffer_get(b, from - 1) != '/': from = from - 1 end
-    return linux_string_loop(b, from, stop, new_buffer())
+    return string_loop(b, from, stop, new_buffer())
 end
 
 -- What an everyday program says when it cannot go on: "NAME: message" and a
 -- newline on standard error, NAME being the program's own, and the end of the
 -- program with status 1. The stops of the everyday library all go through it.
-func linux_fail(message): do linux_die(concat(linux_one_line(linux_program_name()), ": ", linux_one_line(message), "\n")) end
+func fail(message): do die(concat(one_line(program_name()), ": ", one_line(message), "\n")) end
 
 -- s on one line, whatever is in it: what a screen would obey and not show is
 -- written as the language writes it, byte by byte, \n or \x1b, so a stop that shows
@@ -588,7 +588,7 @@ func linux_fail(message): do linux_die(concat(linux_one_line(linux_program_name(
 -- 32, and 127; a byte that is part of no letter; the letters U+0080 to U+009F, of
 -- which U+009B is an Escape and its [ in one; and those that break a line or turn
 -- the rest of it round. All others stay. Allocates.
-func linux_one_line(s):
+func one_line(s):
     let b = new_buffer()
     let i = 0
     while i < length(s):
@@ -598,7 +598,7 @@ func linux_one_line(s):
             i = i + 1
             continue
         end
-        let stop = linux_letter_end(s, i)
+        let stop = letter_end(s, i)
         if c == '\n':
             do extend(b, "\\n")
         elif c == '\r':
@@ -607,7 +607,7 @@ func linux_one_line(s):
             do extend(b, "\\t")
         elif c == 0:
             do extend(b, "\\0")
-        elif c < 32 or c == 127 or stop == i or linux_obeyed(slice(s, i, stop)):
+        elif c < 32 or c == 127 or stop == i or obeyed(slice(s, i, stop)):
             if stop == i: stop = i + 1 end
             for d in slice(s, i, stop):
                 do extend(b, "\\x", slice("0123456789abcdef", (d >> 4), (d >> 4) + 1), slice("0123456789abcdef", (d & 15), (d & 15) + 1))
@@ -623,20 +623,20 @@ end
 -- Where the letter of UTF-8 that begins at at in s ends; at itself when none
 -- does: one cut short, longer than it need be, half of a pair, or past the last
 -- letter there is (RFC 3629).
-func linux_letter_end(s, at):
+func letter_end(s, at):
     let a = index(s, at)
     if a < 128: return at + 1 end
-    let size = linux_letter_size(a)
+    let size = letter_size(a)
     if size == 0 or at + size > length(s): return at end
     for c in slice(s, at + 1, at + size):
         if c < 128 or c > 191: return at end
     end
-    if not linux_letter_pair(a, index(s, at + 1)): return at end
+    if not letter_pair(a, index(s, at + 1)): return at end
     return at + size
 end
 
 -- The size of a letter past ASCII from its first byte, or zero for a stray byte.
-func linux_letter_size(a):
+func letter_size(a):
     if a < 194 or a > 244: return 0 end
     if a < 224: return 2 end
     if a < 240: return 3 end
@@ -645,13 +645,13 @@ end
 
 -- Given a start and a continuation, rule out longer spellings, halves of
 -- pairs and numbers past U+10FFFF. The window reads these bytes one at a time.
-func linux_letter_pair(a, b):
+func letter_pair(a, b):
     return not ((a == 224 and b < 160) or (a == 237 and b >= 160) or (a == 240 and b < 144) or (a == 244 and b >= 144))
 end
 
 -- C1 controls, the two line separators and all the Unicode direction controls:
 -- three marks, U+202A to U+202E and U+2066 to U+2069.
-func linux_obeyed(letter):
+func obeyed(letter):
     if letter == "\xd8\x9c" or letter == "\xe2\x80\x8e" or letter == "\xe2\x80\x8f": return true end
     if length(letter) == 2: return index(letter, 0) == 194 and index(letter, 1) < 160 end
     if length(letter) != 3 or index(letter, 0) != 226: return false end

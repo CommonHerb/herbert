@@ -144,7 +144,7 @@ end
 - `use deck, text` comes first in a file, above everything else (`ERR 222`), and names the files it uses. `deck.name(card)` is then what `deck.herb` calls `name`, `deck.size` its constant, `deck.Card(...)` makes its record, and `array(deck.Card)` is a type.
 - `use name, Card from deck` lets those two stand alone in this file, `name(card)`, and `deck.size` with its file.
 - A file sees the functions, records and constants of the files that it names itself, and not of those that they name. Two may use each other. A `main` in a file that another uses is not the program's and is never called.
-- **A plain name means, in this order:** what its own file makes; what a line `use ... from` gives it; the language's word. Never what some other file makes: a `find` in your program does not change what `find` is in `deck.herb`. (The library's functions still have their file's name in front, `text_split`. Call those as they stand, with `use text` first. For as long as they do, a plain name that means nothing else is looked for in the files that this one names, so `name(card)` would be found as well; write `deck.name(card)`, which will go on working.)
+- **A plain name means, in this order:** what its own file makes; what a line `use ... from` gives it; the language's word. Never what some other file makes: a `find` in your program does not change what `find` is in `deck.herb`. And a function of your own that has a library function's name is the one that a call without the file means, inside itself too: in `func lines(path)`, `lines(path)` calls itself, for ever, where `files.lines(path)` was meant.
 - A file is called by its name without the `.herb`, so that is one word, of letters, digits and `_`, and none of the language's own; and no two files of a program have the same name (`ERR 483`). The program's own file may have any other name, `my-notes.herb` too, but not that of another file that the program is made of: one called `text.herb` can use neither the library's `text` nor its `files`, which uses `text`.
 - A local may have a file's name, as `text` often does, as long as its function reads and calls nothing with `text.` in front (`ERR 481`); a type, `array(text.Line)`, does no harm. What a file makes itself, but for `func main`, may not be called as a file that it uses (`ERR 481`).
 - A refusal names the file, `deck.herb line 9: ...`, and so does a program that stops: `herbert: deck.herb line 9: division by zero`. A file of which a program needs nothing leaves nothing in it.
@@ -460,10 +460,10 @@ The last ones have an empty array. A function that calls itself goes through a t
 - `buffer_set(b, i, v)` replaces an existing byte, checks the index and 0..255 value, and returns the written byte. It does not grow or allocate. Aliases see mutation; strings previously obtained with `freeze` remain independent copies.
 - `buffer_copy(dst, at, src, from, n)` moves `n` bytes from `src[from..from+n)` to `dst[at..at+n)` and returns `n`. Both spans must lie inside each buffer's initialized length; both are checked before any byte moves, the destination first, and a span outside its buffer is a located fault in the `get` wording, naming the first position of the span outside the buffer and that buffer's count. `n = 0` is allowed and moves nothing (`at` or `from` may then equal the length, never exceed it). An `n` below zero stops the program as well, and the position named is then the buffer's length. Overlapping spans within one buffer, or through aliases, are moved correctly in either direction. It does not grow or allocate. It is the one call that moves bytes from a buffer into a buffer; a string's bytes go in with `extend` (Text, below), by way of a second buffer when they belong in the middle.
 - `buffer_fill(b, n, v)` appends `n` copies of the byte `v` to `b` and returns `n`: what `n` calls of `append(b, v)` would leave, byte for byte, in one step, and so the way to a buffer of a fixed length. `v` must be 0..255 and is checked first, whether or not `n` is zero; a bad value is the located fault in the `append` wording. `n = 0` changes nothing. When the length plus `n` exceeds the capacity, one new storage of `max(2 * capacity, length + n)` bytes is taken and the old bytes moved over, so a fresh buffer filled once with 4 bytes or more takes its size once. A count below zero stops the program in `get`'s words, `position -1 out of range (count C)`, `C` being the length. Storage past the heap ends the process as `append` would, with the out-of-memory message and exit status 1. Aliases see the new length and bytes; `buffer_address` may change, as after `append`.
-- `buffer_address(b)` gives the address of `b`'s bytes as an integer. This is **unsafe**: `b` has its bytes elsewhere once it has grown, so take the address again then. Written straight into a call of `linux_syscall6`, alone or with something added to it, the address is good for that call, also of a buffer that no name holds: `linux_syscall6(2, buffer_address(linux_cstring(path)), 0, 0, 0, 0, 0)`. Put anywhere else, into a name, a buffer (a list of arguments, an io vector) or another function's hands, it keeps the bytes it leads to for the whole run, whatever becomes of `b`. So where Linux goes on using an address after the call has come back, give it a name first; the calls that always do (mmap, a new process on a stack of its own, set_tid_address and their like) keep it by themselves, but only when their number is written there as a number, `218`, or as a constant that is one: a sum, a letter or a name of `let` in its place is taken for any other call, so there too give the address a name first. An empty buffer's address leads to nothing.
-- `linux_syscall6(number, a1, a2, a3, a4, a5, a6)` performs the raw Linux/x86-64 system call, returning its 64-bit result. All seven arguments are integers. **Unsafe**: Linux can access or change memory at supplied addresses; the primitive does not validate pointer spans or update buffer lengths. An error is a number from -4095 to -1, Linux's errno with a minus sign: ask `r < 0`, or lib's `linux_error(r)`. A program that splits in two (57, fork) goes on in both, each with memory of its own. Where the two share it (58, vfork) the new one may only start a program or end: what it made would be given out twice.
+- `buffer_address(b)` gives the address of `b`'s bytes as an integer. This is **unsafe**: `b` has its bytes elsewhere once it has grown, so take the address again then. Written straight into a call of `linux_syscall6`, alone or with something added to it, the address is good for that call, also of a buffer that no name holds: `linux_syscall6(2, buffer_address(linux.cstring(path)), 0, 0, 0, 0, 0)`. Put anywhere else, into a name, a buffer (a list of arguments, an io vector) or another function's hands, it keeps the bytes it leads to for the whole run, whatever becomes of `b`. So where Linux goes on using an address after the call has come back, give it a name first; the calls that always do (mmap, a new process on a stack of its own, set_tid_address and their like) keep it by themselves, but only when their number is written there as a number, `218`, or as a constant that is one: a sum, a letter or a name of `let` in its place is taken for any other call, so there too give the address a name first. An empty buffer's address leads to nothing.
+- `linux_syscall6(number, a1, a2, a3, a4, a5, a6)` performs the raw Linux/x86-64 system call, returning its 64-bit result. All seven arguments are integers. **Unsafe**: Linux can access or change memory at supplied addresses; the primitive does not validate pointer spans or update buffer lengths. An error is a number from -4095 to -1, Linux's errno with a minus sign: ask `r < 0`, or lib's `linux.is_error(r)`. A program that splits in two (57, fork) goes on in both, each with memory of its own. Where the two share it (58, vfork) the new one may only start a program or end: what it made would be given out twice.
 
-A buffer that Linux, `buffer_set` or `buffer_copy` writes into needs its full length first: `buffer_fill(b, n, 0)`, or lib `linux_buffer(n)`. To use it again, write its bytes in place, or `shorten` it and `extend` it (Text, below); that is faster than a new one each time, but a new one does no harm (Memory, below). `freeze` copies, so it is no view of a buffer that goes on changing. The support library built on these builtins is described in [lib/README.md](../lib/README.md).
+A buffer that Linux, `buffer_set` or `buffer_copy` writes into needs its full length first: `buffer_fill(b, n, 0)`, or lib `linux.bytes(n)`. To use it again, write its bytes in place, or `shorten` it and `extend` it (Text, below); that is faster than a new one each time, but a new one does no harm (Memory, below). `freeze` copies, so it is no view of a buffer that goes on changing. The support library built on these builtins is described in [lib/README.md](../lib/README.md).
 
 **Text.** Strings are read and cut; buffers are written. The pieces are those of section 1, 1 to 64 of them (`ERR 420`).
 
@@ -484,11 +484,11 @@ The rest is for whoever counts bytes or milliseconds:
 - **How much.** A text takes its bytes, in steps of 8; a buffer some 32 more; an array 24 bytes and 8 for each word of its items (a string is 2 words, a tuple its parts together, anything else 1); a record 24 and 8 for each word of its fields; a map some 350, and for each key 24 to 40 and 8 for each word of the key and its value. What grew a little at a time can have room for as much again.
 - **How long.** A record, a small array or a short text is made in 10 to 30 ns. When some 128 MiB have been made since the last time, or twice what is in use, or an eighth of the most the heap ever took, whichever is most, the program stands still while it looks for what it can still reach: some 2 ms with little in use, 5 to 25 with 100,000 texts or records, 40 to 300 with a million, 2 seconds with forty million, and 10 to 25 ms more for each GB of the most the heap ever took. One text or buffer counts as one thing, however large, and so does an array or a map of numbers. Most small tools never come to that. A program that keeps hundreds of thousands of things and must never pause keeps them as numbers, in arrays, or makes nothing new at each step: `shorten` a buffer, then `extend` it with text and numbers. (Times are from one development machine with nothing else to do.)
 - **The heap** is 3.5 GiB of address space, and 96 MiB more in which the program notes what is in use, asked for at the start by a program that makes something or reads input. Where that much is not to be had, the program stops with `herbert: cannot reserve the 3.5 GiB heap` and status 1, before `main` runs. (Both messages are best effort, as in §4(a).) Real memory is taken as it is used, and kept until the program ends: some 140 MB by a program that makes things for ever and keeps few, some three times what it keeps by one that keeps more. That things can be used again costs the programs in `examples/` up to an eighth more memory, also where nothing ever is, and one that keeps a million texts of one letter a fifth.
-- **What is large.** An array, a map or a buffer that is full moves into a room twice as large, and both are there while it does, so growing brings it to 1 GiB and not always further. A buffer gets more in one step, `buffer_fill(b, n, 0)` and then `shorten(b, 0)`; `stdin_read` takes the size of its input once, so 3 GB fit; and a file of any size is read in steps through one buffer, with lib `linux_read`.
+- **What is large.** An array, a map or a buffer that is full moves into a room twice as large, and both are there while it does, so growing brings it to 1 GiB and not always further. A buffer gets more in one step, `buffer_fill(b, n, 0)` and then `shorten(b, 0)`; `stdin_read` takes the size of its input once, so 3 GB fit; and a file of any size is read in steps through one buffer, with lib `linux.read`.
 
-**Text written over and over.** A text that grows in a loop goes into a buffer, with `extend`, and out with `freeze(b)` or lib `linux_print(b)`: `concat` would make all of it again at each step, so 15,000 lines joined that way take half a second to a second, and a buffer takes no time. A time of day goes into a buffer as `do extend(b, zeros(floor(s / 3600), 2), ":", zeros(floor(s / 60) % 60, 2), ":", zeros(s % 60, 2))`, and a length under an hour as `do extend(b, floor(s / 60), ":", zeros(s % 60, 2))`, with `if s < 0: do extend(b, "-") s = -s end` before it where `s` may be below zero (a show that runs over): -90 is `-1:30`, and would be `-2:30` without. A buffer's bytes go out by address and length, with no copy: lib `linux_print(b)` writes all of them to stdout, and ends the program with status 1 when it cannot, as `print` does. Without the library, `linux_syscall6(1, 1, buffer_address(b), buffer_length(b), 0, 0, 0)` writes them (Example 7), as lib `linux_write` does after a range check. Neither of those two ends the program when a write fails or stops short: each gives back the count written or an error, and under `do` nobody sees it, so compare the result with `buffer_length(b)` as Example 7 does.
+**Text written over and over.** A text that grows in a loop goes into a buffer, with `extend`, and out with `freeze(b)` or lib `linux.write_out(b)`: `concat` would make all of it again at each step, so 15,000 lines joined that way take half a second to a second, and a buffer takes no time. A time of day goes into a buffer as `do extend(b, zeros(floor(s / 3600), 2), ":", zeros(floor(s / 60) % 60, 2), ":", zeros(s % 60, 2))`, and a length under an hour as `do extend(b, floor(s / 60), ":", zeros(s % 60, 2))`, with `if s < 0: do extend(b, "-") s = -s end` before it where `s` may be below zero (a show that runs over): -90 is `-1:30`, and would be `-2:30` without. A buffer's bytes go out by address and length, with no copy: lib `linux.write_out(b)` writes all of them to stdout, and ends the program with status 1 when it cannot, as `print` does. Without the library, `linux_syscall6(1, 1, buffer_address(b), buffer_length(b), 0, 0, 0)` writes them (Example 7), as lib `linux.write_some` does after a range check. Neither of those two ends the program when a write fails or stops short: each gives back the count written or an error, and under `do` nobody sees it, so compare the result with `buffer_length(b)` as Example 7 does.
 
-**One buffer, one style.** `buffer_set`, `buffer_copy` and the library's fixed-offset writers and readers (`text_put*`, `linux_read`) reach only the bytes below `buffer_length`: after `shorten(b, 0)` any of them that reaches a byte of `b` stops the program. So a buffer that is shortened is written at its end, with `extend`, `append` (one byte given as a number) or `buffer_fill` (a run of one byte, such as spaces up to a column), and in place only below its current length. To add another buffer's bytes, `buffer_fill(b, n, 0)` adds `n` bytes, then `buffer_copy(b, at, src, from, n)`, `at` being the length before the fill, fills them. A buffer written at fixed offsets (`text_put*`) or read into by system calls keeps its full length and is never shortened.
+**One buffer, one style.** `buffer_set`, `buffer_copy` and the library's fixed-offset writers and readers (`text.put*`, `linux.read`) reach only the bytes below `buffer_length`: after `shorten(b, 0)` any of them that reaches a byte of `b` stops the program. So a buffer that is shortened is written at its end, with `extend`, `append` (one byte given as a number) or `buffer_fill` (a run of one byte, such as spaces up to a column), and in place only below its current length. To add another buffer's bytes, `buffer_fill(b, n, 0)` adds `n` bytes, then `buffer_copy(b, at, src, from, n)`, `at` being the length before the fill, fills them. A buffer written at fixed offsets (`text.put*`) or read into by system calls keeps its full length and is never shortened.
 
 **What gives nothing:** `print` `write` `add` `insert` `reverse` `set` `append` `process_exit` (and `flogger`, `fwriter`): one of them as a value, or behind `return`, is `ERR 440` (Giving nothing, above). Brackets may go round the call, as in `do (print("hi"))`. A non-call expression after `do` is structural `ERR 205`.
 
@@ -601,7 +601,7 @@ func main():
 end
 ```
 
-**Files and the command line.** The language itself reads only standard input. The rest comes from the library, the files in `lib/`. Most programs begin with **the everyday library**: with `use files, program, random, text` at the top of the file, `program_arguments()` is an array of what was typed after the program's name, `files_lines(path)` and `program_lines()` are arrays of the lines of a file and of standard input, `program_options` reads options such as `--top 20` by the lines of the help page, `files_save(path, text)` writes a file whole or not at all, and `text_split`, `text_replace`, `text_to_whole`, `text_to_number`, `text_left` and `random_below` do what they say; with `use clock, csv, json, terminal` as well, `csv_read(path)` is a spreadsheet's table and `json_read(path)` a feed, `clock_today()` is the date and `terminal_open()` takes the window over. A call that cannot do its work ends the program with a line that names the file or the text; `files_try_save` gives a program that must go on the same line back. [lib/README.md](../lib/README.md#the-everyday-library) has a whole program and every function, and Example 9 is another. Below it, `lib/linux.herb` has the environment and Linux's other services, which give their errors back instead, and `lib/text.herb` reads lines, fields, words and numbers out of a string without taking heap (Example 8), and out of a buffer.
+**Files and the command line.** The language itself reads only standard input. The rest comes from the library, the files in `lib/`. Most programs begin with **the everyday library**: with `use files, program, random, text` at the top of the file, `program.arguments()` is an array of what was typed after the program's name, `files.lines(path)` and `program.lines()` are arrays of the lines of a file and of standard input, `program.options` reads options such as `--top 20` by the lines of the help page, `files.save(path, text)` writes a file whole or not at all, and `text.split`, `text.replace`, `text.whole`, `text.number`, `text.left` and `random.below` do what they say; with `use clock, csv, json, terminal` as well, `csv.read(path)` is a spreadsheet's table and `json.read(path)` a feed, `clock.today()` is the date and `terminal.open()` takes the window over. A call that cannot do its work ends the program with a line that names the file or the text; `files.try_save` gives a program that must go on the same line back. [lib/README.md](../lib/README.md#the-everyday-library) has a whole program and every function, and Example 9 is another. Below it, `lib/linux.herb` has the environment and Linux's other services, which give their errors back instead, and `lib/text.herb` reads lines, fields, words and numbers out of a string without taking heap (Example 8), and out of a buffer.
 
 ## 5. THE COMPILE + RUN COMMAND
 
@@ -746,7 +746,7 @@ func main():
     end
 end
 ```
-**stdout:** `- cold open\n- weather\n- sports\n`  *(each story is a slice of the one string; the library's `text_split` gives an array of them)*
+**stdout:** `- cold open\n- weather\n- sports\n`  *(each story is a slice of the one string; the library's `text.split` gives an array of them)*
 
 ### Example 7 — lines written into one buffer
 ```herbert
@@ -778,33 +778,33 @@ use clock, linux, text
 
 func read_time(copy):
     let words = 0
-    let word = text_word(copy, 0)
+    let word = text.word_at(copy, 0)
     while count(word.0) > 0:
         words = words + 1
-        word = text_word(copy, word.1)
+        word = text.word_at(copy, word.1)
     end
     return floor((words + 2) / 3)
 end
 
 func main():
-    let s = linux_input(stdin_read(), "readtime: cannot read standard input\n")
+    let s = linux.input(stdin_read(), "readtime: cannot read standard input\n")
     let out = new_buffer()
     let total = 0
     let at = 0
     while at < count(s):
-        let line = text_line(s, at)
+        let line = text.line_at(s, at)
         at = line.1
-        if text_count(line.0, '|') != 1: do stop("not slug|copy: ", line.0) end
-        let seconds = read_time(text_nth(line.0, 1, '|'))
+        if text.how_many(line.0, '|') != 1: do stop("not slug|copy: ", line.0) end
+        let seconds = read_time(text.nth(line.0, 1, '|'))
         total = total + seconds
-        do text_add_left(out, text_upper(text_first(text_trim(text_nth(line.0, 0, '|')), 12)), 14)
-        do text_add_right(out, clock_duration_text(seconds), 5)
+        do text.add_left(out, text.upper(text.first(text.trim(text.nth(line.0, 0, '|')), 12)), 14)
+        do text.add_right(out, clock.duration_text(seconds), 5)
         do extend(out, "\n")
     end
-    do text_add_left(out, "TOTAL", 14)
-    do text_add_right(out, clock_duration_text(total), 5)
+    do text.add_left(out, "TOTAL", 14)
+    do text.add_right(out, clock.duration_text(total), 5)
     do extend(out, "\n")
-    do linux_print(out)
+    do linux.write_out(out)
 end
 ```
 Given `council vote|The council votes tonight on the new water rate. It would rise four percent.` and ` weather |Rain by six, then clearing.`, a line each, it prints:
@@ -822,16 +822,16 @@ use clock, program, text
 
 func main():
     let total = 0
-    for line in program_lines():
-        let slug = text_upper(text_first(text_trim(text_before(line, "|")), 12))
-        let seconds = floor((count(text_words(text_after(line, "|"))) + 2) / 3)
-        do print(text_left(slug, 14), text_right(clock_duration_text(seconds), 5))
+    for line in program.lines():
+        let slug = text.upper(text.first(text.trim(text.before(line, "|")), 12))
+        let seconds = floor((count(text.words(text.after(line, "|"))) + 2) / 3)
+        do print(text.left(slug, 14), text.right(clock.duration_text(seconds), 5))
         total = total + seconds
     end
-    do print(text_left("TOTAL", 14), text_right(clock_duration_text(total), 5))
+    do print(text.left("TOTAL", 14), text.right(clock.duration_text(total), 5))
 end
 ```
-Given the same lines it prints the same page. In `readtime.herb`, `herbert run readtime.herb < stories.txt`, a line with no `|` stops it in words: `readtime: there is no "|" in "council vote"`. A line with two of them is refused by Example 8 alone, which counts them: here all that stands behind the first is the copy, as `text_after` gives it.
+Given the same lines it prints the same page. In `readtime.herb`, `herbert run readtime.herb < stories.txt`, a line with no `|` stops it in words: `readtime: there is no "|" in "council vote"`. A line with two of them is refused by Example 8 alone, which counts them: here all that stands behind the first is the copy, as `text.after` gives it.
 
 ## 8. The first lines that are no comment
 
@@ -856,9 +856,6 @@ end
   what a `use` line calls the file. The lines of each file are counted from 1. A carriage return in front of the end of a
   part line is no part of the path, as it is none of any other line.
 - A line of a file that itself starts `-- part: ` would start another one: put a blank in front of it.
-- A file without a `use` line that calls something neither it nor the language has is given the one function or record of
-  that name in the others, if there is one, but never one of the program's own file; a file with a `use` line, in the
-  files that it names. This is how the library's names like `text_split` are found, and it goes when they do.
 
 **`-- emit: ROUTE`.** A source whose first line starts with the nine bytes `-- emit: ` is not an ordinary program with a comment on top: the
 rest of that line names a compiler route, and the compiler has one route.

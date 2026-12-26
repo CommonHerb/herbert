@@ -87,12 +87,12 @@ rate. The displayed step counter wraps after 999999.
 ## Tile-map support API
 
 Put `use grid_map` at the top of the program that needs it. Call
-`grid_map_parse(bytes, count, max_width, max_height)` once during loading;
+`grid_map.parse(bytes, count, max_width, max_height)` once during loading;
 `count` is the actual input byte count, and each dimension limit must be 3..255.
 It returns a `GridMap` record, declared in `lib/grid_map.herb`:
 
 ```text
-GridMap(status, width, height, spawn, dots, cells, error_row, error_column)
+grid_map.GridMap(status, width, height, spawn, dots, cells, error_row, error_column)
 ```
 
 Read its fields by name, such as `map.width`. Status zero means success. `cells`
@@ -101,7 +101,7 @@ contains exactly `width * height` row-major ASCII bytes, without line endings;
 these cells as the original map and copy them if an application needs mutations.
 On failure, only status and error coordinates are meaningful. Coordinates are
 one-based, or zero when there is no single offending location.
-`grid_map_error(status)` returns the corresponding human-readable reason.
+`grid_map.error(status)` returns the corresponding human-readable reason.
 
 The parser validates structure before copying cells and uses a bounded queue
 and visited buffer to check dot reachability. It deliberately permits empty

@@ -5,40 +5,40 @@
 
 use linux, unicode_tables, utf8
 
-func unicode_hex_digit(ch):
+func hex_digit(ch):
     if ch <= 57: return ch - 48 end
     return ch - 87
 end
 
-func unicode_hex_field(s, at, digits, value):
+func hex_field(s, at, digits, value):
     while digits != 0:
-        value = value * 16 + unicode_hex_digit(index(s, at))
+        value = value * 16 + hex_digit(index(s, at))
         at = at + 1
         digits = digits - 1
     end
     return value
 end
 
-func unicode_grapheme_lookup(s, cp, lo, hi):
+func lookup(s, cp, lo, hi):
     while lo != hi:
         let middle = lo + floor((hi - lo) / 2)
         let at = middle * 14
-        let first = unicode_hex_field(s, at, 6, 0)
+        let first = hex_field(s, at, 6, 0)
         if cp < first:
             hi = middle
         else:
-            let last = unicode_hex_field(s, at + 6, 6, 0)
+            let last = hex_field(s, at + 6, 6, 0)
             if cp > last:
                 lo = middle + 1
             else:
-                return unicode_hex_field(s, at + 12, 2, 0)
+                return hex_field(s, at + 12, 2, 0)
             end
         end
     end
     return 0
 end
 
-func unicode_grapheme_property(cp):
+func property(cp):
     if cp < 0: return 0 end
     if cp <= 127:
         if cp == 13: return 1 end
@@ -50,15 +50,15 @@ func unicode_grapheme_property(cp):
         if (cp - 44032) % 28 == 0: return 12 end
         return 13
     end
-    let ranges = unicode_grapheme_ranges()
-    return unicode_grapheme_lookup(ranges, cp, 0, floor(length(ranges) / 14))
+    let ranges = unicode_tables.grapheme_ranges()
+    return lookup(ranges, cp, 0, floor(length(ranges) / 14))
 end
 
 -- Streaming state: preceding GCB class, trailing RI parity, emoji suffix
 -- (0 absent, 1 EP Extend*, 2 EP Extend* ZWJ), Indic suffix (0 absent,
 -- 1 Linker Extend*). Unicode 18 GB9c does not require a leading consonant.
 -- These four integers are flattened stack values, not heap allocations.
-func unicode_grapheme_break(state, props):
+func breaks(state, props):
     let a = state.0
     let b = props & 15
     -- GB3, GB4, GB5: controls have precedence over every combining rule.
@@ -81,7 +81,7 @@ func unicode_grapheme_break(state, props):
     return true
 end
 
-func unicode_grapheme_step(state, props):
+func step(state, props):
     let gcb = props & 15
     let ri = 0
     if gcb == 6: ri = (state.1 + 1) % 2 end
@@ -98,14 +98,14 @@ func unicode_grapheme_step(state, props):
     return (gcb, ri, emoji, indic)
 end
 
-func unicode_grapheme_clear(marks, p, stop):
+func clear(marks, p, stop):
     while p < stop:
         do buffer_set(marks, p, 0)
         p = p + 1
     end
 end
 
-func unicode_grapheme_mark_loop(bytes, count, marks, p, stop, state):
+func mark_loop(bytes, count, marks, p, stop, state):
     while p != stop:
         -- Common prose bytes avoid decoding/property lookup. GB9b is the only
         -- joining rule whose right side can be printable ASCII (class Other).
@@ -117,14 +117,14 @@ func unicode_grapheme_mark_loop(bytes, count, marks, p, stop, state):
             p = p + 1
             state = (0, 0, 0, 0)
         else:
-            let decoded = utf8_decode(bytes, p, count)
-            if linux_error(decoded.0): return decoded.0 end
-            let props = unicode_grapheme_property(decoded.0)
+            let decoded = utf8.decode(bytes, p, count)
+            if linux.is_error(decoded.0): return decoded.0 end
+            let props = property(decoded.0)
             let boundary = 0
-            if p == 0 or unicode_grapheme_break(state, props): boundary = 1 end
+            if p == 0 or breaks(state, props): boundary = 1 end
             do buffer_set(marks, p, boundary)
-            do unicode_grapheme_clear(marks, p + 1, decoded.1)
-            state = unicode_grapheme_step(state, props)
+            do clear(marks, p + 1, decoded.1)
+            state = step(state, props)
             p = decoded.1
         end
     end
@@ -134,9 +134,9 @@ end
 
 -- Fill count+1 byte flags, including start/end boundaries. On bad UTF-8 the
 -- returned status is -EILSEQ and flags may be partially written. No allocation.
-func unicode_grapheme_mark(bytes, count, marks):
-    if not linux_range(bytes, 0, count) or count >= buffer_length(marks): return 0 - 22 end
-    return unicode_grapheme_mark_loop(bytes, count, marks, 0, count, (0, 0, 0, 0))
+func mark(bytes, count, marks):
+    if not linux.in_range(bytes, 0, count) or count >= buffer_length(marks): return 0 - 22 end
+    return mark_loop(bytes, count, marks, 0, count, (0, 0, 0, 0))
 end
 
 -- Re-mark whole lines: positions from..stop, where from is 0 or follows a
@@ -144,45 +144,45 @@ end
 -- sides (GB4, GB5), so these flags depend on no byte outside the span; text
 -- holding a CR needs the whole scan. A line start after a newline begins in the
 -- state after that newline. The flag at stop is set; flags past it are kept.
-func unicode_grapheme_mark_lines(bytes, count, marks, from, stop):
-    if not linux_range(bytes, 0, count) or count >= buffer_length(marks) or from < 0 or from > stop or stop > count: return 0 - 22 end
+func mark_lines(bytes, count, marks, from, stop):
+    if not linux.in_range(bytes, 0, count) or count >= buffer_length(marks) or from < 0 or from > stop or stop > count: return 0 - 22 end
     if from > 0 and buffer_get(bytes, from - 1) != 10: return 0 - 22 end
     if stop < count and buffer_get(bytes, stop) != 10: return 0 - 22 end
-    if from == 0: return unicode_grapheme_mark_loop(bytes, count, marks, 0, stop, (0, 0, 0, 0)) end
-    return unicode_grapheme_mark_loop(bytes, count, marks, from, stop, unicode_grapheme_step((0, 0, 0, 0), unicode_grapheme_property(10)))
+    if from == 0: return mark_loop(bytes, count, marks, 0, stop, (0, 0, 0, 0)) end
+    return mark_loop(bytes, count, marks, from, stop, step((0, 0, 0, 0), property(10)))
 end
 
 -- Raw-buffer navigation is intended for small inputs such as a search query.
 -- It scans from zero to retain RI/Indic/emoji context at arbitrary byte offsets.
 -- Document rendering/navigation should instead use text_buffer's cached flags.
-func unicode_grapheme_next(bytes, count, pos):
-    if not linux_range(bytes, 0, count): return 0 - 22 end
+func next(bytes, count, pos):
+    if not linux.in_range(bytes, 0, count): return 0 - 22 end
     if pos < 0 or pos >= count: return count end
     let p = 0
     let state = (0, 0, 0, 0)
     while p != count:
-        let decoded = utf8_decode(bytes, p, count)
-        if linux_error(decoded.0): return decoded.0 end
-        let props = unicode_grapheme_property(decoded.0)
-        if p > pos and unicode_grapheme_break(state, props): return p end
-        state = unicode_grapheme_step(state, props)
+        let decoded = utf8.decode(bytes, p, count)
+        if linux.is_error(decoded.0): return decoded.0 end
+        let props = property(decoded.0)
+        if p > pos and breaks(state, props): return p end
+        state = step(state, props)
         p = decoded.1
     end
     return count
 end
 
-func unicode_grapheme_previous(bytes, count, pos):
-    if not linux_range(bytes, 0, count): return 0 - 22 end
+func previous(bytes, count, pos):
+    if not linux.in_range(bytes, 0, count): return 0 - 22 end
     if pos < 0 or pos > count: pos = count end
     let p = 0
     let prior = 0
     let state = (0, 0, 0, 0)
     while p < pos:
-        let decoded = utf8_decode(bytes, p, count)
-        if linux_error(decoded.0): return decoded.0 end
-        let props = unicode_grapheme_property(decoded.0)
-        if p == 0 or unicode_grapheme_break(state, props): prior = p end
-        state = unicode_grapheme_step(state, props)
+        let decoded = utf8.decode(bytes, p, count)
+        if linux.is_error(decoded.0): return decoded.0 end
+        let props = property(decoded.0)
+        if p == 0 or breaks(state, props): prior = p end
+        state = step(state, props)
         p = decoded.1
     end
     return prior

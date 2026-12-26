@@ -53,20 +53,20 @@ answer that came just in time is never missed, and never before the limit.
 
 ## Knocking without waiting
 
-knock waits for its one knock (`net_knock`). A program that must keep going meanwhile, such as Scope's window, uses
-the library's other way, with the same rules: `net_start` begins a knock and returns at once, with the outcome when
+knock waits for its one knock (`net.knock`). A program that must keep going meanwhile, such as Scope's window, uses
+the library's other way, with the same rules: `net.start` begins a knock and returns at once, with the outcome when
 the knock ended there (this computer can accept or refuse in the call, and a missing route fails in it), or with
-"under way". Then `net_check` looks at the knock without waiting, as often as the program likes, and gives the
+"under way". Then `net.check` looks at the knock without waiting, as often as the program likes, and gives the
 outcome once there is one, closing the connection. While a knock is under way the program may wait on its socket,
-along with anything else it waits for (Scope waits on its display too, with `linux_poll_many` from `lib/linux.herb`),
-and `net_left` says how long it may wait at most before looking again, rounded up so that the look after the wait
+along with anything else it waits for (Scope waits on its display too, with `linux.poll_many` from `lib/linux.herb`),
+and `net.time_left` says how long it may wait at most before looking again, rounded up so that the look after the wait
 comes at or after the time limit. `no answer` still comes only from a look that began at or after the limit and found
-nothing. `net_stop` gives up a knock under way and closes its connection; Scope does that when its window closes.
+nothing. `net.give_up` gives up a knock under way and closes its connection; Scope does that when its window closes.
 One knock at a time per `Net`: starting another first gives up the one under way.
 
 ## Reading what the computer sends
 
-`net_start_reading` begins a knock exactly as `net_start` does, and it too never sends a byte. The difference comes
+`net.start_reading` begins a knock exactly as `net.start` does, and it too never sends a byte. The difference comes
 once the computer takes the connection: instead of closing it, the knock keeps it open and reads what the computer
 sends into the `Net`'s fixed 256-byte reply buffer, without ever waiting (each look is a `recvfrom` that asks for no
 wait, repeated until nothing more is there), until the computer closes the connection, 256 bytes have come, the
@@ -74,7 +74,7 @@ connection fails or the knock's time limit passes, whichever comes first; the ti
 connecting and reading. The knock is then over, `answered` whatever was read, with how many bytes came (`got`) and
 whether the computer closed the connection after them (`closed`): only then are those bytes all it sent. While it
 reads, a program waiting on its socket must wait for bytes (POLLIN), not for room to write (POLLOUT), which a
-connected socket always has; the state's `events` says which, and `net_left` how long at most. Scope uses this to read
+connected socket always has; the state's `events` says which, and `net.time_left` how long at most. Scope uses this to read
 its helper's one line ([Scope's helper](scope_helper.md)); knock itself does not read.
 
 ## Test modes
@@ -89,8 +89,8 @@ set of buffers. After every EVERY rounds, and after the last, it prints the coun
 (`round 1000 answered 1000 refused 1000 no-answer 1000 unreachable 0 error 0`) and waits for a byte on standard input
 before going on, so the check can look at it while it stands still.
 
-`knock --split ADDRESS PORT [MILLISECONDS]` knocks once as `knock` does, but through `net_start` and `net_check`: between
-looks it waits on the connection for at most what `net_left` gives, as Scope's window does. It prints the same line
+`knock --split ADDRESS PORT [MILLISECONDS]` knocks once as `knock` does, but through `net.start` and `net.check`: between
+looks it waits on the connection for at most what `net.time_left` gives, as Scope's window does. It prints the same line
 and exits with the same status. `knock --split-rounds ...` is `--rounds` with these knocks.
 
 ## How it is built
@@ -114,5 +114,5 @@ open files, the size and the memory as they were; and a connect failed at once w
 (made by `lib/fault.herb`) ends unreachable, error and error, its socket closed. Address, port and limit parsing are
 held there too. `make hands` has Scope knock on six stand-in computers for real.
 
-Not checked: the exact system calls of a knock and its waits (that needs the calls watched), `net_knock` and
-`net_start` in a long run, limits other than 300 ms, and a real firewall drop, which takes the full queue's path.
+Not checked: the exact system calls of a knock and its waits (that needs the calls watched), `net.knock` and
+`net.start` in a long run, limits other than 300 ms, and a real firewall drop, which takes the full queue's path.

@@ -16,9 +16,9 @@ use linux, net
 func knock_write(fd, b, count):
     let done = 0
     while done < count:
-        let r = linux_write(fd, b, done, count - done)
+        let r = linux.write_some(fd, b, done, count - done)
         if r != 0 - 4:
-            if linux_error(r) or r == 0: do linux_die("knock: cannot write the result\n") end
+            if linux.is_error(r) or r == 0: do linux.die("knock: cannot write the result\n") end
             done = done + r
         end
     end
@@ -30,13 +30,13 @@ end
 -- its bytes. knock_report's line is written the same way.
 func knock_line(b, address, port, st):
     do shorten(b, 0)
-    do extend(b, net_outcome_name(st.outcome), ": ")
-    do net_add_address(b, address)
+    do extend(b, net.outcome_name(st.outcome), ": ")
+    do net.add_address(b, address)
     do extend(b, " port ", port, " in ", st.elapsed, " ms")
     if st.outcome == 3 or st.outcome == 4 or (st.outcome == 0 and st.error != 0):
         do extend(b, " (")
         if st.outcome == 0: do extend(b, "then ") end
-        let name = net_error_name(st.error)
+        let name = net.error_name(st.error)
         if name != "": do extend(b, name, ", ") end
         do extend(b, "errno ", st.error, ")")
     end
@@ -55,36 +55,36 @@ end
 
 -- (address, port, limit) from three argument texts, or a refusal and exit 2.
 func knock_target(address_text, port_text, limit_text):
-    let address = net_ipv4(address_text)
+    let address = net.ipv4(address_text)
     let refusal = "knock: not an IPv4 address; write four numbers 0 to 255 joined by dots, like 127.0.0.1\n"
     if not address.0: do knock_refuse(refusal) end
-    let port = net_port(port_text)
+    let port = net.port(port_text)
     if not port.0: do knock_refuse("knock: not a port; write a number 1 to 65535\n") end
-    let limit = net_limit(limit_text)
+    let limit = net.limit(limit_text)
     if not limit.0: do knock_refuse("knock: not a time limit; write whole milliseconds, 1 to 60000\n") end
     return (address.1, port.1, limit.1)
 end
 
--- One knock through net_start and net_check, as a program that must not wait
+-- One knock through net.start and net.check, as a program that must not wait
 -- makes it: between looks it waits on the socket, for at most what is left of
--- the time limit (net_left), as Scope's window does with its own input.
+-- the time limit (net.time_left), as Scope's window does with its own input.
 func knock_split(n, address, port, limit):
-    let outcome = net_start(n, address, port, limit)
+    let outcome = net.start(n, address, port, limit)
     while outcome == 5:
-        do linux_poll(n.state.fd, n.poll, 4, net_left(n))
-        outcome = net_check(n)
+        do linux.poll(n.state.fd, n.poll, 4, net.time_left(n))
+        outcome = net.check(n)
     end
     return outcome
 end
 
 func knock_one(n, split, address, port, limit):
     if split: return knock_split(n, address, port, limit) end
-    return net_knock(n, address, port, limit)
+    return net.knock(n, address, port, limit)
 end
 
 func knock_once(target, split):
-    let n = net_new()
-    let line = linux_buffer(256)
+    let n = net.new()
+    let line = linux.bytes(256)
     let outcome = knock_one(n, split, target.0, target.1, target.2)
     do knock_write(1, line, knock_line(line, target.0, target.1, n.state))
     do process_exit(knock_status(outcome))
@@ -95,7 +95,7 @@ end
 func knock_parse(target):
     let line = new_buffer()
     do extend(line, "address ")
-    do net_add_address(line, target.0)
+    do net.add_address(line, target.0)
     do knock_write(1, line, extend(line, " port ", target.1, " limit ", target.2, "\n"))
     do process_exit(0)
 end
@@ -103,9 +103,9 @@ end
 -- One byte from standard input, the test's go-ahead; exit 1 at its end.
 func knock_wait(one):
     while true:
-        let r = linux_read(0, one, 0, 1)
+        let r = linux.read(0, one, 0, 1)
         if r == 1: return end
-        if r != 0 - 4: do linux_die("knock: standard input ended\n") end
+        if r != 0 - 4: do linux.die("knock: standard input ended\n") end
     end
 end
 
@@ -113,9 +113,9 @@ end
 -- counts so far, from the five 64-bit counters in counts.
 func knock_report(line, round, counts):
     do shorten(line, 0)
-    do extend(line, "round ", round, " answered ", linux_u64(counts, 0), " refused ", linux_u64(counts, 8))
-    do extend(line, " no-answer ", linux_u64(counts, 16), " unreachable ", linux_u64(counts, 24))
-    return extend(line, " error ", linux_u64(counts, 32), "\n")
+    do extend(line, "round ", round, " answered ", linux.u64(counts, 0), " refused ", linux.u64(counts, 8))
+    do extend(line, " no-answer ", linux.u64(counts, 16), " unreachable ", linux.u64(counts, 24))
+    return extend(line, " error ", linux.u64(counts, 32), "\n")
 end
 
 -- knock --rounds ROUNDS EVERY ADDRESS PORT MS [ADDRESS PORT MS ...]: for the
@@ -126,25 +126,25 @@ end
 -- --split-rounds is the same with the knocks of --split.
 func knock_rounds(args, argc, split, usage):
     -- A count, 1 to 999999999, in plain decimal.
-    let rounds = net_whole(linux_argument(args, 2), 999999999)
-    let every = net_whole(linux_argument(args, 3), 999999999)
+    let rounds = net.read_whole(linux.argument(args, 2), 999999999)
+    let every = net.read_whole(linux.argument(args, 3), 999999999)
     if not rounds.0 or not every.0:
         do knock_refuse(usage)
     end
     let targets = new_array((int, int, int))
     let k = 4
     while k < argc:
-        do add(targets, knock_target(linux_argument(args, k), linux_argument(args, k + 1), linux_argument(args, k + 2)))
+        do add(targets, knock_target(linux.argument(args, k), linux.argument(args, k + 1), linux.argument(args, k + 2)))
         k = k + 3
     end
-    let n = net_new()
-    let counts = linux_buffer(40)
-    let line = linux_buffer(256)
-    let one = linux_buffer(1)
+    let n = net.new()
+    let counts = linux.bytes(40)
+    let line = linux.bytes(256)
+    let one = linux.bytes(1)
     for round in 1 until rounds.1 + 1:
         for target in targets:
             let outcome = knock_one(n, split, target.0, target.1, target.2)
-            do linux_put64(counts, outcome * 8, linux_u64(counts, outcome * 8) + 1)
+            do linux.put64(counts, outcome * 8, linux.u64(counts, outcome * 8) + 1)
         end
         if round % every.1 == 0 or round == rounds.1:
             do knock_write(1, line, knock_report(line, round, counts))
@@ -155,9 +155,9 @@ func knock_rounds(args, argc, split, usage):
 end
 
 func main():
-    let args = linux_arguments()
-    let argc = linux_argument_count(args)
-    let mode = linux_argument(args, 1)
+    let args = linux.arguments()
+    let argc = linux.argument_count(args)
+    let mode = linux.argument(args, 1)
     if mode == "--rounds":
         let usage = "knock: usage: knock --rounds ROUNDS EVERY ADDRESS PORT MS [ADDRESS PORT MS ...]\n"
         if argc >= 7 and (argc - 4) % 3 == 0: do knock_rounds(args, argc, false, usage) end
@@ -169,23 +169,23 @@ func main():
         do knock_refuse(usage)
     end
     -- knock --split ADDRESS PORT [MILLISECONDS]: one knock, as above, through
-    -- net_start and net_check (knock_split). For the tests.
+    -- net.start and net.check (knock_split). For the tests.
     if mode == "--split":
         if argc != 4 and argc != 5: do knock_refuse("knock: usage: knock --split ADDRESS PORT [MILLISECONDS]\n") end
         let limit = "1000"
-        if argc == 5: limit = linux_argument(args, 4) end
-        do knock_once(knock_target(linux_argument(args, 2), linux_argument(args, 3), limit), true)
+        if argc == 5: limit = linux.argument(args, 4) end
+        do knock_once(knock_target(linux.argument(args, 2), linux.argument(args, 3), limit), true)
     end
     if mode == "--parse":
         if argc != 4 and argc != 5: do knock_refuse("knock: usage: knock --parse ADDRESS PORT [MILLISECONDS]\n") end
         let limit = "1000"
-        if argc == 5: limit = linux_argument(args, 4) end
-        do knock_parse(knock_target(linux_argument(args, 2), linux_argument(args, 3), limit))
+        if argc == 5: limit = linux.argument(args, 4) end
+        do knock_parse(knock_target(linux.argument(args, 2), linux.argument(args, 3), limit))
     end
     if argc == 3 or argc == 4:
         let limit = "1000"
-        if argc == 4: limit = linux_argument(args, 3) end
-        do knock_once(knock_target(linux_argument(args, 1), linux_argument(args, 2), limit), false)
+        if argc == 4: limit = linux.argument(args, 3) end
+        do knock_once(knock_target(linux.argument(args, 1), linux.argument(args, 2), limit), false)
     end
     do knock_refuse("knock: usage: knock ADDRESS PORT [MILLISECONDS]\n")
 end

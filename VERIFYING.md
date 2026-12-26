@@ -108,7 +108,7 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   better than the seed that built them. The runner has a loop of its own, and its cases hold `equal` on long strings.
 - **Anything drawn**, so look at it: where a click puts the cursor, Scope's rows, snake's colours and board, countdown's
   figures.
-- **How wide a terminal draws a letter:** the cases hold `text_width` to Unicode's own tables, and no terminal.
+- **How wide a terminal draws a letter:** the cases hold `text.width` to Unicode's own tables, and no terminal.
 - **Saving:** a disk that is really full; whether a save reaches the disk before a power cut; in Notes, the first
   fsync of a recovery copy failing or slow; in the everyday library, a file that belongs to somebody else, rights
   changed by another program in the middle of a save, how large a file fits, a thing renamed to another disk or on a
@@ -161,7 +161,7 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
 - **`lib/fault.herb`** fails every call it names alike, never only the second, and cannot make an answer slow or
   short: that an interrupted call or a short read or write then ends with the right bytes is not held, nor that the
   filter stops a program that calls Linux the 32-bit way.
-- `folder_remove` stopping at a mount; the word counter's message for input it cannot read; what `make program` refuses
+- `folder.delete` stopping at a mount; the word counter's message for input it cannot read; what `make program` refuses
   ([docs/BUILDING.md](docs/BUILDING.md)); `make reseed` on the real checkout.
 - **The `herbert` command:** what it leaves when it is itself stopped half way; a disk that is really full, or knows no
   exchange of two files (limits, and calls that Linux is told to fail, stand for these); somebody who puts a second file

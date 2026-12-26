@@ -3,23 +3,23 @@
 Herbert's strings and buffers are bytes. These libraries add decoding, character boundaries and drawing; the compiler
 knows nothing of them.
 
-- **`utf8.herb`**: strict [RFC 3629](https://www.rfc-editor.org/rfc/rfc3629). `utf8_decode(bytes, offset, limit)` gives
-  `(scalar, next_offset)`, or `(-EILSEQ, offset)`. `utf8_width(scalar)` is 1 to 4, or 0. `utf8_store` checks the scalar
-  and the room before writing and gives the next offset, `-EILSEQ` or `-EFBIG`. `utf8_text_allowed` is the rule for
+- **`utf8.herb`**: strict [RFC 3629](https://www.rfc-editor.org/rfc/rfc3629). `utf8.decode(bytes, offset, limit)` gives
+  `(scalar, next_offset)`, or `(-EILSEQ, offset)`. `utf8.width(scalar)` is 1 to 4, or 0. `utf8.store` checks the scalar
+  and the room before writing and gives the next offset, `-EILSEQ` or `-EFBIG`. `utf8.text_allowed` is the rule for
   prose: tab, newline and everything outside C0, DEL and C1. Nothing allocates or normalizes.
 - **`unicode_grapheme.herb`**: default extended grapheme clusters of
-  [Unicode 18, UAX #29](https://www.unicode.org/reports/tr29/tr29-49.html), GB9c included. `unicode_grapheme_next` and
-  `_previous` scan from the start, so they are for short text (a search query); in a document use `text_next`,
-  `text_previous` and `text_seek`, which keep the boundaries ([the text buffer](../lib/README.md)).
+  [Unicode 18, UAX #29](https://www.unicode.org/reports/tr29/tr29-49.html), GB9c included. `unicode_grapheme.next` and
+  `.previous` scan from the start, so they are for short text (a search query); in a document use `text_buffer.next`,
+  `text_buffer.previous` and `text_buffer.seek`, which keep the boundaries ([the text buffer](../lib/README.md)).
 - **`unicode_display.herb`**: our own bitmap letters, one cell a cluster, 12 by 20 pixels at scale 2. Glyphs: printable
   ASCII; printable Latin-1 but U+00AD; quotes U+2018/U+2019/U+201A/U+201C/U+201D/U+201E, dashes U+2013/U+2014, bullet
   U+2022, ellipsis U+2026, euro U+20AC, arrows U+2190–2194, minus U+2212 and comparisons U+2260/U+2264/U+2265. The
   combining marks U+0300, U+0301, U+0302, U+0303, U+0308, U+030A and U+0327 go on a Latin letter (ASCII, one of
   Æ Ð Ø Þ ß æ ð ø þ, or an accented Latin-1 letter, which counts as its letter with that mark): at most one above and
-  one cedilla below, and not a ring with a cedilla. `unicode_display_supported` is the exact answer. Anything else is
+  one cedilla below, and not a ring with a cedilla. `unicode_display.supported` is the exact answer. Anything else is
   one boxed marker, its bytes kept.
-- **`text.herb`**: `text_width(s)`, how many columns of a terminal a text takes, by which `text_left`, `text_right` and
-  `text_wrapped` set a page and `terminal_draw` shows it. Two for a letter that is Wide or Fullwidth in
+- **`text.herb`**: `text.width(s)`, how many columns of a terminal a text takes, by which `text.left`, `text.right` and
+  `text.wrapped` set a page and `terminal.draw` shows it. Two for a letter that is Wide or Fullwidth in
   EastAsianWidth.txt. None from U+0300 on for what `unicode_tables.herb` has as Extend, ZWJ, Control or a vowel or a
   last part of a Korean syllable (V, T), also where the other file calls it wide, as U+3099. But a mark that stands
   beside its letter has a place of its own, as terminals draw it, and counts as any letter does: the 67 of them that
@@ -28,7 +28,7 @@ knows nothing of them.
   to U+1F3FF take two. One for any other, and two for such a one with U+FE0F behind it, which asks for the emoji ([UAX
   #11, 4.3](https://www.unicode.org/reports/tr11/), of the signs that emoji-variation-sequences.txt lists; here it is so
   behind any letter of one column but a space, so that what fills a column up stays as wide as it is). Nothing is joined:
-  an emoji made of several counts as its parts. `text_upper` and `text_lower` have their rule in code. The 485 capitals
+  an emoji made of several counts as its parts. `text.upper` and `text.lower` have their rule in code. The 485 capitals
   past ASCII that it knows were held to UnicodeData.txt when it was written, and a case holds them by their count and two
   sums. That file has more: where capital and small letter differ in length, as İ and i do, and the letters of old Greek
   (U+1F00 to U+1FFF) and rare ones, which all stay as they are.
@@ -49,7 +49,7 @@ of their own, for which it takes UnicodeData.txt. A case holds that one to `unic
 the marks left out by how many they are and the sum of their numbers; another holds the first in that way. Make them
 again whenever `unicode_tables.herb` changes.
 
-For the small form of Greek Σ, `text_lower` follows Unicode’s Final_Sigma rule. Look past colour codes
+For the small form of Greek Σ, `text.lower` follows Unicode’s Final_Sigma rule. Look past colour codes
 and letters with the Case_Ignorable property on both sides, even those that also have the Cased property.
 If the first thing left before Σ is Cased and the first after it is absent or uncased, write ς. Otherwise write σ.
 A stray byte breaks the word. How many columns a letter takes says nothing about either property.
@@ -60,9 +60,9 @@ To remake them, take the Cased and Case_Ignorable ranges of DerivedCorePropertie
 the difference between last and first in three, as for the width tables. The grapheme table above
 carries only InCB from that file. It cannot supply the two properties.
 
-`text_key` uses the same version’s default simple case folding, the C and S rows of CaseFolding.txt
+`text.key` uses the same version’s default simple case folding, the C and S rows of CaseFolding.txt
 (ICU’s `u_foldCase` with default options). It changes 1,512 letters, each to one letter. There is no
-normalization or choice of language. To remake `text_folds`, go in order of the original letters.
+normalization or choice of language. To remake `text.folds`, go in order of the original letters.
 Group consecutive mappings that move by the same amount and have a step of one or two between
 originals. Keep that step for the range. After the usual eight digits put five for the first result
 and one for the step (one for a single letter). That gives 209 ranges.

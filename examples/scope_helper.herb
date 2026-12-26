@@ -7,7 +7,7 @@
 -- drive's temperature among the hwmon devices in /sys/class/hwmon, as Scope
 -- does. For each connection: when it comes from an allowed address, it reads
 -- /proc/stat, /proc/meminfo, the disk holding / (statfs) and the drive's
--- temperature afresh, writes one line (figures_reply_put in lib/figures.herb,
+-- temperature afresh, writes one line (figures.reply_put in lib/figures.herb,
 -- version 2) and closes; from any other address it closes at once and writes
 -- nothing. It never reads from a connection, so nothing that comes over the
 -- network is ever looked at.
@@ -25,8 +25,8 @@
 -- allocated after.
 -- Linux's calls and flags go by their names in lib/linux.herb: socket,
 -- setsockopt, bind, listen, accept4, sendto, nanosleep and close as
--- linux_socket, linux_set_option, linux_bind, linux_listen, linux_accept,
--- linux_send, linux_sleep and linux_close; statfs and the files' open, read
+-- linux.socket, linux.set_option, linux.bind, linux.listen, linux.accept,
+-- linux.send, linux.sleep and linux.close; statfs and the files' open, read
 -- and close through lib/figures.herb.
 -- https://man7.org/linux/man-pages/man2/accept.2.html
 -- https://man7.org/linux/man-pages/man7/socket.7.html (SO_REUSEADDR)
@@ -35,15 +35,15 @@ use figures, linux, net, text
 
 -- What the helper keeps: the two files' paths (NUL-terminated), the scanner,
 -- the disk and the temperatures (lib/figures.herb), the reply, sized for the
--- longest line (figures_reply_longest), the allowed addresses (32-bit, as
--- net_ipv4 gives them), a connection's sockaddr_in and its length, the value 1
+-- longest line (figures.reply_longest), the allowed addresses (32-bit, as
+-- net.ipv4 gives them), a connection's sockaddr_in and its length, the value 1
 -- for setsockopt, and the 100 ms timespec it pauses for after a failed accept.
 record Helper:
     stat_path: buffer
     meminfo_path: buffer
-    scan: FiguresScan
-    disk: FiguresDisk
-    heat: FiguresHeat
+    scan: figures.Scan
+    disk: figures.Disk
+    heat: figures.Heat
     reply: buffer
     allowed: array(int)
     peer: buffer
@@ -62,7 +62,7 @@ func helper_usage():
 end
 
 func helper_address(text):
-    let address = net_ipv4(text)
+    let address = net.ipv4(text)
     if not address.0:
         do helper_refuse("scope-helper: not an IPv4 address; write four numbers 0 to 255 joined by dots, like 127.0.0.1\n")
     end
@@ -72,12 +72,12 @@ end
 -- A setup step that failed: why, with Linux's error number, on stderr; exit 1.
 func helper_fail(what, result):
     let b = new_buffer()
-    do text_add(b, "scope-helper: cannot ")
-    do text_add(b, what)
-    do text_add(b, " (Linux error ")
-    do text_add_whole(b, 0 - result)
-    do text_add(b, ")\n")
-    do linux_die(freeze(b))
+    do text.add_to(b, "scope-helper: cannot ")
+    do text.add_to(b, what)
+    do text.add_to(b, " (Linux error ")
+    do text.add_whole(b, 0 - result)
+    do text.add_to(b, ")\n")
+    do linux.die(freeze(b))
 end
 
 -- The listening socket at address and port: blocking (the helper does nothing
@@ -85,22 +85,22 @@ end
 -- after a stop while the last connections linger in TIME_WAIT, and a queue of
 -- 16. Its descriptor; any failure ends the helper.
 func helper_listen(h, address, port):
-    let fd = linux_socket(linux_af_inet(), linux_sock_stream() | linux_sock_cloexec(), linux_ipproto_tcp())
-    if linux_error(fd): do helper_fail("make a socket", fd) end
-    let set = linux_set_option(fd, linux_sol_socket(), linux_so_reuseaddr(), h.one, 1)
-    if linux_error(set): do helper_fail("set SO_REUSEADDR", set) end
-    do net_sockaddr(h.peer, address, port)
-    let bound = linux_bind(fd, h.peer, 16)
-    if linux_error(bound): do helper_fail("listen at that address and port", bound) end
-    let listening = linux_listen(fd, 16)
-    if linux_error(listening): do helper_fail("listen", listening) end
+    let fd = linux.socket(linux.af_inet(), linux.sock_stream() | linux.sock_cloexec(), linux.ipproto_tcp())
+    if linux.is_error(fd): do helper_fail("make a socket", fd) end
+    let set = linux.set_option(fd, linux.sol_socket(), linux.so_reuseaddr(), h.one, 1)
+    if linux.is_error(set): do helper_fail("set SO_REUSEADDR", set) end
+    do net.sockaddr(h.peer, address, port)
+    let bound = linux.bind(fd, h.peer, 16)
+    if linux.is_error(bound): do helper_fail("listen at that address and port", bound) end
+    let listening = linux.listen(fd, 16)
+    if linux.is_error(listening): do helper_fail("listen", listening) end
     return fd
 end
 
 -- Whether the connection just accepted, whose sockaddr_in is in h.peer, comes
 -- from an allowed address.
 func helper_allowed(h):
-    if linux_u32(h.peer_size, 0) != 16 or linux_u16(h.peer, 0) != 2: return false end
+    if linux.u32(h.peer_size, 0) != 16 or linux.u16(h.peer, 0) != 2: return false end
     let address = (buffer_get(h.peer, 4) << 24) | (buffer_get(h.peer, 5) << 16) | (buffer_get(h.peer, 6) << 8) | buffer_get(h.peer, 7)
     let i = 0
     while i < count(h.allowed):
@@ -115,12 +115,12 @@ end
 -- does not go out whole is not tried again. The processor's temperature is
 -- not read: the line does not carry it.
 func helper_answer(h, fd):
-    let cpu = figures_read_stat(h.scan, h.stat_path)
-    let memory = figures_read_meminfo(h.scan, h.meminfo_path)
-    do figures_disk_read(h.disk)
-    do figures_sensor_read(h.heat.drive, h.heat.line)
-    let n = figures_reply_put(h.reply, cpu, memory, h.disk, h.heat.drive)
-    do linux_send(fd, h.reply, 0, n, linux_msg_dontwait() | linux_msg_nosignal())
+    let cpu = figures.read_stat(h.scan, h.stat_path)
+    let memory = figures.read_meminfo(h.scan, h.meminfo_path)
+    do figures.disk_read(h.disk)
+    do figures.sensor_read(h.heat.drive, h.heat.line)
+    let n = figures.reply_put(h.reply, cpu, memory, h.disk, h.heat.drive)
+    do linux.send(fd, h.reply, 0, n, linux.msg_dontwait() | linux.msg_nosignal())
 end
 
 -- Takes connections until the helper is stopped. Accepted sockets are
@@ -130,13 +130,13 @@ end
 -- as long as their cause lasts, and the helper must never spin on them.
 func helper_serve(h, listener):
     while true:
-        do linux_put32(h.peer_size, 0, 16)
-        let fd = linux_accept(listener, h.peer, h.peer_size, linux_sock_nonblock() | linux_sock_cloexec())
-        if linux_error(fd):
-            do linux_sleep(h.pause)
+        do linux.put32(h.peer_size, 0, 16)
+        let fd = linux.accept(listener, h.peer, h.peer_size, linux.sock_nonblock() | linux.sock_cloexec())
+        if linux.is_error(fd):
+            do linux.sleep(h.pause)
         else:
             if helper_allowed(h): do helper_answer(h, fd) end
-            do linux_close(fd)
+            do linux.close(fd)
         end
     end
 end
@@ -148,32 +148,32 @@ end
 func helper_run(args, count, first, stat, meminfo, watch, hwmon, disk):
     let allowed = count - first - 2
     if allowed < 1 or allowed > 4: do helper_usage() end
-    let address = helper_address(linux_argument(args, first))
-    let port = net_port(linux_argument(args, first + 1))
+    let address = helper_address(linux.argument(args, first))
+    let port = net.port(linux.argument(args, first + 1))
     if not port.0: do helper_refuse("scope-helper: not a port; write a number 1 to 65535\n") end
-    let h = Helper(linux_cstring(stat), linux_cstring(meminfo), figures_scan_new(), figures_disk_new(disk), figures_heat_new(), linux_buffer(figures_reply_longest()), new_array(int), linux_buffer(16), linux_buffer(8), linux_buffer(8), linux_buffer(16))
+    let h = Helper(linux.cstring(stat), linux.cstring(meminfo), figures.new_scan(), figures.new_disk(disk), figures.new_heat(), linux.bytes(figures.reply_longest()), new_array(int), linux.bytes(16), linux.bytes(8), linux.bytes(8), linux.bytes(16))
     let k = first + 2
     while k < count:
-        do add(h.allowed, helper_address(linux_argument(args, k)))
+        do add(h.allowed, helper_address(linux.argument(args, k)))
         k = k + 1
     end
-    if watch: do figures_heat_find(h.heat, hwmon) end
-    do linux_put64(h.pause, 0, 0)
-    do linux_put64(h.pause, 8, 100000000)
+    if watch: do figures.heat_find(h.heat, hwmon) end
+    do linux.put64(h.pause, 0, 0)
+    do linux.put64(h.pause, 8, 100000000)
     return helper_serve(h, helper_listen(h, address, port.1))
 end
 
 func main():
-    let args = linux_arguments()
-    let count = linux_argument_count(args)
-    let mode = linux_argument(args, 1)
+    let args = linux.arguments()
+    let count = linux.argument_count(args)
+    let mode = linux.argument(args, 1)
     if count >= 2 and mode == "--test":
         if count < 7: do helper_usage() end
-        return helper_run(args, count, 4, linux_argument(args, 2), linux_argument(args, 3), false, "", "")
+        return helper_run(args, count, 4, linux.argument(args, 2), linux.argument(args, 3), false, "", "")
     end
     if count >= 2 and mode == "--test-all":
         if count < 9: do helper_usage() end
-        return helper_run(args, count, 6, linux_argument(args, 2), linux_argument(args, 3), true, linux_argument(args, 4), linux_argument(args, 5))
+        return helper_run(args, count, 6, linux.argument(args, 2), linux.argument(args, 3), true, linux.argument(args, 4), linux.argument(args, 5))
     end
     return helper_run(args, count, 1, "/proc/stat", "/proc/meminfo", true, "/sys/class/hwmon", "/")
 end

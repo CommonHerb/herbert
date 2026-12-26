@@ -2,13 +2,13 @@
 -- port? Requires lib/linux.herb and lib/text.herb; no main, no libc.
 -- Addresses only: no name (DNS, /etc/hosts) is looked up. A knock starts a connection, waits for it at
 -- most a time limit, closes it on every path and never sends a byte.
--- A Net record (net_new, once) holds everything a knock needs: a knock
+-- A Net record (net.new, once) holds everything a knock needs: a knock
 -- allocates nothing, so a program may knock every few seconds for weeks.
--- Two ways to knock, one knock at a time per Net: net_knock waits for the
--- answer; net_start begins a knock and net_check looks at it without waiting,
--- for a program that must keep going meanwhile, such as a window (net_left
--- says how long it may wait before looking again, net_stop gives a knock up).
--- net_start_reading begins a knock that does not wait either and, once the
+-- Two ways to knock, one knock at a time per Net: net.knock waits for the
+-- answer; net.start begins a knock and net.check looks at it without waiting,
+-- for a program that must keep going meanwhile, such as a window (net.time_left
+-- says how long it may wait before looking again, net.give_up gives a knock up).
+-- net.start_reading begins a knock that does not wait either and, once the
 -- computer takes the connection, keeps it open and reads what the computer
 -- sends, without waiting, into the Net's 256-byte reply buffer, until the
 -- computer closes it, 256 bytes have come, or the time limit passes: how
@@ -16,7 +16,7 @@
 -- Layouts and numbers: Linux x86-64 UAPI. sockaddr_in is 16 bytes (family 2,
 -- then port and address in network byte order, then 8 zero bytes); pollfd 8;
 -- timespec 16. The system calls and flags go by their names in lib/linux.herb
--- (linux_socket, linux_connect, linux_receive, linux_get_option, linux_close);
+-- (linux.socket, linux.connect, linux.receive, linux.get_option, linux.close);
 -- POLLIN 1, POLLOUT 4.
 -- https://man7.org/linux/man-pages/man2/connect.2.html (EINPROGRESS, SO_ERROR)
 -- https://man7.org/linux/man-pages/man2/recv.2.html (MSG_DONTWAIT, EAGAIN)
@@ -42,7 +42,7 @@ use linux, text
 -- error is the Linux error number that decided the outcome, 0 when none did
 -- (a plain answer, and the time limit reached); elapsed is the knock's length
 -- in whole milliseconds on the monotonic clock.
--- While a knock begun by net_start or net_start_reading is under way, pending
+-- While a knock begun by net.start or net.start_reading is under way, pending
 -- is true, fd is its socket (a caller may wait on it, for events, along with
 -- its own descriptors), started is when it began, in microseconds on the
 -- monotonic clock, and limit its time limit in ms; outcome says error, with
@@ -50,13 +50,13 @@ use linux, text
 -- connection is being made, POLLIN (1) once a reading knock is reading (a
 -- connected socket is always ready for POLLOUT, so waiting for that then
 -- would never wait).
--- reading is true for a knock begun by net_start_reading. got is how many
+-- reading is true for a knock begun by net.start_reading. got is how many
 -- bytes it has read into the Net's reply buffer, and closed is true when the
 -- computer then closed the connection (end of file): only then are those got
 -- bytes all it sent. A reading knock that is answered keeps outcome 0
 -- (answered), whatever it reads or does not; error 0 unless the connection
 -- failed while it read (ECONNRESET, for one).
-record NetState:
+record State:
     outcome: int
     error: int
     elapsed: int
@@ -74,7 +74,7 @@ end
 -- value and length (two 32-bit fields), and the reply buffer of a reading
 -- knock (256 bytes).
 record Net:
-    state: NetState
+    state: State
     address: buffer
     poll: buffer
     clock: buffer
@@ -82,49 +82,49 @@ record Net:
     reply: buffer
 end
 
-func net_new():
-    let st = NetState(4, 0, 0, false, 0, 0, 0, false, 4, 0, false)
-    return Net(st, linux_buffer(16), linux_buffer(8), linux_buffer(16), linux_buffer(8), linux_buffer(256))
+func new():
+    let st = State(4, 0, 0, false, 0, 0, 0, false, 4, 0, false)
+    return Net(st, linux.bytes(16), linux.bytes(8), linux.bytes(16), linux.bytes(8), linux.bytes(256))
 end
 
 -- Dotted IPv4 text: exactly four numbers 0 to 255 joined by single dots, and
 -- nothing else, not even a space. (true, address), the first number in the top
 -- byte, or (false, 0). A leading zero is refused, since some tools read "010"
 -- as octal 8; so are signs, hex, empty parts and any text before or after.
-func net_ipv4(text):
+func ipv4(s):
     let address = 0
     let at = 0
     let parts = 0
     while parts < 4:
         if parts > 0:
-            if at >= length(text) or index(text, at) != 46: return (false, 0) end
+            if at >= length(s) or index(s, at) != 46: return (false, 0) end
             at = at + 1
         end
-        let part = text_string_whole_strict(text, at, length(text))
+        let part = text.read_whole_in_strict(s, at, length(s))
         if not part.0 or part.1 > 255: return (false, 0) end
         address = (address << 8) | part.1
         at = part.2
         parts = parts + 1
     end
-    if at != length(text): return (false, 0) end
+    if at != length(s): return (false, 0) end
     return (true, address)
 end
 
 -- A whole decimal number from 1 to most, the whole text, with no zero in
 -- front: (true, n) or (false, 0).
-func net_whole(text, most):
-    let n = text_string_whole_strict(text, 0, length(text))
-    if not n.0 or n.2 != length(text) or n.1 == 0 or n.1 > most: return (false, 0) end
+func read_whole(s, most):
+    let n = text.read_whole_in_strict(s, 0, length(s))
+    if not n.0 or n.2 != length(s) or n.1 == 0 or n.1 > most: return (false, 0) end
     return (true, n.1)
 end
 
 -- A TCP port, 1 to 65535.
-func net_port(text): return net_whole(text, 65535) end
+func port(s): return read_whole(s, 65535) end
 
 -- A time limit in whole milliseconds, 1 to 60000.
-func net_limit(text): return net_whole(text, 60000) end
+func limit(s): return read_whole(s, 60000) end
 
-func net_classify(e):
+func classify(e):
     if e == 111: return 1 end
     if e == 101 or e == 113 or e == 100 or e == 112: return 3 end
     if e == 110: return 2 end
@@ -134,12 +134,12 @@ end
 -- Microseconds on the monotonic clock, through n.clock, or raw -errno. A knock
 -- times itself in microseconds so that rounding to whole milliseconds can
 -- never cut its time limit short.
-func net_clock(n): return linux_clock_us(n.clock) end
+func clock_us(n): return linux.clock_us(n.clock) end
 
 -- Whole milliseconds since started (microseconds).
-func net_since(n, started):
-    let now = net_clock(n)
-    if linux_error(now) or now < started: return 0 end
+func since(n, started):
+    let now = clock_us(n)
+    if linux.is_error(now) or now < started: return 0 end
     return floor((now - started) / 1000)
 end
 
@@ -148,12 +148,12 @@ end
 -- computer took the connection, so it answered. Otherwise connected means no
 -- error, and writable without a hang-up (an unconnected socket polls as
 -- POLLOUT|POLLHUP with no error). (outcome, error).
-func net_ended(n, fd, ready):
-    let got = linux_get_option(fd, linux_sol_socket(), linux_so_error(), n.option)
-    if linux_error(got): return (4, 0 - got) end
-    let e = linux_u32(n.option, 0)
+func ended(n, fd, ready):
+    let got = linux.get_option(fd, linux.sol_socket(), linux.so_error(), n.option)
+    if linux.is_error(got): return (4, 0 - got) end
+    let e = linux.u32(n.option, 0)
     if e == 104 or e == 32: return (0, e) end
-    if e != 0: return (net_classify(e), e) end
+    if e != 0: return (classify(e), e) end
     if (ready & 4) != 0 and (ready & 16) == 0: return (0, 0) end
     return (4, 107)
 end
@@ -164,17 +164,17 @@ end
 -- none; so "no answer" is said only after a poll at or past the limit that
 -- could have seen an answer and did not. EINTR, or a poll that comes back
 -- before the limit, polls again for what is left. (outcome, error).
-func net_wait(n, fd, started, limit):
+func wait(n, fd, started, limit):
     let deadline = started + limit * 1000
     while true:
-        let now = net_clock(n)
-        if linux_error(now): return (4, 0 - now) end
+        let now = clock_us(n)
+        if linux.is_error(now): return (4, 0 - now) end
         let wait = 0
         if now < deadline: wait = floor((deadline - now + 999) / 1000) end
-        let ready = linux_poll(fd, n.poll, 4, wait)
+        let ready = linux.poll(fd, n.poll, 4, wait)
         if ready != 0 and ready != 0 - 4:
-            if linux_error(ready): return (4, 0 - ready) end
-            return net_ended(n, fd, ready)
+            if linux.is_error(ready): return (4, 0 - ready) end
+            return ended(n, fd, ready)
         end
         if ready == 0 and wait == 0: return (2, 0) end
     end
@@ -182,35 +182,35 @@ end
 
 -- connect on a non-blocking socket either ends at once (loopback can accept or
 -- refuse in the call; a missing route fails in it) or is under way (EINPROGRESS).
-func net_attempt(n, fd, started, limit):
-    let connected = linux_connect(fd, n.address, 16)
+func attempt(n, fd, started, limit):
+    let connected = linux.connect(fd, n.address, 16)
     if connected == 0: return (0, 0) end
-    if connected != 0 - 115: return (net_classify(0 - connected), 0 - connected) end
-    return net_wait(n, fd, started, limit)
+    if connected != 0 - 115: return (classify(0 - connected), 0 - connected) end
+    return wait(n, fd, started, limit)
 end
 
 -- What a knock accepts: a 32-bit address, a port 1 to 65535 and a limit of 1
 -- to 60000 ms.
-func net_range(address, port, limit):
+func range(address, port, limit):
     return address >= 0 and address <= 4294967295 and port > 0 and port <= 65535 and (limit | 0) > 0 and limit <= 60000
 end
 
--- A 32-bit address in the dotted form net_ipv4 reads, into b at at: the
+-- A 32-bit address in the dotted form net.ipv4 reads, into b at at: the
 -- offset after it.
-func net_put_address(b, at, address):
-    at = text_put(b, text_put_whole(b, at, address >> 24), ".")
-    at = text_put(b, text_put_whole(b, at, (address >> 16) & 255), ".")
-    at = text_put(b, text_put_whole(b, at, (address >> 8) & 255), ".")
-    return text_put_whole(b, at, address & 255)
+func put_address(b, at, address):
+    at = text.put(b, text.put_whole(b, at, address >> 24), ".")
+    at = text.put(b, text.put_whole(b, at, (address >> 16) & 255), ".")
+    at = text.put(b, text.put_whole(b, at, (address >> 8) & 255), ".")
+    return text.put_whole(b, at, address & 255)
 end
 
 -- The same added to the end of b, as extend adds text: b's new length.
-func net_add_address(b, address):
+func add_address(b, address):
     return extend(b, address >> 24, ".", (address >> 16) & 255, ".", (address >> 8) & 255, ".", address & 255)
 end
 
 -- The 16-byte sockaddr_in for a 32-bit address and a port, into b.
-func net_sockaddr(b, address, port):
+func sockaddr(b, address, port):
     do buffer_set(b, 0, 2)
     do buffer_set(b, 1, 0)
     do buffer_set(b, 2, port >> 8)
@@ -219,19 +219,19 @@ func net_sockaddr(b, address, port):
     do buffer_set(b, 5, (address >> 16) & 255)
     do buffer_set(b, 6, (address >> 8) & 255)
     do buffer_set(b, 7, address & 255)
-    do linux_put64(b, 8, 0)
+    do linux.put64(b, 8, 0)
 end
 
 -- Fills n.address with the sockaddr_in for address and port, then makes the
 -- knock's socket, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC: its descriptor, or
 -- raw -errno.
-func net_socket(n, address, port):
-    do net_sockaddr(n.address, address, port)
-    return linux_socket(linux_af_inet(), linux_sock_stream() | linux_sock_nonblock() | linux_sock_cloexec(), linux_ipproto_tcp())
+func socket(n, address, port):
+    do sockaddr(n.address, address, port)
+    return linux.socket(linux.af_inet(), linux.sock_stream() | linux.sock_nonblock() | linux.sock_cloexec(), linux.ipproto_tcp())
 end
 
 -- A knock begins: nothing found yet, nothing read.
-func net_reset(st, reading):
+func reset(st, reading):
     st.outcome = 4
     st.error = 0
     st.elapsed = 0
@@ -241,123 +241,123 @@ func net_reset(st, reading):
     st.closed = false
 end
 
--- Knock once on address (a 32-bit IPv4 address, as net_ipv4 gives it) at TCP
+-- Knock once on address (a 32-bit IPv4 address, as net.ipv4 gives it) at TCP
 -- port, waiting at most limit milliseconds (1 to 60000). Returns the outcome
 -- and leaves outcome, error and elapsed in n.state. A port, address or limit
 -- out of range is an error, 22 (EINVAL), before any socket is made. The socket
 -- is SOCK_NONBLOCK|SOCK_CLOEXEC and is closed before the knock returns,
 -- whatever happened; close's own result cannot change what was found (Linux
 -- frees the descriptor either way), so it is not looked at. A knock begun by
--- net_start and still pending on n is given up first (net_stop).
-func net_knock(n, address, port, limit):
-    do net_stop(n)
+-- net.start and still pending on n is given up first (net.give_up).
+func knock(n, address, port, limit):
+    do give_up(n)
     let st = n.state
-    do net_reset(st, false)
-    let started = net_clock(n)
-    if linux_error(started):
+    do reset(st, false)
+    let started = clock_us(n)
+    if linux.is_error(started):
         st.error = 0 - started
         return 4
     end
-    if not net_range(address, port, limit):
+    if not range(address, port, limit):
         st.error = 22
         return 4
     end
-    let fd = net_socket(n, address, port)
-    if linux_error(fd):
+    let fd = socket(n, address, port)
+    if linux.is_error(fd):
         st.error = 0 - fd
-        st.elapsed = net_since(n, started)
+        st.elapsed = since(n, started)
         return 4
     end
-    let found = net_attempt(n, fd, started, limit)
-    do linux_close(fd)
+    let found = attempt(n, fd, started, limit)
+    do linux.close(fd)
     st.outcome = found.0
     st.error = found.1
-    st.elapsed = net_since(n, started)
+    st.elapsed = since(n, started)
     return st.outcome
 end
 
 -- Ends the knock under way on n: closes its socket and keeps outcome and error
 -- as what it found. Returns the outcome.
-func net_finish(n, outcome, error):
+func finish(n, outcome, error):
     let st = n.state
-    do linux_close(st.fd)
+    do linux.close(st.fd)
     st.pending = false
     st.outcome = outcome
     st.error = error
-    st.elapsed = net_since(n, st.started)
+    st.elapsed = since(n, st.started)
     return outcome
 end
 
 -- Gives up the knock under way on n, if there is one: its socket is closed and
 -- the state keeps no outcome (error, with error 0). Nothing happens otherwise.
-func net_stop(n):
+func give_up(n):
     let st = n.state
     if not st.pending: return end
-    do net_finish(n, 4, 0)
+    do finish(n, 4, 0)
 end
 
--- Begins a knock as net_knock does, with the same rules, but does not wait.
+-- Begins a knock as net.knock does, with the same rules, but does not wait.
 -- Returns the outcome when the knock ended at once (connect can accept or
 -- refuse on this computer, a missing route fails in it, and a range or socket
 -- error comes before it), or 5 while it is under way (n.state.pending). Then
--- call net_check now and then, until it gives an outcome: at the latest
--- net_left(n) ms later, and sooner when n.state.fd polls ready for
--- n.state.events. A knock still under way on n is given up first (net_stop).
-func net_start(n, address, port, limit):
-    return net_begin(n, address, port, limit, false)
+-- call net.check now and then, until it gives an outcome: at the latest
+-- net.time_left(n) ms later, and sooner when n.state.fd polls ready for
+-- n.state.events. A knock still under way on n is given up first (net.give_up).
+func start(n, address, port, limit):
+    return begin(n, address, port, limit, false)
 end
 
--- Begins a knock as net_start does, and once the computer takes the connection
+-- Begins a knock as net.start does, and once the computer takes the connection
 -- (outcome answered, no error) keeps it open and reads what the computer sends
 -- into n.reply, without waiting, until the computer closes the connection,
 -- 256 bytes have come, the connection fails, or the time limit passes,
 -- whichever comes first: the knock ends there, answered, with n.state.got
 -- bytes in n.reply and n.state.closed true only if the computer closed it.
 -- It never sends a byte. The time limit covers the whole knock, connecting
--- and reading. Look at it with net_check as at any knock begun by net_start.
-func net_start_reading(n, address, port, limit):
-    return net_begin(n, address, port, limit, true)
+-- and reading. Look at it with net.check as at any knock begun by net.start.
+func start_reading(n, address, port, limit):
+    return begin(n, address, port, limit, true)
 end
 
-func net_begin(n, address, port, limit, reading):
-    do net_stop(n)
+func begin(n, address, port, limit, reading):
+    do give_up(n)
     let st = n.state
-    do net_reset(st, reading)
-    let started = net_clock(n)
-    if linux_error(started):
+    do reset(st, reading)
+    let started = clock_us(n)
+    if linux.is_error(started):
         st.error = 0 - started
         return 4
     end
-    if not net_range(address, port, limit):
+    if not range(address, port, limit):
         st.error = 22
         return 4
     end
-    let fd = net_socket(n, address, port)
-    if linux_error(fd):
+    let fd = socket(n, address, port)
+    if linux.is_error(fd):
         st.error = 0 - fd
-        st.elapsed = net_since(n, started)
+        st.elapsed = since(n, started)
         return 4
     end
     st.pending = true
     st.fd = fd
     st.started = started
     st.limit = limit
-    let connected = linux_connect(fd, n.address, 16)
-    if connected == 0: return net_connected(n, 0, 0) end
-    if connected != 0 - 115: return net_finish(n, net_classify(0 - connected), 0 - connected) end
+    let connected = linux.connect(fd, n.address, 16)
+    if connected == 0: return connected(n, 0, 0) end
+    if connected != 0 - 115: return finish(n, classify(0 - connected), 0 - connected) end
     return 5
 end
 
 -- The connection attempt of the knock under way on n has ended with outcome
 -- and error. A reading knock that was answered with no error goes on to read
 -- (one look now, since the reply may be there already); any other knock ends.
-func net_connected(n, outcome, error):
+func connected(n, outcome, error):
     let st = n.state
     if st.reading and outcome == 0 and error == 0:
         st.events = 1
-        return net_read(n)
+        return read(n)
     end
-    return net_finish(n, outcome, error)
+    return finish(n, outcome, error)
 end
 
 -- One look at what has come on the reading knock's connection, waiting for
@@ -367,24 +367,24 @@ end
 -- has failed (error says how), or when nothing more is there and the clock,
 -- read just before the recvfrom that found nothing, is at or past the time
 -- limit; otherwise it returns 5, still under way. EINTR looks again.
-func net_read(n):
+func read(n):
     let st = n.state
     let deadline = st.started + st.limit * 1000
     while true:
-        let now = net_clock(n)
-        if linux_error(now): return net_finish(n, 0, 0 - now) end
+        let now = clock_us(n)
+        if linux.is_error(now): return finish(n, 0, 0 - now) end
         let want = buffer_length(n.reply) - st.got
-        if want == 0: return net_finish(n, 0, 0) end
-        let r = linux_receive(st.fd, n.reply, st.got, want, linux_msg_dontwait())
+        if want == 0: return finish(n, 0, 0) end
+        let r = linux.receive(st.fd, n.reply, st.got, want, linux.msg_dontwait())
         if r == 0:
             st.closed = true
-            return net_finish(n, 0, 0)
+            return finish(n, 0, 0)
         elif r == 0 - 11:
-            if now >= deadline: return net_finish(n, 0, 0) end
+            if now >= deadline: return finish(n, 0, 0) end
             return 5
         elif r != 0 - 4:
-            if linux_error(r): return net_finish(n, 0, 0 - r) end
-            if r > want: return net_finish(n, 0, 0) end
+            if linux.is_error(r): return finish(n, 0, 0 - r) end
+            if r > want: return finish(n, 0, 0) end
             st.got = st.got + r
         end
     end
@@ -394,15 +394,15 @@ end
 -- error). The clock is read before each poll, so "no answer" is said only when
 -- a poll that began at or after deadline (microseconds) found nothing. EINTR
 -- looks again.
-func net_look(n, fd, deadline):
+func look(n, fd, deadline):
     while true:
-        let now = net_clock(n)
-        if linux_error(now): return (true, 4, 0 - now) end
-        let ready = linux_poll(fd, n.poll, 4, 0)
+        let now = clock_us(n)
+        if linux.is_error(now): return (true, 4, 0 - now) end
+        let ready = linux.poll(fd, n.poll, 4, 0)
         if ready != 0 - 4:
             if ready != 0:
-                if linux_error(ready): return (true, 4, 0 - ready) end
-                let ended = net_ended(n, fd, ready)
+                if linux.is_error(ready): return (true, 4, 0 - ready) end
+                let ended = ended(n, fd, ready)
                 return (true, ended.0, ended.1)
             end
             if now >= deadline: return (true, 2, 0) end
@@ -411,32 +411,32 @@ func net_look(n, fd, deadline):
     end
 end
 
--- Looks at the knock begun by net_start or net_start_reading without waiting:
+-- Looks at the knock begun by net.start or net.start_reading without waiting:
 -- its outcome once it has ended (the socket then closed, and outcome, error
 -- and elapsed in n.state, and for a reading knock got and closed), or 5 while
 -- it is still under way. With no knock under way it returns the last outcome.
-func net_check(n):
+func check(n):
     let st = n.state
     if not st.pending: return st.outcome end
-    if st.events == 1: return net_read(n) end
-    let look = net_look(n, st.fd, st.started + st.limit * 1000)
+    if st.events == 1: return read(n) end
+    let look = look(n, st.fd, st.started + st.limit * 1000)
     if not look.0: return 5 end
-    return net_connected(n, look.1, look.2)
+    return connected(n, look.1, look.2)
 end
 
 -- Whole milliseconds, rounded up, until the time limit of the knock under way
 -- on n; 0 once it has passed, or when no knock is under way. A caller that
--- waits that long and then calls net_check never misses the limit.
-func net_left(n):
+-- waits that long and then calls net.check never misses the limit.
+func time_left(n):
     let st = n.state
     if not st.pending: return 0 end
-    let now = net_clock(n)
+    let now = clock_us(n)
     let deadline = st.started + st.limit * 1000
-    if linux_error(now) or now >= deadline: return 0 end
+    if linux.is_error(now) or now >= deadline: return 0 end
     return floor((deadline - now + 999) / 1000)
 end
 
-func net_outcome_name(outcome):
+func outcome_name(outcome):
     if outcome == 0: return "answered" end
     if outcome == 1: return "refused" end
     if outcome == 2: return "no answer" end
@@ -445,7 +445,7 @@ func net_outcome_name(outcome):
 end
 
 -- Plain words for the Linux errors a knock can meet; "" for any other.
-func net_error_name(e):
+func error_name(e):
     if e == 101: return "network is unreachable" end
     if e == 113: return "no route to host" end
     if e == 100: return "network is down" end
