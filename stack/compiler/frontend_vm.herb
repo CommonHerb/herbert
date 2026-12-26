@@ -806,7 +806,10 @@ func parse_brackets(tokens, pos, pool, line):
         do add(pairs, add_node(pool, "tuple", atoms0(), kids2(key.0, value.0), get(tokens, key.1).2))
         key = value
         if tok_is_punct_text(tokens, value.1, ","):
-            key = parse_expr(tokens, value.1 + 1, pool)
+            key = (0, value.1 + 1)
+            if not tok_is_punct_text(tokens, key.1, "]"):
+                key = parse_expr(tokens, key.1, pool)
+            end
         end
     end
     let all = add_node(pool, "array", atoms0(), pairs, line)
@@ -862,6 +865,9 @@ func parse_args_loop(tokens, pos, pool, kids):
             return r.1
         end
         pos = r.1 + 1
+        if tok_is_punct_text(tokens, pos, "]"):
+            return pos
+        end
     end
 end
 
@@ -2642,7 +2648,7 @@ func emit_do_call(call_idx, stmt_line, env, ir, strings, nodes, prog_idx, type_p
     if equal(name, "append"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         ir = emit_expr(get(kids, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_buf_append(), 0, 0, stmt_line)
+        return emit_instr_line(ir, op_buf_append(), 0, 0, node.3)
     end
     if equal(name, "add"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -3212,7 +3218,12 @@ end
 
 -- Whether token i stands between a `for` and the ':' that ends its header.
 func err_in_for_header(tokens, i):
-    while i > 0 and not tok_is_punct_text(tokens, i, ":"):
+    let inside = 0
+    while i > 0 and (inside > 0 or not tok_is_punct_text(tokens, i, ":")):
+        -- None of these stands in a header, so there is no need to look further up.
+        if tok_is_op_text(tokens, i, "=") or tok_is_ident_text(tokens, i, "end") or tok_is_ident_text(tokens, i, "do"): return false end
+        if tok_is_punct_text(tokens, i, ")") or tok_is_punct_text(tokens, i, "]"): inside = inside + 1 end
+        if inside > 0 and (tok_is_punct_text(tokens, i, "(") or tok_is_punct_text(tokens, i, "[")): inside = inside - 1 end
         i = i - 1
         if tok_is_ident_text(tokens, i, "for"): return true end
     end
@@ -3517,6 +3528,10 @@ func err_parse_brackets(cx, pos):
         first = err_parse_expr(cx, first + 1).0
     end
     while tok_is_punct_text(cx.tokens, first, ","):
+        -- One ',' may stand behind the last item, so that each has a line like the others.
+        if tok_is_punct_text(cx.tokens, first + 1, "]"):
+            return (first + 2, false)
+        end
         first = err_parse_expr(cx, first + 1).0
         if is_map:
             first = err_parse_expr(cx, err_want(cx, 226, first, ":")).0

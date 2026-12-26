@@ -416,7 +416,7 @@ empty, and in a column of width -1 a text stands as it is. A place or a piece is
 end is: `text_nth(s, -1, ',')` is empty, `text_line(s, -1)` is an empty last line, and a loop that reads on from there
 ends. But so many bytes of a buffer from a place must lie inside it, and so must an entry of a list kept in one
 (`linux_poll_entry`, `child_argument`): with a number below zero they are refused, as they are past the end (the program
-stops, or the answer is the function's error), and a new buffer of a size below zero ends the program out of memory. A
+stops, or the answer is the function's error), and a new buffer of a size below zero stops it too. A
 time to wait is no count: to `linux_poll`, `linux_poll_many` and `child_run` one below zero is no limit, so where it is
 worked out, as `until - now` is, ask first whether it is still above 0. (To `clock_wait` it is no wait at all, and a
 knock refuses a limit below 1.) And the places after a point that `text_rounded`, `csv_rounded` and `json_rounded` are
@@ -497,7 +497,7 @@ or an array of them. What `linux_read` fills is a *buffer*, and a span is a part
 
 | Function | Gives |
 | --- | --- |
-| `text_line(s, at)` | (line, next): the line of string `s` from `at`, without its newline and a carriage return just before it; `next` is `count(s) + 1` when that line had no newline, as with `text_piece` |
+| `text_line(s, at)` | (line, next): the line of string `s` from `at`, without its newline and a carriage return just before it; `next` is `count(s) + 1` when that line had no newline, so look at it before it goes into a `slice` |
 | `text_piece(s, at, byte)` | (piece, next): `s` from `at` up to the next `byte` (`'\|'`) or the end; `next` is `count(s) + 1` after the last piece, so look at it before it goes into a `slice` |
 | `text_nth(s, n, byte)` | piece `n` of `s`, from 0; `""` when there is none |
 | `text_count(s, byte)` | how many times `byte` is in `s`, one less than its pieces |

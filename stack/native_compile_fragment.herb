@@ -806,7 +806,10 @@ func parse_brackets(tokens, pos, pool, line):
         do add(pairs, add_node(pool, "tuple", atoms0(), kids2(key.0, value.0), get(tokens, key.1).2))
         key = value
         if tok_is_punct_text(tokens, value.1, ","):
-            key = parse_expr(tokens, value.1 + 1, pool)
+            key = (0, value.1 + 1)
+            if not tok_is_punct_text(tokens, key.1, "]"):
+                key = parse_expr(tokens, key.1, pool)
+            end
         end
     end
     let all = add_node(pool, "array", atoms0(), pairs, line)
@@ -862,6 +865,9 @@ func parse_args_loop(tokens, pos, pool, kids):
             return r.1
         end
         pos = r.1 + 1
+        if tok_is_punct_text(tokens, pos, "]"):
+            return pos
+        end
     end
 end
 
@@ -2642,7 +2648,7 @@ func emit_do_call(call_idx, stmt_line, env, ir, strings, nodes, prog_idx, type_p
     if equal(name, "append"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         ir = emit_expr(get(kids, 1), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_buf_append(), 0, 0, stmt_line)
+        return emit_instr_line(ir, op_buf_append(), 0, 0, node.3)
     end
     if equal(name, "add"):
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -3212,7 +3218,12 @@ end
 
 -- Whether token i stands between a `for` and the ':' that ends its header.
 func err_in_for_header(tokens, i):
-    while i > 0 and not tok_is_punct_text(tokens, i, ":"):
+    let inside = 0
+    while i > 0 and (inside > 0 or not tok_is_punct_text(tokens, i, ":")):
+        -- None of these stands in a header, so there is no need to look further up.
+        if tok_is_op_text(tokens, i, "=") or tok_is_ident_text(tokens, i, "end") or tok_is_ident_text(tokens, i, "do"): return false end
+        if tok_is_punct_text(tokens, i, ")") or tok_is_punct_text(tokens, i, "]"): inside = inside + 1 end
+        if inside > 0 and (tok_is_punct_text(tokens, i, "(") or tok_is_punct_text(tokens, i, "[")): inside = inside - 1 end
         i = i - 1
         if tok_is_ident_text(tokens, i, "for"): return true end
     end
@@ -3517,6 +3528,10 @@ func err_parse_brackets(cx, pos):
         first = err_parse_expr(cx, first + 1).0
     end
     while tok_is_punct_text(cx.tokens, first, ","):
+        -- One ',' may stand behind the last item, so that each has a line like the others.
+        if tok_is_punct_text(cx.tokens, first + 1, "]"):
+            return (first + 2, false)
+        end
         first = err_parse_expr(cx, first + 1).0
         if is_map:
             first = err_parse_expr(cx, err_want(cx, 226, first, ":")).0
@@ -8030,10 +8045,10 @@ func nc_core_takes(word):
     if equal(word, "insert"):
         return (3, 3)
     end
-    if equal(word, "show") or equal(word, "letter") or equal(word, "reverse") or equal(word, "keys") or equal(word, "values"):
+    if equal(word, "show") or equal(word, "letter") or equal(word, "abs") or equal(word, "reverse") or equal(word, "keys") or equal(word, "values"):
         return (1, 1)
     end
-    if equal(word, "zeros") or equal(word, "find") or equal(word, "has") or equal(word, "remove") or equal(word, "join"):
+    if equal(word, "min") or equal(word, "max") or equal(word, "zeros") or equal(word, "find") or equal(word, "has") or equal(word, "remove") or equal(word, "join"):
         return (2, 2)
     end
     return (0, 0 - 1)
@@ -8058,7 +8073,7 @@ end
 
 -- Whether a word only works out an answer, so that do WORD(...) does nothing.
 func nc_core_only_answers(name):
-    if equal(name, ".show") or equal(name, ".letter") or equal(name, ".zeros") or equal(name, ".find") or equal(name, ".has") or equal(name, ".join"):
+    if equal(name, ".min") or equal(name, ".max") or equal(name, ".abs") or equal(name, ".show") or equal(name, ".letter") or equal(name, ".zeros") or equal(name, ".find") or equal(name, ".has") or equal(name, ".join"):
         return true
     end
     if equal(name, ".rising") or equal(name, ".falling") or equal(name, ".keys") or equal(name, ".values") or equal(name, "new_map"):
@@ -8351,6 +8366,16 @@ func nc_core_pick(cx, idx, name):
     end
     if equal(name, "new_map") or equal(name, ".written"):
         return nc_core_pick_new(cx, idx, name, t)
+    end
+    if equal(name, ".abs"):
+        do nc_core_fit(cx, 430, idx, 0, nc_type_int())
+        return ".absolute"
+    end
+    if equal(name, ".min") or equal(name, ".max"):
+        do nc_core_fit(cx, 430, idx, 0, nc_type_int())
+        do nc_core_fit(cx, 430, idx, 1, nc_type_int())
+        if equal(name, ".min"): return ".least" end
+        return ".most"
     end
     if equal(name, ".letter") or equal(name, ".zeros"):
         do nc_core_fit(cx, 430, idx, 0, nc_type_int())
@@ -9070,8 +9095,27 @@ func nc_core_text():
         "end\n",
         "let name = slice(freeze(b), from, to)\n",
         "if from == to: name = \"stopped\" end\n",
-        "do stderr_write(concat(name, \": \", said, \"\\n\"))\n",
+        "do stderr_write(core_said(concat(name, \": \", said, \"\\n\")))\n",
         "do process_exit(1)\n",
+        "end\n",
+        "func core_said(s):\n",
+        "let b = new_buffer()\n",
+        "let from = 0\n",
+        "let before = 0\n",
+        "for i, c in s:\n",
+        "if (c < ' ' and c != '\\n' and c != '\\t') or c == 127 or (before == 194 and c >= 128 and c < 160):\n",
+        "let at = i\n",
+        "if c >= 128: at = i - 1 end\n",
+        "do extend(b, slice(s, from, at))\n",
+        "for d in slice(s, at, i + 1):\n",
+        "do extend(b, \"\\\\x\", slice(\"0123456789abcdef\", d / 16, d / 16 + 1), slice(\"0123456789abcdef\", d % 16, d % 16 + 1))\n",
+        "end\n",
+        "from = i + 1\n",
+        "end\n",
+        "before = c\n",
+        "end\n",
+        "do extend(b, slice(s, from, count(s)))\n",
+        "return freeze(b)\n",
         "end\n",
         "func core_same_int(a, b): return a == b end\n",
         "func core_same_bool(a, b): return a == b end\n",
@@ -9081,7 +9125,8 @@ func nc_core_text():
         "func core_before_text(a, b):\n",
         "for i in 0 until core_least(count(a), count(b)):\n",
         "if get(a, i) != get(b, i): return get(a, i) < get(b, i) end\n",
-        "end\n",
+        "end\n")
+    do extend(b,
         "return count(a) < count(b)\n",
         "end\n",
         "func core_find_item(a, x):\n",
@@ -9100,8 +9145,7 @@ func nc_core_text():
         "return -1\n",
         "end\n",
         "func core_has_text(s, x): return core_find_text(s, x) >= 0 end\n",
-        "func core_get_item_or(a, at, other):\n")
-    do extend(b,
+        "func core_get_item_or(a, at, other):\n",
         "if at >= 0 and at < count(a): return get(a, at) end\n",
         "return other\n",
         "end\n",
@@ -9122,7 +9166,8 @@ func nc_core_text():
         "for i in at + 1 until n: do set(a, i - 1, get(a, i)) end\n",
         "do shorten(a, n - 1)\n",
         "return x\n",
-        "end\n",
+        "end\n")
+    do extend(b,
         "func core_reverse_items(a):\n",
         "let n = count(a)\n",
         "for i in 0 until n / 2:\n",
@@ -9141,8 +9186,7 @@ func nc_core_text():
         "end\n",
         "func core_all(a): return core_cut(a, 0, count(a), 0) end\n",
         "func core_join_texts(a, between):\n",
-        "let b = new_buffer()\n")
-    do extend(b,
+        "let b = new_buffer()\n",
         "for i, s in a:\n",
         "if i > 0: do extend(b, between) end\n",
         "do extend(b, s)\n",
@@ -9163,7 +9207,8 @@ func nc_core_text():
         "end\n",
         "let out = core_like(a)\n",
         "if n == 0: return out end\n",
-        "let pairs = [(get(by, 0), 0)]\n",
+        "let pairs = [(get(by, 0), 0)]\n")
+    do extend(b,
         "do shorten(pairs, 0)\n",
         "for i, key in by:\n",
         "if down: do add(pairs, (key, n - 1 - i)) else: do add(pairs, (key, i)) end\n",
@@ -9182,8 +9227,7 @@ func nc_core_text():
         "let lo = 0\n",
         "while lo < n:\n",
         "for i in lo + 1 until core_least(lo + 8, n):\n",
-        "let x = get(a, i)\n")
-    do extend(b,
+        "let x = get(a, i)\n",
         "let j = i\n",
         "while j > lo and core_ahead(x, get(a, j - 1), down):\n",
         "do set(a, j, get(a, j - 1))\n",
@@ -9204,7 +9248,8 @@ func nc_core_text():
         "do core_merge(from, to, lo, mid, core_least(mid + run, n), down)\n",
         "lo = lo + run * 2\n",
         "end\n",
-        "let done = to\n",
+        "let done = to\n")
+    do extend(b,
         "to = from\n",
         "from = done\n",
         "run = run * 2\n",
@@ -9215,6 +9260,14 @@ func nc_core_text():
         "if a < b: return a end\n",
         "return b\n",
         "end\n",
+        "func core_most(a, b):\n",
+        "if a > b: return a end\n",
+        "return b\n",
+        "end\n",
+        "func core_absolute(n):\n",
+        "if n < 0: return -n end\n",
+        "return n\n",
+        "end\n",
         "func core_merge(from, to, lo, mid, hi, down):\n",
         "if mid < hi and not core_ahead(get(from, mid), get(from, mid - 1), down): mid = hi end\n",
         "let x = lo\n",
@@ -9223,8 +9276,7 @@ func nc_core_text():
         "if x < mid and (y == hi or not core_ahead(get(from, y), get(from, x), down)):\n",
         "do set(to, at, get(from, x))\n",
         "x = x + 1\n",
-        "else:\n")
-    do extend(b,
+        "else:\n",
         "do set(to, at, get(from, y))\n",
         "y = y + 1\n",
         "end\n",
@@ -9237,7 +9289,8 @@ func nc_core_text():
         "values: array(int)\n",
         "live: int\n",
         "end\n",
-        "func core_slots(n):\n",
+        "func core_slots(n):\n")
+    do extend(b,
         "let a = [0]\n",
         "while count(a) < n: do add(a, 0) end\n",
         "return a\n",
@@ -9264,8 +9317,7 @@ func nc_core_text():
         "h = ((h ^ (h >> 32)) & 4294967295)\n",
         "if h == 0: return 1 end\n",
         "return h\n",
-        "end\n")
-    do extend(b,
+        "end\n",
         "func core_slot(m, key, h):\n",
         "let last = count(m.slots) - 1\n",
         "let at = (h & last)\n",
@@ -9278,7 +9330,8 @@ func nc_core_text():
         "end\n",
         "func core_entry(m, key, h): return (get(m.slots, core_slot(m, key, h)) & 4294967295) end\n",
         "func core_enter(slots, h, entry):\n",
-        "let last = count(slots) - 1\n",
+        "let last = count(slots) - 1\n")
+    do extend(b,
         "let at = (h & last)\n",
         "while (get(slots, at) >> 32) != 0: at = ((at + 1) & last) end\n",
         "do set(slots, at, (h << 32) + entry)\n",
@@ -9305,8 +9358,7 @@ func nc_core_text():
         "do shorten(m.marks, to)\n",
         "do shorten(m.keys, to)\n",
         "do shorten(m.values, to)\n",
-        "end\n")
-    do extend(b,
+        "end\n",
         "for i in 0 until count(m.slots): do set(m.slots, i, 0) end\n",
         "while count(m.slots) < want: do add(m.slots, 0) end\n",
         "for i, mark in m.marks: do core_enter(m.slots, mark, i + 1) end\n",
@@ -9319,7 +9371,8 @@ func nc_core_text():
         "return\n",
         "end\n",
         "if count(m.keys) * 2 >= count(m.slots): do core_rebuild(m) end\n",
-        "do add(m.keys, key)\n",
+        "do add(m.keys, key)\n")
+    do extend(b,
         "do add(m.values, value)\n",
         "do add(m.marks, h)\n",
         "m.live = m.live + 1\n",
@@ -9346,8 +9399,7 @@ func nc_core_text():
         "do set(m.marks, i - 1, 0)\n",
         "do set(m.keys, i - 1, core_blank(m.keys))\n",
         "do set(m.values, i - 1, core_blank(m.values))\n",
-        "m.live = m.live - 1\n")
-    do extend(b,
+        "m.live = m.live - 1\n",
         "if count(m.keys) > 16 and m.live * 4 < count(m.keys): do core_rebuild(m) end\n",
         "return value\n",
         "end\n",
@@ -9360,7 +9412,8 @@ func nc_core_text():
         "end\n",
         "func core_all_keys(m): return core_live(m, m.keys) end\n",
         "func core_all_values(m): return core_live(m, m.values) end\n",
-        "func core_pairs(m): return (core_live(m, m.keys), core_live(m, m.values)) end\n",
+        "func core_pairs(m): return (core_live(m, m.keys), core_live(m, m.values)) end\n")
+    do extend(b,
         "func core_text_bool(v):\n",
         "if v: return \"true\" end\n",
         "return \"false\"\n",
@@ -9387,8 +9440,7 @@ func nc_core_text():
         "digits = slice(digits, 1, count(digits))\n",
         "end\n",
         "if width > count(digits): do buffer_fill(b, width - count(digits), '0') end\n",
-        "do extend(b, digits)\n")
-    do extend(b,
+        "do extend(b, digits)\n",
         "return freeze(b)\n",
         "end\n",
         "func core_put_int(to, n): do extend(to.0, n) end\n",
@@ -9401,13 +9453,14 @@ func nc_core_text():
         "if c < ' ' or c == '\"' or c == '\\\\' or c == 127:\n",
         "do extend(b, slice(s, from, i), \"\\\\\")\n",
         "from = i + 1\n",
-        "if c == '\\n':\n",
+        "if c == '\\n':\n")
+    do extend(b,
         "do append(b, 'n')\n",
         "elif c == '\\t':\n",
         "do append(b, 't')\n",
         "elif c == '\\r':\n",
         "do append(b, 'r')\n",
-        "elif c == 0:\n",
+        "elif c == 0 and (from == count(s) or get(s, from) < '0' or get(s, from) > '9'):\n",
         "do append(b, '0')\n",
         "elif c < ' ' or c == 127:\n",
         "do extend(b, \"x\", slice(\"0123456789abcdef\", c / 16, c / 16 + 1), slice(\"0123456789abcdef\", c % 16, c % 16 + 1))\n",
@@ -9428,8 +9481,7 @@ func nc_core_text():
         "end\n",
         "func core_put_map(to, m):\n",
         "do append(to.0, '[')\n",
-        "if m.live == 0: do append(to.0, ':') end\n")
-    do extend(b,
+        "if m.live == 0: do append(to.0, ':') end\n",
         "let more = false\n",
         "for i, mark in m.marks:\n",
         "if mark != 0:\n",
@@ -9442,7 +9494,8 @@ func nc_core_text():
         "end\n",
         "do append(to.0, ']')\n",
         "end\n",
-        "func core_walk(to, later):\n",
+        "func core_walk(to, later):\n")
+    do extend(b,
         "let open = [(0, 0, 0, 0, -1)]\n",
         "let seats = core_slots(8)\n",
         "while count(open) > 0:\n",
@@ -9469,8 +9522,7 @@ func nc_core_text():
         "let free = core_seat(seats, lies)\n",
         "if get(seats, free) != 0: do core_stop_ring(line) end\n",
         "do set(seats, free, lies)\n",
-        "return free\n")
-    do extend(b,
+        "return free\n",
         "end\n",
         "func core_seat(seats, lies):\n",
         "let last = count(seats) - 1\n",
@@ -9483,7 +9535,8 @@ func nc_core_text():
         "for i, one in open:\n",
         "if one.4 >= 0:\n",
         "let lies = get(seats, one.4)\n",
-        "let seat = core_seat(more, lies)\n",
+        "let seat = core_seat(more, lies)\n")
+    do extend(b,
         "do set(more, seat, lies)\n",
         "do set(open, i, (one.0, one.1, one.2, one.3, seat))\n",
         "end\n",
@@ -9510,8 +9563,7 @@ func nc_core_text():
         "do extend(b, \"herbert: \")\n",
         "while get(names, at) != '\\n':\n",
         "do append(b, get(names, at))\n",
-        "at = at + 1\n")
-    do extend(b,
+        "at = at + 1\n",
         "end\n",
         "do extend(b, \" line \", line % 2097152, \": \", word, \": \", what)\n",
         "end\n")
@@ -11059,14 +11111,14 @@ end
 -- The fault rodata (nc_append_fault_rodata), appended after the program's own
 -- strings: nine fragments (135 bytes), then ": division by zero\n" (19), the
 -- out-of-memory sentence (53), the cannot-reserve sentence (41) and the
--- "cannot write output (error " prefix (36), each appended LAST so no earlier
--- offset moved. 284 bytes.
+-- "cannot write output (error " prefix (36), and the three pieces of a text slice that
+-- goes backwards (14, 4 and 16), each appended LAST so no earlier offset moved. 318 bytes.
 func nc_fault_rodata_len():
-    return 284
+    return 318
 end
 
 -- A program that stores with set (has_faultable 2) also has ": set: position "
--- (16 bytes) after those 284 (nc_append_set_fault_rodata), and so has every program made
+-- (16 bytes) after those 318 (nc_append_set_fault_rodata), and so has every program made
 -- of files (3).
 func nc_set_fault_rodata_len(has_faultable):
     if has_faultable >= 2:
@@ -11078,12 +11130,12 @@ end
 -- The fault-helper block, placed after the entry head. Offsets from its start:
 -- diag_index 0 (106), diag_get 106 (106), diag_append 212 (95), diag_div 307
 -- (50), diag_oom 357 (22), diag_reserve 379 (22), diag_write 401 (60), write_fd2
--- 461 (46), dec_fd2 507 (75), exit1 582 (12). 594 bytes.
+-- 461 (46), dec_fd2 507 (75), exit1 582 (12), diag_slice 594 (122). 716 bytes.
 -- A program that stores with set (has_faultable 2) also carries diag_set at
--- 594 (106), after everything else: 700 bytes. One made of files (3) carries it
--- always, and at 700 the place helper (94), which says the file of a line: 794 bytes.
+-- 716 (106), after everything else: 822 bytes. One made of files (3) carries it
+-- always, and at 822 the place helper (94), which says the file of a line: 916 bytes.
 func nc_fault_helper_len():
-    return 594
+    return 716
 end
 
 func nc_fault_place_len():
@@ -11188,6 +11240,10 @@ func nc_fault_diag_write_rel():
     return 401
 end
 
+func nc_fault_diag_slice_rel():
+    return 594
+end
+
 func nc_fault_diag_set_rel():
     return nc_fault_helper_len()
 end
@@ -11260,8 +11316,20 @@ func nc_fault_write_off():
     return 248
 end
 
-func nc_fault_sep_set_off():
+func nc_fault_sep_slice_off():
     return 284
+end
+
+func nc_fault_mid_to_off():
+    return 298
+end
+
+func nc_fault_backwards_off():
+    return 302
+end
+
+func nc_fault_sep_set_off():
+    return nc_fault_rodata_len()
 end
 
 func nc_arg_copy_len_loop(k, nwords, acc):
@@ -11350,7 +11418,7 @@ func nc_group_single_len(op):
         return 27
     end
     if op == 24:
-        return 52
+        return 49
     end
     if op == 25:
         return 50
@@ -11404,7 +11472,7 @@ func nc_group_single_len(op):
         return 171
     end
     if op == 67:
-        return 148
+        return 171
     end
     if op == 69:
         return 236
@@ -12415,6 +12483,24 @@ func nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off, place_off):
     return nc_emit_jmp_abs(buf, exit_off)
 end
 
+-- A slice of a text whose start, rdx, is past its end, rcx; rax = the length, r10 = the
+-- line. A start below zero is a position out of range (diag_index, with the length); any
+-- other says "herbert: line N: slice: from P to Q goes backwards", as core_cut does of an
+-- array. test rdx,rdx; jns +11; mov rcx,rdx; mov rdx,rax; jmp diag_index (16) and then
+-- mov r12,rdx; mov r13,rcx; mov r14,r10 (9) and the words: 122 bytes.
+func nc_emit_diag_slice(buf, ro_base, write_off, dec_off, exit_off, place_off, index_off):
+    do append_str(buf, "\x48\x85\xd2\x79\x0b\x48\x89\xd1\x48\x89\xc2")
+    buf = nc_emit_jmp_abs(buf, index_off)
+    do append_str(buf, "\x49\x89\xd4\x49\x89\xcd\x4d\x89\xd6")
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_sep_slice_off(), 14, write_off)
+    buf = nc_emit_diag_dec_r12(buf, dec_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_mid_to_off(), 4, write_off)
+    buf = nc_emit_diag_dec_r13(buf, dec_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_backwards_off(), 16, write_off)
+    return nc_emit_jmp_abs(buf, exit_off)
+end
+
 func nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off, place_off):
     return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_get_off(), write_off, dec_off, exit_off, place_off)
 end
@@ -12892,7 +12978,8 @@ func nc_emit_fault_helpers(buf, ro_base, helper_start, has_faultable):
     buf = nc_emit_diag_write(buf, ro_base, write_off, dec_off, exit_off)
     buf = nc_emit_write_fd2(buf)
     buf = nc_emit_dec(buf, write_off)
-    return nc_emit_fault_exit1(buf)
+    buf = nc_emit_fault_exit1(buf)
+    return nc_emit_diag_slice(buf, ro_base, write_off, dec_off, exit_off, place_off, helper_start + nc_fault_diag_index_rel())
 end
 
 -- diag_set, right after the block above, only in a program that stores with
@@ -13140,22 +13227,21 @@ func nc_emit_index(buf, is_get, line, diag_off, instr_off):
 end
 
 -- slice(s, from, to): a cut that shares s's bytes, copying nothing. It checks
--- to against the length, then from against to, and faults through diag_index
--- (P in rcx, L in rdx, the line in r10), so a bad to names the length and a
--- bad from names to. 52 bytes (nc_group_single_len(24)):
+-- to against the length, and faults through diag_index (P in rcx, L in rdx, the
+-- line in r10); then from against to, and faults through diag_slice, which has
+-- them in rdx and rcx and the length in rax. 49 bytes (nc_group_single_len(24)):
 --   pop rcx (to); pop rdx (from); pop rax (length); pop rsi (address)
 --   cmp rcx, rax; jbe +15; mov rdx, rax; route    (to past the end)
---   cmp rdx, rcx; jbe +15; xchg rcx, rdx; route   (from past to)
+--   cmp rdx, rcx; jbe +12; route                  (from past to, or below zero)
 --   add rsi, rdx; push rsi; sub rcx, rdx; push rcx
-func nc_emit_slice(buf, line, diag_index_off, instr_off):
+func nc_emit_slice(buf, line, diag_index_off, diag_slice_off, instr_off):
     do append_str(buf, "\x59\x5a\x58\x5e\x48\x39\xc1\x76")
     do append(buf, nc_fault_route_len() + 3)
     do append_str(buf, "\x48\x89\xc2")
     buf = nc_emit_fault_route(buf, line, diag_index_off, instr_off + 24)
     do append_str(buf, "\x48\x39\xca\x76")
-    do append(buf, nc_fault_route_len() + 3)
-    do append_str(buf, "\x48\x87\xd1")
-    buf = nc_emit_fault_route(buf, line, diag_index_off, instr_off + 44)
+    do append(buf, nc_fault_route_len())
+    buf = nc_emit_fault_route(buf, line, diag_slice_off, instr_off + 41)
     do append_str(buf, "\x48\x01\xd6\x56\x48\x29\xd1\x51")
     return buf
 end
@@ -13505,7 +13591,8 @@ func nc_emit_buffer_copy(buf, line, diag_get_off, instr_off):
 end
 
 -- buffer_fill(b, n, v), op 67: appends n copies of the byte v and pushes n.
--- v is checked first (the located append fault, whether or not n is zero);
+-- v is checked first (the located append fault, whether or not n is zero), then n,
+-- which below zero is a position out of range (get's fault, with the length);
 -- n = 0 changes nothing. When length + n exceeds the capacity, new storage of
 -- max(2 * capacity, length + n) bytes comes from the heap in one piece,
 -- the old bytes move over with the forward string instruction and the header
@@ -13514,30 +13601,33 @@ end
 -- append does. The new bytes are stored by rep stosb, never assumed zero.
 -- Scratch registers only (rax rcx rdx rsi rdi r8 r9 r10 r11); the direction
 -- flag is clear by the process ABI. b stays on the stack until the room is there.
--- 148 bytes (nc_group_single_len).
-func nc_emit_buffer_fill(buf, line, diag_append_off, instr_off, heap):
+-- 171 bytes (nc_group_single_len).
+func nc_emit_buffer_fill(buf, line, diag_append_off, diag_get_off, instr_off, heap):
     -- pop rcx (v); v <= 255 or fault through the located append route (base instr_off + 22).
     do append_str(buf, "\x59\x48\x81\xf9\xff\x00\x00\x00\x76\x0c")
     buf = nc_emit_fault_route(buf, line, diag_append_off, instr_off + 22)
     -- pop rdx (n); r8 = [rsp] (header); r9 = v (offset 22).
     do append_str(buf, "\x5a\x4c\x8b\x04\x24\x49\x89\xc9")
-    -- r10 = length; rax = length + n, the need; a carry (a count that wraps) takes the heap trap (offset 30).
+    -- n below zero: rcx = n, r9 = the length, and get's fault, as shorten has it (offset 30).
+    do append_str(buf, "\x48\x85\xd2\x79\x12\x48\x89\xd1\x4d\x8b\x08")
+    buf = nc_emit_fault_route(buf, line, diag_get_off, instr_off + 53)
+    -- r10 = length; rax = length + n, the need; a carry (a count that wraps) takes the heap trap (offset 53).
     do append_str(buf, "\x4d\x8b\x10\x4c\x89\xd0\x48\x01\xd0\x73\x0c")
     buf = nc_emit_heap_trap(buf, heap)
-    -- r11 = capacity; room when capacity >= need: jump to offset 126 (offset 53).
+    -- r11 = capacity; room when capacity >= need: jump to offset 149 (offset 76).
     do append_str(buf, "\x4d\x8b\x58\x08\x49\x39\xc3\x73\x40")
-    -- grow: r11 = 2 * capacity, or the need when the doubling wraps or falls short of it (offset 62).
+    -- grow: r11 = 2 * capacity, or the need when the doubling wraps or falls short of it (offset 85).
     do append_str(buf, "\x49\xd1\xe3\x72\x05\x49\x39\xc3\x73\x03\x49\x89\xc3")
-    -- rdi = r11 bytes from the heap, in rax (offset 75).
+    -- rdi = r11 bytes from the heap, in rax (offset 98).
     do append_str(buf, "\x4c\x89\xdf")
     buf = nc_emit_heap_alloc_bytes(buf, heap)
-    -- the old bytes move to the new storage: rsi = old data, rdi = new, rcx = length; rep movsb leaves rdi at new data + length (offset 104).
+    -- the old bytes move to the new storage: rsi = old data, rdi = new, rcx = length; rep movsb leaves rdi at new data + length (offset 127).
     do append_str(buf, "\x49\x8b\x70\x10\x48\x89\xc7\x4c\x89\xd1\xf3\xa4")
-    -- the header takes the new data pointer and capacity; jump to the fill at offset 133 (offset 116).
+    -- the header takes the new data pointer and capacity; jump to the fill at offset 156 (offset 139).
     do append_str(buf, "\x49\x89\x40\x10\x4d\x89\x58\x08\xeb\x07")
-    -- room: rdi = data + length (offset 126).
+    -- room: rdi = data + length (offset 149).
     do append_str(buf, "\x49\x8b\x78\x10\x4c\x01\xd7")
-    -- fill: rcx = n, al = v, rep stosb; the length grows by n; n in b's place (offset 133, end 148).
+    -- fill: rcx = n, al = v, rep stosb; the length grows by n; n in b's place (offset 156, end 171).
     do append_str(buf, "\x48\x89\xd1\x4c\x89\xc8\xf3\xaa\x49\x01\x10\x48\x89\x14\x24")
     return buf
 end
@@ -14198,7 +14288,7 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
             end
             buf = nc_emit_index(buf, a, get(fn.6, i), diag_off, instr_off)
         elif op == 24:
-            buf = nc_emit_slice(buf, get(fn.6, i), diag_base + nc_fault_diag_index_rel(), instr_off)
+            buf = nc_emit_slice(buf, get(fn.6, i), diag_base + nc_fault_diag_index_rel(), diag_base + nc_fault_diag_slice_rel(), instr_off)
         elif op == 25:
             buf = nc_emit_equal(buf, instr.1)
         elif op == 26:
@@ -14248,7 +14338,7 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
         elif op == 66:
             buf = nc_emit_buffer_copy(buf, get(fn.6, i), diag_base + nc_fault_diag_get_rel(), instr_off)
         elif op == 67:
-            buf = nc_emit_buffer_fill(buf, get(fn.6, i), diag_base + nc_fault_diag_append_rel(), instr_off, heap)
+            buf = nc_emit_buffer_fill(buf, get(fn.6, i), diag_base + nc_fault_diag_append_rel(), diag_base + nc_fault_diag_get_rel(), instr_off, heap)
         elif op == 69:
             buf = nc_emit_concat(buf, a, instr.2, heap)
         elif op == 70:
@@ -14327,6 +14417,9 @@ func nc_append_fault_rodata(strings):
     do add(strings, "herbert: out of memory (no room in the 3.5 GiB heap)\n")
     do add(strings, "herbert: cannot reserve the 3.5 GiB heap\n")
     do add(strings, "herbert: cannot write output (error ")
+    do add(strings, ": slice: from ")
+    do add(strings, " to ")
+    do add(strings, " goes backwards\n")
     return strings
 end
 
@@ -15005,7 +15098,7 @@ func say_value_rows():
         "204 + == = -- write '==' in place of '==='\n",
         "1204 -- '--' starts a comment, so a value is missing here; a number below zero has one '-', as in -5\n",
         "204 + = + -- '=+' adds nothing: take the '+' out, or write n = n + ... to add to n\n",
-        "204 < , ] -- a value is missing after this ',', or the ',' is one too many\n",
+        "204 < , , ] -- a value is missing after this ',', or the ',' is one too many\n",
         "204 ^ _ + N -- a number above zero is written without a sign: {c}\n",
         "204 ^ _ . N -- there are no numbers with a point: keep cents, or tenths, as an int\n",
         "207 . \"* _ -- a ',' or a ')' is missing before '{b}'; a quote inside text is written \\\"\n",
@@ -15145,7 +15238,6 @@ func say_word_rows():
         "419 ^ _ randint|randrange|random|rand -- random_below(r, 6) is a number from 0 to 5, once use random stands at the top of the file, and let r = random_new() above\n",
         "419 ^ _ sort|sorted -- rising(a) gives the items of an array in order, falling(a) the other way round\n",
         "419 ^ _ substr|substring -- a part of a text is slice(text, from, to)\n",
-        "419 ^ _ abs -- there is no 'abs'; write it yourself: func abs(n): if n < 0: return -n end return n end\n",
         "419 ^ _ strcmp|eq|equals|compare -- two texts are compared with ==\n",
         "212|419 ^ _ exit|quit|die|abort|panic|error -- do stop(\"why\") ends the program with a message, do process_exit(0) without one\n",
         "212|419 ^ _ push|push_back -- an item is put at an array's end with do add(array, item)\n",
@@ -16669,7 +16761,7 @@ end
 
 -- The builtins and the words of the core, as a call of each is written.
 func say_builtins():
-    return "add(array, item)|append(buffer, byte)|buffer_address(buffer)|buffer_copy(to, at, from, start, n)|buffer_fill(buffer, n, byte)|buffer_get(buffer, i)|buffer_length(buffer)|buffer_set(buffer, i, byte)|clogger()|concat(value, ... 64 at most)|count(x)|equal(text, text)|extend(buffer, value, ... 64 at most)|falling(array) or falling(array, by)|find(x, y)|flogger(text)|freeze(buffer)|fwriter(text)|get(x, i) or get(x, i, other)|has(x, y)|index(text, i)|insert(array, i, item)|join(texts, between)|keys(map)|length(text)|letter(byte)|linux_syscall6(number, a, b, c, d, e, f)|new_array(TYPE)|new_buffer()|new_map(KEY, VALUE)|print(value, ... 64 at most)|process_exit(status)|remove(x, i)|reverse(array)|rising(array) or rising(array, by)|set(x, i, item)|shorten(x, n)|show(value)|slice(x, from, to)|stderr_write(text)|stdin_read()|stop(value, ... 64 at most)|values(map)|write(value, ... 64 at most)|zeros(n, width)"
+    return "abs(n)|add(array, item)|append(buffer, byte)|buffer_address(buffer)|buffer_copy(to, at, from, start, n)|buffer_fill(buffer, n, byte)|buffer_get(buffer, i)|buffer_length(buffer)|buffer_set(buffer, i, byte)|clogger()|concat(value, ... 64 at most)|count(x)|equal(text, text)|extend(buffer, value, ... 64 at most)|falling(array) or falling(array, by)|find(x, y)|flogger(text)|freeze(buffer)|fwriter(text)|get(x, i) or get(x, i, other)|has(x, y)|index(text, i)|insert(array, i, item)|join(texts, between)|keys(map)|length(text)|letter(byte)|linux_syscall6(number, a, b, c, d, e, f)|max(a, b)|min(a, b)|new_array(TYPE)|new_buffer()|new_map(KEY, VALUE)|print(value, ... 64 at most)|process_exit(status)|remove(x, i)|reverse(array)|rising(array) or rising(array, by)|set(x, i, item)|shorten(x, n)|show(value)|slice(x, from, to)|stderr_write(text)|stdin_read()|stop(value, ... 64 at most)|values(map)|write(value, ... 64 at most)|zeros(n, width)"
 end
 
 -- The names from place from on, with between between them.
@@ -16910,7 +17002,7 @@ func nc_no_function(cx, idx, name):
         code = 419
         let all = concat(say_names(names_callable(cx.pool.names, p, "record"), 0, "|"), "|", say_builtins())
         near = say_near(name, all, 0, length(all), '|')
-        if length(front) > 0 and not nc_marker_match(near, concat(front, "_")): near = "" end
+        if name == "main" or (length(front) > 0 and not nc_marker_match(near, concat(front, "_"))): near = "" end
     end
     if names_used(cx.pool.names, p, front) != 0 - 1 or get(cx.pool.names.files, p).name == front:
         front = ""
@@ -17113,7 +17205,7 @@ func say_takes(cx, node, k):
         elif name == ".keys" or name == ".values":
             -- In nc_builtin_types an m is a buffer.
             return 'm'
-        elif name == ".zeros" or name == ".letter":
+        elif name == ".zeros" or name == ".letter" or name == ".min" or name == ".max" or name == ".abs":
             letters = "ii"
         elif name == "slice":
             letters = "tii"

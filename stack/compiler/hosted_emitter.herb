@@ -300,14 +300,14 @@ end
 -- The fault rodata (nc_append_fault_rodata), appended after the program's own
 -- strings: nine fragments (135 bytes), then ": division by zero\n" (19), the
 -- out-of-memory sentence (53), the cannot-reserve sentence (41) and the
--- "cannot write output (error " prefix (36), each appended LAST so no earlier
--- offset moved. 284 bytes.
+-- "cannot write output (error " prefix (36), and the three pieces of a text slice that
+-- goes backwards (14, 4 and 16), each appended LAST so no earlier offset moved. 318 bytes.
 func nc_fault_rodata_len():
-    return 284
+    return 318
 end
 
 -- A program that stores with set (has_faultable 2) also has ": set: position "
--- (16 bytes) after those 284 (nc_append_set_fault_rodata), and so has every program made
+-- (16 bytes) after those 318 (nc_append_set_fault_rodata), and so has every program made
 -- of files (3).
 func nc_set_fault_rodata_len(has_faultable):
     if has_faultable >= 2:
@@ -319,12 +319,12 @@ end
 -- The fault-helper block, placed after the entry head. Offsets from its start:
 -- diag_index 0 (106), diag_get 106 (106), diag_append 212 (95), diag_div 307
 -- (50), diag_oom 357 (22), diag_reserve 379 (22), diag_write 401 (60), write_fd2
--- 461 (46), dec_fd2 507 (75), exit1 582 (12). 594 bytes.
+-- 461 (46), dec_fd2 507 (75), exit1 582 (12), diag_slice 594 (122). 716 bytes.
 -- A program that stores with set (has_faultable 2) also carries diag_set at
--- 594 (106), after everything else: 700 bytes. One made of files (3) carries it
--- always, and at 700 the place helper (94), which says the file of a line: 794 bytes.
+-- 716 (106), after everything else: 822 bytes. One made of files (3) carries it
+-- always, and at 822 the place helper (94), which says the file of a line: 916 bytes.
 func nc_fault_helper_len():
-    return 594
+    return 716
 end
 
 func nc_fault_place_len():
@@ -429,6 +429,10 @@ func nc_fault_diag_write_rel():
     return 401
 end
 
+func nc_fault_diag_slice_rel():
+    return 594
+end
+
 func nc_fault_diag_set_rel():
     return nc_fault_helper_len()
 end
@@ -501,8 +505,20 @@ func nc_fault_write_off():
     return 248
 end
 
-func nc_fault_sep_set_off():
+func nc_fault_sep_slice_off():
     return 284
+end
+
+func nc_fault_mid_to_off():
+    return 298
+end
+
+func nc_fault_backwards_off():
+    return 302
+end
+
+func nc_fault_sep_set_off():
+    return nc_fault_rodata_len()
 end
 
 func nc_arg_copy_len_loop(k, nwords, acc):
@@ -591,7 +607,7 @@ func nc_group_single_len(op):
         return 27
     end
     if op == 24:
-        return 52
+        return 49
     end
     if op == 25:
         return 50
@@ -645,7 +661,7 @@ func nc_group_single_len(op):
         return 171
     end
     if op == 67:
-        return 148
+        return 171
     end
     if op == 69:
         return 236
@@ -1656,6 +1672,24 @@ func nc_emit_diag_index(buf, ro_base, write_off, dec_off, exit_off, place_off):
     return nc_emit_jmp_abs(buf, exit_off)
 end
 
+-- A slice of a text whose start, rdx, is past its end, rcx; rax = the length, r10 = the
+-- line. A start below zero is a position out of range (diag_index, with the length); any
+-- other says "herbert: line N: slice: from P to Q goes backwards", as core_cut does of an
+-- array. test rdx,rdx; jns +11; mov rcx,rdx; mov rdx,rax; jmp diag_index (16) and then
+-- mov r12,rdx; mov r13,rcx; mov r14,r10 (9) and the words: 122 bytes.
+func nc_emit_diag_slice(buf, ro_base, write_off, dec_off, exit_off, place_off, index_off):
+    do append_str(buf, "\x48\x85\xd2\x79\x0b\x48\x89\xd1\x48\x89\xc2")
+    buf = nc_emit_jmp_abs(buf, index_off)
+    do append_str(buf, "\x49\x89\xd4\x49\x89\xcd\x4d\x89\xd6")
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_sep_slice_off(), 14, write_off)
+    buf = nc_emit_diag_dec_r12(buf, dec_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_mid_to_off(), 4, write_off)
+    buf = nc_emit_diag_dec_r13(buf, dec_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_backwards_off(), 16, write_off)
+    return nc_emit_jmp_abs(buf, exit_off)
+end
+
 func nc_emit_diag_get(buf, ro_base, write_off, dec_off, exit_off, place_off):
     return nc_emit_diag_position_count(buf, ro_base, nc_fault_sep_get_off(), write_off, dec_off, exit_off, place_off)
 end
@@ -2133,7 +2167,8 @@ func nc_emit_fault_helpers(buf, ro_base, helper_start, has_faultable):
     buf = nc_emit_diag_write(buf, ro_base, write_off, dec_off, exit_off)
     buf = nc_emit_write_fd2(buf)
     buf = nc_emit_dec(buf, write_off)
-    return nc_emit_fault_exit1(buf)
+    buf = nc_emit_fault_exit1(buf)
+    return nc_emit_diag_slice(buf, ro_base, write_off, dec_off, exit_off, place_off, helper_start + nc_fault_diag_index_rel())
 end
 
 -- diag_set, right after the block above, only in a program that stores with
@@ -2381,22 +2416,21 @@ func nc_emit_index(buf, is_get, line, diag_off, instr_off):
 end
 
 -- slice(s, from, to): a cut that shares s's bytes, copying nothing. It checks
--- to against the length, then from against to, and faults through diag_index
--- (P in rcx, L in rdx, the line in r10), so a bad to names the length and a
--- bad from names to. 52 bytes (nc_group_single_len(24)):
+-- to against the length, and faults through diag_index (P in rcx, L in rdx, the
+-- line in r10); then from against to, and faults through diag_slice, which has
+-- them in rdx and rcx and the length in rax. 49 bytes (nc_group_single_len(24)):
 --   pop rcx (to); pop rdx (from); pop rax (length); pop rsi (address)
 --   cmp rcx, rax; jbe +15; mov rdx, rax; route    (to past the end)
---   cmp rdx, rcx; jbe +15; xchg rcx, rdx; route   (from past to)
+--   cmp rdx, rcx; jbe +12; route                  (from past to, or below zero)
 --   add rsi, rdx; push rsi; sub rcx, rdx; push rcx
-func nc_emit_slice(buf, line, diag_index_off, instr_off):
+func nc_emit_slice(buf, line, diag_index_off, diag_slice_off, instr_off):
     do append_str(buf, "\x59\x5a\x58\x5e\x48\x39\xc1\x76")
     do append(buf, nc_fault_route_len() + 3)
     do append_str(buf, "\x48\x89\xc2")
     buf = nc_emit_fault_route(buf, line, diag_index_off, instr_off + 24)
     do append_str(buf, "\x48\x39\xca\x76")
-    do append(buf, nc_fault_route_len() + 3)
-    do append_str(buf, "\x48\x87\xd1")
-    buf = nc_emit_fault_route(buf, line, diag_index_off, instr_off + 44)
+    do append(buf, nc_fault_route_len())
+    buf = nc_emit_fault_route(buf, line, diag_slice_off, instr_off + 41)
     do append_str(buf, "\x48\x01\xd6\x56\x48\x29\xd1\x51")
     return buf
 end
@@ -2746,7 +2780,8 @@ func nc_emit_buffer_copy(buf, line, diag_get_off, instr_off):
 end
 
 -- buffer_fill(b, n, v), op 67: appends n copies of the byte v and pushes n.
--- v is checked first (the located append fault, whether or not n is zero);
+-- v is checked first (the located append fault, whether or not n is zero), then n,
+-- which below zero is a position out of range (get's fault, with the length);
 -- n = 0 changes nothing. When length + n exceeds the capacity, new storage of
 -- max(2 * capacity, length + n) bytes comes from the heap in one piece,
 -- the old bytes move over with the forward string instruction and the header
@@ -2755,30 +2790,33 @@ end
 -- append does. The new bytes are stored by rep stosb, never assumed zero.
 -- Scratch registers only (rax rcx rdx rsi rdi r8 r9 r10 r11); the direction
 -- flag is clear by the process ABI. b stays on the stack until the room is there.
--- 148 bytes (nc_group_single_len).
-func nc_emit_buffer_fill(buf, line, diag_append_off, instr_off, heap):
+-- 171 bytes (nc_group_single_len).
+func nc_emit_buffer_fill(buf, line, diag_append_off, diag_get_off, instr_off, heap):
     -- pop rcx (v); v <= 255 or fault through the located append route (base instr_off + 22).
     do append_str(buf, "\x59\x48\x81\xf9\xff\x00\x00\x00\x76\x0c")
     buf = nc_emit_fault_route(buf, line, diag_append_off, instr_off + 22)
     -- pop rdx (n); r8 = [rsp] (header); r9 = v (offset 22).
     do append_str(buf, "\x5a\x4c\x8b\x04\x24\x49\x89\xc9")
-    -- r10 = length; rax = length + n, the need; a carry (a count that wraps) takes the heap trap (offset 30).
+    -- n below zero: rcx = n, r9 = the length, and get's fault, as shorten has it (offset 30).
+    do append_str(buf, "\x48\x85\xd2\x79\x12\x48\x89\xd1\x4d\x8b\x08")
+    buf = nc_emit_fault_route(buf, line, diag_get_off, instr_off + 53)
+    -- r10 = length; rax = length + n, the need; a carry (a count that wraps) takes the heap trap (offset 53).
     do append_str(buf, "\x4d\x8b\x10\x4c\x89\xd0\x48\x01\xd0\x73\x0c")
     buf = nc_emit_heap_trap(buf, heap)
-    -- r11 = capacity; room when capacity >= need: jump to offset 126 (offset 53).
+    -- r11 = capacity; room when capacity >= need: jump to offset 149 (offset 76).
     do append_str(buf, "\x4d\x8b\x58\x08\x49\x39\xc3\x73\x40")
-    -- grow: r11 = 2 * capacity, or the need when the doubling wraps or falls short of it (offset 62).
+    -- grow: r11 = 2 * capacity, or the need when the doubling wraps or falls short of it (offset 85).
     do append_str(buf, "\x49\xd1\xe3\x72\x05\x49\x39\xc3\x73\x03\x49\x89\xc3")
-    -- rdi = r11 bytes from the heap, in rax (offset 75).
+    -- rdi = r11 bytes from the heap, in rax (offset 98).
     do append_str(buf, "\x4c\x89\xdf")
     buf = nc_emit_heap_alloc_bytes(buf, heap)
-    -- the old bytes move to the new storage: rsi = old data, rdi = new, rcx = length; rep movsb leaves rdi at new data + length (offset 104).
+    -- the old bytes move to the new storage: rsi = old data, rdi = new, rcx = length; rep movsb leaves rdi at new data + length (offset 127).
     do append_str(buf, "\x49\x8b\x70\x10\x48\x89\xc7\x4c\x89\xd1\xf3\xa4")
-    -- the header takes the new data pointer and capacity; jump to the fill at offset 133 (offset 116).
+    -- the header takes the new data pointer and capacity; jump to the fill at offset 156 (offset 139).
     do append_str(buf, "\x49\x89\x40\x10\x4d\x89\x58\x08\xeb\x07")
-    -- room: rdi = data + length (offset 126).
+    -- room: rdi = data + length (offset 149).
     do append_str(buf, "\x49\x8b\x78\x10\x4c\x01\xd7")
-    -- fill: rcx = n, al = v, rep stosb; the length grows by n; n in b's place (offset 133, end 148).
+    -- fill: rcx = n, al = v, rep stosb; the length grows by n; n in b's place (offset 156, end 171).
     do append_str(buf, "\x48\x89\xd1\x4c\x89\xc8\xf3\xaa\x49\x01\x10\x48\x89\x14\x24")
     return buf
 end
@@ -3439,7 +3477,7 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
             end
             buf = nc_emit_index(buf, a, get(fn.6, i), diag_off, instr_off)
         elif op == 24:
-            buf = nc_emit_slice(buf, get(fn.6, i), diag_base + nc_fault_diag_index_rel(), instr_off)
+            buf = nc_emit_slice(buf, get(fn.6, i), diag_base + nc_fault_diag_index_rel(), diag_base + nc_fault_diag_slice_rel(), instr_off)
         elif op == 25:
             buf = nc_emit_equal(buf, instr.1)
         elif op == 26:
@@ -3489,7 +3527,7 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
         elif op == 66:
             buf = nc_emit_buffer_copy(buf, get(fn.6, i), diag_base + nc_fault_diag_get_rel(), instr_off)
         elif op == 67:
-            buf = nc_emit_buffer_fill(buf, get(fn.6, i), diag_base + nc_fault_diag_append_rel(), instr_off, heap)
+            buf = nc_emit_buffer_fill(buf, get(fn.6, i), diag_base + nc_fault_diag_append_rel(), diag_base + nc_fault_diag_get_rel(), instr_off, heap)
         elif op == 69:
             buf = nc_emit_concat(buf, a, instr.2, heap)
         elif op == 70:
@@ -3568,6 +3606,9 @@ func nc_append_fault_rodata(strings):
     do add(strings, "herbert: out of memory (no room in the 3.5 GiB heap)\n")
     do add(strings, "herbert: cannot reserve the 3.5 GiB heap\n")
     do add(strings, "herbert: cannot write output (error ")
+    do add(strings, ": slice: from ")
+    do add(strings, " to ")
+    do add(strings, " goes backwards\n")
     return strings
 end
 
