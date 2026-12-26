@@ -914,6 +914,24 @@ func cli_within(k, f, seconds, ceiling, answer):
     return ""
 end
 
+func cli_runs_ok(k, f, answer):
+    let d = cli_stage(k, f)
+    let why = cli_judge(k, d, cli_compile(k, d), 0, "0\n", "")
+    if length(why) == 0 and not cli_program(k, cli_aout(d)): why = "what the compiler wrote is not a plain file holding a Linux x86-64 program" end
+    if length(why) != 0: return why end
+    do linux_syscall6(90, buffer_address(cli_path(cli_aout(d))), 448, 0, 0, 0, 0)
+    let program = cli_path(cli_aout(d))
+    let argv = linux.bytes(16)
+    do linux.put64(argv, 0, buffer_address(program))
+    let pid = cli_start(k, concat(d, "/w"), program, argv, cli_reading(k, "/dev/null"), cli_writing(k, concat(d, "/run.out")), cli_writing(k, concat(d, "/run.err")), 18, 0, 4294967296, 20, 30)
+    let done = cli_wait(k, pid)
+    if done.0 == 1 and done.1 == 14: return "the program ran past its time limit" end
+    if done.0 != 0 or done.1 != 0: return "the program did not end with status 0" end
+    if not cli_holds(concat(d, "/run.out"), concat(answer, "\n")): return "the program's output is wrong" end
+    if not cli_holds(concat(d, "/run.err"), ""): return "the program's error output is wrong" end
+    return ""
+end
+
 -- The source f, compiled with the same limits: the compiler must refuse it in these
 -- words within ceiling KiB.
 func cli_refused_within(k, f, seconds, ceiling, words):
@@ -1076,6 +1094,45 @@ func cli_records(n, brackets, last_first, last):
         do extend(b, cli_times(")", brackets), "\nb: int\nend\n")
     end
     do extend(b, "func main(): return 7 end\n")
+    return freeze(b)
+end
+
+-- 4,091 records in a chain (using all 4,096 allowed function instances once show opens
+-- core_text_any, core_put_int, core_put_text and core_put_R0..R4090): helper() shows x0
+-- across a 464..488 KiB stack so core_put_text enters the collector past 4,096 raw frames,
+-- and every full-stack stop must still name helper, never main.
+func cli_records_stack():
+    let b = new_buffer()
+    for i in 0 until 4090: do extend(b, "record R", i, ":\nk: int\nv: R", i + 1, "\nend\n") end
+    do extend(b, "record R4090:\nk: int\nv: string\nend\n")
+    let main_line = 16365
+    let helper_line = main_line + 51
+    do extend(b, "func main():\nlet lim = new_buffer()\ndo buffer_fill(lim, 16, 0)\n")
+    do extend(b, "do linux_syscall6(97, 3, buffer_address(lim), 0, 0, 0, 0)\n")
+    do extend(b, "if buffer_get(lim, 2) < 16 and buffer_get(lim, 3) + buffer_get(lim, 4) + buffer_get(lim, 5) + buffer_get(lim, 6) + buffer_get(lim, 7) == 0: do process_exit(helper()) end\n")
+    do extend(b, "let p = new_buffer()\ndo extend(p, \"./a.out\\0\")\nlet e = new_buffer()\ndo extend(e, \"e\\0\")\n")
+    do extend(b, "let argv = new_buffer()\ndo buffer_fill(argv, 32, 0)\nlet st = new_buffer()\ndo buffer_fill(st, 8, 0)\n")
+    do extend(b, "let got = new_buffer()\ndo buffer_fill(got, 256, 0)\nlet hits = 0\n")
+    do extend(b, "for kb in 464 until 489:\nfor k in 0 until 16:\n")
+    do extend(b, "let pad = new_buffer()\ndo buffer_fill(pad, k * 64 + 1, 65)\ndo buffer_set(pad, k * 64, 0)\n")
+    do extend(b, "let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)\nif pid == 0:\n")
+    do extend(b, "let bytes = kb * 1024\ndo buffer_set(lim, 0, 0)\ndo buffer_set(lim, 1, (bytes >> 8) & 255)\ndo buffer_set(lim, 2, (bytes >> 16) & 255)\n")
+    do extend(b, "for j in 3 until 8: do buffer_set(lim, j, 0) end\ndo linux_syscall6(160, 3, buffer_address(lim), 0, 0, 0, 0)\n")
+    do extend(b, "let fd = linux_syscall6(2, buffer_address(e), 577, 384, 0, 0, 0)\ndo linux_syscall6(33, fd, 2, 0, 0, 0, 0)\ndo linux_syscall6(3, fd, 0, 0, 0, 0, 0)\n")
+    do extend(b, "let pa = buffer_address(p)\nlet da = buffer_address(pad)\n")
+    do extend(b, "for j in 0 until 8: do buffer_set(argv, j, (pa >> (j * 8)) & 255) do buffer_set(argv, 8 + j, (da >> (j * 8)) & 255) end\n")
+    do extend(b, "do linux_syscall6(59, pa, buffer_address(argv), 0, 0, 0, 0)\ndo process_exit(127)\nend\n")
+    do extend(b, "do linux_syscall6(61, pid, buffer_address(st), 0, 0, 0, 0)\n")
+    do extend(b, "let rfd = linux_syscall6(2, buffer_address(e), 0, 0, 0, 0, 0)\nlet n = linux_syscall6(0, rfd, buffer_address(got), 256, 0, 0, 0)\ndo linux_syscall6(3, rfd, 0, 0, 0, 0, 0)\n")
+    do extend(b, "if n > 0:\nlet msg = slice(freeze(got), 0, n)\nif msg == \"herbert: line ", helper_line, ": the stack is full: too many calls inside calls\\n\": hits = hits + 1\n")
+    do extend(b, "else: do write(msg) do process_exit(0) end\nend\nend\nend\n")
+    do extend(b, "if hits > 0: do print(\"ok\") else: do print(\"no hit\") end\nend\n")
+    do extend(b, "func helper():\nlet b = new_buffer()\ndo buffer_fill(b, 2000000, 65)\nlet x4090 = R4090(1, freeze(b))\n")
+    for i in 0 until 4090:
+        let r = 4089 - i
+        do extend(b, "let x", r, " = R", r, "(1, x", r + 1, ")\n")
+    end
+    do extend(b, "let s = show(x0)\nreturn count(s)\nend\n")
     return freeze(b)
 end
 
@@ -1659,6 +1716,7 @@ func main():
     do cli_tally(k, "an array 120,000 deep that 4,000 functions make compiles within 256 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arrays(4000, 30, "do print(7)\ndo process_exit(0)\n"), 262144, "7"), "")
     do cli_tally(k, "one 50,000 deep that the program makes and keeps compiles within 384 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arrays(100, 500, ""), 393216, "7"), "")
     do cli_tally(k, "one that eight functions make, each in 1,900 brackets, compiles within 256 MiB on a stack of 8 MiB and runs within 128 MiB, under a 4 GiB address-space limit", cli_ceiling(k, cli_arrays(8, 1900, ""), 262144, "7"), "")
+    do cli_tally(k, "showing a chain of 4,091 records into the collector past 4,096 frames names the helper when the stack fills, never main", cli_runs_ok(k, cli_records_stack(), "ok"), "")
     do cli_tally(k, "a mistake on the last of a file's 5,000 lines is refused there, and leaves an old a.out as it was", cli_refusal(k, concat("-- part: lib/big.herb\n", cli_times("-- a line\n", 4999), "func last(x): return x + \"a\" end\n-- part: show.herb\nuse big\nfunc main(): return big.last(1) end\n"), "lib/big.herb line 5000: this is a string, and '+' takes a number here; concat(a, b) joins texts, and text.whole(s) or text.number(s) reads a number from one (ERR 430)\n    func last(x): return x + \"a\" end\n                             ^^^\n"), "")
     let blanks = cli_times(" ", 70000)
     do cli_tally(k, "a mistake whose sign stands past the 65,534th byte of its line is refused without naming another word, 120 bytes of the line shown", cli_refusal(k, concat("func main():\n    return \"a\"", blanks, "+ 1\nend\n"), concat("line 2: this is a string, and '...' takes a number here; text.whole(s) reads a number from text, text.number(s) one with a point (with use text) (ERR 430)\n        return \"a\"", slice(blanks, 0, 106), "\n               ^^^\n")), "")

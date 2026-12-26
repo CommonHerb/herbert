@@ -330,15 +330,25 @@ end
 
 -- The fault rodata (nc_append_fault_rodata), appended after the program's own
 -- strings: nine fragments (135 bytes), then ": division by zero\n" (19), the
--- out-of-memory sentence (53), the cannot-reserve sentence (41) and the
--- "cannot write output (error " prefix (36), and the three pieces of a text slice that
--- goes backwards (14, 4 and 16), each appended LAST so no earlier offset moved. 318 bytes.
+-- out-of-memory sentence (53), the cannot-reserve sentence (41), the
+-- "cannot write output (error " prefix (36), the three pieces of a text slice that
+-- goes backwards (14, 4 and 16), the "cannot read standard input (error " prefix (43)
+-- and the words for a full stack (49), each appended LAST so no earlier offset moved.
+-- 410 bytes.
 func nc_fault_rodata_len():
+    return 410
+end
+
+func nc_fault_read_off():
     return 318
 end
 
+func nc_fault_stack_off():
+    return 361
+end
+
 -- A program that stores with set (has_faultable 2) also has ": set: position "
--- (16 bytes) after those 318 (nc_append_set_fault_rodata), and so has every program made
+-- (16 bytes) after those 410 (nc_append_set_fault_rodata), and so has every program made
 -- of files (3), and every one that works on decimals (6 and 7).
 func nc_set_fault_rodata_len(has_faultable):
     if has_faultable >= 2:
@@ -350,13 +360,40 @@ end
 -- The fault-helper block, placed after the entry head. Offsets from its start:
 -- diag_index 0 (106), diag_get 106 (106), diag_append 212 (95), diag_div 307
 -- (50), diag_oom 357 (22), diag_reserve 379 (22), diag_write 401 (60), write_fd2
--- 461 (46), dec_fd2 507 (75), exit1 582 (12), diag_slice 594 (122). 716 bytes.
+-- 461 (46), dec_fd2 507 (75), exit1 582 (12), diag_slice 594 (122), diag_read
+-- 716 (60), and the stack block at 776: the handler (451) and the way back from
+-- it (9). 1236 bytes.
 -- A program that stores with set (has_faultable 2) also carries diag_set at
--- 716 (106), after everything else: 822 bytes. One that works on decimals (6 and 7)
+-- 1236 (106), after everything else: 1342 bytes. One that works on decimals (6 and 7)
 -- and one made of files (3 and 7) carry it always, the first with the decimals' block at
--- 822, and the other with the place helper (94) last of all, which says the file of a line.
+-- 1342, and the other with the place helper (94) last of all, which says the file of a line.
 func nc_fault_helper_len():
+    return 776 + nc_stack_handler_len() + 9
+end
+
+func nc_fault_diag_read_rel():
     return 716
+end
+
+func nc_stack_handler_rel():
+    return 776
+end
+
+func nc_stack_handler_len():
+    return 451
+end
+
+func nc_heap_doorway_len():
+    return 75
+end
+
+-- The room at the top of the stack that the handler runs on.
+func nc_signal_stack_len():
+    return 16384
+end
+
+func nc_stack_setup_len():
+    return 83
 end
 
 func nc_fault_place_len():
@@ -398,11 +435,11 @@ func nc_entry_head_len():
 end
 
 func nc_entry_layout(has_heap, has_faultable, main_ret, rplan):
-    let heap_len = 0
+    let heap_len = nc_stack_setup_len()
     let doorway_len = 0
     if has_heap != 0:
-        heap_len = 93
-        doorway_len = 69 + nc_heap_full_len()
+        heap_len = heap_len + 93
+        doorway_len = nc_heap_doorway_len() + nc_heap_full_len()
     end
     let head_len = nc_entry_head_len()
     let render_len = nc_render_len(main_ret)
@@ -676,7 +713,7 @@ func nc_group_single_len(op):
         return 142
     end
     if op == 33:
-        return 136
+        return 137
     end
     if op == 34:
         return 44
@@ -1804,8 +1841,12 @@ end
 -- its default action: the signal ends the process first, as it does for
 -- standard tools.
 func nc_emit_diag_write(buf, ro_base, write_off, dec_off, exit_off):
+    return nc_emit_diag_errno(buf, ro_base, nc_fault_write_off(), 36, write_off, dec_off, exit_off)
+end
+
+func nc_emit_diag_errno(buf, ro_base, words_off, words_len, write_off, dec_off, exit_off):
     do append_str(buf, "\x48\xf7\xd8\x75\x05\xb8\x05\x00\x00\x00\x49\x89\xc6")
-    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_write_off(), 36, write_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, words_off, words_len, write_off)
     buf = nc_emit_diag_dec_r14(buf, dec_off)
     buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_close_paren_nl_off(), 2, write_off)
     return nc_emit_jmp_abs(buf, exit_off)
@@ -2210,7 +2251,126 @@ func nc_fault_place_off(helper_start, has_faultable):
     return 0
 end
 
-func nc_emit_fault_helpers(buf, ro_base, helper_start, has_faultable):
+-- At the start of every program: 16 KiB at the top of the stack are set aside
+-- for a signal handler, the signal for a bad address (SIGSEGV) is given to
+-- nc_emit_stack_handler once, and rbp starts at 0 so the row of frames ends
+-- cleanly even without a heap stub (83 bytes).
+func nc_emit_stack_setup(buf, handler_off):
+    -- sub rsp,16384; mov rax,rsp; sigaltstack((rsp, 0, 16384), 0).
+    do append_str(buf, "\x48\x81\xec")
+    buf = nc_append_le32(buf, nc_signal_stack_len())
+    do append_str(buf, "\x48\x89\xe0\x68")
+    buf = nc_append_le32(buf, nc_signal_stack_len())
+    do append_str(buf, "\x6a\x00\x50\x48\x89\xe7\x31\xf6\xb8\x83\x00\x00\x00\x0f\x05")
+    -- rt_sigaction(11, (handler, flags, way back, no mask), 0, 8). The flags:
+    -- pass the details 4, a way back is given 0x04000000, use the stack set
+    -- aside 0x08000000, once only 0x80000000.
+    do append_str(buf, "\x6a\x00\x48\x8d\x05")
+    buf = nc_append_rel32(buf, handler_off + nc_stack_handler_len(), buffer_length(buf) + 4)
+    do append_str(buf, "\x50\xb8\x04\x00\x00\x8c\x50\x48\x8d\x05")
+    buf = nc_append_rel32(buf, handler_off, buffer_length(buf) + 4)
+    do append_str(buf, "\x50\xbf\x0b\x00\x00\x00\x48\x89\xe6\x31\xd2\x41\xba\x08\x00\x00\x00\xb8\x0d\x00\x00\x00\x0f\x05")
+    -- add rsp,56; xor ebp,ebp.
+    do append_str(buf, "\x48\x83\xc4\x38\x31\xed")
+    return buf
+end
+
+-- A bad address from hardware (si_code > 0) between 64 KiB under the stack
+-- pointer and the room set aside is the stack running into its limit. Up to 64
+-- user frames are gathered from the interrupted instruction (including a caller
+-- on [rsp] when the fault hits a function's opening push rbp) and up to 65,536
+-- saved frame pointers, passing over the core and the collector (whose lines
+-- are 0 in nc_func_table). Among functions that repeat in those frames (at
+-- least twice and at least a quarter as often as the most frequent), the one
+-- earliest in the source (by 64-bit place_line) is named; if none repeats yet,
+-- the innermost user function is named (with main at table[0] behind all). Any
+-- other bad address, or signal 11 sent from outside (si_code <= 0), re-raises
+-- signal 11 and returns so the program ends by SIGSEGV as without a handler.
+-- 451 bytes.
+func nc_emit_stack_handler(buf, ro_base, table_off, write_off, dec_off, exit_off, place_off):
+    do append_str(buf, "\x83\x7e\x08\x00\x7e\x1c\x48\x8b\x46\x10\x48\x8b\x8a\xa0\x00\x00\x00\x48\x81\xe9\x00\x00\x01\x00")
+    do append_str(buf, "\x48\x39\xc8\x72\x05\x48\x39\xe0\x76\x16\xb8\x27\x00\x00\x00\x0f\x05\x89\xc7\xbe\x0b\x00\x00\x00")
+    do append_str(buf, "\xb8\x3e\x00\x00\x00\x0f\x05\xc3\x4c\x8d\x05")
+    buf = nc_append_rel32(buf, 0, buffer_length(buf) + 4)
+    do append_str(buf, "\x4c\x8d\x0d")
+    buf = nc_append_rel32(buf, table_off, buffer_length(buf) + 4)
+    do append_str(buf, "\x49\x89\xe7\x48\x81\xec\x00\x02\x00\x00\x48\x8b\x9a\xa0\x00\x00\x00\x48\x8b\x6a\x78\x48\x8b\xba")
+    do append_str(buf, "\xa8\x00\x00\x00\x48\x89\xf8\x45\x31\xe4\x31\xc9\x4c\x29\xc0\x89\xc2\x48\x39\xd0\x75\x29\x41\x3b")
+    do append_str(buf, "\x01\x72\x24\x4d\x89\xca\x41\x39\x42\x10\x77\x06\x49\x83\xc2\x10\xeb\xf4\x41\x8b\x52\x04\x85\xd2")
+    do append_str(buf, "\x74\x0d\x4e\x89\x14\xe4\x41\xff\xc4\x41\x83\xfc\x40\x73\x61\x85\xc9\x75\x29\xb9\x01\x00\x00\x00")
+    do append_str(buf, "\x4c\x39\xc7\x72\x1f\x48\x8d\x47\x04\x4c\x39\xc8\x77\x16\x81\x3f\x55\x48\x89\xe5\x75\x0e\x48\x8d")
+    do append_str(buf, "\x43\x08\x4c\x39\xf8\x77\x05\x48\x8b\x03\xeb\xa0\x81\xf9\x00\x00\x01\x00\x73\x2c\x48\x85\xed\x74")
+    do append_str(buf, "\x27\x48\x39\xdd\x72\x22\x48\x8d\x45\x10\x4c\x39\xf8\x77\x19\x48\x8b\x45\x08\x48\x8b\x55\x00\x48")
+    do append_str(buf, "\x39\xea\x77\x02\x31\xd2\x48\x89\xd5\xff\xc1\xe9\x6c\xff\xff\xff\x45\x8b\x71\x04\x45\x85\xe4\x0f")
+    do append_str(buf, "\x84\x89\x00\x00\x00\x48\x8b\x04\x24\x44\x8b\x70\x04\x31\xed\x31\xc9\x44\x39\xe1\x73\x2b\x4c\x8b")
+    do append_str(buf, "\x14\xcc\x49\x8b\x42\x08\x31\xf6\x31\xd2\x44\x39\xe2\x73\x10\x4c\x8b\x1c\xd4\x49\x39\x43\x08\x75")
+    do append_str(buf, "\x02\xff\xc6\xff\xc2\xeb\xeb\x39\xee\x76\x02\x89\xf5\xff\xc1\xeb\xd0\x83\xfd\x02\x72\x48\x49\x83")
+    do append_str(buf, "\xcd\xff\x31\xc9\x44\x39\xe1\x73\x3d\x4c\x8b\x14\xcc\x49\x8b\x42\x08\x31\xf6\x31\xd2\x44\x39\xe2")
+    do append_str(buf, "\x73\x10\x4c\x8b\x1c\xd4\x49\x39\x43\x08\x75\x02\xff\xc6\xff\xc2\xeb\xeb\x83\xfe\x02\x72\x13\xc1")
+    do append_str(buf, "\xe6\x02\x39\xee\x72\x0c\x4c\x39\xe8\x73\x07\x49\x89\xc5\x45\x8b\x72\x04\xff\xc1\xeb\xbe")
+    buf = nc_emit_fault_place(buf, ro_base, write_off, dec_off, place_off)
+    buf = nc_emit_fault_fragment(buf, ro_base, nc_fault_stack_off(), 49, write_off)
+    return nc_emit_jmp_abs(buf, exit_off)
+end
+
+-- rt_sigreturn: mov eax,15; syscall; ud2. 9 bytes.
+func nc_emit_stack_return(buf):
+    do append_str(buf, "\xb8\x0f\x00\x00\x00\x0f\x05\x0f\x0b")
+    return buf
+end
+
+-- Behind the program's texts, on a word: for each function in order, 16 bytes:
+-- where it starts in the code (4), the 31-bit run_line of its func (4), and its
+-- 64-bit source order place_line (8; 0 for the core and the collector); then
+-- the end of the code and a guard past all 32-bit offsets.
+func nc_func_table(layouts, lines, code_len):
+    let out = new_buffer()
+    for i in 0 until count(layouts):
+        let pair = get(lines, i)
+        out = nc_append_le32(out, get(layouts, i).0)
+        out = nc_append_le32(out, pair.0)
+        out = nc_append_le64(out, pair.1)
+    end
+    out = nc_append_le32(out, code_len)
+    out = nc_append_le32(out, 0)
+    out = nc_append_le64(out, 0)
+    out = nc_append_le32(out, 4294967295)
+    out = nc_append_le32(out, 0)
+    out = nc_append_le64(out, 0)
+    return freeze(out)
+end
+
+func nc_func_lines(pool, nodes, prog_idx, copies, funcs):
+    let decls = get(nodes, prog_idx).2
+    let ranks = new_array(int)
+    let rank = 0
+    for file in pool.names.files:
+        if file.number != 0:
+            rank = rank + 1
+            do add(ranks, rank)
+        else:
+            do add(ranks, 0)
+        end
+    end
+    let out = new_array((int, int))
+    for i in 0 until count(funcs):
+        let rline = 0
+        let sline = 0
+        if i < count(copies) and index(get(funcs, i).0, 0) != '.':
+            let raw = place_line(get(nodes, get(decls, get(copies, i).fn)).3)
+            rline = run_line(pool, raw)
+            if line_file(raw) == 0:
+                sline = raw
+            else:
+                sline = (get(ranks, line_file(raw) - 1) << 32) | line_number(raw)
+            end
+        end
+        do add(out, (rline, sline))
+    end
+    return out
+end
+
+func nc_emit_fault_helpers(buf, ro_base, helper_start, has_faultable, table_off):
     let write_off = helper_start + nc_fault_write_fd2_rel()
     let dec_off = helper_start + nc_fault_dec_fd2_rel()
     let exit_off = helper_start + nc_fault_exit1_rel()
@@ -2225,7 +2385,10 @@ func nc_emit_fault_helpers(buf, ro_base, helper_start, has_faultable):
     buf = nc_emit_write_fd2(buf)
     buf = nc_emit_dec(buf, write_off)
     buf = nc_emit_fault_exit1(buf)
-    return nc_emit_diag_slice(buf, ro_base, write_off, dec_off, exit_off, place_off, helper_start + nc_fault_diag_index_rel())
+    buf = nc_emit_diag_slice(buf, ro_base, write_off, dec_off, exit_off, place_off, helper_start + nc_fault_diag_index_rel())
+    buf = nc_emit_diag_errno(buf, ro_base, nc_fault_read_off(), 43, write_off, dec_off, exit_off)
+    buf = nc_emit_stack_handler(buf, ro_base, table_off, write_off, dec_off, exit_off, place_off)
+    return nc_emit_stack_return(buf)
 end
 
 -- diag_set, right after the block above, only in a program that stores with
@@ -2641,34 +2804,33 @@ func nc_emit_aggregate_ret_stores(buf, k):
     return buf
 end
 
--- clogger: read stdin into the heap left (r15 - r14), 97 bytes between the two pieces that
--- take that room and give back the rest. Its exits, by their place in the 97:
--- a read that returns 0 or an error in the loop (+35) ends the input there and
--- returns what was read; when the heap left is exactly used, a one-byte probe
--- read (+58) that returns 0 (+67) returns the input too. A probe that returns
--- a byte (stdin larger than the heap left) ends the program for want of memory,
--- at this line (nc_emit_heap_full); a probe read error goes to the fault block's
--- exit1, a silent status 1. Both leave from the 18 bytes at +69: mov r14d, the line;
--- jg rel32; jmp rel32; int3.
-func nc_emit_clogger(buf, heap, exit_off):
+-- clogger: read stdin into the heap left (r15 - r14), 98 bytes between the two pieces that
+-- take that room and give back the rest. A read that returns 0 in the loop (+37) ends the
+-- input there and returns what was read; when the heap left is exactly used, a one-byte
+-- probe read (+60) that returns 0 (+69) returns the input too. A probe that returns a byte
+-- (stdin larger than the heap left) ends the program for want of memory, at this line
+-- (nc_emit_heap_full). A read error (+35 in the loop, +83 from the probe) jumps to
+-- read_off, which names the error and ends the program with status 1.
+func nc_emit_clogger(buf, heap, read_off):
     buf = nc_emit_heap_rest(buf, heap)
     do append_str(buf, "\x4d\x89\xf4\x4d\x31\xed\x4c\x89\xfa\x4c\x29\xe2\x4c\x29\xea\x48")
-    do append_str(buf, "\x85\xd2\x74\x16\x31\xc0\x31\xff\x4c\x89\xe6\x4c\x01\xee\x0f\x05")
-    do append_str(buf, "\x48\x85\xc0\x7e\x32\x49\x01\xc5\xeb\xdc\x48\x83\xec\x08\x31\xc0")
-    do append_str(buf, "\x31\xff\x48\x89\xe6\xba\x01\x00\x00\x00\x0f\x05\x48\x83\xc4\x08")
-    do append_str(buf, "\x48\x85\xc0\x74\x12")
+    do append_str(buf, "\x85\xd2\x74\x18\x31\xc0\x31\xff\x4c\x89\xe6\x4c\x01\xee\x0f\x05")
+    do append_str(buf, "\x48\x85\xc0\x78\x2e\x74\x31\x49\x01\xc5\xeb\xda\x48\x83\xec\x08")
+    do append_str(buf, "\x31\xc0\x31\xff\x48\x89\xe6\xba\x01\x00\x00\x00\x0f\x05\x48\x83")
+    do append_str(buf, "\xc4\x08\x48\x85\xc0\x74\x11")
     buf = nc_emit_heap_trap_line(buf, heap)
     buf = nc_emit_jg_abs(buf, heap.full + 6)
-    buf = nc_emit_jmp_abs(buf, exit_off)
-    do append_str(buf, "\xcc\x4d\x89\xe6\x4d\x01\xee\x41\x54\x41\x55")
+    buf = nc_emit_jmp_abs(buf, read_off)
+    do append_str(buf, "\x4d\x89\xe6\x4d\x01\xee\x41\x54\x41\x55")
     return nc_emit_heap_rest_taken(buf)
 end
 
-func nc_emit_flogger(buf):
+-- flogger, 44 bytes: write all of the text; a failed write goes to write_off,
+-- which names the error and ends the program with status 1.
+func nc_emit_flogger(buf, write_off):
     do append_str(buf, "\x5a\x5e\x48\x85\xd2\x74\x25\xb8\x01\x00\x00\x00\xbf\x01\x00\x00")
     do append_str(buf, "\x00\x0f\x05\x48\x85\xc0\x7e\x08\x48\x01\xc6\x48\x29\xc2\xeb\xe2")
-    do append_str(buf, "\xb8\xe7\x00\x00\x00\xbf\x01\x00\x00\x00\x0f\x05")
-    return buf
+    return nc_emit_fault_jmp12(buf, write_off)
 end
 
 func nc_emit_stdin_read(buf, heap):
@@ -3278,20 +3440,22 @@ end
 
 -- The doorway, which nc_emit_heap_alloc calls when the room is used up, with rdi the size and
 -- rax the old r14: heap_need(mem, s, size, old, stop, site, frame), and then rax is the block,
--- and r14 and r15 come from the state. It keeps the eight other registers that the
--- instructions use. A block of 0 or below ends the program (nc_emit_heap_full). 69 bytes.
+-- and r14 and r15 come from the state. It sets up its own rbp frame so a full-stack fault inside
+-- the doorway or the collector still unwinds through site ([rbp + 8]) to the allocating function,
+-- and keeps the eight other registers that the instructions use. A block of 0 or below ends the
+-- program (nc_emit_heap_full). 75 bytes.
 func nc_emit_heap_doorway(buf, heap):
-    -- push rcx, rdx, rsi, rdi, r8, r9, r10, r11
-    do append_str(buf, "\x51\x52\x56\x57\x41\x50\x41\x51\x41\x52\x41\x53")
+    -- push rbp; mov rbp, rsp; push rcx, rdx, rsi, rdi, r8, r9, r10, r11
+    do append_str(buf, "\x55\x48\x89\xe5\x51\x52\x56\x57\x41\x50\x41\x51\x41\x52\x41\x53")
     buf = nc_emit_heap_state(buf)
-    -- push rdi; push rax; push r15; push [rsp + 104], where the call comes back to; push rbp
-    do append_str(buf, "\x57\x50\x41\x57\xff\x74\x24\x68\x55")
+    -- push rdi; push rax; push r15; push [rbp + 8], where the call comes back to; push [rbp]
+    do append_str(buf, "\x57\x50\x41\x57\xff\x75\x08\xff\x75\x00")
     buf = nc_emit_call_abs(buf, heap.need)
     -- add rsp,56; test rax,rax; jle full
     do append_str(buf, "\x48\x83\xc4\x38\x48\x85\xc0\x0f\x8e")
     buf = nc_append_rel32(buf, heap.full, buffer_length(buf) + 4)
     buf = nc_emit_heap_reload(buf)
-    do append_str(buf, "\x41\x5b\x41\x5a\x41\x59\x41\x58\x5f\x5e\x5a\x59\xc3")
+    do append_str(buf, "\x41\x5b\x41\x5a\x41\x59\x41\x58\x5f\x5e\x5a\x59\x5d\xc3")
     return buf
 end
 
@@ -3361,6 +3525,8 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
         return (nc_fail(418, 0, "entry-fault-block"), buf)
     end
     let write_fail_off = layout.4 + nc_fault_diag_write_rel()
+    let func_table_off = code_len + nc_rodata_len(strings) + ((120 - code_len - nc_rodata_len(strings)) % 8)
+    buf = nc_emit_stack_setup(buf, layout.4 + nc_stack_handler_rel())
     if has_heap != 0:
         buf = nc_emit_heap_stub(buf, layout.4 + nc_fault_diag_reserve_rel(), heap)
     end
@@ -3393,7 +3559,7 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
         end
         if has_faultable != 0:
             let ro_base = code_len + nc_rodata_len(strings) - nc_fault_rodata_len() - nc_set_fault_rodata_len(has_faultable)
-            buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+            buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable, func_table_off)
             buf = nc_emit_more_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable, code_len)
         end
         if has_heap != 0:
@@ -3428,7 +3594,7 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
     end
     if has_faultable != 0:
         let ro_base = code_len + nc_rodata_len(strings) - nc_fault_rodata_len() - nc_set_fault_rodata_len(has_faultable)
-        buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable)
+        buf = nc_emit_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable, func_table_off)
         buf = nc_emit_more_fault_helpers(buf, ro_base, nc_fault_helper_start(has_heap, has_faultable, main_ret, rplan), has_faultable, code_len)
     end
     if has_heap != 0:
@@ -3567,9 +3733,9 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
         elif op == 65:
             buf = nc_emit_get_field(buf, meta, i)
         elif op == 33:
-            buf = nc_emit_clogger(buf, heap, diag_base + nc_fault_exit1_rel())
+            buf = nc_emit_clogger(buf, heap, diag_base + nc_fault_diag_read_rel())
         elif op == 34:
-            buf = nc_emit_flogger(buf)
+            buf = nc_emit_flogger(buf, diag_base + nc_fault_diag_write_rel())
         elif op == 35:
             buf = nc_emit_fwriter(buf)
         elif op == 54:
@@ -3675,6 +3841,8 @@ func nc_append_fault_rodata(strings):
     do add(strings, ": slice: from ")
     do add(strings, " to ")
     do add(strings, " goes backwards\n")
+    do add(strings, "herbert: cannot read standard input (error ")
+    do add(strings, ": the stack is full: too many calls inside calls\n")
     return strings
 end
 

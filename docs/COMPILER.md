@@ -157,7 +157,16 @@ gives every name in it its meaning. After that no stage knows of files:
 2^21 times its file's number, and the line. The files are numbered in the order the compiled functions meet them, and their
 names are the program's first text, a line each (`names_carried`): a file of which nothing is compiled is not there.
 Two pieces of code take the number apart, `nc_emit_place_helper` in the fault block and `core_stop_in_file` in the core. A
-source that is one text has the plain line and neither of the two.
+source that is one text has the plain line and neither of the two. Behind the program's texts, on an 8-byte word (and in
+front of `nc_heap_table` when the program takes heap), stands `nc_func_table`: for every emitted function, 16 bytes
+holding its code offset, its `func` line's 31-bit `run_line`, and its 64-bit source order `place_line` (numbering only the
+files kept by `names_carried`, and `0` for the core and the collector). At startup `nc_emit_stack_setup` sets aside 16 KiB
+at the top of the stack and installs the one-shot `SIGSEGV` handler `nc_emit_stack_handler` on it: a hardware fault within
+64 KiB below the stack pointer (up to the alternate stack) gathers up to 64 user frames (across up to 65,536 raw frames,
+including `[rsp]` when a prologue faults on `push rbp`, and unwinding through `nc_emit_heap_doorway`'s frame) through
+`nc_func_table` and reports a full stack at the earliest-in-source repeating user function (or the innermost user function
+when none repeats yet, via `nc_emit_place_helper` when made of files), while any other bad address or an external `SIGSEGV`
+(`si_code <= 0`) re-raises signal 11.
 
 ## How types are found
 

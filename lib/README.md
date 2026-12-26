@@ -468,9 +468,9 @@ a cell is no text, or a row no array.
 | `linux.read(fd, b, at, count)` | read(2) into `b` at `at`: the count read, 0 at the end, or -errno |
 | `linux.write_some(fd, b, at, count)` | write(2) from `b` at `at`: the count written, or -errno (`linux.write_some(1, b, 0, n)` prints `n` bytes) |
 | `linux.write_all(fd, b, at, count)` | 0 once all `count` bytes are written, going on after a part or an interruption, or -errno, when some may have been; a `count` of 0 is 0 and `at` is not looked at |
-| `linux.write_out(b)` | nothing: all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message, as `print`'s does |
+| `linux.write_out(b)` | nothing: all that buffer `b` holds to standard output, with no copy; a write that fails ends the program with status 1 and no message |
 | `linux.input(read, message)` | the text that was read: `linux.input(stdin_read(), message)` in `main`; a failed read ends the program as `linux.die(message)` does |
-| `linux.done(text)` | writes the string `text` to standard output and ends the program with status 0, from any function; like `linux.die` it never comes back. A write that fails ends it with status 1 and no message, as `print`'s does |
+| `linux.done(text)` | writes the string `text` to standard output and ends the program with status 0, from any function; like `linux.die` it never comes back. A write that fails names the error on standard error and ends it with status 1, as `print`'s does |
 | `linux.fail(message)` | `NAME: message` and a newline on standard error, NAME being the program's own, and the end of the program with status 1: the stop of an everyday program. Like `linux.die` it never comes back |
 | `linux.program_name()` | the name the program was started by, without its folders |
 | `linux.one_line(s)` | `s` made safe to show on one line, as `linux.fail` shows every message: a newline, a tab, a direction mark and whatever else a terminal obeys instead of showing it are written out as the language writes them, `\n` or byte by byte `\x1b`, `\xc2\x9b`, and so is a byte that is no part of a letter. What can be shown stays, so `linux.one_line(s) == s` asks whether all of it can |

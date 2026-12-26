@@ -23066,14 +23066,14 @@ stdout until ----
 the pipe filled, the writer stopped, 1048578 bytes, 1048576 of them in their place, then 48 10; status 0
 ----
 end
-case flogger-that-cannot-write-ends-the-program-with-status-1-and-no-message
+case flogger-that-cannot-write-names-the-error-and-ends-the-program-with-status-1
 libs linux text child
 source until ----
 use child, linux, text
 -- This program runs itself as "answer", which writes "x" with flogger and
 -- then returns 7: once with its output a full device, once with its output
--- closed. A flogger write that fails ends the program with status 1 and no
--- message, and main's result is never written.
+-- closed. A flogger write that fails names the error on standard error and
+-- ends the program with status 1, and main's result is never written.
 func say(what, ran, errors):
     let line = new_buffer()
     do text.add_to(line, what)
@@ -23111,8 +23111,10 @@ func main():
 end
 ----
 stdout until ----
-a full device: 0 1 []
-standard output closed: 0 1 []
+a full device: 0 1 [herbert: cannot write output (error 28)
+]
+standard output closed: 0 1 [herbert: cannot write output (error 9)
+]
 ----
 end
 case helper-returns-a-string-and-its-length-in-a-tuple
@@ -24408,7 +24410,7 @@ refused until ----
 line 7: this is a tuple (int, int), whose last part is .1 (ERR 431)
 ----
 end
-case non-tail-recursion-a-million-deep-dies-by-the-stack-signal
+case non-tail-recursion-a-million-deep-names-the-function-when-the-stack-is-full
 libs linux text child
 source until ----
 use child, linux, text
@@ -24498,8 +24500,10 @@ func main():
 end
 ----
 stdout until ----
-self: 1 11 [] []
-mutual: 1 11 [] []
+self: 0 1 [] [herbert: case.herb line 8: the stack is full: too many calls inside calls
+]
+mutual: 0 1 [] [herbert: case.herb line 16: the stack is full: too many calls inside calls
+]
 ----
 end
 case poly-string-instance-result-is-used
@@ -31192,4 +31196,1467 @@ stdout until ----
 ((false, false, true), (false, false, true), (false, false, true))
 ----
 end
-cases 1057
+case d13-flogger-write-failures-and-sigpipe
+libs linux text child fault
+source until ----
+-- Runs itself in five ways for flogger("x"): /dev/full (28), closed stdout (9),
+-- broken pipe with SIGPIPE ignored (32), zero-progress write via seccomp (5),
+-- and broken pipe with default SIGPIPE (killed by signal 13, empty stderr).
+use child, fault, linux, text
+
+func say(what, ran, errors):
+    let line = new_buffer()
+    do text.add_to(line, what)
+    do text.add_whole(line, ran.0)
+    do text.add_to(line, " ")
+    do text.add_whole(line, ran.1)
+    do text.add_to(line, " [")
+    let f = linux.read_file(errors, 4096)
+    do text.add_span(line, f.1, 0, f.2)
+    do text.add_to(line, "]\n")
+    return freeze(line)
+end
+
+func pipe_child(ignore, errors):
+    let p = linux.bytes(8)
+    do linux_syscall6(293, buffer_address(p), 524288, 0, 0, 0, 0)
+    let rfd = linux.u32(p, 0)
+    let wfd = linux.u32(p, 4)
+    do linux.close(rfd)
+    let efd = linux.open(linux.cstring(errors), 577, 384)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0:
+        do linux_syscall6(33, wfd, 1, 0, 0, 0, 0)
+        do linux_syscall6(33, efd, 2, 0, 0, 0, 0)
+        do linux.close(wfd)
+        do linux.close(efd)
+        let act = linux.bytes(32)
+        if ignore: do linux.put64(act, 0, 1) end
+        do linux_syscall6(13, 13, buffer_address(act), 0, 8, 0, 0)
+        do flogger("x")
+        do process_exit(0)
+    end
+    do linux.close(wfd)
+    do linux.close(efd)
+    let st = linux.bytes(8)
+    do linux_syscall6(61, pid, buffer_address(st), 0, 0, 0, 0)
+    let w = linux.u32(st, 0)
+    if (w & 127) != 0: return (1, (w & 127)) end
+    return (0, (w >> 8))
+end
+
+func main():
+    let args = linux.arguments()
+    let mode = linux.argument(args, 1)
+    if mode == "answer":
+        do flogger("x")
+        return 7
+    end
+    if mode == "zero":
+        let f = fault.new()
+        do fault.fail_equal(f, 1, 0, 0, 1)
+        do fault.start(fault.ready(f))
+        do flogger("x")
+        return 7
+    end
+    let c = child.new()
+    let here = linux.cstring("./a.out")
+    let argv = child.new_arguments(2)
+    do child.put_argument(argv, 0, here)
+    do child.put_argument(argv, 1, linux.cstring("answer"))
+    let full = say("full: ", child.run(c, c.none, here, argv, c.none, linux.cstring("/dev/full"), linux.cstring("fw-full.err"), 20), "fw-full.err")
+    let keep = linux_syscall6(72, 1, 0, 10, 0, 0, 0)
+    do linux.close(1)
+    let closed = say("closed: ", child.run(c, c.none, here, argv, c.none, c.none, linux.cstring("fw-closed.err"), 20), "fw-closed.err")
+    do linux_syscall6(33, keep, 1, 0, 0, 0, 0)
+    do linux.close(keep)
+    let argvz = child.new_arguments(2)
+    do child.put_argument(argvz, 0, here)
+    do child.put_argument(argvz, 1, linux.cstring("zero"))
+    let zero = say("zero: ", child.run(c, c.none, here, argvz, c.none, linux.cstring("fw-zero.out"), linux.cstring("fw-zero.err"), 20), "fw-zero.err")
+    let epipe = say("epipe: ", pipe_child(true, "fw-epipe.err"), "fw-epipe.err")
+    let sigp = say("sigpipe: ", pipe_child(false, "fw-sigp.err"), "fw-sigp.err")
+    do flogger(full)
+    do flogger(closed)
+    do flogger(zero)
+    do flogger(epipe)
+    do flogger(sigp)
+    do process_exit(0)
+    return 0
+end
+----
+stdout until ----
+full: 0 1 [herbert: cannot write output (error 28)
+]
+closed: 0 1 [herbert: cannot write output (error 9)
+]
+zero: 0 1 [herbert: cannot write output (error 5)
+]
+epipe: 0 1 [herbert: cannot write output (error 32)
+]
+sigpipe: 1 13 []
+----
+end
+case d13-print-write-and-linux-done-write-failures
+libs linux text child
+source until ----
+use child, linux, text
+
+func run_mode(c, mode, out_path, err_path):
+    let here = linux.cstring("./a.out")
+    let argv = child.new_arguments(2)
+    do child.put_argument(argv, 0, here)
+    do child.put_argument(argv, 1, linux.cstring(mode))
+    let ran = child.run(c, c.none, here, argv, c.none, out_path, linux.cstring(err_path), 20)
+    let f = linux.read_file(err_path, 4096)
+    return concat(mode, ": ", ran.0, " ", ran.1, " [", text.of(f.1, 0, f.2), "]\n")
+end
+
+func main():
+    let mode = linux.argument(linux.arguments(), 1)
+    if mode == "print":
+        do print("hello ", 42)
+        return
+    end
+    if mode == "write":
+        do write("hi")
+        return
+    end
+    if mode == "done":
+        do linux.done("ok\n")
+    end
+    let c = child.new()
+    let p1 = run_mode(c, "print", linux.cstring("/dev/full"), "p.err")
+    let keep = linux_syscall6(72, 1, 0, 10, 0, 0, 0)
+    do linux.close(1)
+    let w1 = run_mode(c, "write", c.none, "w.err")
+    do linux_syscall6(33, keep, 1, 0, 0, 0, 0)
+    do linux.close(keep)
+    let d1 = run_mode(c, "done", linux.cstring("/dev/full"), "d.err")
+    do print(p1, w1, d1)
+end
+----
+stdout until ----
+print: 0 1 [herbert: cannot write output (error 28)
+]
+write: 0 1 [herbert: cannot write output (error 9)
+]
+done: 0 1 [herbert: cannot write output (error 28)
+]
+
+----
+end
+case d13-clogger-read-failures
+libs linux text child fault
+source until ----
+use child, fault, linux, text
+
+func say(what, ran, out_path, err_path):
+    let o = linux.read_file(out_path, 4096)
+    let e = linux.read_file(err_path, 4096)
+    return concat(what, ": ", ran.0, " ", ran.1, " [", text.of(o.1, 0, o.2), "] [", text.of(e.1, 0, e.2), "]\n")
+end
+
+func main():
+    let mode = linux.argument(linux.arguments(), 1)
+    let raw = ""
+    if mode != "":
+        if mode == "closed":
+            do linux.close(0)
+        end
+        if mode == "eio":
+            let f = fault.new()
+            do fault.fail_equal(f, 0, 5, 0, 0)
+            do fault.start(fault.ready(f))
+        end
+        raw = clogger()
+        return length(raw)
+    end
+    let c = child.new()
+    let here = linux.cstring("./a.out")
+    let argv = child.new_arguments(2)
+    do child.put_argument(argv, 0, here)
+    do child.put_argument(argv, 1, linux.cstring("read"))
+    let dir = say("dir", child.run(c, c.none, here, argv, linux.cstring("."), linux.cstring("d.out"), linux.cstring("d.err"), 20), "d.out", "d.err")
+    let argvc = child.new_arguments(2)
+    do child.put_argument(argvc, 0, here)
+    do child.put_argument(argvc, 1, linux.cstring("closed"))
+    let closed = say("closed", child.run(c, c.none, here, argvc, c.none, linux.cstring("c.out"), linux.cstring("c.err"), 20), "c.out", "c.err")
+    let argve = child.new_arguments(2)
+    do child.put_argument(argve, 0, here)
+    do child.put_argument(argve, 1, linux.cstring("eio"))
+    let eio = say("eio", child.run(c, c.none, here, argve, linux.cstring("./a.out"), linux.cstring("e.out"), linux.cstring("e.err"), 20), "e.out", "e.err")
+    do flogger(concat(dir, closed, eio))
+    do process_exit(0)
+    return 0
+end
+----
+stdout until ----
+dir: 0 1 [] [herbert: cannot read standard input (error 21)
+]
+closed: 0 1 [] [herbert: cannot read standard input (error 9)
+]
+eio: 0 1 [] [herbert: cannot read standard input (error 5)
+]
+----
+end
+case d13-clogger-probe-read-failure-at-heap-end
+libs linux fault
+source until ----
+use fault, linux
+
+func reserve():
+    let left = 3758096384 - 1048576 - 8192
+    while left > 0:
+        let n = left
+        if n > 67108864: n = 67108864 end
+        let piece = new_buffer()
+        do buffer_fill(piece, n, 0)
+        let at = floor((buffer_address(piece) + 4095) / 4096) * 4096
+        if n > 8192: do linux_syscall6(28, at, floor((n - 4095) / 4096) * 4096, 4, 0, 0, 0) end
+        left = left - n
+    end
+    do flogger("reserved\n")
+end
+
+func main():
+    do reserve()
+    let f = fault.new()
+    do fault.fail_equal(f, 0, 5, 2, 1)
+    do fault.start(fault.ready(f))
+    let s = clogger()
+    return length(s)
+end
+----
+stdin 8192
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+stdout 9
+reserved
+
+stderr 46
+herbert: cannot read standard input (error 5)
+
+status 1
+exact a full heap
+end
+case d13-single-file-zero-heap-stack-full
+source until ----
+func f(n):
+    if n == 0:
+        return 0
+    end
+    return f(n - 1) + 1
+end
+
+func main():
+    return f(1000000)
+end
+----
+stdout 0
+
+stderr 64
+herbert: line 1: the stack is full: too many calls inside calls
+
+status 1
+end
+case d13-single-file-mutual-recursion-names-first-function
+source until ----
+func ping(n):
+    if n == 0:
+        return 0
+    end
+    return pong(n - 1) + 1
+end
+
+func pong(n):
+    if n == 0:
+        return 0
+    end
+    return ping(n - 1) + 1
+end
+
+func main():
+    return pong(1000000)
+end
+----
+stdout 0
+
+stderr 64
+herbert: line 1: the stack is full: too many calls inside calls
+
+status 1
+end
+case d13-multi-file-stack-full-names-file-and-line
+source until ----
+-- part: climb.herb
+-- climb helper
+func up(n):
+    if n == 0:
+        return 0
+    end
+    return up(n - 1) + 1
+end
+-- part: main.herb
+use climb
+
+func main():
+    return climb.up(1000000)
+end
+----
+stdout 0
+
+stderr 75
+herbert: climb.herb line 2: the stack is full: too many calls inside calls
+
+status 1
+end
+case d13-shallow-stack-core-overflow-and-sigsegv-controls
+libs linux text child
+source until ----
+use child, linux, text
+
+func big(n):
+    let a = (n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7, n + 8, n + 9, n + 10, n + 11, n + 12, n + 13, n + 14)
+    let b = (a, a, a, a, a, a, a, a, a, a, a, a, a, a, a)
+    let c = (b, b, b, b, b, b, b, b, b, b)
+    if n == 0: return c.0.0.0 end
+    return big(n - 1) + c.9.14.14
+end
+
+func wordy(n):
+    let s = show([n, n + 1, n + 2, n + 3])
+    if n == 0: return count(s) end
+    return wordy(n - 1) + count(s)
+end
+
+func run_role(c, role):
+    let here = linux.cstring("./a.out")
+    let argv = child.new_arguments(2)
+    do child.put_argument(argv, 0, here)
+    do child.put_argument(argv, 1, linux.cstring(role))
+    let ran = child.run(c, c.none, here, argv, c.none, linux.cstring("r.out"), linux.cstring("r.err"), 20)
+    let e = linux.read_file("r.err", 4096)
+    return concat(role, ": ", ran.0, " ", ran.1, " [", text.of(e.1, 0, e.2), "]\n")
+end
+
+func cap_stack(bytes):
+    let limit = linux.bytes(16)
+    do linux_syscall6(97, 3, buffer_address(limit), 0, 0, 0, 0)
+    do linux.put64(limit, 0, bytes)
+    do linux_syscall6(160, 3, buffer_address(limit), 0, 0, 0, 0)
+end
+
+func main():
+    let role = linux.argument(linux.arguments(), 1)
+    if role != "":
+        do linux_syscall6(157, 4, 0, 0, 0, 0, 0)
+    end
+    if role == "shallow":
+        do cap_stack(131072)
+        do process_exit(big(25))
+    end
+    if role == "core":
+        do cap_stack(131072)
+        do process_exit(wordy(100000))
+    end
+    if role == "unmapped":
+        let b = new_buffer()
+        do buffer_fill(b, 16384, 65)
+        let page = floor((buffer_address(b) + 4095) / 4096) * 4096
+        do linux_syscall6(10, page, 4096, 0, 0, 0, 0)
+        do process_exit(buffer_get(b, page - buffer_address(b)))
+    end
+    if role == "kill11":
+        do linux_syscall6(62, linux_syscall6(39, 0, 0, 0, 0, 0, 0), 11, 0, 0, 0, 0)
+        return
+    end
+    let c = child.new()
+    do write(run_role(c, "shallow"))
+    do write(run_role(c, "core"))
+    do write(run_role(c, "unmapped"))
+    do write(run_role(c, "kill11"))
+    do process_exit(0)
+end
+----
+stdout until ----
+shallow: 0 1 [herbert: case.herb line 3: the stack is full: too many calls inside calls
+]
+core: 0 1 [herbert: case.herb line 11: the stack is full: too many calls inside calls
+]
+unmapped: 1 11 []
+kill11: 1 11 []
+----
+end
+case d13-self-recursion-below-main-under-128-kib-stack-names-recursive-helper
+libs linux text child
+source until ----
+use child, linux, text
+
+func main():
+    let role = linux.argument(linux.arguments(), 1)
+    if role == "climb":
+        let limit = linux.bytes(16)
+        do linux_syscall6(97, 3, buffer_address(limit), 0, 0, 0, 0)
+        do linux.put64(limit, 0, 131072)
+        do linux_syscall6(160, 3, buffer_address(limit), 0, 0, 0, 0)
+        do process_exit(climb(1000))
+    end
+    let c = child.new()
+    let here = linux.cstring("./a.out")
+    let argv = child.new_arguments(2)
+    do child.put_argument(argv, 0, here)
+    do child.put_argument(argv, 1, linux.cstring("climb"))
+    let ran = child.run(c, c.none, here, argv, c.none, linux.cstring("c.out"), linux.cstring("c.err"), 20)
+    let e = linux.read_file("c.err", 4096)
+    do write(ran.0, " ", ran.1, " [", text.of(e.1, 0, e.2), "]\n")
+    do process_exit(0)
+end
+
+func climb(n):
+    let a = (n, n, n, n, n, n, n, n, n, n, n, n, n, n, n)
+    let b = (a, a, a, a, a, a, a, a, a, a, a, a, a, a, a)
+    let c = (a, a, a, a, a)
+    if n == 0: return 0 end
+    return b.0.0 + c.0.0 + climb(n - 1)
+end
+----
+stdout until ----
+0 1 [herbert: case.herb line 23: the stack is full: too many calls inside calls
+]
+----
+end
+case d13-cross-file-mutual-recursion-names-earliest-file-in-source
+source until ----
+-- part: alpha.herb
+use beta
+
+func up(n):
+    if n == 0: return 0 end
+    return beta.down(n - 1) + 1
+end
+-- part: beta.herb
+use alpha
+func down(n):
+    if n == 0: return 0 end
+    return alpha.up(n - 1) + 1
+end
+-- part: top.herb
+use beta
+func main():
+    return beta.down(1000000)
+end
+----
+stdout 0
+
+stderr 75
+herbert: alpha.herb line 3: the stack is full: too many calls inside calls
+
+status 1
+end
+case d13-mixed-tail-and-non-tail-recursion-names-frame-leaving-function
+source until ----
+func first(n):
+    if n == 0: return 0 end
+    return second(n - 1)
+end
+
+func second(n):
+    if n == 0: return 0 end
+    return 1 + first(n - 1)
+end
+
+func main():
+    return first(2000000)
+end
+----
+stdout 0
+
+stderr 64
+herbert: line 6: the stack is full: too many calls inside calls
+
+status 1
+end
+case d13-stack-full-inside-heap-doorway-and-collector-names-allocating-function
+libs linux text child
+source until ----
+use child, linux, text
+
+func pad_arg(n):
+    let b = new_buffer()
+    do buffer_fill(b, n, 65)
+    do append(b, 0)
+    return b
+end
+
+func run_padded(bytes, role, pad_len):
+    let limit = linux.bytes(16)
+    do linux_syscall6(97, 3, buffer_address(limit), 0, 0, 0, 0)
+    let saved = linux.u64(limit, 0)
+    do linux.put64(limit, 0, bytes)
+    do linux_syscall6(160, 3, buffer_address(limit), 0, 0, 0, 0)
+    let c = child.new()
+    let here = linux.cstring("./a.out")
+    let argv = child.new_arguments(3)
+    do child.put_argument(argv, 0, here)
+    do child.put_argument(argv, 1, linux.cstring(role))
+    do child.put_argument(argv, 2, pad_arg(pad_len))
+    let ran = child.run(c, c.none, here, argv, c.none, linux.cstring("sub.out"), linux.cstring("sub.err"), 20)
+    do linux.put64(limit, 0, saved)
+    do linux_syscall6(160, 3, buffer_address(limit), 0, 0, 0, 0)
+    let o = linux.read_file("sub.out", 4096)
+    let e = linux.read_file("sub.err", 4096)
+    return (text.of(o.1, 0, o.2), text.of(e.1, 0, e.2))
+end
+
+func normal_caller():
+    do worker(1)
+end
+
+func tail_caller():
+    do tail_worker(1)
+end
+
+func worker(n):
+    let x0 = (n, n, n, n, n, n, n, n, n, n)
+    let x1 = (n, n, n, n, n, n, n, n, n, n)
+    let x2 = (n, n, n, n, n, n, n, n, n, n)
+    let x3 = (n, n, n, n, n, n, n, n, n, n)
+    let x4 = (n, n, n, n, n, n, n, n, n, n)
+    let x5 = (n, n, n, n, n, n, n, n, n, n)
+    let x6 = (n, n, n, n, n, n, n, n, n, n)
+    let x7 = (n, n, n, n, n, n, n, n, n, n)
+    let x8 = (n, n, n, n, n, n, n, n, n, n)
+    let x9 = (n, n, n, n, n, n, n, n, n, n)
+    let x10 = (n, n, n, n, n, n, n, n, n, n)
+    let x11 = (n, n, n, n, n, n, n, n, n, n)
+    let x12 = (n, n, n, n, n, n, n, n, n, n)
+    let x13 = (n, n, n, n, n, n, n, n, n, n)
+    let x14 = (n, n, n, n, n, n, n, n, n, n)
+    let x15 = (n, n, n, n, n, n, n, n, n, n)
+    let x16 = (n, n, n, n, n, n, n, n, n, n)
+    let x17 = (n, n, n, n, n, n, n, n, n, n)
+    let x18 = (n, n, n, n, n, n, n, n, n, n)
+    let x19 = (n, n, n, n, n, n, n, n, n, n)
+    let x20 = (n, n, n, n, n, n, n, n, n, n)
+    let x21 = (n, n, n, n, n, n, n, n, n, n)
+    let x22 = (n, n, n, n, n, n, n, n, n, n)
+    let x23 = (n, n, n, n, n, n, n, n, n, n)
+    let x24 = (n, n, n, n, n, n, n, n, n, n)
+    let x25 = (n, n, n, n, n, n, n, n, n, n)
+    let x26 = (n, n, n, n, n, n, n, n, n, n)
+    let x27 = (n, n, n, n, n, n, n, n, n, n)
+    let x28 = (n, n, n, n, n, n, n, n, n, n)
+    let x29 = (n, n, n, n, n, n, n, n, n, n)
+    let x30 = (n, n, n, n, n, n, n, n, n, n)
+    let x31 = (n, n, n, n, n, n, n, n, n, n)
+    let x32 = (n, n, n, n, n, n, n, n, n, n)
+    let x33 = (n, n, n, n, n, n, n, n, n, n)
+    let x34 = (n, n, n, n, n, n, n, n, n, n)
+    let x35 = (n, n, n, n, n, n, n, n, n, n)
+    let x36 = (n, n, n, n, n, n, n, n, n, n)
+    let x37 = (n, n, n, n, n, n, n, n, n, n)
+    let x38 = (n, n, n, n, n, n, n, n, n, n)
+    let x39 = (n, n, n, n, n, n, n, n, n, n)
+    let x40 = (n, n, n, n, n, n, n, n, n, n)
+    let x41 = (n, n, n, n, n, n, n, n, n, n)
+    let x42 = (n, n, n, n, n, n, n, n, n, n)
+    let x43 = (n, n, n, n, n, n, n, n, n, n)
+    let x44 = (n, n, n, n, n, n, n, n, n, n)
+    let x45 = (n, n, n, n, n, n, n, n, n, n)
+    let x46 = (n, n, n, n, n, n, n, n, n, n)
+    let x47 = (n, n, n, n, n, n, n, n, n, n)
+    let x48 = (n, n, n, n, n, n, n, n, n, n)
+    let x49 = (n, n, n, n, n, n, n, n, n, n)
+    let x50 = (n, n, n, n, n, n, n, n, n, n)
+    let x51 = (n, n, n, n, n, n, n, n, n, n)
+    let x52 = (n, n, n, n, n, n, n, n, n, n)
+    let x53 = (n, n, n, n, n, n, n, n, n, n)
+    let x54 = (n, n, n, n, n, n, n, n, n, n)
+    let x55 = (n, n, n, n, n, n, n, n, n, n)
+    let x56 = (n, n, n, n, n, n, n, n, n, n)
+    let x57 = (n, n, n, n, n, n, n, n, n, n)
+    let x58 = (n, n, n, n, n, n, n, n, n, n)
+    let x59 = (n, n, n, n, n, n, n, n, n, n)
+    let x60 = (n, n, n, n, n, n, n, n, n, n)
+    let x61 = (n, n, n, n, n, n, n, n, n, n)
+    let x62 = (n, n, n, n, n, n, n, n, n, n)
+    let x63 = (n, n, n, n, n, n, n, n, n, n)
+    let x64 = (n, n, n, n, n, n, n, n, n, n)
+    let x65 = (n, n, n, n, n, n, n, n, n, n)
+    let x66 = (n, n, n, n, n, n, n, n, n, n)
+    let x67 = (n, n, n, n, n, n, n, n, n, n)
+    let x68 = (n, n, n, n, n, n, n, n, n, n)
+    let x69 = (n, n, n, n, n, n, n, n, n, n)
+    let x70 = (n, n, n, n, n, n, n, n, n, n)
+    let x71 = (n, n, n, n, n, n, n, n, n, n)
+    let x72 = (n, n, n, n, n, n, n, n, n, n)
+    let x73 = (n, n, n, n, n, n, n, n, n, n)
+    let x74 = (n, n, n, n, n, n, n, n, n, n)
+    let x75 = (n, n, n, n, n, n, n, n, n, n)
+    let x76 = (n, n, n, n, n, n, n, n, n, n)
+    let x77 = (n, n, n, n, n, n, n, n, n, n)
+    let x78 = (n, n, n, n, n, n, n, n, n, n)
+    let x79 = (n, n, n, n, n, n, n, n, n, n)
+    let x80 = (n, n, n, n, n, n, n, n, n, n)
+    let x81 = (n, n, n, n, n, n, n, n, n, n)
+    let x82 = (n, n, n, n, n, n, n, n, n, n)
+    let x83 = (n, n, n, n, n, n, n, n, n, n)
+    let x84 = (n, n, n, n, n, n, n, n, n, n)
+    let x85 = (n, n, n, n, n, n, n, n, n, n)
+    let x86 = (n, n, n, n, n, n, n, n, n, n)
+    let x87 = (n, n, n, n, n, n, n, n, n, n)
+    let x88 = (n, n, n, n, n, n, n, n, n, n)
+    let x89 = (n, n, n, n, n, n, n, n, n, n)
+    let x90 = (n, n, n, n, n, n, n, n, n, n)
+    let x91 = (n, n, n, n, n, n, n, n, n, n)
+    let x92 = (n, n, n, n, n, n, n, n, n, n)
+    let x93 = (n, n, n, n, n, n, n, n, n, n)
+    let x94 = (n, n, n, n, n, n, n, n, n, n)
+    let x95 = (n, n, n, n, n, n, n, n, n, n)
+    let x96 = (n, n, n, n, n, n, n, n, n, n)
+    let x97 = (n, n, n, n, n, n, n, n, n, n)
+    let x98 = (n, n, n, n, n, n, n, n, n, n)
+    let x99 = (n, n, n, n, n, n, n, n, n, n)
+    let x100 = (n, n, n, n, n, n, n, n, n, n)
+    let x101 = (n, n, n, n, n, n, n, n, n, n)
+    let x102 = (n, n, n, n, n, n, n, n, n, n)
+    let x103 = (n, n, n, n, n, n, n, n, n, n)
+    let x104 = (n, n, n, n, n, n, n, n, n, n)
+    let x105 = (n, n, n, n, n, n, n, n, n, n)
+    let x106 = (n, n, n, n, n, n, n, n, n, n)
+    let x107 = (n, n, n, n, n, n, n, n, n, n)
+    let x108 = (n, n, n, n, n, n, n, n, n, n)
+    let x109 = (n, n, n, n, n, n, n, n, n, n)
+    let x110 = (n, n, n, n, n, n, n, n, n, n)
+    let x111 = (n, n, n, n, n, n, n, n, n, n)
+    let x112 = (n, n, n, n, n, n, n, n, n, n)
+    let x113 = (n, n, n, n, n, n, n, n, n, n)
+    let x114 = (n, n, n, n, n, n, n, n, n, n)
+    let x115 = (n, n, n, n, n, n, n, n, n, n)
+    let x116 = (n, n, n, n, n, n, n, n, n, n)
+    let x117 = (n, n, n, n, n, n, n, n, n, n)
+    let x118 = (n, n, n, n, n, n, n, n, n, n)
+    let x119 = (n, n, n, n, n, n, n, n, n, n)
+    let x120 = (n, n, n, n, n, n, n, n, n, n)
+    let x121 = (n, n, n, n, n, n, n, n, n, n)
+    let x122 = (n, n, n, n, n, n, n, n, n, n)
+    let x123 = (n, n, n, n, n, n, n, n, n, n)
+    let x124 = (n, n, n, n, n, n, n, n, n, n)
+    let x125 = (n, n, n, n, n, n, n, n, n, n)
+    let x126 = (n, n, n, n, n, n, n, n, n, n)
+    let x127 = (n, n, n, n, n, n, n, n, n, n)
+    let x128 = (n, n, n, n, n, n, n, n, n, n)
+    let x129 = (n, n, n, n, n, n, n, n, n, n)
+    let x130 = (n, n, n, n, n, n, n, n, n, n)
+    let x131 = (n, n, n, n, n, n, n, n, n, n)
+    let x132 = (n, n, n, n, n, n, n, n, n, n)
+    let x133 = (n, n, n, n, n, n, n, n, n, n)
+    let x134 = (n, n, n, n, n, n, n, n, n, n)
+    let x135 = (n, n, n, n, n, n, n, n, n, n)
+    let x136 = (n, n, n, n, n, n, n, n, n, n)
+    let x137 = (n, n, n, n, n, n, n, n, n, n)
+    let x138 = (n, n, n, n, n, n, n, n, n, n)
+    let x139 = (n, n, n, n, n, n, n, n, n, n)
+    let x140 = (n, n, n, n, n, n, n, n, n, n)
+    let x141 = (n, n, n, n, n, n, n, n, n, n)
+    let x142 = (n, n, n, n, n, n, n, n, n, n)
+    let x143 = (n, n, n, n, n, n, n, n, n, n)
+    let x144 = (n, n, n, n, n, n, n, n, n, n)
+    let x145 = (n, n, n, n, n, n, n, n, n, n)
+    let x146 = (n, n, n, n, n, n, n, n, n, n)
+    let x147 = (n, n, n, n, n, n, n, n, n, n)
+    let x148 = (n, n, n, n, n, n, n, n, n, n)
+    let x149 = (n, n, n, n, n, n, n, n, n, n)
+    do write("W")
+    let b = new_buffer()
+    do buffer_fill(b, 1048576, 65)
+    do print(x0.0 + x149.0 + buffer_length(b))
+end
+
+func tail_worker(n):
+    let x0 = (n, n, n, n, n, n, n, n, n, n)
+    let x1 = (n, n, n, n, n, n, n, n, n, n)
+    let x2 = (n, n, n, n, n, n, n, n, n, n)
+    let x3 = (n, n, n, n, n, n, n, n, n, n)
+    let x4 = (n, n, n, n, n, n, n, n, n, n)
+    let x5 = (n, n, n, n, n, n, n, n, n, n)
+    let x6 = (n, n, n, n, n, n, n, n, n, n)
+    let x7 = (n, n, n, n, n, n, n, n, n, n)
+    let x8 = (n, n, n, n, n, n, n, n, n, n)
+    let x9 = (n, n, n, n, n, n, n, n, n, n)
+    let x10 = (n, n, n, n, n, n, n, n, n, n)
+    let x11 = (n, n, n, n, n, n, n, n, n, n)
+    let x12 = (n, n, n, n, n, n, n, n, n, n)
+    let x13 = (n, n, n, n, n, n, n, n, n, n)
+    let x14 = (n, n, n, n, n, n, n, n, n, n)
+    let x15 = (n, n, n, n, n, n, n, n, n, n)
+    let x16 = (n, n, n, n, n, n, n, n, n, n)
+    let x17 = (n, n, n, n, n, n, n, n, n, n)
+    let x18 = (n, n, n, n, n, n, n, n, n, n)
+    let x19 = (n, n, n, n, n, n, n, n, n, n)
+    let x20 = (n, n, n, n, n, n, n, n, n, n)
+    let x21 = (n, n, n, n, n, n, n, n, n, n)
+    let x22 = (n, n, n, n, n, n, n, n, n, n)
+    let x23 = (n, n, n, n, n, n, n, n, n, n)
+    let x24 = (n, n, n, n, n, n, n, n, n, n)
+    let x25 = (n, n, n, n, n, n, n, n, n, n)
+    let x26 = (n, n, n, n, n, n, n, n, n, n)
+    let x27 = (n, n, n, n, n, n, n, n, n, n)
+    let x28 = (n, n, n, n, n, n, n, n, n, n)
+    let x29 = (n, n, n, n, n, n, n, n, n, n)
+    let x30 = (n, n, n, n, n, n, n, n, n, n)
+    let x31 = (n, n, n, n, n, n, n, n, n, n)
+    let x32 = (n, n, n, n, n, n, n, n, n, n)
+    let x33 = (n, n, n, n, n, n, n, n, n, n)
+    let x34 = (n, n, n, n, n, n, n, n, n, n)
+    let x35 = (n, n, n, n, n, n, n, n, n, n)
+    let x36 = (n, n, n, n, n, n, n, n, n, n)
+    let x37 = (n, n, n, n, n, n, n, n, n, n)
+    let x38 = (n, n, n, n, n, n, n, n, n, n)
+    let x39 = (n, n, n, n, n, n, n, n, n, n)
+    let x40 = (n, n, n, n, n, n, n, n, n, n)
+    let x41 = (n, n, n, n, n, n, n, n, n, n)
+    let x42 = (n, n, n, n, n, n, n, n, n, n)
+    let x43 = (n, n, n, n, n, n, n, n, n, n)
+    let x44 = (n, n, n, n, n, n, n, n, n, n)
+    let x45 = (n, n, n, n, n, n, n, n, n, n)
+    let x46 = (n, n, n, n, n, n, n, n, n, n)
+    let x47 = (n, n, n, n, n, n, n, n, n, n)
+    let x48 = (n, n, n, n, n, n, n, n, n, n)
+    let x49 = (n, n, n, n, n, n, n, n, n, n)
+    let x50 = (n, n, n, n, n, n, n, n, n, n)
+    let x51 = (n, n, n, n, n, n, n, n, n, n)
+    let x52 = (n, n, n, n, n, n, n, n, n, n)
+    let x53 = (n, n, n, n, n, n, n, n, n, n)
+    let x54 = (n, n, n, n, n, n, n, n, n, n)
+    let x55 = (n, n, n, n, n, n, n, n, n, n)
+    let x56 = (n, n, n, n, n, n, n, n, n, n)
+    let x57 = (n, n, n, n, n, n, n, n, n, n)
+    let x58 = (n, n, n, n, n, n, n, n, n, n)
+    let x59 = (n, n, n, n, n, n, n, n, n, n)
+    let x60 = (n, n, n, n, n, n, n, n, n, n)
+    let x61 = (n, n, n, n, n, n, n, n, n, n)
+    let x62 = (n, n, n, n, n, n, n, n, n, n)
+    let x63 = (n, n, n, n, n, n, n, n, n, n)
+    let x64 = (n, n, n, n, n, n, n, n, n, n)
+    let x65 = (n, n, n, n, n, n, n, n, n, n)
+    let x66 = (n, n, n, n, n, n, n, n, n, n)
+    let x67 = (n, n, n, n, n, n, n, n, n, n)
+    let x68 = (n, n, n, n, n, n, n, n, n, n)
+    let x69 = (n, n, n, n, n, n, n, n, n, n)
+    let x70 = (n, n, n, n, n, n, n, n, n, n)
+    let x71 = (n, n, n, n, n, n, n, n, n, n)
+    let x72 = (n, n, n, n, n, n, n, n, n, n)
+    let x73 = (n, n, n, n, n, n, n, n, n, n)
+    let x74 = (n, n, n, n, n, n, n, n, n, n)
+    let x75 = (n, n, n, n, n, n, n, n, n, n)
+    let x76 = (n, n, n, n, n, n, n, n, n, n)
+    let x77 = (n, n, n, n, n, n, n, n, n, n)
+    let x78 = (n, n, n, n, n, n, n, n, n, n)
+    let x79 = (n, n, n, n, n, n, n, n, n, n)
+    let x80 = (n, n, n, n, n, n, n, n, n, n)
+    let x81 = (n, n, n, n, n, n, n, n, n, n)
+    let x82 = (n, n, n, n, n, n, n, n, n, n)
+    let x83 = (n, n, n, n, n, n, n, n, n, n)
+    let x84 = (n, n, n, n, n, n, n, n, n, n)
+    let x85 = (n, n, n, n, n, n, n, n, n, n)
+    let x86 = (n, n, n, n, n, n, n, n, n, n)
+    let x87 = (n, n, n, n, n, n, n, n, n, n)
+    let x88 = (n, n, n, n, n, n, n, n, n, n)
+    let x89 = (n, n, n, n, n, n, n, n, n, n)
+    let x90 = (n, n, n, n, n, n, n, n, n, n)
+    let x91 = (n, n, n, n, n, n, n, n, n, n)
+    let x92 = (n, n, n, n, n, n, n, n, n, n)
+    let x93 = (n, n, n, n, n, n, n, n, n, n)
+    let x94 = (n, n, n, n, n, n, n, n, n, n)
+    let x95 = (n, n, n, n, n, n, n, n, n, n)
+    let x96 = (n, n, n, n, n, n, n, n, n, n)
+    let x97 = (n, n, n, n, n, n, n, n, n, n)
+    let x98 = (n, n, n, n, n, n, n, n, n, n)
+    let x99 = (n, n, n, n, n, n, n, n, n, n)
+    let x100 = (n, n, n, n, n, n, n, n, n, n)
+    let x101 = (n, n, n, n, n, n, n, n, n, n)
+    let x102 = (n, n, n, n, n, n, n, n, n, n)
+    let x103 = (n, n, n, n, n, n, n, n, n, n)
+    let x104 = (n, n, n, n, n, n, n, n, n, n)
+    let x105 = (n, n, n, n, n, n, n, n, n, n)
+    let x106 = (n, n, n, n, n, n, n, n, n, n)
+    let x107 = (n, n, n, n, n, n, n, n, n, n)
+    let x108 = (n, n, n, n, n, n, n, n, n, n)
+    let x109 = (n, n, n, n, n, n, n, n, n, n)
+    let x110 = (n, n, n, n, n, n, n, n, n, n)
+    let x111 = (n, n, n, n, n, n, n, n, n, n)
+    let x112 = (n, n, n, n, n, n, n, n, n, n)
+    let x113 = (n, n, n, n, n, n, n, n, n, n)
+    let x114 = (n, n, n, n, n, n, n, n, n, n)
+    let x115 = (n, n, n, n, n, n, n, n, n, n)
+    let x116 = (n, n, n, n, n, n, n, n, n, n)
+    let x117 = (n, n, n, n, n, n, n, n, n, n)
+    let x118 = (n, n, n, n, n, n, n, n, n, n)
+    let x119 = (n, n, n, n, n, n, n, n, n, n)
+    let x120 = (n, n, n, n, n, n, n, n, n, n)
+    let x121 = (n, n, n, n, n, n, n, n, n, n)
+    let x122 = (n, n, n, n, n, n, n, n, n, n)
+    let x123 = (n, n, n, n, n, n, n, n, n, n)
+    let x124 = (n, n, n, n, n, n, n, n, n, n)
+    let x125 = (n, n, n, n, n, n, n, n, n, n)
+    let x126 = (n, n, n, n, n, n, n, n, n, n)
+    let x127 = (n, n, n, n, n, n, n, n, n, n)
+    let x128 = (n, n, n, n, n, n, n, n, n, n)
+    let x129 = (n, n, n, n, n, n, n, n, n, n)
+    let x130 = (n, n, n, n, n, n, n, n, n, n)
+    let x131 = (n, n, n, n, n, n, n, n, n, n)
+    let x132 = (n, n, n, n, n, n, n, n, n, n)
+    let x133 = (n, n, n, n, n, n, n, n, n, n)
+    let x134 = (n, n, n, n, n, n, n, n, n, n)
+    let x135 = (n, n, n, n, n, n, n, n, n, n)
+    let x136 = (n, n, n, n, n, n, n, n, n, n)
+    let x137 = (n, n, n, n, n, n, n, n, n, n)
+    let x138 = (n, n, n, n, n, n, n, n, n, n)
+    let x139 = (n, n, n, n, n, n, n, n, n, n)
+    let x140 = (n, n, n, n, n, n, n, n, n, n)
+    let x141 = (n, n, n, n, n, n, n, n, n, n)
+    let x142 = (n, n, n, n, n, n, n, n, n, n)
+    let x143 = (n, n, n, n, n, n, n, n, n, n)
+    let x144 = (n, n, n, n, n, n, n, n, n, n)
+    let x145 = (n, n, n, n, n, n, n, n, n, n)
+    let x146 = (n, n, n, n, n, n, n, n, n, n)
+    let x147 = (n, n, n, n, n, n, n, n, n, n)
+    let x148 = (n, n, n, n, n, n, n, n, n, n)
+    let x149 = (n, n, n, n, n, n, n, n, n, n)
+    do write("T")
+    let b = new_buffer()
+    do buffer_fill(b, 1048576, 65)
+    do print(x0.0 + x149.0 + buffer_length(b))
+end
+
+func sweep(role, want_mark, want_err):
+    let hits = 0
+    for k in 0 until 64:
+        let r = run_padded(36864, role, k * 64)
+        if r.0 == want_mark and r.1 != "":
+            hits = hits + 1
+            if r.1 != want_err:
+                return concat("bad k=", k, ": ", r.1)
+            end
+        end
+    end
+    if hits == 0: return "no doorway hit\n" end
+    return "ok\n"
+end
+
+func main():
+    let role = linux.argument(linux.arguments(), 1)
+    if role != "":
+        do linux_syscall6(157, 4, 0, 0, 0, 0, 0)
+    end
+    if role == "normal":
+        do normal_caller()
+        return
+    end
+    if role == "tail":
+        do tail_caller()
+        return
+    end
+    do write(sweep("normal", "W", "herbert: case.herb line 38: the stack is full: too many calls inside calls\n"))
+    do write(sweep("tail", "T", "herbert: case.herb line 195: the stack is full: too many calls inside calls\n"))
+end
+----
+stdout 6
+ok
+ok
+
+end
+case d13-stack-full-past-128-core-frames-names-calling-function
+libs linux text child
+source until ----
+use child, linux, text
+
+func pad_arg(n):
+    let b = new_buffer()
+    do buffer_fill(b, n, 65)
+    do append(b, 0)
+    return b
+end
+
+func run_padded(bytes, role, pad_len):
+    let limit = linux.bytes(16)
+    do linux_syscall6(97, 3, buffer_address(limit), 0, 0, 0, 0)
+    let saved = linux.u64(limit, 0)
+    do linux.put64(limit, 0, bytes)
+    do linux_syscall6(160, 3, buffer_address(limit), 0, 0, 0, 0)
+    let c = child.new()
+    let here = linux.cstring("./a.out")
+    let argv = child.new_arguments(3)
+    do child.put_argument(argv, 0, here)
+    do child.put_argument(argv, 1, linux.cstring(role))
+    do child.put_argument(argv, 2, pad_arg(pad_len))
+    let ran = child.run(c, c.none, here, argv, c.none, linux.cstring("sub.out"), linux.cstring("sub.err"), 20)
+    do linux.put64(limit, 0, saved)
+    do linux_syscall6(160, 3, buffer_address(limit), 0, 0, 0, 0)
+    let o = linux.read_file("sub.out", 4096)
+    let e = linux.read_file("sub.err", 4096)
+    return (text.of(o.1, 0, o.2), text.of(e.1, 0, e.2))
+end
+
+func mid():
+    return helper() + 1
+end
+
+func helper():
+    let x0 = [1]
+    let x1 = [x0]
+    let x2 = [x1]
+    let x3 = [x2]
+    let x4 = [x3]
+    let x5 = [x4]
+    let x6 = [x5]
+    let x7 = [x6]
+    let x8 = [x7]
+    let x9 = [x8]
+    let x10 = [x9]
+    let x11 = [x10]
+    let x12 = [x11]
+    let x13 = [x12]
+    let x14 = [x13]
+    let x15 = [x14]
+    let x16 = [x15]
+    let x17 = [x16]
+    let x18 = [x17]
+    let x19 = [x18]
+    let x20 = [x19]
+    let x21 = [x20]
+    let x22 = [x21]
+    let x23 = [x22]
+    let x24 = [x23]
+    let x25 = [x24]
+    let x26 = [x25]
+    let x27 = [x26]
+    let x28 = [x27]
+    let x29 = [x28]
+    let x30 = [x29]
+    let x31 = [x30]
+    let x32 = [x31]
+    let x33 = [x32]
+    let x34 = [x33]
+    let x35 = [x34]
+    let x36 = [x35]
+    let x37 = [x36]
+    let x38 = [x37]
+    let x39 = [x38]
+    let x40 = [x39]
+    let x41 = [x40]
+    let x42 = [x41]
+    let x43 = [x42]
+    let x44 = [x43]
+    let x45 = [x44]
+    let x46 = [x45]
+    let x47 = [x46]
+    let x48 = [x47]
+    let x49 = [x48]
+    let x50 = [x49]
+    let x51 = [x50]
+    let x52 = [x51]
+    let x53 = [x52]
+    let x54 = [x53]
+    let x55 = [x54]
+    let x56 = [x55]
+    let x57 = [x56]
+    let x58 = [x57]
+    let x59 = [x58]
+    let x60 = [x59]
+    let x61 = [x60]
+    let x62 = [x61]
+    let x63 = [x62]
+    let x64 = [x63]
+    let x65 = [x64]
+    let x66 = [x65]
+    let x67 = [x66]
+    let x68 = [x67]
+    let x69 = [x68]
+    let x70 = [x69]
+    let x71 = [x70]
+    let x72 = [x71]
+    let x73 = [x72]
+    let x74 = [x73]
+    let x75 = [x74]
+    let x76 = [x75]
+    let x77 = [x76]
+    let x78 = [x77]
+    let x79 = [x78]
+    let x80 = [x79]
+    let x81 = [x80]
+    let x82 = [x81]
+    let x83 = [x82]
+    let x84 = [x83]
+    let x85 = [x84]
+    let x86 = [x85]
+    let x87 = [x86]
+    let x88 = [x87]
+    let x89 = [x88]
+    let x90 = [x89]
+    let x91 = [x90]
+    let x92 = [x91]
+    let x93 = [x92]
+    let x94 = [x93]
+    let x95 = [x94]
+    let x96 = [x95]
+    let x97 = [x96]
+    let x98 = [x97]
+    let x99 = [x98]
+    let x100 = [x99]
+    let x101 = [x100]
+    let x102 = [x101]
+    let x103 = [x102]
+    let x104 = [x103]
+    let x105 = [x104]
+    let x106 = [x105]
+    let x107 = [x106]
+    let x108 = [x107]
+    let x109 = [x108]
+    let x110 = [x109]
+    let x111 = [x110]
+    let x112 = [x111]
+    let x113 = [x112]
+    let x114 = [x113]
+    let x115 = [x114]
+    let x116 = [x115]
+    let x117 = [x116]
+    let x118 = [x117]
+    let x119 = [x118]
+    let x120 = [x119]
+    let x121 = [x120]
+    let x122 = [x121]
+    let x123 = [x122]
+    let x124 = [x123]
+    let x125 = [x124]
+    let x126 = [x125]
+    let x127 = [x126]
+    let x128 = [x127]
+    let x129 = [x128]
+    let x130 = [x129]
+    let x131 = [x130]
+    let x132 = [x131]
+    let x133 = [x132]
+    let x134 = [x133]
+    let x135 = [x134]
+    let x136 = [x135]
+    let x137 = [x136]
+    let x138 = [x137]
+    let x139 = [x138]
+    let x140 = [x139]
+    let x141 = [x140]
+    let x142 = [x141]
+    let x143 = [x142]
+    let x144 = [x143]
+    let x145 = [x144]
+    let x146 = [x145]
+    let x147 = [x146]
+    let x148 = [x147]
+    let x149 = [x148]
+    do write("H")
+    let s = show(x149)
+    return count(s)
+end
+
+func main():
+    let role = linux.argument(linux.arguments(), 1)
+    if role == "run":
+        do linux_syscall6(157, 4, 0, 0, 0, 0, 0)
+        do process_exit(mid())
+    end
+    let hits = 0
+    for k in 0 until 64:
+        let r = run_padded(36864, "run", k * 64)
+        if r.0 == "H" and r.1 != "":
+            hits = hits + 1
+            if r.1 != "herbert: case.herb line 34: the stack is full: too many calls inside calls\n":
+                do write("bad k=", k, ": ", r.1)
+                return
+            end
+        end
+    end
+    if hits == 0:
+        do print("no core hit")
+        return
+    end
+    do print("ok")
+end
+----
+stdout 3
+ok
+
+end
+case d13-mutual-recursion-faulting-on-push-rbp-still-names-earliest-function
+libs linux text child
+source until ----
+use child, linux, text
+
+func pad_arg(n):
+    let b = new_buffer()
+    do buffer_fill(b, n, 65)
+    do append(b, 0)
+    return b
+end
+
+func run_padded(bytes, role, pad_len):
+    let limit = linux.bytes(16)
+    do linux_syscall6(97, 3, buffer_address(limit), 0, 0, 0, 0)
+    let saved = linux.u64(limit, 0)
+    do linux.put64(limit, 0, bytes)
+    do linux_syscall6(160, 3, buffer_address(limit), 0, 0, 0, 0)
+    let c = child.new()
+    let here = linux.cstring("./a.out")
+    let argv = child.new_arguments(3)
+    do child.put_argument(argv, 0, here)
+    do child.put_argument(argv, 1, linux.cstring(role))
+    do child.put_argument(argv, 2, pad_arg(pad_len))
+    let ran = child.run(c, c.none, here, argv, c.none, linux.cstring("sub.out"), linux.cstring("sub.err"), 20)
+    do linux.put64(limit, 0, saved)
+    do linux_syscall6(160, 3, buffer_address(limit), 0, 0, 0, 0)
+    let o = linux.read_file("sub.out", 4096)
+    let e = linux.read_file("sub.err", 4096)
+    return (text.of(o.1, 0, o.2), text.of(e.1, 0, e.2))
+end
+
+func alpha(n, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14):
+    let x0 = (n, n, n, n, n, n, n, n)
+    let x1 = (n, n, n, n, n, n, n, n)
+    let x2 = (n, n, n, n, n, n, n, n)
+    let x3 = (n, n, n, n, n, n, n, n)
+    let x4 = (n, n, n, n, n, n, n, n)
+    let x5 = (n, n, n, n, n, n, n, n)
+    let x6 = (n, n, n, n, n, n, n, n)
+    let x7 = (n, n, n, n, n, n, n, n)
+    let x8 = (n, n, n, n, n, n, n, n)
+    let x9 = (n, n, n, n, n, n, n, n)
+    let x10 = (n, n, n, n, n, n, n, n)
+    let x11 = (n, n, n, n, n, n, n, n)
+    let x12 = (n, n, n, n, n, n, n, n)
+    let x13 = (n, n, n, n, n, n, n, n)
+    let x14 = (n, n, n, n, n, n, n, n)
+    let x15 = (n, n, n, n, n, n, n, n)
+    let x16 = (n, n, n, n, n, n, n, n)
+    let x17 = (n, n, n, n, n, n, n, n)
+    let x18 = (n, n, n, n, n, n, n, n)
+    let x19 = (n, n, n, n, n, n, n, n)
+    let x20 = (n, n, n, n, n, n, n, n)
+    let x21 = (n, n, n, n, n, n, n, n)
+    let x22 = (n, n, n, n, n, n, n, n)
+    let x23 = (n, n, n, n, n, n, n, n)
+    let x24 = (n, n, n, n, n, n, n, n)
+    let x25 = (n, n, n, n, n, n, n, n)
+    let x26 = (n, n, n, n, n, n, n, n)
+    let x27 = (n, n, n, n, n, n, n, n)
+    let x28 = (n, n, n, n, n, n, n, n)
+    let x29 = (n, n, n, n, n, n, n, n)
+    let x30 = (n, n, n, n, n, n, n, n)
+    let x31 = (n, n, n, n, n, n, n, n)
+    let x32 = (n, n, n, n, n, n, n, n)
+    let x33 = (n, n, n, n, n, n, n, n)
+    let x34 = (n, n, n, n, n, n, n, n)
+    let x35 = (n, n, n, n, n, n, n, n)
+    let x36 = (n, n, n, n, n, n, n, n)
+    let x37 = (n, n, n, n, n, n, n, n)
+    let x38 = (n, n, n, n, n, n, n, n)
+    let x39 = (n, n, n, n, n, n, n, n)
+    let x40 = (n, n, n, n, n, n, n, n)
+    let x41 = (n, n, n, n, n, n, n, n)
+    let x42 = (n, n, n, n, n, n, n, n)
+    let x43 = (n, n, n, n, n, n, n, n)
+    let x44 = (n, n, n, n, n, n, n, n)
+    let x45 = (n, n, n, n, n, n, n, n)
+    let x46 = (n, n, n, n, n, n, n, n)
+    let x47 = (n, n, n, n, n, n, n, n)
+    let x48 = (n, n, n, n, n, n, n, n)
+    let x49 = (n, n, n, n, n, n, n, n)
+    let x50 = (n, n, n, n, n, n, n, n)
+    let x51 = (n, n, n, n, n, n, n, n)
+    let x52 = (n, n, n, n, n, n, n, n)
+    let x53 = (n, n, n, n, n, n, n, n)
+    let x54 = (n, n, n, n, n, n, n, n)
+    let x55 = (n, n, n, n, n, n, n, n)
+    let x56 = (n, n, n, n, n, n, n, n)
+    let x57 = (n, n, n, n, n, n, n, n)
+    let x58 = (n, n, n, n, n, n, n, n)
+    let x59 = (n, n, n, n, n, n, n, n)
+    let x60 = (n, n, n, n, n, n, n, n)
+    let x61 = (n, n, n, n, n, n, n, n)
+    let x62 = (n, n, n, n, n, n, n, n)
+    let x63 = (n, n, n, n, n, n, n, n)
+    let x64 = (n, n, n, n, n, n, n, n)
+    let x65 = (n, n, n, n, n, n, n, n)
+    let x66 = (n, n, n, n, n, n, n, n)
+    let x67 = (n, n, n, n, n, n, n, n)
+    let x68 = (n, n, n, n, n, n, n, n)
+    let x69 = (n, n, n, n, n, n, n, n)
+    let x70 = (n, n, n, n, n, n, n, n)
+    let x71 = (n, n, n, n, n, n, n, n)
+    let x72 = (n, n, n, n, n, n, n, n)
+    let x73 = (n, n, n, n, n, n, n, n)
+    let x74 = (n, n, n, n, n, n, n, n)
+    let x75 = (n, n, n, n, n, n, n, n)
+    let x76 = (n, n, n, n, n, n, n, n)
+    let x77 = (n, n, n, n, n, n, n, n)
+    let x78 = (n, n, n, n, n, n, n, n)
+    let x79 = (n, n, n, n, n, n, n, n)
+    let x80 = (n, n, n, n, n, n, n, n)
+    let x81 = (n, n, n, n, n, n, n, n)
+    let x82 = (n, n, n, n, n, n, n, n)
+    let x83 = (n, n, n, n, n, n, n, n)
+    let x84 = (n, n, n, n, n, n, n, n)
+    let x85 = (n, n, n, n, n, n, n, n)
+    let x86 = (n, n, n, n, n, n, n, n)
+    let x87 = (n, n, n, n, n, n, n, n)
+    let x88 = (n, n, n, n, n, n, n, n)
+    let x89 = (n, n, n, n, n, n, n, n)
+    let x90 = (n, n, n, n, n, n, n, n)
+    let x91 = (n, n, n, n, n, n, n, n)
+    let x92 = (n, n, n, n, n, n, n, n)
+    let x93 = (n, n, n, n, n, n, n, n)
+    let x94 = (n, n, n, n, n, n, n, n)
+    let x95 = (n, n, n, n, n, n, n, n)
+    let x96 = (n, n, n, n, n, n, n, n)
+    let x97 = (n, n, n, n, n, n, n, n)
+    let x98 = (n, n, n, n, n, n, n, n)
+    let x99 = (n, n, n, n, n, n, n, n)
+    let x100 = (n, n, n, n, n, n, n, n)
+    let x101 = (n, n, n, n, n, n, n, n)
+    let x102 = (n, n, n, n, n, n, n, n)
+    let x103 = (n, n, n, n, n, n, n, n)
+    let x104 = (n, n, n, n, n, n, n, n)
+    let x105 = (n, n, n, n, n, n, n, n)
+    let x106 = (n, n, n, n, n, n, n, n)
+    let x107 = (n, n, n, n, n, n, n, n)
+    let x108 = (n, n, n, n, n, n, n, n)
+    let x109 = (n, n, n, n, n, n, n, n)
+    let x110 = (n, n, n, n, n, n, n, n)
+    let x111 = (n, n, n, n, n, n, n, n)
+    let x112 = (n, n, n, n, n, n, n, n)
+    let x113 = (n, n, n, n, n, n, n, n)
+    let x114 = (n, n, n, n, n, n, n, n)
+    let x115 = (n, n, n, n, n, n, n, n)
+    let x116 = (n, n, n, n, n, n, n, n)
+    let x117 = (n, n, n, n, n, n, n, n)
+    let x118 = (n, n, n, n, n, n, n, n)
+    let x119 = (n, n, n, n, n, n, n, n)
+    let x120 = (n, n, n, n, n, n, n, n)
+    let x121 = (n, n, n, n, n, n, n, n)
+    let x122 = (n, n, n, n, n, n, n, n)
+    let x123 = (n, n, n, n, n, n, n, n)
+    let x124 = (n, n, n, n, n, n, n, n)
+    let x125 = (n, n, n, n, n, n, n, n)
+    let x126 = (n, n, n, n, n, n, n, n)
+    let x127 = (n, n, n, n, n, n, n, n)
+    let x128 = (n, n, n, n, n, n, n, n)
+    let x129 = (n, n, n, n, n, n, n, n)
+    let x130 = (n, n, n, n, n, n, n, n)
+    let x131 = (n, n, n, n, n, n, n, n)
+    let x132 = (n, n, n, n, n, n, n, n)
+    let x133 = (n, n, n, n, n, n, n, n)
+    let x134 = (n, n, n, n, n, n, n, n)
+    let x135 = (n, n, n, n, n, n, n, n)
+    let x136 = (n, n, n, n, n, n, n, n)
+    let x137 = (n, n, n, n, n, n, n, n)
+    let x138 = (n, n, n, n, n, n, n, n)
+    let x139 = (n, n, n, n, n, n, n, n)
+    let x140 = (n, n, n, n, n, n, n, n)
+    let x141 = (n, n, n, n, n, n, n, n)
+    let x142 = (n, n, n, n, n, n, n, n)
+    let x143 = (n, n, n, n, n, n, n, n)
+    let x144 = (n, n, n, n, n, n, n, n)
+    let x145 = (n, n, n, n, n, n, n, n)
+    let x146 = (n, n, n, n, n, n, n, n)
+    let x147 = (n, n, n, n, n, n, n, n)
+    let x148 = (n, n, n, n, n, n, n, n)
+    let x149 = (n, n, n, n, n, n, n, n)
+    do write("A")
+    if n == 0: return x0.0 + x149.0 end
+    return beta(n - 1, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) + x0.0 + x149.0
+end
+
+func beta(n, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14):
+    let x0 = (n, n, n, n, n, n, n, n)
+    let x1 = (n, n, n, n, n, n, n, n)
+    let x2 = (n, n, n, n, n, n, n, n)
+    let x3 = (n, n, n, n, n, n, n, n)
+    let x4 = (n, n, n, n, n, n, n, n)
+    let x5 = (n, n, n, n, n, n, n, n)
+    let x6 = (n, n, n, n, n, n, n, n)
+    let x7 = (n, n, n, n, n, n, n, n)
+    let x8 = (n, n, n, n, n, n, n, n)
+    let x9 = (n, n, n, n, n, n, n, n)
+    let x10 = (n, n, n, n, n, n, n, n)
+    let x11 = (n, n, n, n, n, n, n, n)
+    let x12 = (n, n, n, n, n, n, n, n)
+    let x13 = (n, n, n, n, n, n, n, n)
+    let x14 = (n, n, n, n, n, n, n, n)
+    let x15 = (n, n, n, n, n, n, n, n)
+    let x16 = (n, n, n, n, n, n, n, n)
+    let x17 = (n, n, n, n, n, n, n, n)
+    let x18 = (n, n, n, n, n, n, n, n)
+    let x19 = (n, n, n, n, n, n, n, n)
+    let x20 = (n, n, n, n, n, n, n, n)
+    let x21 = (n, n, n, n, n, n, n, n)
+    let x22 = (n, n, n, n, n, n, n, n)
+    let x23 = (n, n, n, n, n, n, n, n)
+    let x24 = (n, n, n, n, n, n, n, n)
+    let x25 = (n, n, n, n, n, n, n, n)
+    let x26 = (n, n, n, n, n, n, n, n)
+    let x27 = (n, n, n, n, n, n, n, n)
+    let x28 = (n, n, n, n, n, n, n, n)
+    let x29 = (n, n, n, n, n, n, n, n)
+    let x30 = (n, n, n, n, n, n, n, n)
+    let x31 = (n, n, n, n, n, n, n, n)
+    let x32 = (n, n, n, n, n, n, n, n)
+    let x33 = (n, n, n, n, n, n, n, n)
+    let x34 = (n, n, n, n, n, n, n, n)
+    let x35 = (n, n, n, n, n, n, n, n)
+    let x36 = (n, n, n, n, n, n, n, n)
+    let x37 = (n, n, n, n, n, n, n, n)
+    let x38 = (n, n, n, n, n, n, n, n)
+    let x39 = (n, n, n, n, n, n, n, n)
+    let x40 = (n, n, n, n, n, n, n, n)
+    let x41 = (n, n, n, n, n, n, n, n)
+    let x42 = (n, n, n, n, n, n, n, n)
+    let x43 = (n, n, n, n, n, n, n, n)
+    let x44 = (n, n, n, n, n, n, n, n)
+    let x45 = (n, n, n, n, n, n, n, n)
+    let x46 = (n, n, n, n, n, n, n, n)
+    let x47 = (n, n, n, n, n, n, n, n)
+    let x48 = (n, n, n, n, n, n, n, n)
+    let x49 = (n, n, n, n, n, n, n, n)
+    let x50 = (n, n, n, n, n, n, n, n)
+    let x51 = (n, n, n, n, n, n, n, n)
+    let x52 = (n, n, n, n, n, n, n, n)
+    let x53 = (n, n, n, n, n, n, n, n)
+    let x54 = (n, n, n, n, n, n, n, n)
+    let x55 = (n, n, n, n, n, n, n, n)
+    let x56 = (n, n, n, n, n, n, n, n)
+    let x57 = (n, n, n, n, n, n, n, n)
+    let x58 = (n, n, n, n, n, n, n, n)
+    let x59 = (n, n, n, n, n, n, n, n)
+    let x60 = (n, n, n, n, n, n, n, n)
+    let x61 = (n, n, n, n, n, n, n, n)
+    let x62 = (n, n, n, n, n, n, n, n)
+    let x63 = (n, n, n, n, n, n, n, n)
+    let x64 = (n, n, n, n, n, n, n, n)
+    let x65 = (n, n, n, n, n, n, n, n)
+    let x66 = (n, n, n, n, n, n, n, n)
+    let x67 = (n, n, n, n, n, n, n, n)
+    let x68 = (n, n, n, n, n, n, n, n)
+    let x69 = (n, n, n, n, n, n, n, n)
+    let x70 = (n, n, n, n, n, n, n, n)
+    let x71 = (n, n, n, n, n, n, n, n)
+    let x72 = (n, n, n, n, n, n, n, n)
+    let x73 = (n, n, n, n, n, n, n, n)
+    let x74 = (n, n, n, n, n, n, n, n)
+    let x75 = (n, n, n, n, n, n, n, n)
+    let x76 = (n, n, n, n, n, n, n, n)
+    let x77 = (n, n, n, n, n, n, n, n)
+    let x78 = (n, n, n, n, n, n, n, n)
+    let x79 = (n, n, n, n, n, n, n, n)
+    let x80 = (n, n, n, n, n, n, n, n)
+    let x81 = (n, n, n, n, n, n, n, n)
+    let x82 = (n, n, n, n, n, n, n, n)
+    let x83 = (n, n, n, n, n, n, n, n)
+    let x84 = (n, n, n, n, n, n, n, n)
+    let x85 = (n, n, n, n, n, n, n, n)
+    let x86 = (n, n, n, n, n, n, n, n)
+    let x87 = (n, n, n, n, n, n, n, n)
+    let x88 = (n, n, n, n, n, n, n, n)
+    let x89 = (n, n, n, n, n, n, n, n)
+    let x90 = (n, n, n, n, n, n, n, n)
+    let x91 = (n, n, n, n, n, n, n, n)
+    let x92 = (n, n, n, n, n, n, n, n)
+    let x93 = (n, n, n, n, n, n, n, n)
+    let x94 = (n, n, n, n, n, n, n, n)
+    let x95 = (n, n, n, n, n, n, n, n)
+    let x96 = (n, n, n, n, n, n, n, n)
+    let x97 = (n, n, n, n, n, n, n, n)
+    let x98 = (n, n, n, n, n, n, n, n)
+    let x99 = (n, n, n, n, n, n, n, n)
+    let x100 = (n, n, n, n, n, n, n, n)
+    let x101 = (n, n, n, n, n, n, n, n)
+    let x102 = (n, n, n, n, n, n, n, n)
+    let x103 = (n, n, n, n, n, n, n, n)
+    let x104 = (n, n, n, n, n, n, n, n)
+    let x105 = (n, n, n, n, n, n, n, n)
+    let x106 = (n, n, n, n, n, n, n, n)
+    let x107 = (n, n, n, n, n, n, n, n)
+    let x108 = (n, n, n, n, n, n, n, n)
+    let x109 = (n, n, n, n, n, n, n, n)
+    let x110 = (n, n, n, n, n, n, n, n)
+    let x111 = (n, n, n, n, n, n, n, n)
+    let x112 = (n, n, n, n, n, n, n, n)
+    let x113 = (n, n, n, n, n, n, n, n)
+    let x114 = (n, n, n, n, n, n, n, n)
+    let x115 = (n, n, n, n, n, n, n, n)
+    let x116 = (n, n, n, n, n, n, n, n)
+    let x117 = (n, n, n, n, n, n, n, n)
+    let x118 = (n, n, n, n, n, n, n, n)
+    let x119 = (n, n, n, n, n, n, n, n)
+    let x120 = (n, n, n, n, n, n, n, n)
+    let x121 = (n, n, n, n, n, n, n, n)
+    let x122 = (n, n, n, n, n, n, n, n)
+    let x123 = (n, n, n, n, n, n, n, n)
+    let x124 = (n, n, n, n, n, n, n, n)
+    let x125 = (n, n, n, n, n, n, n, n)
+    let x126 = (n, n, n, n, n, n, n, n)
+    let x127 = (n, n, n, n, n, n, n, n)
+    let x128 = (n, n, n, n, n, n, n, n)
+    let x129 = (n, n, n, n, n, n, n, n)
+    let x130 = (n, n, n, n, n, n, n, n)
+    let x131 = (n, n, n, n, n, n, n, n)
+    let x132 = (n, n, n, n, n, n, n, n)
+    let x133 = (n, n, n, n, n, n, n, n)
+    let x134 = (n, n, n, n, n, n, n, n)
+    let x135 = (n, n, n, n, n, n, n, n)
+    let x136 = (n, n, n, n, n, n, n, n)
+    let x137 = (n, n, n, n, n, n, n, n)
+    let x138 = (n, n, n, n, n, n, n, n)
+    let x139 = (n, n, n, n, n, n, n, n)
+    let x140 = (n, n, n, n, n, n, n, n)
+    let x141 = (n, n, n, n, n, n, n, n)
+    let x142 = (n, n, n, n, n, n, n, n)
+    let x143 = (n, n, n, n, n, n, n, n)
+    let x144 = (n, n, n, n, n, n, n, n)
+    let x145 = (n, n, n, n, n, n, n, n)
+    let x146 = (n, n, n, n, n, n, n, n)
+    let x147 = (n, n, n, n, n, n, n, n)
+    let x148 = (n, n, n, n, n, n, n, n)
+    let x149 = (n, n, n, n, n, n, n, n)
+    do write("B")
+    if n == 0: return x0.0 + x149.0 end
+    return alpha(n - 1, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) + x0.0 + x149.0
+end
+
+func main():
+    let role = linux.argument(linux.arguments(), 1)
+    if role == "run":
+        do linux_syscall6(157, 4, 0, 0, 0, 0, 0)
+        do process_exit(alpha(100, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1))
+    end
+    let aba_hits = 0
+    for k in 0 until 256:
+        let r = run_padded(53248, "run", k * 16)
+        if r.0 == "ABA":
+            aba_hits = aba_hits + 1
+            if r.1 != "herbert: case.herb line 30: the stack is full: too many calls inside calls\n":
+                do write("bad k=", k, ": ", r.1)
+                return
+            end
+        end
+    end
+    if aba_hits == 0:
+        do print("no ABA hit")
+        return
+    end
+    do print("ok")
+end
+----
+stdout 3
+ok
+
+end
+cases 1071
