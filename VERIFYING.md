@@ -122,7 +122,10 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   signal, the command lines it refuses.
 - **Snake:** its speeds, WASD, a window made narrower, a full board.
 - **The terminal's window, in `lib/terminal.herb`:** a program started in the background, one asked to halt while it does
-  not wait for a key, a terminal that goes away, an arrow key that comes slowly. How it looks. (The screens the checks keep know the codes this library writes, and fail a program that writes another.)
+  not wait for a key, a terminal that goes away, or that takes more than 20 ms to read what gives the window back while
+  Ctrl-C is pressed again, how a terminal shows the cursor in a typed line behind a letter that takes two columns, a long
+  paste drawn many times while it still comes (that costs time alone). How it looks. (The screens the checks keep know the
+  codes this library writes, and fail a program that writes another.)
 - **The clock:** that a wait goes on after the program is halted (Linux sees to it), a clock set by hand, the computer's
   own zone files beyond the one a case makes.
 - **The seed maker:** a write or a sync failing while the new seed goes in; a run cut off between its two renames; one

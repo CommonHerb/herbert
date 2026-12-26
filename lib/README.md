@@ -41,9 +41,9 @@ chance, in calls that stop by themselves and say why.
   whole numbers; the date and the time here, summer time and all; the moments in feeds; and waiting. Requires
   `linux.herb` and `text.herb`. Used by the rundown sheet, overdue, feedsheet, weather, countdown, prompter and snake.
 - `terminal.herb`: a program that takes over the terminal's window, [tabled below](#terminalherb): keys one by one, a
-  whole page drawn at a time, a line typed, a menu, and the window given back however the program ends; and words in
-  colour that stay out of files. Requires `linux.herb`, `text.herb` and `clock.herb`. Used by snake, countdown, prompter
-  and overdue.
+  whole page drawn at a time, a line typed in it, a menu, and the window given back however the program ends; and, for
+  any program, words in colour that stay out of files, and how wide the window is. Requires `linux.herb`, `text.herb`
+  and `clock.herb`. Used by snake, countdown, prompter and overdue.
 - `json.herb`: JSON, the format feeds and web services speak, [tabled below](#jsonherb): a file or a text read whole and
   asked by paths (`"items.0.title"`), put into, and written. What is not JSON stops the program with its line, its
   column and what was wanted there. Requires `linux.herb`, `text.herb` and `files.herb`. Used by feedsheet and weather.
@@ -1038,9 +1038,10 @@ Its internal steps are the names not in the table.
 
 ### terminal.herb
 
-A program that takes over the terminal window: keys one by one, a whole page drawn at a time, a line typed, a menu. And
-words in colour, in any program. Whatever way the program ends, the window is given back as it was. This one walks about.
-It draws a page, waits for a key, changes something and draws again, as every such program does:
+A program that takes over the terminal window: keys one by one, a whole page drawn at a time, a line typed in it, a menu.
+And, in any program, words in colour and the window's width. Whatever way the program ends, the window is given back as
+it was. This one walks about. It draws a page, waits for a key, changes something and draws again, as every such program
+does:
 
 ```herbert
 use terminal, text
@@ -1094,14 +1095,37 @@ Its next moment is counted from now, not from the last one: a loop that is alway
 
 | Function | Gives |
 | --- | --- |
-| `terminal_open()` | takes the window over and gives a `Terminal`, whose fields `wide` and `high` say how many letters and lines it has now. Stops when there is no terminal, and when it is taken over already |
-| `terminal_draw(screen, page)` | nothing: `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit. **Not yet where many marks stand that take no column,** as the vowel signs of Thai and Hindi, the points of Hebrew and what is not seen in a few emoji (the flag of Scotland) do: each counts as a column here, so such a line loses its end, be it a word or a figure. An accent typed on its own counts as none. Drawn over the old page in one piece, so nothing flickers |
-| `terminal_key(screen)` | the next key, as text, however long it takes: the letter itself (`"a"`, `"é"`, `" "`), or its name: `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"home"`, `"end"`, `"page up"`, `"page down"`. Also `"resize"` when the window has another size, or the program was halted and goes on |
+| `terminal_open()` | takes the window over and gives a `Terminal`, whose fields `wide` and `high` say how many columns and lines it has now. Stops when there is no terminal, and when it is taken over already |
+| `terminal_draw(screen, page)` | nothing: `page`, text or a buffer, on the whole window. Lines too long for it are cut, and so are those below its last: [`text_wrapped`](#textherb) parts a text into lines that fit. Drawn over the old page in one piece, so nothing flickers |
+| `terminal_key(screen)` | the next key, as text, however long it takes: the letter itself (`"a"`, `"é"`, `" "`), or its name: `"up"`, `"down"`, `"left"`, `"right"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"home"`, `"end"`, `"page up"`, `"page down"`; or, for Ctrl with a letter, `"ctrl-s"`, `"ctrl-z"` and so on, [but for five](#ctrl). Also `"resize"` when the window has another size, or the program was halted and goes on |
 | `terminal_key_until(screen, moment)` | the same, but `""` once it is that moment, as [`clock_milliseconds()`](#clockherb) counts: 1000 of them are a second. A key that is waiting by then is for the next call |
-| `terminal_ask(screen, prompt)` | (more, line), as `program_ask` gives it: the line typed at the bottom of the window, up to Enter, which may be empty; (false, "") when Escape is pressed. Backspace takes back a letter. A long text that is pasted shows when all of it has come |
+| `terminal_ask(screen, prompt)` | (more, line), as `program_ask` gives it: the line typed in the window, up to Enter, which may be empty; (false, "") when Escape is pressed. It stands on the line of the page that is `prompt` and nothing more, in colour or not, or at the bottom when there is none. Left, Right, Home and End go along it, Backspace and Delete take a letter out. A tab between two letters, as when cells of a spreadsheet are pasted, is a blank. The page drawn last stays in sight, also when the window gets another size meanwhile; of one longer than 500 lines that many are kept, or as many as `high` said when it was drawn, if that is more. The program stands still until then, a clock on its page too. A long text that is pasted shows when all of it has come |
 | `terminal_menu(screen, title, choices)` | the place in the array `choices`, from 0, of the one taken with the arrows and Enter; -1 when Escape is pressed. It starts at the first one, every time it is called, so it is for taking one thing and not for marking many. Longer than the window, it moves along. Stops when there is nothing to choose from |
 | `terminal_close(screen)` | nothing: the window as it was, and then what the program printed meanwhile. For a program that goes on after it: one that only ends need not call it |
-| `terminal_paint(s, style)` | `s` in a style of plain words: `"red"`, `"bold green"`, `"white on red"`. The colours are black, red, green, yellow, blue, purple, cyan, white and grey. Any other style stops the program: `""`, `"red on"`, two colours for one thing. It needs no `terminal_open`, and then gives plain `s` when standard output is no terminal |
+| `terminal_paint(s, style)` | `s` in a style of plain words: `"red"`, `"bold green"`, `"white on red"`. The colours are black, red, green, yellow, blue, purple, cyan, white and grey. Any other style stops the program: `""`, `"red on"`, two colours for one thing. It needs no `terminal_open`, and then gives plain `s` when standard output is no terminal; `""` stays `""` |
+| `terminal_shows()` | whether what the program prints is seen in a terminal's window, true, or goes to a file or another program, false. No `terminal_open` is needed |
+| `terminal_width()` | how many columns that window has now, for a program that only prints; 80 when there is none. In a window taken over it is `screen.wide` |
+
+A form: each question stands in the page, and the line is typed behind it.
+
+```herbert
+use terminal
+
+func main():
+    let screen = terminal_open()
+    let page = "A new clip\n\n"
+    let answers = new_array(string)
+    for question in ["Name:   ", "Length: ", "Reel:   "]:
+        do terminal_draw(screen, concat(page, question, "\n\nEnter: go on   Escape: leave"))
+        let more, answer = terminal_ask(screen, question)
+        if not more: do process_exit(0) end
+        page = concat(page, question, answer, "\n")
+        do add(answers, answer)
+    end
+    do terminal_close(screen)
+    do print(join(answers, ", "))
+end
+```
 
 A list to pick from. This one shows what is in the folder where it is started, and then the text of the file taken:
 
@@ -1128,8 +1152,11 @@ as `\n`), and one half of it may be the name of another file.
   put back, and whoever started the program sees the same exit status or signal as without all this. `terminal_open`
   sees to it: the program goes on in a new process, and the one that was started waits for it and puts things right. Only
   a `kill -9` of that one leaves the window as it is; type `reset` then.
-- **Ctrl-C is no key.** It ends the program, also one stuck in a loop, so save what must be saved before you ask for a key.
-  Ctrl-Z does nothing.
+- <a id="ctrl"></a>**Ctrl-C is no key.** It ends the program, also one stuck in a loop, so save what must be saved before you
+  ask for a key. Ctrl with any other letter is told, Ctrl-Z and Ctrl-S too, which act on nothing here, but for four that are
+  told as other keys, since a terminal may send the same for both: Ctrl-H is `"backspace"`, Ctrl-I `"tab"`, Ctrl-J and
+  Ctrl-M `"enter"`. A line's end pasted from Windows, a carriage return and a newline, is one `"enter"`, and so is Enter
+  with Ctrl-J as the next key, however late.
 - **Halted from outside** (`kill -TSTP`), the program gives the window back the next time it waits for a key, and halts.
   `fg` lets it go on: it takes the window over again, and the next key is `"resize"`, for the page is gone. `kill -STOP`,
   which no program sees coming, leaves the window as it is; type `reset` then too.
@@ -1142,19 +1169,21 @@ as `\n`), and one half of it may be the name of another file.
   a terminal, so a report has colours on the screen and none in the file. While the window is taken over it always paints:
   paint what belongs on the page after `terminal_open`.
 - **Another size.** `"resize"` needs no line of its own in a loop that draws, waits and draws again. After it, `wide` and
-  `high` are the new ones.
+  `high` are the new ones. `terminal_ask` and `terminal_menu` see to it themselves.
 - **What a page may hold.** Colours, and tabs, which become spaces. Every other byte that a terminal would obey shows as a
-  `?`, so a file with a strange name cannot wipe the window. A letter counts as one column, and an accent typed on its own
-  as none. A letter that takes two, as emoji and Chinese ones do, counts as one all the same, so what stands at the end
-  of a full line with some in it may be past the window's edge and not seen.
+  `?`, and the letters behind it as themselves, so a file with a strange name cannot wipe the window. Each byte outside a
+  whole UTF-8 letter shows as one `?` too. A letter takes as many columns as [`text_width`](#textherb) gives it.
 - **Columns.** The codes of a colour take no room in a column: `text_left(terminal_paint(name, "red"), 14)` is as wide as
   `text_left(name, 14)`. But `text_first` and `text_letters` count them as the letters they are: cut first, then paint.
-- **Keys not told** (F1, Ctrl with a letter, Alt, the mouse) are passed over whole. Shift or Ctrl held with an arrow
-  changes nothing.
+- **Keys not told** (F1, Alt, the mouse) are passed over whole. Ctrl with a sign or a digit is what the terminal makes of
+  it: nothing, the sign itself, or another key, as Ctrl-[ is Escape and Ctrl-? often Backspace. Shift or Ctrl held with an
+  arrow changes nothing.
 
-`terminal_take`, `terminal_is`, `terminal_control`, `terminal_place`, `terminal_split`, `terminal_give_back`,
-`terminal_least`, `terminal_measure`, `terminal_send`, `terminal_byte`, `terminal_name`, `terminal_escape`,
-`terminal_fill`, `terminal_lay`, `terminal_one_line`, `terminal_no_style` and `terminal_colour` are its internal steps.
+`terminal_take`, `terminal_is`, `terminal_held`, `terminal_ours`, `terminal_seen`, `terminal_control`, `terminal_place`,
+`terminal_split`, `terminal_give_back`, `terminal_least`, `terminal_measure`, `terminal_send`, `terminal_byte`,
+`terminal_drop`, `terminal_whole`, `terminal_escape`, `terminal_named`, `terminal_show`, `terminal_fill`, `terminal_lay`,
+`terminal_columns`, `terminal_one_line`, `terminal_no_style`, `terminal_colour`, `terminal_line_of`, `terminal_plain`,
+`terminal_letter`, `terminal_move` and `terminal_typed` are its internal steps.
 
 ### json.herb
 

@@ -19,7 +19,7 @@ knows nothing of them.
   one cedilla below, and not a ring with a cedilla. `unicode_display_supported` is the exact answer. Anything else is
   one boxed marker, its bytes kept.
 - **`text.herb`**: `text_width(s)`, how many columns of a terminal a text takes, by which `text_left`, `text_right` and
-  `text_wrapped` set a page. Two for a letter that is Wide or Fullwidth in
+  `text_wrapped` set a page and `terminal_draw` shows it. Two for a letter that is Wide or Fullwidth in
   EastAsianWidth.txt. None from U+0300 on for what `unicode_tables.herb` has as Extend, ZWJ, Control or a vowel or a
   last part of a Korean syllable (V, T), also where the other file calls it wide, as U+3099. But a mark that stands
   beside its letter has a place of its own, as terminals draw it, and counts as any letter does: the 67 of them that
