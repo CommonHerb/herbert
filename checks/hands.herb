@@ -1,15 +1,16 @@
 -- The window checks: Herbert playing the user's hands. It starts a display
--- nobody sees (Xvfb), opens Notes, Scope, Maze and First steps on it, presses
+-- nobody sees (Xvfb), opens Notes, Rundown, Scope, Maze and First steps on it, presses
 -- keys the way a person would and says whether each program did what its
 -- owner would lose by it not doing. Notes must put on disk exactly what was
 -- typed, keep what is not yet saved in a copy beside the file, ask before it
 -- closes on an edit that is not saved, never save over what it must not, and
--- close. Scope, Maze and First steps must stay up and close. Each check's own
--- function says it in full.
+-- close. Rundown must time a sheet, keep edits and earlier copies, hear
+-- shortcuts through a menu and recover after a kill. Scope, Maze and First
+-- steps must stay up and close. Each check's own function says it in full.
 --
---   hands NOTES SCOPE MAZE FIRST-STEPS STAND-IN UNDER [XVFB]
+--   hands NOTES SCOPE MAZE FIRST-STEPS RUNDOWN STAND-IN UNDER [XVFB]
 --
--- NOTES, SCOPE, MAZE and FIRST-STEPS are the built programs, STAND-IN the
+-- NOTES, SCOPE, MAZE, FIRST-STEPS and RUNDOWN are the built programs, STAND-IN the
 -- stand-in (checks/stand_in.herb), UNDER a folder to work under and XVFB the
 -- display server (/usr/bin/Xvfb when not given). All are absolute paths. The
 -- check makes its own folder, UNDER/herbert-hands-NUMBER (called WORK below),
@@ -1425,6 +1426,194 @@ func hands_tally(h, name, why, planted):
     do flogger(concat("FAIL ", name, ": ", why, "\n"))
 end
 
+-- Rundown's files have today's date and its clock in them. Wait for the
+-- whole passage that changed, including its row, while the window stays up.
+func hands_passage(h, path, words, limit):
+    if not hands_settled(h): return "the display refused what the check sent" end
+    let started = hands_now(h)
+    while true:
+        if hands_gone(h): return hands_how_ended(h) end
+        let n = hands_slurp(path, h.got)
+        if n > 0 and n < h.cap and has(text.of(h.got, 0, n), words): return "" end
+        if hands_now(h) - started >= limit: return "the file did not get the expected text" end
+        do hands_wait(h, 20)
+    end
+end
+
+-- The first save of a sitting makes a dated copy. Keep just the name
+-- expected here, so a second, unexpected copy still fails the sweep.
+func hands_earlier(h, folder, stem):
+    let tail = concat(folder, "/Earlier copies")
+    do hands_keep(h, hands_path(h.work, tail), true)
+    let copy = hands_name(h, tail, concat(stem, ", as it was "), h.none)
+    if buffer_length(copy) > 1: do hands_keep(h, copy, false) end
+    return copy
+end
+
+-- The command prints a sheet without opening a window. Three words take
+-- two seconds at 160 a minute. With the clip they read in fourteen.
+func hands_sheet(h, program, limit):
+    do hands_dir(h, "sheet")
+    let file = hands_put(h, "sheet/Six.txt", concat("show: Six\ndate: 2026-12-24\nstart: 6:00 PM\nend: 6:01 PM\n",
+        ">>> BRIDGE\nformat: VO\ntalent: MARA\nest: 0:45\nscript:\nWe are live. [SOT :12]\n"), 384)
+    let out = hands_keep(h, hands_path(h.work, "sheet/output"), false)
+    let flag = linux.cstring("--sheet")
+    do linux.put64(h.argv, 0, buffer_address(program))
+    do linux.put64(h.argv, 8, buffer_address(flag))
+    do linux.put64(h.argv, 16, buffer_address(file))
+    do linux.put64(h.argv, 24, 0)
+    h.app = hands_start(h, program, h.argv, h.envp, out, 9, -1)
+    let started = hands_now(h)
+    while not hands_gone(h):
+        if hands_now(h) - started >= limit: return "the sheet took too long" end
+        do hands_wait(h, 10)
+    end
+    if h.ended != 1 or h.value != 0: return hands_how_ended(h) end
+    let n = hands_slurp(out, h.got)
+    if n <= 0 or n == h.cap: return "no complete sheet" end
+    let want = concat("Six Thursday, December 24, 2026 6:00:00 PM to 6:01:00 PM PAGE SLUG FORMAT TALENT EST READ ACTUAL FRONT BACK ",
+        "A1 BRIDGE VO MARA 0:45 0:14 6:00:00 6:00:15 TOTAL 0:45 SLOT 1:00 OFF AT 6:00:45 UNDER 0:15")
+    if join(text.words(text.of(h.got, 0, n)), " ") != want: return "the printed sheet is wrong" end
+    return ""
+end
+
+-- A home with nothing in it. Type a whole row, write its script, float
+-- just that row and quit. The first copy must still be the practice show.
+func hands_practice(h, program, limit):
+    do hands_dir(h, "practice")
+    let envp = hands_environment(h, hands_join(h.work, "practice"))
+    let why = hands_launch(h, program, new_array(buffer), envp, limit)
+    if why != "": return why end
+    let folder = "practice/Rundowns"
+    do hands_keep(h, hands_path(h.work, folder), true)
+    let name = "Practice Show at Six.txt"
+    let file = hands_keep(h, hands_path(h.work, concat(folder, "/", name)), false)
+    let spare = hands_keep(h, hands_path(h.work, concat(folder, "/.", name, ".unsaved")), false)
+    let settings = hands_keep(h, hands_path(h.work, concat(folder, "/.settings")), false)
+    why = hands_expect_file(h, settings, "look: dark\nletters: 16\nclock: 12\ngrid: 630\n", limit)
+    if why != "": return hands_at("first settings", why) end
+    let n = hands_slurp(file, h.got)
+    if n <= 0 or n == h.cap: return "no complete practice show" end
+    let first = text.of(h.got, 0, n)
+    if not has(first, "practice: yes\n") or not has(first, ">>> HEADLINES\npage: A1\n"): return "no practice rows" end
+    do hands_press(h, 'n', true)
+    do hands_type(h, "bridge toll vosot mara 130\n")
+    do hands_press(h, 65307, false)
+    let row = ">>> BRIDGE TOLL\npage: A2\nformat: VOSOT\ntalent: MARA\nest: 2:10\n"
+    why = hands_passage(h, file, concat(row, "\n>>> OPEN\npage: A3\n"), limit)
+    if why != "": return hands_at("Ctrl+N and a length of 130", why) end
+    do hands_type(h, "\nThe bridge is closed. [SOT :12]")
+    do hands_press(h, 65307, false)
+    let script = "script:\nThe bridge is closed. [SOT :12]\n"
+    why = hands_passage(h, file, concat(row, script), limit)
+    if why != "": return hands_at("the new row's script", why) end
+    do hands_press(h, 65473, false)
+    why = hands_passage(h, file, concat(row, "float: yes\n", script), limit)
+    if why != "": return hands_at("F4", why) end
+    do hands_press(h, 'q', true)
+    why = hands_expect_close(h, limit)
+    if why != "": return hands_at("Ctrl+Q", why) end
+    if hands_stat(h, spare).0: return "a clean close left a spare" end
+    let copy = hands_earlier(h, folder, "Practice Show at Six")
+    if hands_file(h, copy, first) != 0: return "the original show was not kept" end
+    return ""
+end
+
+-- Click Show on the menu bar, then press a key while it is open.
+func hands_show_menu(h):
+    do hands_point(h, 24, 15)
+    do hands_button(h, 1, true)
+    do hands_button(h, 1, false)
+end
+
+-- Down must stay in the menu. F4 must reach the chosen tag, not the
+-- following row. Up after it must reach the grid again. Take a row through
+-- the menu, undo that take through it, then quit through it too.
+func hands_shortcuts(h, program, limit):
+    do hands_dir(h, "shortcuts")
+    let file = hands_put(h, "shortcuts/Six.txt", concat("show: Six\ndate: 2026-12-24\nstart: 6:00 PM\nend: 6:30 PM\n",
+        ">>> FIRE-INTRO\nest: 0:10\n>>> FIRE-PKG\nformat: PKG\nest: 1:30\n>>> FIRE-TAG\nest: 0:15\n>>> END\nest: 0:10\n"), 384)
+    let spare = hands_keep(h, hands_path(h.work, "shortcuts/.Six.txt.unsaved"), false)
+    let args = [linux.cstring("--clock"), linux.cstring("5:59:50PM"), file]
+    let why = hands_launch(h, program, args, h.envp, limit)
+    if why != "": return why end
+    do hands_press(h, 65364, false)
+    do hands_press(h, 65364, false)
+    do hands_show_menu(h)
+    do hands_press(h, 65364, false)
+    do hands_press(h, 65473, false)
+    let tag = ">>> FIRE-TAG\npage: A3\nest: 0:15\nfloat: yes\n"
+    why = hands_passage(h, file, concat(">>> FIRE-PKG\npage: A2\nformat: PKG\nest: 1:30\n\n", tag, "\n>>> END\n"), limit)
+    if why != "": return hands_at("F4 with Show open", why) end
+    do hands_press(h, 65362, false)
+    do hands_press(h, 65475, false)
+    why = hands_passage(h, file, concat("est: 1:30\nready: yes\n\n", tag), limit)
+    if why != "": return hands_at("Up after F4", why) end
+    do hands_press(h, 65474, false)
+    why = hands_passage(h, file, "run: on air\n", limit)
+    if why != "": return hands_at("F5", why) end
+    let n = hands_slurp(file, h.got)
+    if n <= 0 or n == h.cap: return "no complete show before the take" end
+    let standing = text.of(h.got, 0, n)
+    do hands_show_menu(h)
+    do hands_press(h, 65478, false)
+    why = hands_passage(h, file, ">>> FIRE-INTRO\npage: A1\nest: 0:10\non at: ", limit)
+    if why != "": return hands_at("F9 with Show open", why) end
+    do hands_show_menu(h)
+    do hands_press(h, 65477, false)
+    why = hands_expect_file(h, file, standing, limit)
+    if why != "": return hands_at("F8 with Show open", why) end
+    do hands_show_menu(h)
+    do hands_press(h, 'q', true)
+    why = hands_expect_close(h, limit)
+    if why != "": return hands_at("Ctrl+Q with Show open", why) end
+    if hands_stat(h, spare).0: return "a clean close left a spare" end
+    if buffer_length(hands_earlier(h, "shortcuts", "Six")) <= 1: return "the earlier copy is missing" end
+    return ""
+end
+
+-- With the file marked 0444, even a forced save and a request to quit
+-- must leave it alone. Kill the process with the edit in the spare. After
+-- restoring write permission, the next start must recover the script,
+-- preserving the old file in Earlier copies before replacing it.
+func hands_spare(h, program, limit):
+    do hands_dir(h, "spare")
+    let old = "show: Six\ndate: 2026-12-24\n>>> OPEN\nest: 0:20\n"
+    let file = hands_put(h, "spare/Six.txt", old, 292)
+    let before = hands_stat(h, file)
+    let spare = hands_keep(h, hands_path(h.work, "spare/.Six.txt.unsaved"), false)
+    let why = hands_show(h, program, file, h.none, limit)
+    if why != "": return why end
+    do hands_type(h, "\nLast words [SOT :12]")
+    do hands_press(h, 's', true)
+    do hands_press(h, 'q', true)
+    let script = ">>> OPEN\npage: A1\nest: 0:20\nscript:\nLast words [SOT :12]\n"
+    why = hands_passage(h, spare, script, limit)
+    if why != "": return hands_at("the spare before the kill", why) end
+    why = hands_expect_name(h, "spare/Earlier copies", "Six, as it was ", h.none, limit)
+    if why != "": return hands_at("the refused save", why) end
+    do hands_keep(h, hands_path(h.work, "spare/Earlier copies"), true)
+    let first = hands_keep(h, h.found, false)
+    why = hands_expect_running(h, 200)
+    if why != "": return hands_at("quit on a refused save", why) end
+    do hands_clear(h)
+    if not hands_untouched(h, file, before) or hands_file(h, file, old) != 0: return "the read-only show changed" end
+    if hands_file(h, first, old) != 0: return "the first earlier copy is wrong" end
+    do hands_mode(h, "spare/Six.txt", 420)
+    why = hands_show(h, program, file, h.none, limit)
+    if why != "": return hands_at("reopening the show", why) end
+    why = hands_passage(h, file, script, limit)
+    if why != "": return hands_at("recovering the script", why) end
+    why = hands_expect_name(h, "spare/Earlier copies", "Six, as it was ", first, limit)
+    if why != "": return hands_at("earlier copy on recovery", why) end
+    if hands_file(h, hands_keep(h, h.found, false), old) != 0: return "recovery lost the original" end
+    do hands_press(h, 'q', true)
+    why = hands_expect_close(h, limit)
+    if why != "": return hands_at("closing after recovery", why) end
+    if hands_stat(h, spare).0: return "recovery left a spare" end
+    return ""
+end
+
 -- An IPv4 address for Linux (a sockaddr_in, 16 bytes): this run's own
 -- 127.88.third.fourth and port.
 func hands_address(h, port):
@@ -2692,7 +2881,7 @@ end
 -- An argument that must be an absolute path.
 func hands_argument(args, k):
     let s = linux.argument(args, k)
-    if not text.begins(s, "/"): do hands_die("usage: hands NOTES SCOPE MAZE FIRST-STEPS STAND-IN UNDER [XVFB] (absolute paths)") end
+    if not text.begins(s, "/"): do hands_die("usage: hands NOTES SCOPE MAZE FIRST-STEPS RUNDOWN STAND-IN UNDER [XVFB] (absolute paths)") end
     return s
 end
 
@@ -2758,15 +2947,16 @@ func main():
     do linux.close(low)
     let args = linux.arguments()
     let given = linux.argument_count(args)
-    if given != 7 and given != 8: do hands_die("usage: hands NOTES SCOPE MAZE FIRST-STEPS STAND-IN UNDER [XVFB] (absolute paths)") end
+    if given != 8 and given != 9: do hands_die("usage: hands NOTES SCOPE MAZE FIRST-STEPS RUNDOWN STAND-IN UNDER [XVFB] (absolute paths)") end
     let notes = hands_program(hands_argument(args, 1))
     let scope = hands_program(hands_argument(args, 2))
     let maze = hands_program(hands_argument(args, 3))
     let first = hands_program(hands_argument(args, 4))
-    let stand_in = hands_program(hands_argument(args, 5))
-    let under = hands_argument(args, 6)
+    let rundown = hands_program(hands_argument(args, 5))
+    let stand_in = hands_program(hands_argument(args, 6))
+    let under = hands_argument(args, 7)
     let server = "/usr/bin/Xvfb"
-    if given == 8: server = hands_argument(args, 7) end
+    if given == 9: server = hands_argument(args, 8) end
     let xvfb = hands_program(server)
     -- Ten minutes for everything; Linux then stops this check, and with it
     -- every program it started.
@@ -2849,6 +3039,10 @@ func main():
     do hands_tally(h, "Scope for half a minute", hands_scope_long(h, scope, 20000), "")
     do hands_tally(h, "Maze", hands_maze(h, maze, 20000), "")
     do hands_tally(h, "First steps", hands_first_steps(h, first, xvfb, 20000), "")
+    do hands_tally(h, "Rundown --sheet", hands_sheet(h, rundown, 20000), "")
+    do hands_tally(h, "Rundown on its first start and during edits", hands_practice(h, rundown, 20000), "")
+    do hands_tally(h, "Rundown shortcuts with a menu open", hands_shortcuts(h, rundown, 20000), "")
+    do hands_tally(h, "Rundown killed with a read-only show and an unsaved script", hands_spare(h, rundown, 20000), "")
     do hands_tally(h, "nothing left behind", hands_left(h, h.failed == 0), "")
     let stray = hands_path(work, "home/planted.left")
     do linux.close(linux.open(stray, 524865, 384))

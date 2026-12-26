@@ -1,0 +1,722 @@
+use linux, x11, utf8, unicode_display
+
+-- Letters of any size with smooth edges, for a window from lib/x11.herb. The shapes come from a font file on this
+-- computer (TrueType outlines: Noto Sans, Liberation Sans or DejaVu Sans), read and filled in here: no font library,
+-- no helper. The display keeps each finished letter (its RENDER extension, which Xorg, XWayland and Xvfb all have),
+-- so a letter costs its drawing once and two bytes each time after that. With no font file or no RENDER the same
+-- calls draw the pixel letters Notes has, enlarged.
+--
+-- let l = letters.open(c)                     once, after x11.open
+-- let f = letters.font(l, l.plain, 16)        once for each size; l.strong is the bold face
+-- do letters.draw(l, f, 0, b, 0, n, x, y)     bytes 0 to n of buffer b in black, their foot at y
+-- let n = letters.width(l, f, b, 0, n)        how wide that is
+--
+-- A letter is made when it is first drawn or measured; after that nothing is taken from the heap. One that the font
+-- lacks comes from DejaVu Sans, and one that lacks there too is the font's own box; past U+FFFF (emoji) each is one
+-- mark. Accents that follow their letter are drawn over it; letters are not pulled together in pairs, and
+-- right-to-left writing is not turned.
+
+-- An opened font file. on is false when there is none, and then nothing else counts. The places are bytes in the
+-- file; units is how many font units the size of a letter has; x_top and cap_top are the heights of x and H.
+record LettersFace:
+    on: bool
+    bytes: buffer
+    glyf: int
+    loca: int
+    long_loca: bool
+    hmtx: int
+    measured: int
+    cmap: int
+    units: int
+    rise: int
+    fall: int
+    x_top: int
+    cap_top: int
+end
+
+-- One face at one size. set is the display's name for its letters. rise and fall are the pixels a line needs above
+-- and below its foot, height both together. x_rows and cap_rows are the heights of x and H in whole pixels, which
+-- is what keeps small letters sharp. widths holds two bytes a letter: 0 not made yet, else its width plus one.
+-- scale is the size of a pixel letter's dot when there is no font file.
+record LettersFont:
+    face: LettersFace
+    size: int
+    set: int
+    rise: int
+    fall: int
+    height: int
+    x_rows: int
+    cap_rows: int
+    widths: buffer
+    scale: int
+end
+
+-- cells is the page one letter is worked out on, wide cells across; xs, ys and on hold the points of its outline.
+record Letters:
+    c: x11.X11
+    render: int
+    alpha: int
+    rgb: int
+    picture: int
+    next: int
+    plain: LettersFace
+    strong: LettersFace
+    spare: LettersFace
+    inks: array(int)
+    ink_turn: int
+    cells: array(int)
+    wide: int
+    high: int
+    xs: array(int)
+    ys: array(int)
+    on: buffer
+    ids: buffer
+    left: int
+    top: int
+end
+
+func u16(b, p): return buffer_get(b, p) * 256 + buffer_get(b, p + 1) end
+func u32(b, p): return u16(b, p) * 65536 + u16(b, p + 2) end
+
+func s16(b, p):
+    let n = u16(b, p)
+    if n >= 32768: return n - 65536 end
+    return n
+end
+
+func no_face(): return LettersFace(false, new_buffer(), 0, 0, false, 0, 0, 0, 1, 0, 0, 0, 0) end
+
+-- The size of a file, or 0 for one that cannot be opened.
+func file_size(path):
+    let fd = linux.open(linux.cstring(path), linux.o_cloexec(), 0)
+    if linux.is_error(fd): return 0 end
+    let stat = linux.bytes(144)
+    let r = linux.fstat(fd, stat)
+    do linux.close(fd)
+    if r != 0: return 0 end
+    return linux.u64(stat, 48)
+end
+
+-- Where the table with this four-letter name begins, or 0.
+func table(b, name):
+    for i in 0 until u16(b, 4):
+        let p = 12 + i * 16
+        if x11.match(b, p, 4, name): return u32(b, p + 8) end
+    end
+    return 0
+end
+
+-- The part of the character map that covers U+0000 to U+FFFF (format 4), or 0.
+func character_map(b, cmap):
+    if cmap == 0: return 0 end
+    for i in 0 until u16(b, cmap + 2):
+        let p = cmap + 4 + i * 8
+        let kind = u16(b, p)
+        let at = cmap + u32(b, p + 4)
+        if (kind == 0 or (kind == 3 and u16(b, p + 2) == 1)) and u16(b, at) == 4: return at end
+    end
+    return 0
+end
+
+func face(path):
+    let size = file_size(path)
+    if size < 1024 or size > 33554432: return no_face() end
+    let got = linux.read_file(path, size)
+    if got.0 != 0 or got.2 != size: return no_face() end
+    let b = got.1
+    if u32(b, 0) != 65536: return no_face() end
+    let head = table(b, "head")
+    let hhea = table(b, "hhea")
+    let map = character_map(b, table(b, "cmap"))
+    let face = LettersFace(true, b, table(b, "glyf"), table(b, "loca"), false, table(b, "hmtx"), 0, map, 0, 0, 0, 0, 0)
+    if head == 0 or hhea == 0 or map == 0 or face.glyf == 0 or face.loca == 0 or face.hmtx == 0: return no_face() end
+    face.long_loca = u16(b, head + 50) == 1
+    face.units = u16(b, head + 18)
+    face.rise = s16(b, hhea + 4)
+    face.fall = 0 - s16(b, hhea + 6)
+    face.measured = u16(b, hhea + 34)
+    face.x_top = tall(face, 'x')
+    face.cap_top = tall(face, 'H')
+    if face.units == 0 or face.measured == 0 or face.x_top < 1 or face.cap_top <= face.x_top: return no_face() end
+    return face
+end
+
+-- The first of three files that is a font this can read.
+func first(a, b, c):
+    let face = face(a)
+    if not face.on: face = face(b) end
+    if not face.on: face = face(c) end
+    return face
+end
+
+-- The shape number of a letter in a face, 0 when the face does not have it.
+func shape(face, cp):
+    if not face.on or cp > 65535: return 0 end
+    let b = face.bytes
+    let double = u16(b, face.cmap + 6)
+    for i in 0 until floor(double / 2):
+        let p = face.cmap + 14 + i * 2
+        if cp <= u16(b, p):
+            let from = u16(b, p + double + 2)
+            if cp < from: return 0 end
+            let shift = u16(b, p + 2 * double + 2)
+            let at = p + 3 * double + 2
+            let offset = u16(b, at)
+            if offset == 0: return (cp + shift) % 65536 end
+            let shape = u16(b, at + offset + 2 * (cp - from))
+            if shape == 0: return 0 end
+            return (shape + shift) % 65536
+        end
+    end
+    return 0
+end
+
+-- Where a shape's outline lies in the file, or 0 for one with no ink.
+func outline_at(face, shape):
+    let b = face.bytes
+    let from = 0
+    let stop = 0
+    if face.long_loca:
+        from = u32(b, face.loca + shape * 4)
+        stop = u32(b, face.loca + shape * 4 + 4)
+    else:
+        from = 2 * u16(b, face.loca + shape * 2)
+        stop = 2 * u16(b, face.loca + shape * 2 + 2)
+    end
+    if stop <= from: return 0 end
+    return face.glyf + from
+end
+
+func tall(face, cp):
+    let at = outline_at(face, shape(face, cp))
+    if at == 0: return 0 end
+    return s16(face.bytes, at + 8)
+end
+
+-- A shape's width in font units.
+func step(face, shape):
+    if shape >= face.measured: shape = face.measured - 1 end
+    return u16(face.bytes, face.hmtx + shape * 4)
+end
+
+-- Places on the page are counted in 1,024ths of a pixel.
+func fine(): return 1024 end
+
+-- How high above the foot a height in font units comes. The foot, the top of x and the top of H fall on whole
+-- pixels, and round letters, which reach a little past them, are held to them too.
+func rise(f, y):
+    let face = f.face
+    let past = floor(face.units / 50)
+    let x_top = face.x_top
+    let cap_top = face.cap_top
+    if y >= 0 - past and y <= 0: return 0 end
+    if y >= x_top and y <= x_top + past: y = x_top end
+    if y >= cap_top and y <= cap_top + past: y = cap_top end
+    if y < 0: return floor(y * f.size * fine() / face.units) end
+    if y <= x_top: return floor(y * f.x_rows * fine() / x_top) end
+    if y <= cap_top: return floor((f.x_rows * (cap_top - y) + f.cap_rows * (y - x_top)) * fine() / (cap_top - x_top)) end
+    return f.cap_rows * fine() + floor((y - cap_top) * f.size * fine() / face.units)
+end
+
+-- One straight edge of an outline: each cell it passes, and the one to its right, learn how much of the row to
+-- the right of the edge is ink. letters_ink_at adds these up along the row.
+func edge(l, x0, y0, x1, y1):
+    if y0 == y1: return end
+    let one = fine()
+    let sign = 1
+    if y0 > y1:
+        sign = -1
+        let t = x0
+        x0 = x1
+        x1 = t
+        t = y0
+        y0 = y1
+        y1 = t
+    end
+    let row = floor(y0 / one)
+    let y = y0
+    let x = x0
+    while y < y1:
+        let next = (row + 1) * one
+        if next > y1: next = y1 end
+        let beyond = x0 + floor((x1 - x0) * (next - y0) / (y1 - y0))
+        if row >= 0 and row < l.high: do row(l, row * l.wide, x, beyond, (next - y) * sign) end
+        y = next
+        x = beyond
+        row = row + 1
+    end
+end
+
+-- The part of an edge inside one row, from a to b across, drop high.
+func row(l, start, a, b, drop):
+    let one = fine()
+    if a > b:
+        let t = a
+        a = b
+        b = t
+    end
+    let last = (l.wide - 1) * one - 1
+    if a < 0: a = 0 end
+    if b < a: b = a end
+    if b > last: b = last end
+    if a > b: a = b end
+    let column = floor(a / one)
+    let done = 0
+    let from = a
+    while true:
+        let to = (column + 1) * one
+        if to > b: to = b end
+        let reached = drop
+        if b > a: reached = floor(drop * (to - a) / (b - a)) end
+        let part = reached - done
+        let middle = floor((from + to) / 2) - column * one
+        let at = start + column
+        do set(l.cells, at, get(l.cells, at) + part * (one - middle))
+        do set(l.cells, at + 1, get(l.cells, at + 1) + part * middle)
+        done = reached
+        from = to
+        column = column + 1
+        if to >= b: return end
+    end
+end
+
+func size_of(n):
+    if n < 0: return -n end
+    return n
+end
+
+-- A curve from one point to another, pulled towards a third, as straight edges short enough not to show.
+func curve(l, x0, y0, x1, y1, x2, y2):
+    let bend = size_of(x0 - 2 * x1 + x2) + size_of(y0 - 2 * y1 + y2)
+    let steps = 1
+    while steps < 24 and steps * steps * 160 < bend: steps = steps + 1 end
+    let x = x0
+    let y = y0
+    for i in 1 until steps + 1:
+        let k = steps - i
+        let nx = floor((k * k * x0 + 2 * k * i * x1 + i * i * x2) / (steps * steps))
+        let ny = floor((k * k * y0 + 2 * k * i * y1 + i * i * y2) / (steps * steps))
+        do edge(l, x, y, nx, ny)
+        x = nx
+        y = ny
+    end
+end
+
+-- One closed line of an outline, its points from first to last. A point that is not on the line pulls it.
+func loop(l, first, last):
+    let n = last - first + 1
+    if n < 2: return end
+    let begin = 0
+    while begin < n and buffer_get(l.on, first + begin) == 0: begin = begin + 1 end
+    let x0 = 0
+    let y0 = 0
+    if begin < n:
+        x0 = get(l.xs, first + begin)
+        y0 = get(l.ys, first + begin)
+        begin = begin + 1
+        n = n - 1
+    else:
+        begin = 0
+        x0 = floor((get(l.xs, first) + get(l.xs, last)) / 2)
+        y0 = floor((get(l.ys, first) + get(l.ys, last)) / 2)
+    end
+    let size = last - first + 1
+    let x = x0
+    let y = y0
+    let pulled = false
+    let qx = 0
+    let qy = 0
+    for i in 0 until n:
+        let at = first + (begin + i) % size
+        let px = get(l.xs, at)
+        let py = get(l.ys, at)
+        if buffer_get(l.on, at) != 0:
+            if pulled: do curve(l, x, y, qx, qy, px, py) else: do edge(l, x, y, px, py) end
+            pulled = false
+            x = px
+            y = py
+        else:
+            if pulled:
+                let mx = floor((qx + px) / 2)
+                let my = floor((qy + py) / 2)
+                do curve(l, x, y, qx, qy, mx, my)
+                x = mx
+                y = my
+            end
+            pulled = true
+            qx = px
+            qy = py
+        end
+    end
+    if pulled: do curve(l, x, y, qx, qy, x0, y0) else: do edge(l, x, y, x0, y0) end
+end
+
+-- Draw a shape onto the cells, moved by (dx, dy) font units and stretched by sx and sy, where 16,384 is as it is.
+-- A shape made of others (an e and its accent) draws each in turn; depth keeps a broken file from going round.
+func fill(l, f, face, shape, dx, dy, sx, sy, depth):
+    let at = outline_at(face, shape)
+    if at == 0 or depth > 5: return end
+    let b = face.bytes
+    let loops = s16(b, at)
+    if loops < 0:
+        let p = at + 10
+        while true:
+            let flags = u16(b, p)
+            let part = u16(b, p + 2)
+            let mx = 0
+            let my = 0
+            p = p + 4
+            if (flags & 1) != 0:
+                mx = s16(b, p)
+                my = s16(b, p + 2)
+                p = p + 4
+            else:
+                mx = floor(s16(b, p) / 256)
+                my = s16(b, p) % 256
+                if my >= 128: my = my - 256 end
+                p = p + 2
+            end
+            if (flags & 2) == 0:
+                mx = 0
+                my = 0
+            end
+            let px = sx
+            let py = sy
+            if (flags & 8) != 0:
+                px = floor(sx * s16(b, p) / 16384)
+                py = floor(sy * s16(b, p) / 16384)
+                p = p + 2
+            elif (flags & 64) != 0:
+                px = floor(sx * s16(b, p) / 16384)
+                py = floor(sy * s16(b, p + 2) / 16384)
+                p = p + 4
+            elif (flags & 128) != 0:
+                px = floor(sx * s16(b, p) / 16384)
+                py = floor(sy * s16(b, p + 6) / 16384)
+                p = p + 8
+            end
+            do fill(l, f, face, part, dx + floor(mx * sx / 16384), dy + floor(my * sy / 16384), px, py, depth + 1)
+            if (flags & 32) == 0: return end
+        end
+    end
+    if loops == 0: return end
+    let points = u16(b, at + 10 + (loops - 1) * 2) + 1
+    if points > 4096: return end
+    let p = at + 10 + loops * 2
+    p = p + 2 + u16(b, p)
+    let i = 0
+    while i < points:
+        let flag = buffer_get(b, p)
+        p = p + 1
+        let again = 1
+        if (flag & 8) != 0:
+            again = 1 + buffer_get(b, p)
+            p = p + 1
+        end
+        while again > 0 and i < points:
+            do buffer_set(l.on, i, flag)
+            i = i + 1
+            again = again - 1
+        end
+    end
+    let x = 0
+    for k in 0 until points:
+        let flag = buffer_get(l.on, k)
+        if (flag & 2) != 0:
+            if (flag & 16) != 0: x = x + buffer_get(b, p) else: x = x - buffer_get(b, p) end
+            p = p + 1
+        elif (flag & 16) == 0:
+            x = x + s16(b, p)
+            p = p + 2
+        end
+        do set(l.xs, k, floor((floor(x * sx / 16384) + dx) * f.size * fine() / face.units) - l.left * fine())
+    end
+    let y = 0
+    for k in 0 until points:
+        let flag = buffer_get(l.on, k)
+        if (flag & 4) != 0:
+            if (flag & 32) != 0: y = y + buffer_get(b, p) else: y = y - buffer_get(b, p) end
+            p = p + 1
+        elif (flag & 32) == 0:
+            y = y + s16(b, p)
+            p = p + 2
+        end
+        do set(l.ys, k, l.top * fine() - rise(f, floor(y * sy / 16384) + dy))
+        do buffer_set(l.on, k, flag & 1)
+    end
+    let first = 0
+    for k in 0 until loops:
+        let last = u16(b, at + 10 + k * 2)
+        do loop(l, first, last)
+        first = last + 1
+    end
+end
+
+-- Make one letter: work it out and hand it to the display. A face without it is helped out by DejaVu Sans.
+func make(l, f, cp):
+    let face = f.face
+    let from = f
+    let ask = cp
+    if cp == 9: ask = ' ' end
+    let shape = shape(face, ask)
+    if shape == 0 and l.spare.on and shape(l.spare, ask) != 0:
+        shape = shape(l.spare, ask)
+        from = LettersFont(l.spare, f.size, 0, 0, 0, 0, pixels(l.spare.x_top, f.size, l.spare.units), pixels(l.spare.cap_top, f.size, l.spare.units), f.widths, 0)
+        face = l.spare
+    end
+    let step = pixels(step(face, shape), f.size, face.units)
+    if cp == 9: step = step * 4 end
+    if step > 65000: step = 65000 end
+    let wide = 0
+    let high = 0
+    l.left = 0
+    l.top = 0
+    let at = outline_at(face, shape)
+    if at != 0:
+        let b = face.bytes
+        l.left = floor(s16(b, at + 2) * f.size / face.units)
+        l.top = floor(rise(from, s16(b, at + 8)) / fine()) + 1
+        wide = floor(s16(b, at + 6) * f.size / face.units) + 1 - l.left
+        high = l.top - floor(rise(from, s16(b, at + 4)) / fine()) + 1
+    end
+    -- One cell more across: an edge in the last column still tells the cell to its right.
+    if wide < 1 or high < 1 or (wide + 1) * high > count(l.cells) or x11.pad(wide) * high > 60000:
+        wide = 0
+        high = 0
+    end
+    l.wide = wide + 1
+    l.high = high
+    for i in 0 until l.wide * high: do set(l.cells, i, 0) end
+    if high > 0: do fill(l, from, face, shape, 0, 0, 16384, 16384, 0) end
+    let line = x11.pad(wide)
+    let p = x11.request(l.c, l.render, 20, 28 + line * high)
+    let out = l.c.requests
+    do linux.put32(out, p + 4, f.set)
+    do linux.put32(out, p + 8, 1)
+    do linux.put32(out, p + 12, cp)
+    do linux.put16(out, p + 16, wide)
+    do linux.put16(out, p + 18, high)
+    do linux.put16(out, p + 20, 0 - l.left)
+    do linux.put16(out, p + 22, l.top)
+    do linux.put16(out, p + 24, step)
+    let full = fine() * fine()
+    for row in 0 until high:
+        let sum = 0
+        for column in 0 until wide:
+            sum = sum + get(l.cells, row * l.wide + column)
+            let ink = size_of(sum)
+            if ink > full: ink = full end
+            do buffer_set(out, p + 28 + row * line + column, floor((ink * 255 + floor(full / 2)) / full))
+        end
+    end
+    do linux.put16(f.widths, cp * 2, step + 1)
+    return step
+end
+
+-- A length in font units as whole pixels, the nearest.
+func pixels(n, size, units): return floor((n * size + floor(units / 2)) / units) end
+
+-- How far one letter moves the next.
+func advance(l, f, cp):
+    if not f.face.on:
+        if cp == 9: return f.scale * 24 end
+        return f.scale * 6
+    end
+    if cp > 65535: cp = 65533 end
+    let known = buffer_get(f.widths, cp * 2) + buffer_get(f.widths, cp * 2 + 1) * 256
+    if known != 0: return known - 1 end
+    return make(l, f, cp)
+end
+
+-- The letter at p and the place after it: (letter, next). A byte that is no letter counts as one box.
+func next(b, p, stop):
+    let a = buffer_get(b, p)
+    if a < 128: return (a, p + 1) end
+    let got = utf8.decode(b, p, stop)
+    if got.0 < 0: return (65533, p + 1) end
+    return got
+end
+
+func width(l, f, b, from, stop):
+    let x = 0
+    while from < stop:
+        let cp, next = next(b, from, stop)
+        x = x + advance(l, f, cp)
+        from = next
+    end
+    return x
+end
+
+-- The bytes from..stop of b in one colour (red * 65536 + green * 256 + blue), from x on, their foot at y. Gives
+-- the x after them.
+func draw(l, f, colour, b, from, stop, x, y):
+    if not f.face.on: return draw_pixels(l, f, colour, b, from, stop, x, y) end
+    let ink = ink(l, colour)
+    while from < stop:
+        -- Up to 120 letters a request. New letters are handed over while they are measured, so before it begins.
+        let n = 0
+        let at = x
+        while from < stop and n < 120:
+            let cp, next = next(b, from, stop)
+            if cp > 65535: cp = 65533 end
+            x = x + advance(l, f, cp)
+            do linux.put16(l.ids, n * 2, cp)
+            n = n + 1
+            from = next
+        end
+        let p = x11.request(l.c, l.render, 24, 36 + x11.pad(n * 2))
+        let out = l.c.requests
+        do buffer_set(out, p + 4, 3)
+        do linux.put32(out, p + 8, ink)
+        do linux.put32(out, p + 12, l.picture)
+        do linux.put32(out, p + 20, f.set)
+        do buffer_set(out, p + 28, n)
+        do linux.put16(out, p + 32, at)
+        do linux.put16(out, p + 34, y)
+        do buffer_copy(out, p + 36, l.ids, 0, n * 2)
+    end
+    return x
+end
+
+func draw_pixels(l, f, colour, b, from, stop, x, y):
+    do x11.color(l.c, colour)
+    while from < stop:
+        let cp, next = next(b, from, stop)
+        if cp > 32: do unicode_display.draw_cluster(l.c, b, from, next, x, y - 9 * f.scale, f.scale) end
+        x = x + advance(l, f, cp)
+        from = next
+    end
+    return x
+end
+
+-- A colour as the display wants it for letters. It keeps the last 64 used.
+func ink(l, colour):
+    let known = floor(count(l.inks) / 2)
+    for i in 0 until known:
+        if get(l.inks, i * 2) == colour: return get(l.inks, i * 2 + 1) end
+    end
+    let id = 0
+    if known < 64:
+        id = name(l)
+        do add(l.inks, colour)
+        do add(l.inks, id)
+    else:
+        let turn = l.ink_turn
+        l.ink_turn = (turn + 1) % 64
+        id = get(l.inks, turn * 2 + 1)
+        do set(l.inks, turn * 2, colour)
+        do linux.put32(l.c.requests, x11.request(l.c, l.render, 7, 8) + 4, id)
+    end
+    let p = x11.request(l.c, l.render, 33, 16)
+    let out = l.c.requests
+    do linux.put32(out, p + 4, id)
+    do linux.put16(out, p + 8, ((colour >> 16) & 255) * 257)
+    do linux.put16(out, p + 10, ((colour >> 8) & 255) * 257)
+    do linux.put16(out, p + 12, (colour & 255) * 257)
+    do linux.put16(out, p + 14, 65535)
+    return id
+end
+
+-- A new name for something the display keeps for us. x11.herb takes the first three.
+func name(l):
+    let st = l.c.state
+    l.next = l.next + 1
+    if l.next > st.id_mask: do linux.die("letters: the display has no more names to give\n") end
+    return (st.id_base | l.next)
+end
+
+-- Tell RENDER about the picture x11.herb draws on: once at the start, and again whenever that is a new one.
+func surface(l):
+    if l.render == 0: return end
+    if l.picture != 0: do linux.put32(l.c.requests, x11.request(l.c, l.render, 7, 8) + 4, l.picture) else: l.picture = name(l) end
+    let p = x11.request(l.c, l.render, 4, 20)
+    do linux.put32(l.c.requests, p + 4, l.picture)
+    do linux.put32(l.c.requests, p + 8, l.c.state.pixmap)
+    do linux.put32(l.c.requests, p + 12, l.rgb)
+end
+
+-- Draw letters only inside this part of the window. everywhere takes that back.
+func only(l, x, y, width, height):
+    if l.render == 0: return end
+    if width < 0: width = 0 end
+    if height < 0: height = 0 end
+    let p = x11.request(l.c, l.render, 6, 20)
+    do linux.put32(l.c.requests, p + 4, l.picture)
+    do linux.put16(l.c.requests, p + 12, x)
+    do linux.put16(l.c.requests, p + 14, y)
+    do linux.put16(l.c.requests, p + 16, width)
+    do linux.put16(l.c.requests, p + 18, height)
+end
+
+func everywhere(l): do only(l, 0, 0, l.c.state.width, l.c.state.height) end
+
+-- Start-up only, right after x11.open: ask the display for RENDER and read the font files.
+func open(c):
+    let none = no_face()
+    let l = Letters(c, 0, 0, 0, 0, 16, none, none, none, new_array(int), 0, new_array(int), 0, 0, new_array(int), new_array(int), linux.bytes(4096), linux.bytes(256), 0, 0)
+    let p = x11.request(c, 98, 0, 16)
+    do linux.put16(c.requests, p + 4, 6)
+    do linux.put_text(c.requests, p + 8, "RENDER")
+    do x11.flush(c)
+    do x11.reply(c, c.state.sequence)
+    if buffer_get(c.replies, 8) == 0: return l end
+    let render = buffer_get(c.replies, 9)
+    let v = x11.request(c, render, 0, 12)
+    do linux.put32(c.requests, v + 8, 11)
+    do x11.flush(c)
+    do x11.reply(c, c.state.sequence)
+    do x11.request(c, render, 1, 4)
+    do x11.flush(c)
+    do x11.reply(c, c.state.sequence)
+    let r = c.replies
+    for i in 0 until linux.u32(r, 8):
+        let q = 32 + i * 28
+        let depth = buffer_get(r, q + 5)
+        if buffer_get(r, q + 4) == 1:
+            if depth == 8 and linux.u16(r, q + 22) == 255 and linux.u16(r, q + 20) == 0 and linux.u16(r, q + 10) == 0: l.alpha = linux.u32(r, q) end
+            if depth == 24 and linux.u16(r, q + 8) == 16 and linux.u16(r, q + 10) == 255 and linux.u16(r, q + 12) == 8 and linux.u16(r, q + 16) == 0 and linux.u16(r, q + 22) == 0: l.rgb = linux.u32(r, q) end
+        end
+    end
+    if l.alpha == 0 or l.rgb == 0: return l end
+    l.plain = first("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    if not l.plain.on: return l end
+    l.strong = first("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+    if not l.strong.on: l.strong = l.plain end
+    l.spare = face("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    l.render = render
+    do surface(l)
+    for i in 0 until 65536: do add(l.cells, 0) end
+    for i in 0 until 4096:
+        do add(l.xs, 0)
+        do add(l.ys, 0)
+    end
+    return l
+end
+
+-- A face at a size, in pixels: 16 is what most programs write with. Make each once and keep it: it takes 128 KB.
+func font(l, face, size):
+    if size < 6: size = 6 end
+    if size > 160: size = 160 end
+    let f = LettersFont(face, size, 0, 0, 0, 0, 0, 0, new_buffer(), 0)
+    if not face.on:
+        f.scale = floor((size + 4) / 9)
+        if f.scale < 1: f.scale = 1 end
+        f.rise = 8 * f.scale
+        f.fall = 2 * f.scale
+        f.x_rows = 5 * f.scale
+        f.cap_rows = 7 * f.scale
+        f.height = f.rise + f.fall
+        return f
+    end
+    f.rise = pixels(face.rise, size, face.units)
+    f.fall = pixels(face.fall, size, face.units)
+    f.height = f.rise + f.fall
+    f.x_rows = pixels(face.x_top, size, face.units)
+    f.cap_rows = pixels(face.cap_top, size, face.units)
+    do buffer_fill(f.widths, 131072, 0)
+    f.set = name(l)
+    let p = x11.request(l.c, l.render, 17, 12)
+    do linux.put32(l.c.requests, p + 4, f.set)
+    do linux.put32(l.c.requests, p + 8, l.alpha)
+    return f
+end

@@ -1,0 +1,600 @@
+case Rundown: bare seconds in EST, a clock in BACK, and a whole row in one line
+libs linux text clock utf8 examples/rundown/show
+source until ----
+use show, text
+
+func main():
+    let news = show.new("Six", 0, 64800, 66600)
+    for word in ["130", "45", "1:30", "86399"]:
+        let ok, seconds = show.typed_length(word)
+        if not ok: do stop("refused ", word) end
+        let b = new_buffer()
+        do show.put_length(b, seconds)
+        do print(word, " = ", seconds, " seconds, ", freeze(b))
+    end
+    for word in ["86400", "24:00:00", "1:75", "-1", ""]:
+        if show.typed_length(word).0: do stop("accepted length ", word) end
+    end
+    for word in ["610", "60330", "6:10 AM"]:
+        let ok, hit = show.typed_hit(news, word)
+        if not ok: do stop("refused BACK ", word) end
+        let b = new_buffer()
+        do show.put_clock(b, hit, false, false)
+        do print("BACK ", word, " = ", freeze(b))
+    end
+    for line in ["bridge toll vosot mara 45", "break 2:30", "bridge toll vosot mara 130"]:
+        let slug, format, who, est = show.typed_row(news, show.formats(), text.upper(line))
+        do print(slug, "|", format, "|", who, "|", est)
+    end
+end
+----
+stdout until ----
+130 = 130 seconds, 2:10
+45 = 45 seconds, 0:45
+1:30 = 90 seconds, 1:30
+86399 = 86399 seconds, 23:59:59
+BACK 610 = 18:10:00
+BACK 60330 = 18:03:30
+BACK 6:10 AM = 06:10:00
+BRIDGE TOLL|VOSOT|MARA|45
+BREAK|BREAK||150
+BRIDGE TOLL|VOSOT|MARA|130
+----
+end
+case Rundown: count the words, add clips and take the slower reader
+libs linux text clock utf8 examples/rundown/show
+source until ----
+use show
+
+func main():
+    let b = new_buffer()
+    for i in 0 until 81: do extend(b, "word ") end
+    do extend(b, "[SOT :12]")
+    for script in [freeze(b), "The bridge [take a wide shot] is closed.", "[CG 12:34] [LIVE AT 6:10] [SOT IN 4:12 OUT 4:24]", "a[SOT :05]b [SOT IN 4:12 OUT 4:24 TRT :14]"]:
+        let x = show.text_of(script)
+        do print(x.words, " words, ", x.clips, " in clips, ", show.reads_in(x.words, x.clips, 160), " seconds")
+    end
+    let news = show.new("Six", 0, 64800, 66600)
+    do show.set_speed(news, "MARA", 180)
+    do show.set_speed(news, "OTIS", 120)
+    for who in ["", "MARA", "MARA/OTIS", "OTIS & MARA"]:
+        let r = show.row(news, "FIRE", "VO", who, -1, freeze(b))
+        do print(show.speed(news, who), " wpm, ", show.read(news, r), " seconds")
+    end
+    let r = show.row(news, "CAT", "VO", "", -1, "one two three")
+    do print(show.planned(news, r))
+    r.est = 0
+    do print(show.planned(news, r))
+    r.est = 45
+    do print(show.planned(news, r))
+    r.floated = true
+    do print(show.planned(news, r))
+end
+----
+stdout until ----
+81 words, 12 in clips, 43 seconds
+4 words, 0 in clips, 2 seconds
+0 words, 12 in clips, 12 seconds
+2 words, 19 in clips, 20 seconds
+160 wpm, 43 seconds
+180 wpm, 39 seconds
+120 wpm, 53 seconds
+120 wpm, 53 seconds
+2
+0
+45
+0
+----
+end
+case Rundown: ten minutes at six, fixed break, float, late tag, jump, undo, off air and across midnight
+libs linux text clock utf8 examples/rundown/show
+source until ----
+use show
+
+-- Each row still to come counts forward from the last and back from the end.
+func check(news, run, t, now):
+    do show.times(t, news, run, now)
+    for i, row in news.rows:
+        if row.floated:
+            if get(t.front, i) != show.none() or get(t.back, i) != show.none(): do stop("floated ", row.slug) end
+        elif get(t.state, i) == 0 and get(t.front, i) - get(t.back, i) != t.over:
+            do stop("wrong front or back at ", row.slug)
+        end
+    end
+    let b = new_buffer()
+    do show.put_clock(b, t.off, false, false)
+    do extend(b, " ")
+    do show.put_over(b, t.over)
+    do print(freeze(b))
+end
+
+func main():
+    let news = show.new("Six", 0, 64800, 65400)
+    let run = show.new_run()
+    let t = show.new_times()
+    let rows = [("OPEN", "SOT", 20), ("FERRY FIRE-INTRO", "READER", 15), ("FERRY FIRE-PKG", "PKG", 90),
+                ("FERRY FIRE-TAG", "LIVE", 30), ("SCHOOL ROOF", "VOSOT", 45), ("TEASE", "VO", 20),
+                ("BREAK 1", "BREAK", 120), ("WEATHER", "WX", 180), ("BRIDGE TOLL", "VOSOT", 45),
+                ("LIBRARY CAT", "VO", 30), ("GOODBYE", "READER", 30)]
+    for r in rows: do add(news.rows, show.row(news, r.0, r.1, "", r.2, "")) end
+    do check(news, run, t, 64800)
+    do print(t.total, " ", t.breaks, " ", get(t.front, 10), " ", get(t.back, 0))
+    let pause = get(news.rows, 6)
+    pause.hit = 65010
+    do show.times(t, news, run, 64800)
+    do print("break ", get(t.back, 6), " first ", get(t.back, 0), " heavy ", get(t.heavy, 6), " tail ", t.tail, " show ", t.over)
+    pause.hit = show.none()
+    let bridge = get(news.rows, 8)
+    bridge.floated = true
+    do check(news, run, t, 64800)
+    do print("cat ", get(t.front, 9), " ", get(t.back, 9))
+    do show.start(run, false, news.date, 0)
+    for now in [64800, 64820, 64835, 64925]:
+        do show.times(t, news, run, now)
+        do show.take(run, news, t, t.next, now)
+    end
+    for now in [64955, 64970, 64975, 64990]: do check(news, run, t, now) end
+    do show.take(run, news, t, t.next, 64990)
+    do check(news, run, t, 64990)
+    do print("tag ran ", get(run.ran, 3), " roof ", get(t.front, 4), " ", get(t.back, 4))
+    do show.take(run, news, t, 7, 65035)
+    do show.times(t, news, run, 65035)
+    do print("jump ", t.current, " skipped ", get(t.state, 5), " ", get(t.state, 6), " next ", t.next)
+    if not show.step_back(run): do stop("no step back") end
+    do show.times(t, news, run, 65035)
+    do print("back ", t.current, " at ", get(t.front, 4), " next ", t.next)
+    do show.go_off(run, 65036)
+    do show.times(t, news, run, 65200)
+    do print("off ", t.off, " ran ", get(run.ran, 4), " next ", t.next)
+    if not show.step_back(run) or run.current != 4 or run.off != show.none(): do stop("cannot undo going off") end
+    let late = show.new("Overnight", 0, 85800, 300)
+    do add(late.rows, show.row(late, "FIRST", "LIVE", "", 600, ""))
+    do add(late.rows, show.row(late, "LAST", "LIVE", "", 300, ""))
+    do check(late, show.new_run(), t, 0)
+    do print("slot ", show.slot(late), " midnight ", get(t.front, 1), " end ", t.finish)
+end
+----
+stdout until ----
+18:10:25 OVER 0:25
+625 120 65395 64775
+break 65010 first 64790 heavy 10 tail 15 show 25
+18:09:40 UNDER 0:20
+cat 65320 65340
+18:09:40 UNDER 0:20
+18:09:55 UNDER 0:05
+18:10:00 ON TIME
+18:10:15 OVER 0:15
+18:10:15 OVER 0:15
+tag ran 65 roof 64990 64975
+jump 7 skipped 4 4 next 9
+back 4 at 64990 next 5
+off 65036 ran 46 next -1
+00:05:00 ON TIME
+slot 900 midnight 86400 end 86700
+----
+end
+case Rundown: a tag that will do it alone comes before a perfect fit, even with the toss on air
+libs linux text clock utf8 examples/rundown/show
+source until ----
+use show
+
+func offers(news, run, t, o, now):
+    do show.times(t, news, run, now)
+    do show.offers(o, news, run, t)
+    for k, first in o.from:
+        do print(first, " through ", get(o.upto, k), " second ", get(o.more, k), " left ", get(o.left, k))
+    end
+end
+
+func main():
+    let news = show.new("Six", 0, 64800, 65000)
+    -- 210 in 200. CUT fits to the second and even says it can go.
+    for r in [("LEAD", "VO", 60), ("FERRY-INTRO", "READER", 10), ("FERRY-PKG", "PKG", 90),
+              ("FERRY-TAG", "LIVE", 30), ("CUT", "VO", 10), ("BYE", "READER", 10)]:
+        do add(news.rows, show.row(news, r.0, r.1, "", r.2, ""))
+    end
+    let cut = get(news.rows, 4)
+    cut.notes = "CAN BE CUT"
+    let run = show.new_run()
+    let t = show.new_times()
+    let o = show.new_offers()
+    do offers(news, run, t, o, 64800)
+    let toss = get(news.rows, 1)
+    toss.slug = "FERRY-TOSS"
+    do show.start(run, false, news.date, 0)
+    for now in [64800, 64860]:
+        do show.times(t, news, run, now)
+        do show.take(run, news, t, t.next, now)
+    end
+    do offers(news, run, t, o, 64860)
+    let tag = get(news.rows, 3)
+    tag.floated = true
+    do show.times(t, news, run, 64860)
+    do print("next ", t.next, " package ", get(t.counts, 2), " over ", t.over)
+end
+----
+stdout until ----
+3 through 3 second -1 left -20
+4 through 4 second -1 left 0
+3 through 3 second -1 left -20
+4 through 4 second -1 left 0
+next 2 package 90 over -20
+----
+end
+case Rundown: fronts, backs and offers across 256 shows, both kinds of tag and both sides of midnight
+libs linux text clock utf8 random examples/rundown/show
+source until ----
+use random, show
+
+func main():
+    let dice = random.seeded(1224)
+    let t = show.new_times()
+    let o = show.new_offers()
+    for trial in 0 until 256:
+        let start = random.below(dice, 86400)
+        if trial % 3 == 0: start = 86390 end
+        let news = show.new("News", 0, start, 0)
+        let run = show.new_run()
+        let need = 1 + random.below(dice, 50)
+        let tag = 1 + random.below(dice, 60)
+        do add(news.rows, show.row(news, "LEAD", "VO", "", 60, ""))
+        do add(news.rows, show.row(news, "FIRE-INTRO", "READER", "", 15, ""))
+        do add(news.rows, show.row(news, "FIRE-PKG", "PKG", "", 90, ""))
+        if trial % 2 == 0:
+            do add(news.rows, show.row(news, "FIRE-TAG", "LIVE", "", tag, ""))
+        else:
+            do add(news.rows, show.row(news, "FIRE-EXTRA", "TAG", "", tag, ""))
+        end
+        let total = 60 + 15 + 90 + tag
+        for i in 0 until 1 + random.below(dice, 12):
+            let r = show.row(news, concat("STORY ", i), "VO", "", 1 + random.below(dice, 75), "")
+            r.floated = random.below(dice, 4) == 0
+            if not r.floated: total = total + r.est end
+            do add(news.rows, r)
+        end
+        do add(news.rows, show.row(news, "BYE", "READER", "", 10, ""))
+        total = total + 10
+        news.finish = (start + total - need) % 86400
+        do show.times(t, news, run, start)
+        if t.total != total or t.over != need: do stop("total in show ", trial) end
+        let at = start
+        for i, r in news.rows:
+            if r.floated:
+                if get(t.front, i) != show.none() or get(t.back, i) != show.none(): do stop("floated row in ", trial) end
+            else:
+                if get(t.front, i) != at or get(t.front, i) - get(t.back, i) != need: do stop("times in ", trial) end
+                at = at + r.est
+            end
+        end
+        do show.offers(o, news, run, t)
+        if count(o.from) < 1 or count(o.from) > 3 or o.need != need: do stop("number of offers in ", trial) end
+        if tag >= need and (get(o.from, 0) != 3 or get(o.upto, 0) != 3 or get(o.more, 0) != -1): do stop("tag not first in ", trial) end
+        for k, first in o.from:
+            let saved = 0
+            let last = -1
+            for span in [(first, get(o.upto, k)), (get(o.more, k), get(o.most, k))]:
+                if span.0 == -1 and span.1 == -1: continue end
+                if span.0 <= last or span.0 <= 0 or span.1 < span.0 or span.1 >= count(news.rows) - 1: do stop("range in ", trial) end
+                if span.0 < 4:
+                    if tag >= need and span != (3, 3): do stop("offered the story as well in ", trial) end
+                    if tag < need and span != (1, 3): do stop("split the story in ", trial) end
+                end
+                for i in span.0 until span.1 + 1:
+                    let r = get(news.rows, i)
+                    if r.floated: do stop("offered an absent row in ", trial) end
+                    saved = saved + r.est
+                end
+                last = span.1
+            end
+            if saved < need or need - saved != get(o.left, k): do stop("offer arithmetic in ", trial) end
+        end
+    end
+    do print("256 shows")
+end
+----
+stdout until ----
+256 shows
+----
+end
+case Rundown: a plain text show returns byte for byte, and the sheet shows the planned and the read times
+libs linux text clock utf8 examples/rundown/show
+source until ----
+use show, text
+
+func main():
+    let file = concat("A rundown. Notes may change it too: keep >>> in front of each row, and the words before the colons.\n\n",
+        "show: Six\ndate: 2026-12-24\nstart: 6:00:00 PM\nend: 6:01:00 PM\nwords a minute: 160\n",
+        "\n>>> BRIDGE\npage: A1\nformat: VO\ntalent: MARA\nest: 0:45\nscript:\n\\>>> We are live. [SOT :12]\n",
+        "\n>>> CAT\npage: A2\nformat: VO\nest: 0:30\nfloat: yes\n")
+    let ok, news, run = show.parse(file)
+    if not ok or news.complaint != "" or count(news.rows) != 2: do stop("could not read the show") end
+    let b = new_buffer()
+    do show.write_file(b, news, run)
+    if freeze(b) != file: do stop("the file changed") end
+    let t = show.new_times()
+    do show.times(t, news, run, news.start)
+    do shorten(b, 0)
+    do show.sheet(b, news, run, t, false)
+    for line in text.split_lines(freeze(b)):
+        if line != "": do print(join(text.words(line), " ")) end
+    end
+end
+----
+stdout until ----
+Six
+Thursday, December 24, 2026
+18:00:00 to 18:01:00
+PAGE SLUG FORMAT TALENT EST READ ACTUAL FRONT BACK
+A1 BRIDGE VO MARA 0:45 0:14 18:00:00 18:00:15
+A2 CAT VO 0:30 FLOATED
+TOTAL 0:45 SLOT 1:00 OFF AT 18:00:45 UNDER 0:15
+----
+end
+case Rundown: the half hour to practise on has four breaks and one floated story
+libs linux text clock utf8 sha256 files file_io examples/rundown/show examples/rundown/keep examples/rundown/sample
+source until ----
+use clock, files, keep, sample, show
+
+func main():
+    let b = new_buffer()
+    do sample.write_show(b, clock.date("2026-12-24"))
+    let ok, news, run = show.parse(freeze(b))
+    if not ok or not news.practice or news.complaint != "": do stop("cannot read practice show") end
+    let k = keep.new("rundown-practice")
+    if keep.folder(k) != 0: do stop("cannot make practice folder") end
+    let name = keep.free(k, keep.name_for(news))
+    if name != "Practice Show at Six.txt": do stop("practice file named ", name) end
+    let out = new_buffer()
+    do show.write_file(out, news, run)
+    if keep.put(k, name, out) != 0 or files.read(keep.path(k, name)) != freeze(out): do stop("practice show not saved whole") end
+    let t = show.new_times()
+    do show.times(t, news, run, news.start)
+    do print(news.name, " ", clock.date_text(news.date), " ", news.start, " ", show.slot(news))
+    do print(count(news.rows), " rows, ", show.speed(news, "MARA/DELL"), " wpm")
+    for i, r in news.rows:
+        if r.floated: do print("out ", r.slug) end
+        if show.is_break(r): do print(r.slug, " ", r.est) end
+        -- Lake Levels has 31 words. At 165 a minute, 1860/165 rounds up to 12 seconds.
+        if r.slug == "LAKE LEVELS" and get(news.texts, r.script).words != 31: do stop("lake word count") end
+        if r.est == -1: do print(r.slug, " ", get(t.plan, i)) end
+    end
+    do print("total ", t.total, " breaks ", t.breaks, " over ", t.over)
+end
+----
+stdout until ----
+Practice Show at Six 2026-12-24 64800 1800
+38 rows, 158 wpm
+DETOUR MAP 16
+out PARADE ROUTE
+FERRY FIRE 15
+FARM MARKET-TAG 5
+BREAK 1 120
+LAKE LEVELS 12
+LIBRARY HOURS 10
+BREAK 2 130
+BREAK 3 120
+BREAK 4 90
+total 1737 breaks 460 over -63
+----
+end
+case Rundown: save now, spare at every edit, recover the last one, refuse a read-only show
+libs linux text clock utf8 sha256 files file_io examples/rundown/show examples/rundown/keep
+source until ----
+use clock, files, keep, linux, show
+
+func main():
+    let k = keep.new("rundown-spare")
+    let news = show.new("Six", clock.date("2026-12-24"), 64800, 66600)
+    let run = show.new_run()
+    let row = show.row(news, "OPEN", "VO", "", 20, "")
+    do add(news.rows, row)
+    do show.number(news, false)
+    if not keep.save(k, news, run, 100, 0): do stop(k.trouble) end
+    let path = "rundown-spare/2026-12-24 Six.txt"
+    let first = files.read(path)
+    if not has(first, ">>> OPEN\n") or keep.typed(k, k.name): do stop("initial save") end
+    -- Start typing after the three-second retry period for a newly made folder.
+    for i, slug in ["M", "MA", "MAP"]:
+        row.slug = slug
+        do keep.change(k, news, run, 4200 + i, 1)
+        if not k.held or not has(keep.spare_last(k.spare).0, concat(">>> ", slug, "\n")): do stop("spare missed ", slug) end
+    end
+    if keep.due(k, 4801) or not keep.due(k, 4802) or files.read(path) != first: do stop("wrong time to save") end
+    do keep.leave(k)
+    if not files.there("rundown-spare/.2026-12-24 Six.txt.unsaved"): do stop("lost the spare") end
+    let spare = keep.lock(k, k.name)
+    let saved, newest, tail, serial = keep.spare_last(spare)
+    let ok, restored, air = show.parse(saved)
+    if not ok or serial != 3 or get(restored.rows, 0).slug != "MAP": do stop("wrong edit recovered") end
+    if keep.fetch(k, k.name) != 0: do stop("cannot reopen") end
+    do keep.take(k, k.name, spare, newest, tail, serial)
+    do keep.remember(k, first, true)
+    do keep.change(k, restored, air, 4900, 2)
+    if not keep.save(k, restored, air, 4901, 2) or files.read(path) != saved or keep.typed(k, k.name): do stop("recovery save") end
+    if linux_syscall6(90, buffer_address(linux.cstring(path)), 292, 0, 0, 0, 0) != 0: do stop("chmod 0444") end
+    let r = get(restored.rows, 0)
+    r.slug = "UNSAVED"
+    do keep.change(k, restored, air, 5000, 3)
+    if keep.save(k, restored, air, 5001, 3) or files.read(path) != saved: do stop("replaced a read-only file") end
+    if not k.held or not has(keep.spare_last(k.spare).0, ">>> UNSAVED\n"): do stop("lost the refused edit") end
+    do print(k.trouble)
+    do keep.leave(k)
+end
+----
+stdout until ----
+the file is marked read-only
+----
+end
+case Rundown: refusing a link, a second name or a missing show leaves A open for the next save
+libs linux text clock utf8 sha256 files file_io examples/rundown/show examples/rundown/keep
+source until ----
+use files, keep, linux, show
+
+func main():
+    let k = keep.new("rundown-load")
+    do files.make_folder(k.folder)
+    do files.save(keep.path(k, "A.txt"), "show: A\ndate: 2026-12-24\n>>> OPEN\n")
+    do files.save(keep.path(k, "B.txt"), "show: B\n>>> LEAVE ALONE\n")
+    let b = linux.cstring(keep.path(k, "B.txt"))
+    if linux_syscall6(88, buffer_address(linux.cstring("B.txt")), buffer_address(linux.cstring(keep.path(k, "link.txt"))), 0, 0, 0, 0) != 0: do stop("symlink") end
+    if linux_syscall6(86, buffer_address(b), buffer_address(linux.cstring(keep.path(k, "second.txt"))), 0, 0, 0, 0) != 0: do stop("hard link") end
+    let why, original = keep.read(k, "A.txt")
+    let ok, news, run = show.parse(original)
+    if why != "" or not ok: do stop("cannot read A") end
+    do keep.take(k, "A.txt", keep.lock(k, "A.txt"), 0, 0, 0)
+    do keep.remember(k, original, false)
+    for name in ["link.txt", "second.txt", "missing.txt"]:
+        let refused, content = keep.read(k, name)
+        if content != "" or k.name != "A.txt": do stop("changed to ", name) end
+        if name == "missing.txt":
+            -- file_io accepts a missing file for creation. The desk refuses an absent show without a spare.
+            if refused != "" or k.next.state.exists: do stop("missing file not reported") end
+        elif refused == "":
+            do stop("accepted ", name)
+        end
+        let row = get(news.rows, 0)
+        row.slug = concat("AFTER ", name)
+        do keep.change(k, news, run, 100, 1)
+        if not keep.save(k, news, run, 101, 1): do stop(k.trouble) end
+        if not has(files.read(keep.path(k, "A.txt")), concat(">>> ", row.slug, "\n")): do stop("did not save A") end
+        if files.read(keep.path(k, "B.txt")) != "show: B\n>>> LEAVE ALONE\n" or keep.there(k, "missing.txt"): do stop("wrote another file") end
+        do print("A after ", name)
+    end
+    do keep.leave(k)
+end
+----
+stdout until ----
+A after link.txt
+A after second.txt
+A after missing.txt
+----
+end
+case Rundown: recreate a deleted folder and put the show and its spare there again
+libs linux text clock utf8 sha256 files file_io examples/rundown/show examples/rundown/keep
+source until ----
+use clock, files, keep, linux, show
+
+func main():
+    let k = keep.new("rundown-gone")
+    let news = show.new("Six", clock.date("2026-12-24"), 64800, 66600)
+    let run = show.new_run()
+    let row = show.row(news, "FIRST", "VO", "", 20, "")
+    do add(news.rows, row)
+    do show.number(news, false)
+    if not keep.save(k, news, run, 100, 0): do stop(k.trouble) end
+    let path = keep.path(k, k.name)
+    -- Only the two files and folder made above. The open descriptors still point at the old folder.
+    if linux_syscall6(87, buffer_address(linux.cstring(path)), 0, 0, 0, 0, 0) != 0: do stop("unlink show") end
+    if linux_syscall6(87, buffer_address(keep.spare_path(k, k.name)), 0, 0, 0, 0, 0) != 0: do stop("unlink spare") end
+    if linux_syscall6(84, buffer_address(linux.cstring(k.folder)), 0, 0, 0, 0, 0) != 0: do stop("rmdir") end
+    row.slug = "SECOND"
+    if not keep.save(k, news, run, 200, 1) or not has(files.read(path), ">>> SECOND\n"): do stop("cannot recreate show") end
+    row.slug = "THIRD"
+    do keep.change(k, news, run, 300, 2)
+    if not keep.typed(k, k.name) or not has(keep.spare_last(k.spare).0, ">>> THIRD\n"): do stop("cannot recreate spare") end
+    do keep.leave(k)
+    do print("show and spare restored")
+end
+----
+stdout until ----
+show and spare restored
+----
+end
+case Rundown: keep an outside edit in Earlier copies and only the deleted script in Killed stories
+libs linux text clock utf8 sha256 files file_io examples/rundown/show examples/rundown/keep
+source until ----
+use files, keep, show
+
+func main():
+    let k = keep.new("rundown-copies")
+    do files.make_folder(k.folder)
+    let path = keep.path(k, "Six.txt")
+    let outside = "show: Six\ndate: 2026-12-24\n>>> OPEN\nscript:\nKeep me.\n\n>>> FIRE\nscript:\nFrom the other editor.\n"
+    do files.save(path, outside)
+    let why, content = keep.read(k, "Six.txt")
+    let ok, news, run = show.parse(content)
+    if why != "" or not ok: do stop("cannot read outside edit") end
+    do keep.take(k, "Six.txt", keep.lock(k, "Six.txt"), 0, 0, 0)
+    do keep.remember(k, content, true)
+    let kept = [get(news.rows, 0)]
+    let note = keep.remember_gone(k, news, run, kept, 64800)
+    if not has(note, "also kept"): do stop(note) end
+    news.rows = kept
+    do keep.change(k, news, run, 100, 64800)
+    if not keep.save(k, news, run, 101, 64800): do stop(k.trouble) end
+    if has(files.read(path), "FIRE") or not has(files.read(path), "Keep me."): do stop("wrong row deleted") end
+    let folder = keep.path(k, "Earlier copies/")
+    if files.read(concat(folder, "Six, as it was 01-01 18.00.00.txt")) != outside: do stop("outside edit lost") end
+    do write(files.read(concat(folder, "Killed stories.txt")))
+    -- A second editor writes while our own words wait. Its version gets a separate name.
+    do files.save(path, "show: Their show\n>>> OTHER\n")
+    news.name = "Our show"
+    do keep.change(k, news, run, 200, 64801)
+    if not keep.save(k, news, run, 201, 64801) or not k.parted: do stop("missed conflict") end
+    if files.read(keep.path(k, "Six - other version.txt")) != "show: Their show\n>>> OTHER\n": do stop("lost other version") end
+    if not has(files.read(path), "show: Our show\n"): do stop("lost our version") end
+    do keep.leave(k)
+end
+----
+stdout until ----
+--- killed 01-01 18.00.00, from Six
+
+>>> FIRE
+page: A2
+script:
+From the other editor.
+
+----
+end
+case Rundown: the menu keeps navigation keys and hands shortcuts back to the page
+libs linux x11 pixel_text x11_clipboard utf8 unicode_tables unicode_grapheme unicode_display text_buffer examples/rundown/letters examples/rundown/panes
+source until ----
+use panes
+
+record Keyboard:
+    menu: panes.PanesMenu
+    key: int
+    mods: int
+end
+
+func shortcut(w, symbol, mods):
+    w.menu.open = 1
+    w.key = symbol
+    w.mods = mods
+    do panes.menu_key(w)
+    if w.menu.open != 0 or w.key != symbol or w.mods != mods: do stop("menu swallowed key ", symbol, " with modifiers ", mods) end
+    if not panes.key(w, mods, symbol) or w.key != 0: do stop("shortcut did not reach the page") end
+end
+
+func navigate(w, symbol, open, at):
+    w.key = symbol
+    w.mods = 0
+    do panes.menu_key(w)
+    if w.key != 0 or w.menu.open != open or w.menu.at != at: do stop("wrong menu action for ", symbol) end
+end
+
+func main():
+    let menu = panes.PanesMenu(1, ["New", "-", "Open", "Quit"], 0, 0, 100, -1, true, false, -1, 0, 0)
+    let w = Keyboard(menu, 0, 0)
+    do shortcut(w, 65473, 0)
+    for key in 65470 until 65482: do shortcut(w, key, 0) end
+    do shortcut(w, 65474, 1)
+    for c in "nsq": do shortcut(w, c + 0, 4) end
+    for key in [65365, 65366]: do shortcut(w, key, 8) end
+    w.menu.open = 1
+    do navigate(w, 65364, 1, 0)
+    do navigate(w, 65364, 1, 2)
+    do navigate(w, 65362, 1, 0)
+    do navigate(w, 'q', 1, 3)
+    do navigate(w, 65293, 0, 3)
+    if menu.picked != 3 or menu.picked_by != 1: do stop("Enter did not choose Quit") end
+    w.menu.open = 1
+    do navigate(w, 65307, 0, 3)
+    do print("shortcuts delivered, navigation consumed")
+end
+----
+stdout until ----
+shortcuts delivered, navigation consumed
+----
+end
+cases 12

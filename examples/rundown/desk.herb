@@ -1,0 +1,2443 @@
+use linux, x11, x11_clipboard, text_buffer, text, clock, letters, panes, show, keep
+
+-- The desk: a show being worked on, and everything that can be done to it. What it looks like is in rundown.herb.
+
+-- A step that can be undone: the show's rows and times as they were before, the row that was chosen, and what was done;
+-- when says how far the show was on the air then (when).
+record Step:
+    rows: array(show.Row)
+    start: int
+    finish: int
+    chosen: int
+    what: string
+    when: int
+end
+
+-- A row that was cut or copied, with its script; it can go into another show.
+record Held:
+    row: show.Row
+    script: string
+end
+
+-- Colours that the parts' own look does not have. tints are the ground and the ink of each format's mark.
+record Paint:
+    band: int
+    panel: int
+    text: int
+    dim: int
+    red: int
+    green: int
+    amber: int
+    air: int
+    air_ink: int
+    cue: int
+    good: int
+    bad: int
+    warn: int
+    box: int
+    tints: array((int, int))
+end
+
+-- from to to are the rows that are chosen together, mark the one where choosing began with Shift, or -1; picked has their ids
+-- when not all from from to to are chosen, but some, by Ctrl and a click (is_chosen). holding: the
+-- button went down inside them. editing is the id of the row whose cell is typed in, or -1, column that cell's, and
+-- fresh the id of a row without a slug, whose slug cell takes a whole row on one line (line). now counts from the show's
+-- midnight, day is today's date, second the real clock. ahead is how far the clock here is from Greenwich, looked up
+-- at each new hour, with moved, what --clock asked for.
+-- view: 0 grid and script, 1 the whole show. split is the grid's part of the height, in thousandths. dialog: 0 none,
+-- 1 a show's name and times, 2 the list of shows, 3 the keys, 4 find, 5 on the air at another hour than the show's, 6 on
+-- the air again.
+-- making: the dialog is for a new show, begun with base. timing is when reading aloud began, or -1; timed the speed
+-- that came of it, until he keeps it or not. leave_at is when F5 asked once, quit_at when Ctrl+Q did.
+-- edits are the few pages scripts are written on, bound the script each has (a place in the show's texts, or -1), used
+-- when each was last asked for; probe is one more, to see whether a text can be written on one.
+-- filling is the id of a row that is being filled in since it was made: while it has nothing in it, it goes again when
+-- it is left (drop_empty). nudging that of a row whose length the + and -
+-- keys are changing: more of the same is no new step to undo. quick: the line typed in a new row has a format, a name
+-- or a length in it, and q_format, q_talent and q_est are how it is understood.
+-- before is the show's own record while a rehearsal runs. key is the keycode of the key that last took a row, until
+-- it is let go, key_time when it came, key_up when it was first seen up, repeats how often it came again meanwhile.
+-- late is the id of the row that was last said to be past its time. tight: the grid's rows are lower than usual.
+-- aside holds a row as it is while the show is written with the cell that is being typed in.
+-- still: the button is down on an offer, and the offers stay as they are until it is let go. span is how long the show
+-- in the dialog is to be while only its start is typed; ended: its end was typed too.
+-- said is the line at the foot. said_new: it was just said; said_at, said_row and said_writing are when that was, the row
+-- that was chosen and whether he was writing then; said_stays: it stays until something else is said (tell).
+-- over: the open cell was opened by typing over what stood there.
+record Desk:
+    show: show.Show
+    run: show.Run
+    t: show.Times
+    keep: keep.Keep
+    edits: array(panes.PanesEdit)
+    probe: panes.PanesEdit
+    grid: panes.PanesGrid
+    from: int
+    to: int
+    mark: int
+    holding: bool
+    cell: panes.PanesEdit
+    editing: int
+    column: int
+    fresh: int
+    steps: array(Step)
+    undone: array(Step)
+    held: array(Held)
+    part: show.ShowText
+    cues: buffer
+    clock: buffer
+    ahead: int
+    moved: int
+    hour: int
+    now: int
+    day: int
+    second: int
+    touched: bool
+    said: string
+    twelve: bool
+    dark: bool
+    view: int
+    split: int
+    dialog: int
+    making: bool
+    base: int
+    find: panes.PanesEdit
+    name: panes.PanesEdit
+    begins: panes.PanesEdit
+    ends: panes.PanesEdit
+    date: int
+    problem: string
+    list: panes.PanesGrid
+    found: array(keep.Found)
+    timing: int
+    leave_at: int
+    quit_at: int
+    airs: int
+    leaving: bool
+    paint: Paint
+    formats: array(string)
+    menu_show: array(string)
+    menu_rows: array(string)
+    menu_script: array(string)
+    menu_air: array(string)
+    menu_view: array(string)
+    menu_base: array(string)
+    menu_keys: array(string)
+    bound: array(int)
+    used: array(int)
+    tick: int
+    filling: int
+    nudging: int
+    quick: bool
+    q_format: string
+    q_talent: string
+    q_est: int
+    before: show.Run
+    key: int
+    key_time: int
+    key_up: int
+    repeats: int
+    offers: show.Offers
+    timed: int
+    timed_name: string
+    late: int
+    tight: bool
+    aside: array(show.Row)
+    still: bool
+    span: int
+    ended: bool
+    picked: array(int)
+    said_new: bool
+    said_stays: bool
+    said_at: int
+    said_row: int
+    said_writing: bool
+    over: bool
+end
+
+-- The places of the columns.
+func col_ready(): return 0 end
+func col_page(): return 1 end
+func col_slug(): return 2 end
+func col_format(): return 3 end
+func col_talent(): return 4 end
+func col_est(): return 5 end
+func col_read(): return 6 end
+func col_actual(): return 7 end
+func col_front(): return 8 end
+func col_back(): return 9 end
+func col_float(): return 10 end
+func col_notes(): return 11 end
+
+-- The numbers of the parts that can have the keyboard.
+func at_grid(): return 10 end
+func at_script(): return 11 end
+func at_cell(): return 12 end
+func at_name(): return 20 end
+func at_begins(): return 21 end
+func at_ends(): return 22 end
+func at_list(): return 30 end
+func at_find(): return 25 end
+func at_ask(): return 40 end
+
+-- Colours --------------------------------------------------------------------------------------------------------------
+
+func hue(red, green, blue): return red * 65536 + green * 256 + blue end
+
+func look(dark):
+    if dark: return panes.PanesLook(hue(19, 22, 27), hue(27, 31, 38), hue(38, 43, 52), hue(46, 52, 62), hue(233, 236, 241), hue(140, 150, 166), hue(33, 66, 110), hue(42, 49, 60), hue(34, 39, 48), hue(48, 92, 152), hue(92, 162, 255), hue(43, 49, 59)) end
+    return panes.PanesLook(hue(232, 235, 239), hue(255, 255, 255), hue(236, 239, 243), hue(222, 226, 232), hue(24, 28, 35), hue(100, 110, 124), hue(208, 226, 252), hue(230, 234, 240), hue(244, 247, 251), hue(178, 208, 247), hue(28, 100, 208), hue(251, 252, 253))
+end
+
+func paint(dark):
+    let tints = new_array((int, int))
+    if dark:
+        do add(tints, (hue(52, 59, 70), hue(205, 213, 224)))
+        do add(tints, (hue(27, 56, 93), hue(158, 201, 255)))
+        do add(tints, (hue(20, 66, 71), hue(134, 220, 225)))
+        do add(tints, (hue(25, 67, 46), hue(143, 224, 176)))
+        do add(tints, (hue(66, 42, 93), hue(212, 178, 255)))
+        do add(tints, (hue(95, 33, 40), hue(255, 172, 174)))
+        do add(tints, (hue(28, 72, 98), hue(156, 218, 255)))
+        do add(tints, (hue(76, 59, 22), hue(243, 207, 130)))
+        do add(tints, (hue(78, 49, 24), hue(255, 196, 142)))
+        do add(tints, (hue(38, 43, 52), hue(140, 150, 166)))
+        return Paint(hue(10, 12, 15), hue(26, 30, 37), hue(244, 246, 249), hue(138, 148, 164), hue(214, 40, 44), hue(24, 128, 74), hue(240, 173, 48), hue(104, 26, 31), hue(255, 236, 236), hue(238, 186, 98), hue(116, 208, 150), hue(255, 130, 128), hue(243, 184, 84), hue(84, 94, 110), tints)
+    end
+    do add(tints, (hue(230, 233, 238), hue(68, 77, 90)))
+    do add(tints, (hue(219, 233, 254), hue(28, 76, 152)))
+    do add(tints, (hue(211, 241, 242), hue(12, 92, 100)))
+    do add(tints, (hue(217, 243, 227), hue(18, 104, 56)))
+    do add(tints, (hue(234, 221, 251), hue(96, 46, 152)))
+    do add(tints, (hue(253, 221, 221), hue(166, 28, 34)))
+    do add(tints, (hue(214, 238, 251), hue(20, 84, 122)))
+    do add(tints, (hue(250, 236, 200), hue(120, 82, 0)))
+    do add(tints, (hue(253, 229, 208), hue(136, 72, 10)))
+    do add(tints, (hue(222, 226, 232), hue(84, 94, 108)))
+    return Paint(hue(20, 24, 30), hue(36, 42, 51), hue(246, 248, 250), hue(152, 162, 177), hue(208, 36, 40), hue(22, 126, 72), hue(240, 173, 48), hue(253, 214, 214), hue(120, 12, 18), hue(160, 86, 6), hue(20, 118, 66), hue(196, 30, 34), hue(168, 96, 0), hue(176, 184, 196), tints)
+end
+
+-- The colours of a format's mark; they stand in the order of show.formats, and any other format has the first.
+func tint(my, format):
+    for i, each in my.formats:
+        if each == format and i < count(my.paint.tints): return get(my.paint.tints, i) end
+    end
+    return get(my.paint.tints, 0)
+end
+
+func dress(w, my):
+    w.look = look(my.dark)
+    my.paint = paint(my.dark)
+    w.dirty = true
+end
+
+-- Small helpers ----------------------------------------------------------------------------------------------------------
+
+-- Say something at the foot. It goes again when he goes on to another row or begins to write, and after a while.
+func say(my, words):
+    my.said = words
+    my.said_new = true
+    my.said_stays = false
+end
+
+-- The same, for what he must not miss: what became of his files, what waits for an answer.
+func tell(my, words):
+    do say(my, words)
+    my.said_stays = true
+end
+
+-- Whether what was said has had its time: asked after each key and each second. Eight seconds, and more for long words.
+func said(w, my):
+    if my.said == "": return end
+    let row = -1
+    if rows(my) > 0: row = row(my).id end
+    let writing = w.focus == at_script()
+    if my.said_new:
+        my.said_new = false
+        my.said_at = w.now
+        my.said_row = row
+        my.said_writing = writing
+        return
+    end
+    if my.said_stays: return end
+    if row != my.said_row or (writing and not my.said_writing) or w.now - my.said_at > 8000 + count(my.said) * 40:
+        my.said = ""
+        w.dirty = true
+    end
+end
+
+func rows(my): return count(my.show.rows) end
+func chosen(my): return my.grid.chosen end
+func row(my): return get(my.show.rows, my.grid.chosen) end
+func script(my, row): return get(my.show.texts, row.script) end
+func choose(my, i):
+    if i >= rows(my): i = rows(my) - 1 end
+    if i < 0: i = 0 end
+    -- A reading that is being timed, or a speed that waits to be kept, belongs to the row it was read from.
+    if i != my.grid.chosen:
+        my.timing = -1
+        my.timed = 0
+    end
+    do panes.grid_choose(my.grid, i)
+    do only(my, i)
+    my.holding = false
+end
+
+-- Just that row is chosen.
+func only(my, i):
+    my.from = i
+    my.to = i
+    my.mark = -1
+    do shorten(my.picked, 0)
+end
+
+-- Whether a row is one of those that are chosen together, and how many they are.
+func is_chosen(my, i):
+    if i < my.from or i > my.to: return false end
+    return count(my.picked) == 0 or has(my.picked, get(my.show.rows, i).id)
+end
+
+func many(my):
+    if count(my.picked) > 0: return count(my.picked) end
+    return my.to - my.from + 1
+end
+
+-- Ctrl and a click on a row: it is chosen too, or not any more. Rows that stand together are a plain choice again.
+func pick(my, i):
+    if count(my.picked) == 0:
+        for k in my.from until my.to + 1: do add(my.picked, get(my.show.rows, k).id) end
+    end
+    let id = get(my.show.rows, i).id
+    let left = new_array(int)
+    for each in my.picked:
+        if each != id: do add(left, each) end
+    end
+    if count(left) == count(my.picked) or count(left) == 0: do add(left, id) end
+    my.from = -1
+    my.mark = -1
+    for k, row in my.show.rows:
+        if has(left, row.id):
+            if my.from == -1: my.from = k end
+            my.to = k
+        end
+    end
+    -- The script below is that of a chosen row.
+    if not has(left, id): my.grid.chosen = my.from end
+    if my.to - my.from + 1 == count(left): do shorten(left, 0) end
+    my.picked = left
+end
+
+func put(e, words):
+    let b = new_buffer()
+    do extend(b, words)
+    return panes.edit_set(e, b, buffer_length(b))
+end
+
+func field_text(e): return text.trim(text.of(panes.edit_bytes(e), 0, panes.edit_length(e))) end
+
+-- How a row is called in a message.
+func called(row):
+    if row.slug != "": return row.slug end
+    if row.page != "": return row.page end
+    return "the row"
+end
+
+-- A row with its page, as it is called across a control room: A4 HARBOR FIRE-TAG.
+func named(row):
+    if row.page == "" or row.slug == "": return called(row) end
+    return concat(row.page, " ", row.slug)
+end
+
+-- What time it is, for the wall and for the show.
+func read_clock(my):
+    -- The hour may have been put forward or back since the last look: ask anew each hour. Not while the show runs: its rows
+    -- are counted by the clock it began with, or each of them would be an hour out.
+    let real = clock.look(0, my.clock)
+    if floor(real / 3600) != my.hour and not my.run.on:
+        my.hour = floor(real / 3600)
+        my.ahead = clock.ahead(real) + my.moved
+        real = clock.look(0, my.clock)
+    end
+    my.second = real + my.ahead
+    my.day = 719163 + floor(my.second / 86400)
+    my.now = my.second % 86400
+    if my.run.on: my.now = my.second + my.run.shift - (my.run.day - 719163) * 86400 end
+end
+
+-- The times of every row as things stand, and what could be floated or brought back to get off on time.
+func times(my):
+    do show.times(my.t, my.show, my.run, my.now)
+    if not my.still: do show.offers(my.offers, my.show, my.run, my.t) end
+end
+
+-- What the file is told of the show on the air: during a rehearsal the record from before it, for a rehearsal leaves
+-- no trace.
+func saved_run(my):
+    if my.run.on and my.run.rehearsal: return my.before end
+    return my.run
+end
+
+func touch(my): my.touched = true end
+
+-- How many rows at the top are a record by now: those aired, skipped and on the air. They stay where they are.
+func fixed(my):
+    let n = count(my.run.order)
+    if not my.run.on or n == 0: return 0 end
+    return show.place(my.show, get(my.run.order, n - 1)) + 1
+end
+
+-- Whether the page numbers stand still: they are locked, or the show runs.
+func still(my): return my.show.locked or my.run.on end
+
+func number(my): do show.number(my.show, still(my)) end
+
+-- Undo -------------------------------------------------------------------------------------------------------------------
+
+func step(my, what):
+    let id = -1
+    if rows(my) > 0: id = row(my).id end
+    return Step(my.show.rows, my.show.start, my.show.finish, id, what, when(my))
+end
+
+-- How far the show was on the air: another number after every start, take and step back. (Not how many rows were taken:
+-- one taken back and another taken are as many as before, but not the same.)
+func when(my):
+    if not my.run.on: return -1 end
+    return my.airs
+end
+
+-- Before the rows change: remember them, and go on with a copy.
+func before(my, what):
+    do add(my.steps, step(my, what))
+    do shorten(my.undone, 0)
+    my.show.rows = slice(my.show.rows, 0, rows(my))
+    my.filling = -1
+    my.nudging = -1
+    do touch(my)
+end
+
+-- Whether going to these rows leaves alone what has aired: the same rows in the same places, up to the one on air, and
+-- of those before it the same lengths.
+func keeps_air(my, rows):
+    let fixed = fixed(my)
+    if count(rows) < fixed: return false end
+    for i in 0 until fixed:
+        let a = get(rows, i)
+        let b = get(my.show.rows, i)
+        if a.id != b.id or a.floated != b.floated or (a.est != b.est and a.id != my.run.current): return false end
+    end
+    return true
+end
+
+func undo(my, back):
+    let stack = my.steps
+    let other = my.undone
+    if not back:
+        stack = my.undone
+        other = my.steps
+    end
+    if count(stack) == 0:
+        if back: do say(my, "Nothing more to undo in the rundown. In a script, Ctrl+Z undoes the typing.") else: do say(my, "Nothing to redo.") end
+        return
+    end
+    my.filling = -1
+    my.nudging = -1
+    let step = get(stack, count(stack) - 1)
+    -- With no row taken since that step, what it goes back to is as good as it was; else it may touch nothing that aired.
+    if step.when != when(my) and not keeps_air(my, step.rows):
+        do say(my, concat("Not undone, for the show has gone past it: ", step.what, "."))
+        return
+    end
+    do shorten(stack, count(stack) - 1)
+    do add(other, step(my, step.what))
+    let note = keep.remember_gone(my.keep, my.show, my.run, step.rows, my.second)
+    do show.put_back(my.show, step.rows, still(my))
+    my.show.start = step.start
+    my.show.finish = step.finish
+    do number(my)
+    let i = show.place(my.show, step.chosen)
+    if i == -1: i = chosen(my) end
+    do choose(my, i)
+    do touch(my)
+    if back: do say(my, concat("Undone: ", step.what, ". Ctrl+Y redoes it.", note)) else: do say(my, concat("Redone: ", step.what, ".", note)) end
+end
+
+-- Undo or redo from the menu or its button: where the keyboard is. In a script it is the typing, as with Ctrl+Z there.
+func undo_here(w, my, back):
+    if w.focus == at_script() and rows(my) > 0:
+        let e = edit(my, row(my))
+        e.anchor = -1
+        e.follow = true
+        let done = 0
+        if back: done = text_buffer.undo(e.text) else: done = text_buffer.redo(e.text) end
+        if done == 1:
+            do measure(my, row(my))
+            do say(my, "")
+        else:
+            do say(my, "Nothing more in this script. Esc goes back to the rundown, and there it undoes what was done to the rows.")
+        end
+        return
+    end
+    if settle(w, my): return end
+    do undo(my, back)
+end
+
+-- Rows -------------------------------------------------------------------------------------------------------------------
+
+-- A script is written on one of a few pages, for a page takes a third of a megabyte: the scripts looked at last have
+-- one. A page that is needed goes to another script; its words stay with the script it leaves, but what could be
+-- undone there is forgotten.
+func pages(): return 8 end
+
+-- The page of a row's script, bound to it now when it was not.
+func edit(my, row):
+    let want = row.script
+    let oldest = 0
+    for k, each in my.bound:
+        if each == want:
+            my.tick = my.tick + 1
+            do set(my.used, k, my.tick)
+            return get(my.edits, k)
+        end
+        if get(my.used, k) < get(my.used, oldest): oldest = k end
+    end
+    if count(my.edits) < pages():
+        do add(my.edits, panes.edit(32768, false))
+        do add(my.bound, -1)
+        do add(my.used, 0)
+        oldest = count(my.edits) - 1
+    end
+    do unbind(my, oldest)
+    let e = get(my.edits, oldest)
+    let x = get(my.show.texts, want)
+    if not panes.edit_set(e, x.bytes, x.size): do stop("a script that cannot be written on: ", row.slug) end
+    x.bytes = panes.edit_bytes(e)
+    my.tick = my.tick + 1
+    do set(my.bound, oldest, want)
+    do set(my.used, oldest, my.tick)
+    return e
+end
+
+-- Give a page's words back to the script it was bound to.
+func unbind(my, k):
+    let old = get(my.bound, k)
+    if old == -1: return end
+    do set(my.bound, k, -1)
+    if old >= count(my.show.texts): return end
+    let x = get(my.show.texts, old)
+    do shorten(x.own, 0)
+    do buffer_fill(x.own, x.size, 0)
+    do buffer_copy(x.own, 0, panes.edit_bytes(get(my.edits, k)), 0, x.size)
+    x.bytes = x.own
+end
+
+-- Where a new row may go: not in front of what has aired.
+func place(my, at):
+    if at < fixed(my): at = fixed(my) end
+    if at > rows(my): at = rows(my) end
+    return at
+end
+
+-- A new row, with its slug cell open: a whole row can be typed there on one line.
+func new_row(w, my, below):
+    do settle(w, my)
+    let at = chosen(my)
+    if below and rows(my) > 0: at = my.to + 1 end
+    at = place(my, at)
+    do before(my, "New row")
+    let row = show.row(my.show, "", "", "", -1, "")
+    do insert(my.show.rows, at, row)
+    do number(my)
+    do choose(my, at)
+    my.filling = row.id
+    do open_cell(w, my, col_slug(), false)
+    do say(my, "")
+end
+
+func new_break(w, my):
+    do settle(w, my)
+    let at = 0
+    if rows(my) > 0: at = my.to + 1 end
+    at = place(my, at)
+    do before(my, "New break")
+    do insert(my.show.rows, at, show.row(my.show, "BREAK", "BREAK", "", 120, ""))
+    do number(my)
+    if still(my): do show.name_break(my.show, at) end
+    do choose(my, at)
+    w.focus = at_grid()
+    do say(my, "A break of 2:00. The blocks have their letters anew; type over its time to change it.")
+end
+
+-- Whether there is nothing in a row at all.
+func blank(my, row):
+    return row.slug == "" and row.format == "" and row.talent == "" and row.notes == "" and row.est < 0 and row.hit == show.none() and script(my, row).size == 0
+end
+
+-- A row that was just made and still has nothing in it goes again, and its step to undo with it. True when it went.
+func drop_empty(my):
+    if my.filling == -1: return false end
+    let id = my.filling
+    let i = show.place(my.show, id)
+    if i == -1: return false end
+    if not blank(my, get(my.show.rows, i)): return false end
+    let said = my.said
+    let stays = my.said_stays
+    do undo(my, true)
+    do shorten(my.undone, 0)
+    do say(my, said)
+    my.said_stays = stays
+    return show.place(my.show, id) == -1
+end
+
+-- Whether the chosen rows may be changed, moved, floated or taken out: not those that aired; those that were skipped may.
+-- airing: the row on the air may too, for its length. Says why not.
+func free(w, my, airing):
+    if settle(w, my) or rows(my) == 0: return false end
+    if not my.run.on: return true end
+    for i in my.from until my.to + 1:
+        let row = get(my.show.rows, i)
+        do show.know(my.run, row.id)
+        if is_chosen(my, i) and get(my.run.took, row.id) != show.none() and not (airing and row.id == my.run.current):
+            let how = " has aired: it stays as it was."
+            if row.id == my.run.current: how = " is on the air: it stays where it is." end
+            do say(my, concat(called(row), how))
+            return false
+        end
+    end
+    return true
+end
+
+-- Whether the chosen row is in sight, for nobody floats or deletes what he does not see. When it is not, it is brought
+-- into view and named, and the same key does its work the second time.
+func seen(w, my):
+    let g = my.grid
+    if w.focus == at_script() or g.seen == 0 or (g.chosen >= g.top and g.chosen < g.top + g.seen): return true end
+    g.follow = true
+    do say(my, concat(named(row(my)), " is the chosen row, and was out of sight: here it is. The same again does it."))
+    return false
+end
+
+func what(my, verb):
+    if my.to > my.from: return concat(verb, " ", many(my), " rows") end
+    return concat(verb, " ", named(row(my)))
+end
+
+-- Whether the show has gone past a row: on the air, and above the row that is on.
+func passed(my, i): return my.run.on and my.run.off == show.none() and i < fixed(my) end
+
+-- Put these rows, which the show has passed, right behind the row on the air: brought back where they stood they would never
+-- be taken, and he would think the time was filled.
+func behind_air(my, ids):
+    let on = get(my.run.order, count(my.run.order) - 1)
+    let made = new_array(show.Row)
+    for row in my.show.rows:
+        if not has(ids, row.id): do add(made, row) end
+        if row.id == on:
+            for each in my.show.rows:
+                if has(ids, each.id): do add(made, each) end
+            end
+        end
+    end
+    my.show.rows = made
+    do number(my)
+end
+
+func float(w, my):
+    if not free(w, my, false) or not seen(w, my): return end
+    let all = true
+    for i in my.from until my.to + 1:
+        if is_chosen(my, i) and not get(my.show.rows, i).floated: all = false end
+    end
+    let what = what(my, "Float")
+    if all: what = what(my, "Bring back") end
+    do before(my, what)
+    let passed = new_array(int)
+    for i in my.from until my.to + 1:
+        if is_chosen(my, i):
+            let row = show.copy(get(my.show.rows, i))
+            row.floated = not all
+            do set(my.show.rows, i, row)
+            if all and passed(my, i): do add(passed, row.id) end
+        end
+    end
+    if count(passed) > 0:
+        let said = concat(what(my, "Back in the show, behind the row on the air:"), ". Ctrl+Z undoes it.")
+        do behind_air(my, passed)
+        do choose(my, show.place(my.show, get(passed, 0)))
+        my.to = my.from + count(passed) - 1
+        if my.to > my.from: my.mark = my.to end
+        do say(my, said)
+        return
+    end
+    if all: do say(my, concat(what(my, "Back in the show:"), ".")) else: do say(my, concat(what(my, "Floated"), ". F4 brings it back.")) end
+end
+
+-- Float the rows of an offer, or bring them back: one step to undo.
+func take_offer(w, my, k):
+    let o = my.offers
+    if k >= count(o.from): return end
+    -- An open cell is closed first, and that may move the rows: the offer's are kept by their ids.
+    let ids = new_array(int)
+    for i, row in my.show.rows:
+        if (i >= get(o.from, k) and i <= get(o.upto, k)) or (get(o.more, k) != -1 and i >= get(o.more, k) and i <= get(o.most, k)): do add(ids, row.id) end
+    end
+    let first = get(my.show.rows, get(o.from, k))
+    let back = first.floated
+    let names = show.stem(first.slug)
+    if get(o.from, k) == get(o.upto, k): names = named(first) end
+    if get(o.more, k) != -1: names = concat(names, " and ", show.stem(get(my.show.rows, get(o.more, k)).slug)) end
+    do settle(w, my)
+    let what = concat("Float ", names)
+    let said = concat("Floated ", names)
+    if back:
+        what = concat("Bring back ", names)
+        said = concat("Back in the show: ", names)
+    end
+    do before(my, what)
+    let passed = new_array(int)
+    for i, old in my.show.rows:
+        if has(ids, old.id):
+            let row = show.copy(old)
+            row.floated = not back
+            do set(my.show.rows, i, row)
+            if back and passed(my, i): do add(passed, row.id) end
+        end
+    end
+    if count(passed) > 0:
+        let chosen = row(my).id
+        do behind_air(my, passed)
+        do choose(my, show.place(my.show, chosen))
+        said = concat("Back in the show, behind the row on the air: ", names)
+    end
+    if w.focus == at_script(): do say(my, concat(said, ". Esc, and Ctrl+Z undoes it.")) else: do say(my, concat(said, ". Ctrl+Z undoes it.")) end
+end
+
+-- The chosen rows five seconds longer or shorter. Several presses are one step to undo.
+func nudge_est(w, my, by):
+    if not free(w, my, true) or not seen(w, my): return end
+    let id = row(my).id
+    if my.nudging != id:
+        do before(my, what(my, "Change the length of"))
+        my.nudging = id
+    else:
+        do touch(my)
+    end
+    for i in my.from until my.to + 1:
+        if is_chosen(my, i):
+            let row = show.copy(get(my.show.rows, i))
+            row.est = show.duration(my.show, row) + by
+            if row.est < 0: row.est = 0 end
+            if row.est > 86399: row.est = 86399 end
+            do set(my.show.rows, i, row)
+        end
+    end
+    let b = new_buffer()
+    do extend(b, called(row(my)), " is ")
+    do show.put_length(b, row(my).est)
+    do extend(b, " now.")
+    do say(my, freeze(b))
+end
+
+-- The chosen rows go. cut: they were copied, to be put down somewhere else; their scripts are kept on the disk all the
+-- same, for nobody knows whether they will be.
+func kill(w, my, cut):
+    if not free(w, my, false) or not seen(w, my): return end
+    let what = what(my, "Delete")
+    let said = concat(what(my, "Deleted"), ". Ctrl+Z brings it back.")
+    if cut:
+        what = what(my, "Cut")
+        said = concat(what, ". Ctrl+V puts it below the row that is chosen then.")
+    end
+    let kept = new_array(show.Row)
+    for i, row in my.show.rows:
+        if not is_chosen(my, i): do add(kept, row) end
+    end
+    let note = keep.remember_gone(my.keep, my.show, my.run, kept, my.second)
+    do before(my, what)
+    my.show.rows = kept
+    do number(my)
+    do choose(my, my.from)
+    -- The keyboard does not stay in a script: it would be another story's now.
+    w.focus = at_grid()
+    if has(note, "NOWHERE"): do tell(my, concat(said, note)) else: do say(my, concat(said, note)) end
+end
+
+-- The chosen rows go to stand before row at, together.
+func move(my, at):
+    if count(my.picked) == 0 and at >= my.from and at <= my.to + 1: return end
+    if at < fixed(my):
+        do say(my, "That part of the show has aired. Put it below the row on the air.")
+        return
+    end
+    let what = what(my, "Move")
+    let rows = my.show.rows
+    do before(my, what)
+    let moved = new_array(show.Row)
+    let before = 0
+    for i, row in rows:
+        if is_chosen(my, i):
+            do add(moved, row)
+            if i < at: before = before + 1 end
+        end
+    end
+    let made = new_array(show.Row)
+    for i, row in rows:
+        if i == at:
+            for each in moved: do add(made, each) end
+        end
+        if not is_chosen(my, i): do add(made, row) end
+    end
+    if at >= count(rows):
+        for each in moved: do add(made, each) end
+    end
+    my.show.rows = made
+    do number(my)
+    do choose(my, at - before)
+    my.to = my.from + count(moved) - 1
+    if my.to > my.from: my.mark = my.to end
+    do say(my, concat(what(my, "Moved"), "."))
+end
+
+func nudge(w, my, down):
+    if not free(w, my, false) or not seen(w, my): return end
+    if down and my.to < rows(my) - 1: do move(my, my.to + 2) end
+    if not down and my.from > 0: do move(my, my.from - 1) end
+end
+
+-- True when something was copied.
+func copy(w, my):
+    if settle(w, my) or rows(my) == 0: return false end
+    do shorten(my.held, 0)
+    for i in my.from until my.to + 1:
+        let row = get(my.show.rows, i)
+        let x = script(my, row)
+        if is_chosen(my, i): do add(my.held, Held(show.copy(row), text.of(x.bytes, 0, x.size))) end
+    end
+    do say(my, concat(what(my, "Copied"), ". Ctrl+V puts it below the chosen row, in another show too."))
+    return true
+end
+
+func cut(w, my):
+    if copy(w, my): do kill(w, my, true) end
+end
+
+func paste(w, my):
+    do settle(w, my)
+    if count(my.held) == 0:
+        do say(my, "No row was copied yet: Ctrl+C copies the chosen ones, Ctrl+X cuts them.")
+        return
+    end
+    let at = 0
+    if rows(my) > 0: at = my.to + 1 end
+    at = place(my, at)
+    do before(my, "Paste")
+    for i, held in my.held:
+        let row = show.row_like(my.show, held.row, held.script)
+        do show.free_break(my.show, row)
+        -- While the numbers stand still a row that was cut goes on under its own, as one that is dragged does, unless
+        -- another has it by now.
+        if still(my) and not show.has_page(my.show, held.row.page): row.page = held.row.page end
+        do insert(my.show.rows, at + i, row)
+        if still(my) and show.is_break(row) and row.slug == "BREAK": do show.name_break(my.show, at + i) end
+    end
+    do number(my)
+    do choose(my, at)
+    my.to = at + count(my.held) - 1
+    if my.to > my.from: my.mark = my.to end
+    w.focus = at_grid()
+    do say(my, concat(what(my, "Pasted"), "."))
+end
+
+func group(w, my):
+    if settle(w, my) or rows(my) == 0: return end
+    let stem = show.stem(row(my).slug)
+    let from = chosen(my)
+    let to = from
+    while from > 0 and show.stem(get(my.show.rows, from - 1).slug) == stem: from = from - 1 end
+    while to + 1 < rows(my) and show.stem(get(my.show.rows, to + 1).slug) == stem: to = to + 1 end
+    do choose(my, from)
+    my.to = to
+    my.mark = to
+    w.focus = at_grid()
+    if to == from: do say(my, concat("Only this row is ", stem, ".")) else: do say(my, concat(stem, ": ", to - from + 1, " rows together. Drag them, F4 floats them, Alt and an arrow moves them.")) end
+end
+
+func ready(w, my):
+    if settle(w, my) or rows(my) == 0: return end
+    let to_be = not row(my).ready
+    do before(my, what(my, "Mark"))
+    for i in my.from until my.to + 1:
+        if is_chosen(my, i):
+            let row = show.copy(get(my.show.rows, i))
+            row.ready = to_be
+            do set(my.show.rows, i, row)
+        end
+    end
+    if to_be: do say(my, concat(what(my, "Ready:"), ".")) else: do say(my, concat(what(my, "Not ready:"), ".")) end
+end
+
+func est_read(w, my):
+    if not free(w, my, true): return end
+    let any = false
+    for i in my.from until my.to + 1:
+        if is_chosen(my, i) and show.read(my.show, get(my.show.rows, i)) > 0: any = true end
+    end
+    if not any:
+        do say(my, "There are no words to time in this script yet.")
+        return
+    end
+    do before(my, "Make EST the read time")
+    for i in my.from until my.to + 1:
+        let row = show.copy(get(my.show.rows, i))
+        if is_chosen(my, i) and show.read(my.show, row) > 0: row.est = show.read(my.show, row) end
+        do set(my.show.rows, i, row)
+    end
+    do say(my, "EST is now what the script reads. It stands still when you go on writing; empty it and the script counts by itself.")
+end
+
+func lock(my):
+    my.show.locked = not my.show.locked
+    do number(my)
+    do touch(my)
+    if my.show.locked: do say(my, "The page numbers are locked: rows keep theirs when they move, and a new one gets a letter, A3A.") else: do say(my, "The page numbers follow the order again.") end
+    do lock_words(my)
+end
+
+func lock_words(my):
+    if my.show.locked: do set(my.menu_rows, 17, "Unlock the page numbers") else: do set(my.menu_rows, 17, "Lock the page numbers") end
+end
+
+-- Typing in a cell --------------------------------------------------------------------------------------------------------
+
+func typed_in(column): return tabbed(column) or column == col_back() end
+
+-- The cells that Tab goes through.
+func tabbed(column): return column == col_slug() or column == col_format() or column == col_talent() or column == col_est() or column == col_notes() end
+
+-- The formats there are: the usual ones, and any other that a row of the show has.
+func formats(my):
+    let known = slice(my.formats, 0, count(my.formats))
+    for row in my.show.rows:
+        if row.format != "" and not has(known, row.format): do add(known, row.format) end
+    end
+    return known
+end
+
+-- Whether the open cell takes a whole row on one line: the slug cell of a row that has no slug.
+func line(my): return my.fresh != -1 and my.fresh == my.editing and my.column == col_slug() end
+
+-- Whether a whole row was typed over the slug of another, MINE RESCUE VO DANA 25: with a format and a length in it that is
+-- no slug, and Enter puts it in as a row of its own.
+func line_over(my): return my.editing != -1 and my.over and my.column == col_slug() and not line(my) and my.quick and my.q_format != "" and my.q_est != -1 end
+
+-- Open a cell of the chosen row to type in, empty when the first letter is there already.
+func open_cell(w, my, column, empty):
+    if rows(my) == 0: return end
+    let row = row(my)
+    if row.id != my.filling: my.filling = -1 end
+    my.grid.column = column
+    my.column = column
+    my.editing = row.id
+    my.over = empty
+    my.fresh = -1
+    if column == col_slug() and row.slug == "": my.fresh = row.id end
+    my.grid.follow = true
+    my.quick = false
+    let words = ""
+    if column == col_slug(): words = row.slug end
+    if column == col_format(): words = row.format end
+    if column == col_talent(): words = row.talent end
+    if column == col_notes(): words = row.notes end
+    let b = new_buffer()
+    if column == col_est() and row.est >= 0:
+        do show.put_length(b, row.est)
+        words = freeze(b)
+    end
+    if column == col_back() and row.hit != show.none():
+        do show.put_clock(b, row.hit, my.twelve, true)
+        words = freeze(b)
+    end
+    if empty: words = "" end
+    if not put(my.cell, words):
+        -- What does not go into the cell must not be written over by what stood in it before.
+        my.editing = -1
+        my.fresh = -1
+        w.key = 0
+        do say(my, "That is longer than a cell takes, 1,000 letters. It stays as it is; the show's file is where to change it.")
+        return
+    end
+    do panes.edit_all(my.cell)
+    w.focus = at_cell()
+end
+
+-- Put what was typed in the cell into a copy of its row. "" when it will do, else what is wrong with it.
+func cell_into(my, row, words):
+    if my.column == col_slug(): row.slug = text.upper(words) end
+    if my.column == col_talent(): row.talent = text.upper(words) end
+    if my.column == col_notes(): row.notes = words end
+    if my.column == col_format(): row.format = text.upper(words) end
+    if my.column == col_est():
+        row.est = -1
+        if words != "":
+            let ok, seconds = show.typed_length(words)
+            if not ok: return concat("\"", words, "\" is no length, so the old one stays. Write 45, :45 or 1:30; 130 is seconds, 2:10.") end
+            row.est = seconds
+        end
+    end
+    if my.column == col_back():
+        row.hit = show.none()
+        if words != "":
+            let ok, time = show.typed_hit(my.show, words)
+            if not ok: return concat("\"", words, "\" is no time of day, so nothing changes. Write 6:10:30, or 6:10 PM.") end
+            row.hit = time
+        end
+    end
+    return ""
+end
+
+func apart(a, b):
+    if a > b: return a - b end
+    return b - a
+end
+
+-- What to say when a cell that held something holds something else now, so that a stray letter is never silent.
+func changed(my, was, row):
+    let title = ""
+    let old = ""
+    let now = ""
+    if my.column == col_slug():
+        title = "SLUG"
+        old = was.slug
+        now = row.slug
+    end
+    if my.column == col_format():
+        title = "FORMAT"
+        old = was.format
+        now = row.format
+    end
+    if my.column == col_talent():
+        title = "TALENT"
+        old = was.talent
+        now = row.talent
+    end
+    if my.column == col_est() and was.est >= 0 and row.est >= 0 and row.est != was.est:
+        let b = new_buffer()
+        do extend(b, "EST was ")
+        do show.put_length(b, was.est)
+        do extend(b, ", and is ")
+        do show.put_length(b, row.est)
+        do extend(b, " now. Ctrl+Z puts it back.")
+        return freeze(b)
+    end
+    if my.column == col_back() and row.hit != was.hit:
+        if row.hit == show.none(): return concat(called(row), " no longer has to start at a set time.") end
+        let b = new_buffer()
+        do extend(b, called(row), " must start at ")
+        do show.put_clock(b, row.hit, my.twelve, true)
+        do extend(b, ": the rows above count back from it. Empty the cell to let it go.")
+        return freeze(b)
+    end
+    if old == "" or old == now: return "" end
+    return concat(title, " was ", old, ", and is ", now, " now. Ctrl+Z puts it back.")
+end
+
+-- Put what the open cell holds into a copy of its row: a whole line as it is understood, and as the cells showed it
+-- while it was typed; any other cell as it stands. What a line does not say, a row that was waiting for its story with a
+-- format and a length keeps. "" when it will do, else what is wrong with it.
+func cell_row(my, row, words):
+    if not line(my): return cell_into(my, row, words) end
+    let slug, format, talent, est = show.typed_row(my.show, formats(my), text.upper(words))
+    row.slug = slug
+    if format != "": row.format = format end
+    if talent != "": row.talent = talent end
+    if est != -1: row.est = est end
+    return ""
+end
+
+-- Close the open cell. keep: what was typed goes into its row, else the row stays as it was. A new row with nothing in
+-- it goes again when it is left: true when it went, for the rows below stand one higher then, and another is chosen.
+func close_cell(w, my, keep):
+    do end_cell(w, my, keep)
+    return drop_empty(my)
+end
+
+-- The same, but a new row stays, empty as it may be: its next cell is about to be typed in.
+func end_cell(w, my, keep):
+    let i = show.place(my.show, my.editing)
+    let row = show.Row(-1, "", "", "", "", -1, false, false, "", 0, show.none())
+    let wrong = ""
+    if i != -1 and keep:
+        row = show.copy(get(my.show.rows, i))
+        wrong = cell_row(my, row, field_text(my.cell))
+    end
+    my.fresh = -1
+    my.editing = -1
+    my.quick = false
+    if w.focus == at_cell(): w.focus = at_grid() end
+    if i == -1: return end
+    -- The spare has the cell as it was being typed: whatever comes of it now, it is written anew.
+    do touch(my)
+    if not keep:
+        do say(my, "")
+        return
+    end
+    let was = get(my.show.rows, i)
+    -- (Asked of the run and not of the times, which a row that was made in this very pass is not in yet.)
+    do show.know(my.run, row.id)
+    let aired = my.run.on and get(my.run.took, row.id) != show.none() and row.id != my.run.current
+    if row.est != was.est and aired: wrong = concat(called(was), " has aired: its length stays as it was.") end
+    if wrong != "":
+        do say(my, wrong)
+        return
+    end
+    if row.slug == was.slug and row.talent == was.talent and row.notes == was.notes and row.format == was.format and row.est == was.est and row.hit == was.hit: return end
+    -- A row that is filled in cell by cell since it was made is one step to undo, with its making.
+    if my.filling != row.id: do before(my, concat("Change ", called(was))) end
+    if show.is_break(row) and row.slug == "": row.slug = "BREAK" end
+    do set(my.show.rows, i, row)
+    do number(my)
+    if still(my) and row.slug == "BREAK" and was.format != "BREAK": do show.name_break(my.show, i) end
+    do say(my, changed(my, was, row))
+end
+
+-- Enter in a cell. Behind a whole line it goes on: from a new row to the next new one, from a row that was waiting for
+-- its story to the next that waits. An empty line ends that, and so does the show on the air, where Space must take the
+-- next row again and not write in a cell.
+-- (However a line is left, by Enter, Tab, an arrow or a click, it is put in as it is understood.)
+func enter_cell(w, my):
+    if line_over(my):
+        let words = field_text(my.cell)
+        let above = called(get(my.show.rows, show.place(my.show, my.editing)))
+        do close_cell(w, my, false)
+        do new_row(w, my, true)
+        do put(my.cell, words)
+        do close_cell(w, my, true)
+        do say(my, concat("That is a whole row, so it went in below ", above, ". Ctrl+Z takes it out."))
+        return
+    end
+    let on = line(my) and field_text(my.cell) != "" and not my.run.on
+    let new = my.filling == my.editing
+    let i = show.place(my.show, my.editing)
+    do close_cell(w, my, true)
+    if not on: return end
+    if new:
+        do new_row(w, my, true)
+        return
+    end
+    for k in i + 1 until rows(my):
+        if get(my.show.rows, k).slug == "":
+            do choose(my, k)
+            do open_cell(w, my, col_slug(), false)
+            return
+        end
+    end
+end
+
+-- How the line that is being typed is understood so far, to show it in the row's cells.
+func quick(my):
+    let slug, format, talent, est = show.typed_row(my.show, formats(my), text.upper(field_text(my.cell)))
+    my.q_format = format
+    my.q_talent = talent
+    my.q_est = est
+    my.quick = format != "" or talent != "" or est != -1
+end
+
+-- What is being typed in a cell goes into its row before anything else is done; and a new row with nothing in it goes, when
+-- its cell was left by a click on another one too. True when it went: then what was to be done is not done to another.
+func settle(w, my):
+    let gone = false
+    if my.editing != -1: gone = close_cell(w, my, true) else: gone = drop_empty(my) end
+    if gone: do say(my, "The new row had nothing in it, and is gone again.") end
+    return gone
+end
+
+-- The next cell to type in, to the right or to the left; from the last one on to the next row.
+func next_cell(w, my, back):
+    let column = my.grid.column
+    let i = chosen(my)
+    if my.editing != -1: do end_cell(w, my, true) end
+    while true:
+        if back: column = column - 1 else: column = column + 1 end
+        if column > col_notes():
+            if drop_empty(my): i = i - 1 end
+            if i + 1 >= rows(my): return end
+            column = 0
+            do choose(my, i + 1)
+            my.grid.column = col_slug()
+            return
+        end
+        if column < 0:
+            do drop_empty(my)
+            return
+        end
+        if tabbed(column) and get(my.grid.widths, column) != 1: break end
+    end
+    do open_cell(w, my, column, false)
+end
+
+-- While a format or a name is typed, the rest of one that begins so is put behind it, marked, so that the next letter
+-- writes over it. Of MARA/DELL each is a name of its own.
+func complete(my):
+    if my.column != col_format() and my.column != col_talent(): return end
+    let have = text.upper(text.of(panes.edit_bytes(my.cell), 0, panes.edit_length(my.cell)))
+    let n = count(have)
+    if n == 0 or panes.selection_start(my.cell) != n: return end
+    let full = ""
+    let head = 0
+    if my.column == col_format():
+        for each in my.formats:
+            if each == have: return end
+            if full == "" and text.begins(each, have): full = each end
+        end
+    else:
+        let from = 0
+        while from <= n:
+            let start, stop, next = show.name_at(have, from)
+            head = start
+            from = next + 1
+        end
+        let part = slice(have, head, n)
+        if part == "" or get(part, count(part) - 1) == ' ': return end
+        for row in my.show.rows:
+            let at = 0
+            while at < count(row.talent) and row.id != my.editing:
+                let start, stop, next = show.name_at(row.talent, at)
+                let name = slice(row.talent, start, stop)
+                if name == part: return end
+                if full == "" and text.begins(name, part): full = name end
+                at = next + 1
+            end
+        end
+        for name in my.show.readers:
+            if name == part: return end
+            if full == "" and text.begins(name, part): full = name end
+        end
+        if full != "": full = concat(slice(have, 0, head), full) end
+    end
+    if full == "": return end
+    do put(my.cell, full)
+    my.cell.anchor = count(full)
+    my.cell.text.state.cursor = n
+end
+
+-- What bare figures typed as a length are read as, beside the cell while they are typed: 130 is 2:10.
+func cell_reading(w, my, x, y, high):
+    if my.column != col_est(): return end
+    let b = panes.edit_bytes(my.cell)
+    let n = panes.edit_length(my.cell)
+    if n < 2 or n > 5: return end
+    for i in 0 until n:
+        if buffer_get(b, i) < '0' or buffer_get(b, i) > '9': return end
+    end
+    let value = show.read_length(field_text(my.cell)).1
+    if value < 60: return end
+    let line = panes.line(w)
+    do extend(line, "= ")
+    do show.put_length(line, value)
+    let wide = panes.width(w, w.body, line) + 16
+    do panes.frame(w, w.look.page, w.look.accent, x, y, wide, high)
+    do panes.words(w, w.body, w.look.ink, line, x, y, wide, high, 2)
+end
+
+-- The open cell. rundown.page_grid keeps its row in view.
+func cell(w, my):
+    let g = my.grid
+    let i = show.place(my.show, my.editing)
+    if i == -1:
+        my.editing = -1
+        return
+    end
+    let at = panes.grid_cell(g, i, my.column)
+    let y = at.1 - 1
+    if w.drawing:
+        do panes.unclip(w)
+        do panes.field(w, at_cell(), my.cell, at.0, y, at.2, at.3 + 1)
+        do cell_reading(w, my, at.0 + at.2 + 3, y, at.3 + 1)
+        return
+    end
+    let line = line(my)
+    let typed = w.focus == at_cell() and (w.mods & 76) == 0 and x11.text_scalar(w.key) != -1
+    if typed and my.column != col_notes() and my.column != col_est():
+        if (w.key >= 'a' and w.key <= 'z') or (w.key >= 224 and w.key <= 254 and w.key != 247): w.key = w.key - 32 end
+    end
+    if panes.field(w, at_cell(), my.cell, at.0, y, at.2, at.3 + 1):
+        -- Every letter goes into the spare at once, as part of its row: a cell is not lost for want of an Enter.
+        do touch(my)
+        if my.column == col_slug(): do quick(my) elif typed: do complete(my) end
+    end
+    if panes.key(w, 0, panes.enter()):
+        do enter_cell(w, my)
+    elif panes.key(w, 0, panes.escape()):
+        do close_cell(w, my, false)
+    elif panes.key(w, 0, panes.down()):
+        if close_cell(w, my, true): i = i - 1 end
+        do choose(my, i + 1)
+    elif panes.key(w, 0, panes.up()):
+        do close_cell(w, my, true)
+        do choose(my, i - 1)
+    end
+end
+
+-- The show against the clock ----------------------------------------------------------------------------------------------
+
+-- The day on which the show runs when it goes on the air now: the one whose show is running or still to come, with an
+-- hour's grace behind its end. A show over midnight may be yesterday's.
+func air_day(my):
+    let tod = my.second % 86400
+    let slot = show.slot(my.show)
+    if tod <= my.show.start - 86400 + slot + 3600: return my.day - 1 end
+    if tod > my.show.start + slot + 3600: return my.day + 1 end
+    return my.day
+end
+
+-- What time it is now, counted from the midnight of the day the show would run on.
+func air_now(my): return my.second % 86400 - (air_day(my) - my.day) * 86400 end
+
+func go(w, my, rehearsal):
+    do settle(w, my)
+    my.dialog = 0
+    if rows(my) == 0:
+        do say(my, "There is no row to put on the air yet.")
+        return
+    end
+    let day = air_day(my)
+    let shift = 0
+    if rehearsal:
+        day = my.day
+        shift = my.show.start - 10 - my.second % 86400
+        -- A rehearsal has a record of its own, which goes when it ends: the show's own waits untouched.
+        my.before = my.run
+        my.run = show.new_run()
+    end
+    do number(my)
+    do show.start(my.run, rehearsal, day, shift)
+    my.airs = my.airs + 1
+    my.leave_at = -1
+    my.late = -1
+    w.focus = at_grid()
+    do read_clock(my)
+    do times(my)
+    if my.t.next != -1: do choose(my, my.t.next) end
+    do touch(my)
+    if rehearsal:
+        do say(my, "Rehearsal: the clock stands at ten seconds to air. Space takes the first row, and then each next one. Its times are not kept.")
+    elif my.now >= my.show.start + show.slot(my.show):
+        do say(my, "On the air behind the show's own time: LATE and OVER count from its start. Space takes the first row.")
+    else:
+        do say(my, "Standing by. Space takes the first row on the second it rolls, and then each next one. Page numbers stand still until you leave.")
+    end
+end
+
+func leave(w, my):
+    do settle(w, my)
+    if my.run.current != -1 and (my.leave_at == -1 or w.now - my.leave_at > 4000):
+        my.leave_at = w.now
+        do say(my, "A row is on the air. F5 once more within four seconds stops the show's clock.")
+        return
+    end
+    my.leave_at = -1
+    if my.run.rehearsal:
+        -- Nothing of a rehearsal is kept: the show's own record is back as it was.
+        my.run = my.before
+        do number(my)
+        do touch(my)
+        do say(my, "The rehearsal is over. Its times are not kept; what you changed in the rundown is.")
+        return
+    end
+    -- A show that is left before its end goes off then, and leaves its record too.
+    let note = ""
+    if my.run.current != -1:
+        do show.go_off(my.run, my.now)
+        do times(my)
+        note = aired(my)
+    end
+    my.run.on = false
+    do number(my)
+    do touch(my)
+    if count(my.run.order) > 0: do tell(my, concat("Back to planning. ACTUAL keeps how long each row ran. F8 goes back on the air where it was.", note)) else: do say(my, "Back to planning.") end
+end
+
+-- Whether the show was on the air until not more than a half hour ago.
+func just_on(my):
+    if my.run.on or count(my.run.order) == 0 or my.run.off == show.none(): return false end
+    let since = my.second - (my.run.day - 719163) * 86400 - my.run.off
+    return since >= 0 and since <= 1800
+end
+
+-- Why the show cannot go on where it was left, or "": the rows that ran must still be there and stand in the order in which
+-- they ran, for in planning they may be moved and deleted, and the last of them must not be floated.
+func not_on(my):
+    let last = -1
+    for id in my.run.order:
+        let at = show.place(my.show, id)
+        if at == -1: return concat("F8 cannot go on where the show was: ", gone_name(my, id), " ran, and is deleted. Ctrl+Z brings it back.") end
+        if at < last: return "F8 cannot go on where the show was: the rows that ran stand in another order now. Ctrl+Z puts them back." end
+        last = at
+    end
+    if get(my.show.rows, last).floated: return concat("F8 cannot go on where the show was: ", named(get(my.show.rows, last)), " was on last, and is floated. F4 brings it back.") end
+    return ""
+end
+
+-- What a row was called that is not there any more, from the steps that can be undone.
+func gone_name(my, id):
+    for back in 1 until count(my.steps) + 1:
+        for row in get(my.steps, count(my.steps) - back).rows:
+            if row.id == id: return named(row) end
+        end
+    end
+    return "a row"
+end
+
+-- F8 after the show was left: on the air again, with the row that was on last, from its own start.
+func back_on(w, my):
+    if not just_on(my):
+        do say(my, "F8 takes the last Space back, once the show runs: F5.")
+        return
+    end
+    let why = not_on(my)
+    if why != "":
+        do tell(my, why)
+        return
+    end
+    my.run.on = true
+    do show.step_back(my.run)
+    my.late = -1
+    do read_clock(my)
+    do follow(my, true)
+    do touch(my)
+    do say(my, concat("On the air again: ", named(get(my.show.rows, my.t.current)), " is still on, from its own start."))
+end
+
+-- On the air, or off it. At an hour that is not the show's it asks first: a rehearsal is likely what is wanted. So it
+-- does when the show was on the air a moment ago: one F5 too many must not cost the times of the rows that ran.
+func air(w, my):
+    if my.run.on:
+        do leave(w, my)
+        return
+    end
+    do settle(w, my)
+    if rows(my) == 0:
+        do say(my, "There is no row to put on the air yet.")
+        return
+    end
+    let now = air_now(my)
+    let was_on = just_on(my)
+    if was_on or my.show.start - now > 1800 or now >= my.show.start + show.slot(my.show):
+        my.dialog = 5
+        if was_on: my.dialog = 6 end
+        w.focus = at_ask()
+        return
+    end
+    do go(w, my, false)
+end
+
+-- After a take or a step back. along: the choice was on the row on the air, and goes with the show; that row then stands
+-- in the top quarter of the grid, for what comes next is worth more than what has gone. When he is at work somewhere
+-- else, both stay where he is: the band on top says what is on and what is next, and Esc goes back there.
+func follow(my, along):
+    my.airs = my.airs + 1
+    do times(my)
+    if my.t.current == -1 or not along: return end
+    do choose(my, my.t.current)
+    let g = my.grid
+    if my.editing == -1 and (my.t.current < g.top or my.t.current > g.top + floor(g.seen / 4)):
+        g.top = my.t.current - 2
+        if g.top < 0: g.top = 0 end
+        g.follow = false
+    end
+end
+
+-- Whether the choice goes along with the show: not while he writes, for his words would go on in another script.
+func with_air(w, my): return w.focus == at_grid() and my.editing == -1 and (my.t.current == -1 or chosen(my) == my.t.current) and my.from == my.to end
+
+-- A key that is held down counts once: the keyboard repeats it, and a Space that repeats would run through the show.
+-- my.key is that key until it is let go. A second press that comes before a repeat ever could (a fifth of a second)
+-- is a press, even when its letting go was not seen because the computer was busy.
+func fresh_press(w, my):
+    let code = (linux.u32(w.event, 8) & 255)
+    if my.key == code and (my.repeats > 0 or (w.time - my.key_time) % 4294967296 > 200):
+        my.repeats = my.repeats + 1
+        return false
+    end
+    my.key = code
+    my.key_time = w.time
+    my.key_up = 0
+    my.repeats = 0
+    return true
+end
+
+-- Whether that key was let go. Asked only when a page is drawn: then no key waits any more, where in between the
+-- last repeat may still wait and the key be up already. Between two repeats a key looks up for a moment on some
+-- displays, or when the window lost the keyboard; so the display itself is asked, which knows better. When it cannot
+-- say, half a second without a repeat is enough.
+func watch_key(w, my):
+    if my.key == 0: return end
+    if buffer_get(w.c.pressed, my.key) != 0:
+        my.key_up = 0
+        return
+    end
+    if my.key_up == 0: my.key_up = w.now end
+    if w.now - my.key_up > 500 or key_is_up(w, my.key):
+        my.key = 0
+        my.key_up = 0
+        my.repeats = 0
+    end
+end
+
+func key_is_up(w, code):
+    let c = w.c
+    if c.state.clip.asking != 0: return false end
+    do x11_clipboard.settle(c)
+    do x11.request(c, 44, 0, 4)
+    do x11.flush(c)
+    do x11_clipboard.reply_runtime(c, c.state.sequence)
+    return (buffer_get(c.replies, 8 + floor(code / 8)) & (1 << (code % 8))) == 0
+end
+
+-- Ask the display to tell a key that is held down from one that is pressed again (XKB's detectable repeat): without
+-- it every repeat looks like a key let go and pressed. A display that cannot leaves it as it is.
+func plain_repeat(w):
+    let c = w.c
+    let p = x11.request(c, 98, 0, 20)
+    do linux.put16(c.requests, p + 4, 9)
+    do linux.put_text(c.requests, p + 8, "XKEYBOARD")
+    do x11.flush(c)
+    do x11.reply(c, c.state.sequence)
+    if buffer_get(c.replies, 8) == 0: return end
+    let keyboard = buffer_get(c.replies, 9)
+    let q = x11.request(c, keyboard, 0, 8)
+    do linux.put16(c.requests, q + 4, 1)
+    do x11.flush(c)
+    do x11.reply(c, c.state.sequence)
+    if buffer_get(c.replies, 1) == 0: return end
+    let r = x11.request(c, keyboard, 21, 28)
+    do linux.put16(c.requests, r + 4, 256)
+    do linux.put32(c.requests, r + 8, 1)
+    do linux.put32(c.requests, r + 12, 1)
+    do x11.flush(c)
+    do x11.reply(c, c.state.sequence)
+end
+
+func next(w, my):
+    if not my.run.on:
+        do say(my, "Space takes the next row once the show runs: F5 puts it on the air, Shift+F5 rehearses it now.")
+        return
+    end
+    if my.run.off != show.none():
+        do say(my, "The show is off the air. F5 goes back to planning, F8 takes the end back.")
+        return
+    end
+    -- A new row that has nothing in it yet is no row to take.
+    if my.filling != -1 and (my.editing == -1 or (my.editing == my.filling and field_text(my.cell) == "")):
+        do settle(w, my)
+        do times(my)
+    end
+    let along = with_air(w, my)
+    if my.t.next == -1:
+        if count(my.run.order) == 0:
+            do say(my, "Every row is floated: there is none to take.")
+            return
+        end
+        do show.go_off(my.run, my.now)
+        do times(my)
+        do touch(my)
+        let b = new_buffer()
+        do extend(b, "Off the air at ")
+        do show.put_clock(b, my.run.off, my.twelve, false)
+        do extend(b, ", ")
+        do show.put_over(b, my.t.over)
+        do extend(b, ". F5 goes back to planning, F8 takes the end back.")
+        if not my.run.rehearsal: do extend(b, aired(my)) end
+        do tell(my, freeze(b))
+        return
+    end
+    do show.take(my.run, my.show, my.t, my.t.next, my.now)
+    do follow(my, along)
+    do touch(my)
+    do say(my, "")
+end
+
+-- Take the chosen row now, and skip what stands before it.
+func jump(w, my):
+    if settle(w, my): return end
+    -- What was typed in the cell counts in the BACK that the row is taken with.
+    do times(my)
+    if not my.run.on or rows(my) == 0:
+        do say(my, "That takes the chosen row on the air, once the show runs: F5.")
+        return
+    end
+    let state = get(my.t.state, chosen(my))
+    if state == 1:
+        do say(my, "That row is floated. F4 brings it back first.")
+    elif state == 0:
+        let over = chosen(my) - my.t.next
+        do show.take(my.run, my.show, my.t, chosen(my), my.now)
+        do follow(my, true)
+        do touch(my)
+        if over > 0: do say(my, "Taken. The rows that were skipped count for nothing; drag one below the row on the air and it is back in the show.") else: do say(my, "") end
+    else:
+        do say(my, "That row stands above the one on the air. Drag it below, then take it.")
+    end
+end
+
+func back(w, my):
+    if not my.run.on:
+        do back_on(w, my)
+        return
+    end
+    let along = with_air(w, my)
+    if not show.step_back(my.run):
+        do say(my, "No row was taken yet.")
+        return
+    end
+    my.late = -1
+    do follow(my, along)
+    do touch(my)
+    if my.run.current == -1: do say(my, "Taken back: standing by again.") else: do say(my, "Taken back: the row before is on again, from its own start.") end
+end
+
+-- A row that runs ten seconds past its time may be a Space that was forgotten: the big number is only right with
+-- every Space. Said once for a row.
+func past_time(w, my):
+    let t = my.t
+    if not my.run.on or t.current == -1 or my.run.off != show.none(): return end
+    let row = get(my.show.rows, t.current)
+    if my.late == row.id or my.now - get(my.run.took, row.id) - get(t.plan, t.current) < 10: return end
+    my.late = row.id
+    do tell(my, concat(named(row), " is past its time. If the next row is on already, take it: Space, or F9 from a cell or a script. The big number is only right with every take."))
+    w.dirty = true
+end
+
+-- The record of a show that went off the air, as a page of text in the folder "As aired". Gives what to say when it
+-- could not be written, else nothing.
+func aired(my):
+    let said = sheet_to(my, "As aired")
+    if text.begins(said, "Not"): return concat(" THE PAGE AS IT AIRED IS NOT KEPT. ", said) end
+    return ""
+end
+
+func sheet_to(my, folder):
+    let b = new_buffer()
+    do show.sheet(b, my.show, my.run, my.t, my.twelve)
+    if folder == "Sheets": do show.sheet_scripts(b, my.show) end
+    let k = my.keep
+    if k.name == "": return "Not written: this show has no file yet." end
+    let made = keep.folder_in(k, folder)
+    if made != 0: return concat("Not written: ", keep.reason(made), ".") end
+    -- Never over one that is there: he may have written on it.
+    let name = keep.free(k, concat(folder, "/", keep.stem(k.name)))
+    let r = keep.put(k, name, b)
+    if r != 0 and r != 1: return concat("Not written: ", keep.reason(r), ".") end
+    return concat("Written for printing: ", keep.path(k, name))
+end
+
+-- The script ---------------------------------------------------------------------------------------------------------------
+
+func shell(format):
+    if format == "VO" or format == "TEASE": return "[TAKE VO]\n" end
+    if format == "SOT": return "[TAKE SOT :00  OUT: \"\"]\n" end
+    if format == "VOSOT": return "\n\n[TAKE VO]\n\n\n[TAKE SOT :00  OUT: \"\"]\n\n[TAKE VO]\n" end
+    if format == "PKG": return "[TAKE PKG 0:00  OUT: \"\"]\n" end
+    if format == "LIVE": return "[LIVE: NAME, PLACE]\n\n\n[TOSS BACK]\n" end
+    return ""
+end
+
+func put_shell(w, my, format):
+    if settle(w, my) or rows(my) == 0: return end
+    let words = shell(format)
+    if words == "":
+        do say(my, "This format has no shell: VO, SOT, VOSOT, PKG, LIVE and TEASE have one.")
+        return
+    end
+    let row = row(my)
+    let e = edit(my, row)
+    let b = new_buffer()
+    do extend(b, words)
+    my.view = 0
+    w.focus = at_script()
+    if panes.put(w, e, b, buffer_length(b)):
+        do measure(my, row)
+        do say(my, "The shell is in. Put the clip's length in for the :00, and it counts in READ. Ctrl+Z takes the shell out.")
+    end
+end
+
+func measure(my, row):
+    let x = script(my, row)
+    x.size = panes.edit_length(edit(my, row))
+    do show.measure(x)
+    do touch(my)
+end
+
+-- To the script of the row above or below, without leaving the page.
+func other(w, my, step):
+    let focus = w.focus
+    do settle(w, my)
+    let to = chosen(my) + step
+    if to < 0 or to >= rows(my): return end
+    do choose(my, to)
+    w.focus = focus
+    if focus == at_cell(): w.focus = at_grid() end
+end
+
+func into_script(w, my):
+    if rows(my) == 0: return end
+    let e = edit(my, row(my))
+    if my.view == 1: my.view = 0 end
+    if e.text.state.cursor == 0: do text_buffer.seek(e.text, e.text.state.length) end
+    e.follow = true
+    w.focus = at_script()
+end
+
+-- Mark in my.cues which bytes of a script stand in brackets.
+func mark_cues(my, x):
+    let p = 0
+    while p < x.size:
+        let cue = 0
+        let stop = p + 1
+        if buffer_get(x.bytes, p) == '[':
+            cue = 1
+            stop = show.cue_end(x.bytes, p, x.size)
+        end
+        while p < stop:
+            do buffer_set(my.cues, p, cue)
+            p = p + 1
+        end
+    end
+end
+
+-- One row of the script, its cues in their own colour. (As panes.edit_row in panes.herb, which knows one colour.)
+func script_row(w, my, f, e, row, x, y):
+    let t = e.text
+    let b = t.bytes
+    let start = panes.row_start(e, row)
+    let stop = t.state.length
+    let ended = false
+    if row + 1 < e.row_count:
+        stop = panes.row_start(e, row + 1)
+        if buffer_get(b, stop - 1) == 10:
+            stop = stop - 1
+            ended = true
+        end
+    end
+    let active = w.focus == at_script()
+    let from = panes.selection_start(e)
+    let to = panes.selection_end(e)
+    if from < to and from <= stop and to > start:
+        let a = from
+        if a < start: a = start end
+        let z = to
+        if z > stop: z = stop end
+        let wide = letters.width(w.l, f, b, a, z)
+        if ended and to > stop: wide = wide + 6 end
+        let mark = w.look.mark
+        if not active: mark = w.look.resting end
+        do panes.box(w, mark, x + letters.width(w.l, f, b, start, a), y, wide, f.height)
+    end
+    let at = x
+    let p = start
+    while p < stop:
+        let q = p + 1
+        let cue = buffer_get(my.cues, p) + 0
+        while q < stop and buffer_get(my.cues, q) == cue: q = q + 1 end
+        let ink = w.look.ink
+        if cue == 1: ink = my.paint.cue end
+        at = letters.draw(w.l, f, ink, b, p, q, at, y + f.rise)
+        p = q
+    end
+    if active and panes.row_of(e, t.state.cursor) == row:
+        do panes.box(w, w.look.accent, x + letters.width(w.l, f, b, start, t.state.cursor), y + 1, 2, f.height - 2)
+    end
+end
+
+-- The page to write on: panes.area with cues in colour, and lines no longer than the eye likes.
+func script_page(w, my, row, f, x, y, width, height):
+    let id = at_script()
+    let e = edit(my, row)
+    let left = x + 14
+    let top = y + 8
+    let wide = width - 28 - panes.bar()
+    if wide > w.size * 74: wide = w.size * 74 end
+    let rows = floor((height - 16) / f.height)
+    if rows < 1: rows = 1 end
+    do panes.rows(w, f, e, wide)
+    let changed = false
+    if not w.drawing:
+        e.top = panes.scroll(w, id, x + width - panes.bar() - 1, y + 1, height - 2, e.row_count, rows, e.top)
+        if w.held == 0 - id: e.follow = false end
+        do panes.edit_press(w, e, id, x, y, width - panes.bar(), height)
+        do panes.edit_mouse(w, f, e, id, left, top, rows)
+        if w.focus == id: changed = panes.edit_key(w, f, e, rows) end
+        if w.mouse == 4 and panes.inside(w, x, y, width, height):
+            e.top = e.top + w.ticks * 3
+            e.follow = false
+            w.mouse = 0
+        end
+        if changed: do panes.rows(w, f, e, wide) end
+    end
+    if e.follow:
+        let at = panes.row_of(e, e.text.state.cursor)
+        if at < e.top: e.top = at end
+        if at >= e.top + rows: e.top = at - rows + 1 end
+    end
+    if e.top > e.row_count - rows: e.top = e.row_count - rows end
+    if e.top < 0: e.top = 0 end
+    if not w.drawing: return changed end
+    do mark_cues(my, script(my, row))
+    let line = w.look.line
+    if w.focus == id: line = w.look.accent end
+    do panes.frame(w, w.look.paper, line, x, y, width, height)
+    do panes.clip(w, x + 1, y + 1, width - 2, height - 2)
+    for each in e.top until e.top + rows:
+        if each < e.row_count: do script_row(w, my, f, e, each, left, top + (each - e.top) * f.height) end
+    end
+    do panes.scroll(w, id, x + width - panes.bar() - 1, y + 1, height - 2, e.row_count, rows, e.top)
+    do panes.unclip(w)
+    return false
+end
+
+-- Reading aloud against the clock, to learn a reader's speed. What comes of it is kept only when he says so.
+func time_read(w, my):
+    if settle(w, my) or rows(my) == 0: return end
+    let row = row(my)
+    my.timed = 0
+    if my.timing == -1:
+        if script(my, row).words < 20:
+            do say(my, "Choose a script of twenty words or more to time yourself on.")
+            return
+        end
+        my.timing = w.now
+        do tell(my, "Read the script aloud, the words outside the brackets, and press the button again at the last one.")
+        return
+    end
+    let ms = w.now - my.timing
+    my.timing = -1
+    let words = script(my, row).words
+    let speed = floor((words * 60000 + floor(ms / 2)) / (ms + 1))
+    if speed < 80 or speed > 320:
+        do say(my, concat("That comes to ", speed, " words a minute, which nobody reads: not used."))
+        return
+    end
+    my.timed = speed
+    my.timed_name = show.slowest(my.show, row.talent).0
+    let who = my.timed_name
+    if who == "": who = "everybody without a speed of his own" end
+    do tell(my, concat(words, " words in ", floor(ms / 1000), " seconds: ", speed, " a minute. Keep that for ", who, "? Until you say so, nothing changes."))
+end
+
+-- Keep the speed that was measured, or not.
+func keep_timed(my, keep):
+    if my.timed == 0: return end
+    let speed = my.timed
+    my.timed = 0
+    if not keep:
+        do say(my, "Not kept: the speed stays as it was.")
+        return
+    end
+    do show.set_speed(my.show, my.timed_name, speed)
+    do touch(my)
+    let who = my.timed_name
+    if who == "": who = "Everybody without a speed of his own" end
+    do say(my, concat(who, " now reads ", speed, " a minute."))
+end
+
+func faster(w, my, by):
+    if settle(w, my) or rows(my) == 0: return end
+    let name, speed = show.slowest(my.show, row(my).talent)
+    do show.set_speed(my.show, name, speed + by)
+    do touch(my)
+end
+
+-- Shows: opening, making, saving --------------------------------------------------------------------------------------------
+
+func save(my, ms):
+    let i = cell_in(my)
+    let saved = keep.save(my.keep, my.show, saved_run(my), ms, my.second)
+    do cell_out(my, i)
+    if not saved: return false end
+    my.leaving = false
+    -- What was said of a save that failed is not so any more.
+    if text.begins(my.said, "NOT SAVED") or text.begins(my.said, "Not left"): do say(my, "") end
+    if my.keep.note != "":
+        do tell(my, my.keep.note)
+        my.keep.note = ""
+    end
+    return true
+end
+
+-- Whether the show that is open can be left: everything is in its file.
+func put_away(w, my):
+    do settle(w, my)
+    -- A rehearsal ends when its show is left: nothing of it is kept, and the pages are numbered as they stand.
+    if my.run.on and my.run.rehearsal:
+        my.run = my.before
+        do number(my)
+        do touch(my)
+    end
+    if my.touched: do note(w, my) end
+    if not my.keep.changed: return true end
+    if save(my, w.now): return true end
+    do tell(my, concat("Not left, for this show could not be saved: ", my.keep.trouble, "."))
+    return false
+end
+
+-- Put a show that was read on the desk. "" or why it cannot be.
+func take_in(w, my, news, run):
+    for x in news.texts:
+        if not panes.edit_set(my.probe, x.bytes, x.size): return "one of its scripts has more than 32,000 letters, or signs that are no letters" end
+    end
+    for k in 0 until count(my.bound): do set(my.bound, k, -1) end
+    my.show = news
+    my.run = run
+    if news.date == 0: news.date = my.day end
+    do shorten(my.steps, 0)
+    do shorten(my.undone, 0)
+    -- A page number that was cut along means nothing in another show.
+    for held in my.held: held.row.page = "" end
+    my.editing = -1
+    my.fresh = -1
+    my.filling = -1
+    my.nudging = -1
+    my.timing = -1
+    my.timed = 0
+    my.late = -1
+    do choose(my, 0)
+    do lock_words(my)
+    return ""
+end
+
+-- Open a show of the folder. "" or why not; the one that was open stays then.
+func open(w, my, name):
+    if not put_away(w, my): return my.said end
+    let k = my.keep
+    let spare = keep.lock(k, name)
+    if spare == -11: return concat("\"", keep.stem(name), "\" is open in another window.") end
+    if linux.is_error(spare): return concat("\"", keep.stem(name), "\" cannot be opened: ", keep.reason(spare), ".") end
+    let trouble, content = keep.read(k, name)
+    let stood = content
+    let kept, newest, tail, serial = keep.spare_last(spare)
+    let there = k.next.state.exists
+    if trouble == "" and not there and kept == "": trouble = concat("is not there: no such show in ", k.folder) end
+    if trouble != "":
+        do keep.unlock(k, name, spare)
+        return concat("\"", keep.stem(name), "\" ", trouble, ".")
+    end
+    let back = kept != "" and kept != content
+    let other = ""
+    if back and there:
+        -- Both have something: what was typed counts, and a file that was changed later is kept beside it.
+        if linux.fstat(spare, k.stat) == 0:
+            let typed = linux.u64(k.stat, 88)
+            if keep.there(k, name) and linux.u64(k.stat, 88) > typed + 1:
+                other = keep.free(k, concat(keep.stem(name), " - other version"))
+                let b = new_buffer()
+                do extend(b, content)
+                let r = keep.put(k, other, b)
+                if r != 0 and r != 1:
+                    do keep.unlock(k, name, spare)
+                    return concat("\"", keep.stem(name), "\" is not opened: it was changed in two places, and there is no keeping both: ", keep.reason(r), ".")
+                end
+            end
+        end
+    end
+    if back:
+        content = kept
+    else:
+        newest = 0
+        tail = 0
+    end
+    let ok, news, run = show.parse(content)
+    let why = "it is no rundown: no line in it starts with show: or >>>"
+    if ok: why = take_in(w, my, news, run) end
+    if why != "":
+        do keep.unlock(k, name, spare)
+        return concat("\"", keep.stem(name), "\" is not opened: ", why, ".")
+    end
+    do keep.leave(k)
+    do keep.take(k, name, spare, newest, tail, serial)
+    k.saved = -1
+    do keep.remember(k, stood, back)
+    do tell(my, news.complaint)
+    if back:
+        do tell(my, "The program ended last time before the last words were saved. They are here.")
+        if there and other == "": do tell(my, "The program ended last time before the last words were saved. They are here; the file as it was goes into Earlier copies.") end
+        if other != "": do tell(my, concat("What was typed last is here; the file, which was changed after that, is kept as \"", other, "\".")) end
+        do touch(my)
+    end
+    do resume(my)
+    do panes.title(w, concat(my.show.name, " – Rundown"))
+    w.focus = at_grid()
+    my.dialog = 0
+    if news.same:
+        -- One time as start and as end is no show: it is asked for, not guessed at.
+        do ask(w, my, false)
+        do put(my.ends, "")
+        w.focus = at_ends()
+        do tell(my, concat("The file of \"", keep.stem(name), "\" gives one time as its start and its end, which is no show. Give it an end; until then a half hour stands in."))
+    end
+    return ""
+end
+
+-- A show that was on the air when the program ended goes on, unless that is long ago.
+func resume(my):
+    if not my.run.on: return end
+    do read_clock(my)
+    if my.now > my.show.start + show.slot(my.show) + 3600 or my.run.off != show.none():
+        my.run.on = false
+        my.run.current = -1
+        do touch(my)
+    else:
+        do tell(my, "This show was on the air when the program ended, and it still is: Space takes the next row.")
+        do times(my)
+        if my.t.current != -1: do choose(my, my.t.current) end
+    end
+end
+
+-- Another program changed the file while nothing here waited to be saved: take it as it is now. What was typed here and is
+-- not in it, for that program may have had an older text of the show, goes into Earlier copies first.
+func reload(w, my):
+    let k = my.keep
+    let trouble, content = keep.read(k, k.name)
+    if trouble != "" or not k.next.state.exists: return end
+    -- Only its date was touched, by a copy or a backup: then there is nothing to take, and undo stays.
+    let b = new_buffer()
+    do show.write_file(b, my.show, saved_run(my))
+    if freeze(b) == content:
+        do keep.swap(k)
+        return
+    end
+    let ok, news, run = show.parse(content)
+    let place = where(w, my)
+    let mine = k.mine
+    let why = "it is no rundown any more"
+    if ok:
+        why = ""
+        if mine:
+            let r = keep.earlier(k, b, buffer_length(b), "as it was here", my.second)
+            if r != 0: why = keep.reason(r) end
+        end
+        if why == "": why = take_in(w, my, news, run) end
+    end
+    if why != "":
+        -- What is here goes back into the file, and what the other program wrote is kept beside it.
+        do touch(my)
+        return
+    end
+    do keep.swap(k)
+    do keep.remember(k, content, true)
+    do back_to(w, my, place)
+    do panes.title(w, concat(my.show.name, " – Rundown"))
+    do tell(my, "Another program changed this show's file. Here it is as it is now.")
+    if mine: do tell(my, "Another program changed this show's file. Here it is as it is now; as it was here, it is in Earlier copies.") end
+    if news.complaint != "": do tell(my, news.complaint) end
+end
+
+-- Where he is at work: the row and, when he writes, its script and the cursor's place there.
+record Place:
+    row: int
+    slug: string
+    writing: bool
+    script: string
+    cursor: int
+end
+
+func where(w, my):
+    if rows(my) == 0: return Place(0, "", false, "", 0) end
+    let row = row(my)
+    let writing = w.focus == at_script()
+    let script = ""
+    let cursor = 0
+    if writing:
+        let e = edit(my, row)
+        script = text.of(panes.edit_bytes(e), 0, panes.edit_length(e))
+        cursor = e.text.state.cursor
+    end
+    return Place(chosen(my), row.slug, writing, script, cursor)
+end
+
+-- Back to that place when the rows were read anew: the same row, or the nearest one of that name; and in its script the
+-- place that has the same words before it, or else the same words behind it, or else the end. A row that is gone has no
+-- script to go on in: then the keyboard goes to the rundown.
+func back_to(w, my, place):
+    let at = -1
+    for i, row in my.show.rows:
+        if row.slug == place.slug and (at == -1 or apart(i, place.row) < apart(at, place.row)): at = i end
+    end
+    if at == -1:
+        do choose(my, place.row)
+        if place.writing: w.focus = at_grid() end
+        return
+    end
+    do choose(my, at)
+    if not place.writing: return end
+    let x = script(my, row(my))
+    let cursor = place.cursor
+    let rest = count(place.script) - cursor
+    let same = cursor <= x.size
+    let p = 0
+    while same and p < cursor:
+        same = buffer_get(x.bytes, p) == get(place.script, p)
+        p = p + 1
+    end
+    if not same:
+        cursor = x.size
+        same = rest <= x.size
+        p = 0
+        while same and p < rest:
+            same = buffer_get(x.bytes, x.size - rest + p) == get(place.script, place.cursor + p)
+            p = p + 1
+        end
+        if same: cursor = x.size - rest end
+    end
+    let e = edit(my, row(my))
+    do text_buffer.seek(e.text, cursor)
+    e.anchor = -1
+    e.follow = true
+end
+
+-- A cell that is being typed in goes along as part of its row whenever the show is written, so that it is not lost
+-- for want of an Enter: its row with the cell in it takes the row's place, and cell_out puts the row back. A new
+-- row that has nothing in it is left out. Gives the row's place, -1 when no cell is open or what stands in it will not
+-- do, and -2 and less for the place of one that was left out.
+func cell_in(my):
+    if my.editing == -1: return -1 end
+    let i = show.place(my.show, my.editing)
+    if i == -1: return -1 end
+    let was = get(my.show.rows, i)
+    let row = show.copy(was)
+    if cell_row(my, row, field_text(my.cell)) != "": return -1 end
+    do shorten(my.aside, 0)
+    do add(my.aside, was)
+    if row.id == my.filling and blank(my, row):
+        do remove(my.show.rows, i)
+        return -2 - i
+    end
+    do set(my.show.rows, i, row)
+    return i
+end
+
+func cell_out(my, i):
+    if i >= 0: do set(my.show.rows, i, get(my.aside, 0)) end
+    if i < -1: do insert(my.show.rows, -2 - i, get(my.aside, 0)) end
+end
+
+-- Something changed: into the spare with the show, at once.
+func note(w, my):
+    my.touched = false
+    let i = cell_in(my)
+    do keep.change(my.keep, my.show, saved_run(my), w.now, my.second)
+    do cell_out(my, i)
+end
+
+-- The dialog for a show's name, date and times: for the one that is open, or for a new one.
+func ask(w, my, making):
+    do settle(w, my)
+    my.dialog = 1
+    my.making = making
+    my.problem = ""
+    my.base = 0
+    my.span = show.slot(my.show)
+    my.ended = false
+    let b = new_buffer()
+    my.date = my.show.date
+    if making:
+        my.date = my.day
+        if my.show.date >= my.day and not my.show.practice: my.date = my.show.date + 1 end
+        -- Nobody wants the made-up stories in a show of his own.
+        if my.show.practice: my.base = 2 end
+    end
+    do put(my.name, my.show.name)
+    if making and my.show.practice: do put(my.name, "") end
+    do show.put_clock(b, my.show.start, my.twelve, true)
+    do put(my.begins, freeze(b))
+    do shorten(b, 0)
+    do show.put_clock(b, my.show.finish, my.twelve, true)
+    do put(my.ends, freeze(b))
+    do set(my.menu_base, 0, concat("The rows of ", my.show.name, ", without scripts"))
+    do set(my.menu_base, 1, concat("All of ", my.show.name, ", scripts too"))
+    do panes.edit_all(my.name)
+    w.focus = at_name()
+end
+
+-- Whether a time of day was typed without its half of the day, by somebody whose clock has twelve hours.
+func half_open(my, words, time): return my.twelve and not show.has_half(words) and time < 46800 and time >= 3600 and get(words, 0) != '0' end
+
+-- A time of day as it is typed: 6, 6:00, 630, 1800, 6 PM. One without AM or PM is taken in the half of the day where
+-- the old one was; but 12 is noon, unless that was in the hour behind midnight. (whether it is one, the time)
+func time(my, words, old):
+    let ok, time = clock.read_time(show.figures(words))
+    if not ok: return (false, 0) end
+    if half_open(my, words, time):
+        time = time % 43200
+        if old >= 43200 or (time < 3600 and old >= 3600): time = time + 43200 end
+    end
+    return (true, time)
+end
+
+-- The end of a show, as it is typed: without AM or PM it is the first such time behind the show's start.
+func end_time(my, words, start):
+    let ok, time = clock.read_time(show.figures(words))
+    if not ok: return (false, 0) end
+    if half_open(my, words, time):
+        let other = (time + 43200) % 86400
+        if (other - start) % 86400 < (time - start) % 86400: time = other end
+    end
+    return (true, time)
+end
+
+-- Another start was typed: the end goes along, so that the show stays as long as it was, until an end is typed too.
+func end_follows(my):
+    if my.ended: return end
+    let ok, start = time(my, field_text(my.begins), my.show.start)
+    if not ok: return end
+    let b = new_buffer()
+    do show.put_clock(b, start + my.span, my.twelve, true)
+    do put(my.ends, freeze(b))
+end
+
+-- What the dialog's fields say: (whether it will do, start, end); my.problem says what is wrong.
+func answers(my):
+    let start_ok, start = time(my, field_text(my.begins), my.show.start)
+    let end_ok, finish = end_time(my, field_text(my.ends), start)
+    my.problem = ""
+    if field_text(my.name) == "": my.problem = "The show needs a name." end
+    if not start_ok: my.problem = "The start is no time of day: write 6 PM or 5:30 PM." end
+    if start_ok and not end_ok: my.problem = "The end is no time of day: write 6:30 PM." end
+    if start_ok and end_ok and start == finish: my.problem = "The end is the same as the start." end
+    return (my.problem == "", start, finish)
+end
+
+-- The rows that must hit a time of day go along when the show goes to another hour. How many there are.
+func shift_hits(rows, by):
+    let n = 0
+    if by == 0: return 0 end
+    for i, old in rows:
+        if old.hit != show.none():
+            let row = show.copy(old)
+            row.hit = (old.hit + by) % 86400
+            do set(rows, i, row)
+            n = n + 1
+        end
+    end
+    return n
+end
+
+func answered(w, my):
+    let ok, start, finish = answers(my)
+    if not ok: return end
+    let name = field_text(my.name)
+    my.dialog = 0
+    w.focus = at_grid()
+    if not my.making:
+        let hits = 0
+        do say(my, "")
+        if start != my.show.start or finish != my.show.finish:
+            do before(my, "Change the show's times")
+            hits = shift_hits(my.show.rows, start - my.show.start)
+        end
+        if hits == 1: do say(my, "The time that a row must hit went along with the show: look at BACK.") end
+        if hits > 1: do say(my, concat("The ", hits, " times that rows must hit went along with the show: look at BACK.")) end
+        my.show.start = start
+        my.show.finish = finish
+        let other = name != my.show.name or my.date != my.show.date
+        my.show.name = name
+        my.show.date = my.date
+        do touch(my)
+        do panes.title(w, concat(name, " – Rundown"))
+        if other and put_away(w, my):
+            let trouble = keep.rename(my.keep, my.show)
+            if trouble != "": do say(my, trouble) end
+        end
+        return
+    end
+    let news = show.new(name, my.date, start, finish)
+    if not my.show.practice or my.base <= 1:
+        news.speed = my.show.speed
+        for i, reader in my.show.readers: do show.set_speed(news, reader, get(my.show.speeds, i)) end
+    end
+    if my.base <= 1:
+        for old in my.show.rows:
+            let script = ""
+            let x = script(my, old)
+            if my.base == 1: script = text.of(x.bytes, 0, x.size) end
+            let row = show.row_like(news, old, script)
+            if my.base == 0: row.ready = false end
+            do add(news.rows, row)
+        end
+        do shift_hits(news.rows, start - my.show.start)
+    elif my.base == 2:
+        do skeleton(news)
+    end
+    let b = new_buffer()
+    do show.number(news, false)
+    do show.write_file(b, news, show.new_run())
+    if not put_away(w, my): return end
+    let file = keep.free(my.keep, keep.name_for(news))
+    let r = keep.put(my.keep, file, b)
+    if r != 0 and r != 1:
+        do tell(my, concat("The new show could not be made: ", keep.reason(r), "."))
+        return
+    end
+    let why = open(w, my, file)
+    if why != "":
+        do tell(my, why)
+        return
+    end
+    do say(my, concat("A new show, kept as \"", file, "\"."))
+    -- He begins to type at once: in the first row that waits for a story, not over one that has a name.
+    for back in 1 until rows(my) + 1:
+        if get(my.show.rows, rows(my) - back).slug == "": do choose(my, rows(my) - back) end
+    end
+end
+
+-- What nearly every half hour has. The rows without a slug wait for their stories, each typed on one line.
+func skeleton(news):
+    let kinds = ["HEADLINES|VO|30", "OPEN|SOT|12", "|READER|20", "|VOSOT|45", "|VO|25", "TEASE 1|TEASE|20", "BREAK 1|BREAK|120", "WEATHER|WX|210", "|VO|25", "TEASE 2|TEASE|15", "BREAK 2|BREAK|120", "|PKG|100", "TEASE 3|TEASE|15", "BREAK 3|BREAK|120", "SPORTS|SPORTS|180", "BREAK 4|BREAK|90", "SEVEN DAY|WX|45", "KICKER|VO|35", "GOODNIGHT|LIVE|15"]
+    for kind in kinds:
+        let est = -1
+        if text.nth(kind, 2, '|') != "": est = text.whole(text.nth(kind, 2, '|')) end
+        do add(news.rows, show.row(news, text.nth(kind, 0, '|'), text.nth(kind, 1, '|'), "", est, ""))
+    end
+end
+
+func ask_open(w, my):
+    do settle(w, my)
+    if my.touched: do note(w, my) end
+    if my.keep.changed: do save(my, w.now) end
+    my.found = keep.list(my.keep)
+    my.dialog = 2
+    my.problem = ""
+    my.list.chosen = 0
+    my.list.top = 0
+    w.focus = at_list()
+end
+
+-- Finding: the text is looked for in slugs, notes, formats, talent and scripts, from row from on and round.
+func ask_find(w, my):
+    do settle(w, my)
+    if rows(my) == 0: return end
+    my.dialog = 4
+    my.problem = ""
+    do panes.edit_all(my.find)
+    w.focus = at_find()
+end
+
+func find_row(my, from):
+    let want = text.upper(field_text(my.find))
+    my.problem = ""
+    if want == "": return end
+    let n = rows(my)
+    for k in 0 until n:
+        let i = (from + k) % n
+        let row = get(my.show.rows, i)
+        let where = ""
+        if has(row.slug, want) or has(text.upper(row.notes), want) or row.format == want or has(row.talent, want): where = "row " end
+        if where == "":
+            let x = script(my, row)
+            if has(text.upper(text.of(x.bytes, 0, x.size)), want): where = "in the script of " end
+        end
+        if where != "":
+            do choose(my, i)
+            my.problem = concat("Found: ", where, row.page, " ", row.slug)
+            return
+        end
+    end
+    my.problem = "Not in this show."
+end
+
+-- Whether something is written in a script: words to read, or a clip with its length. A shell is only the place for it.
+func written(x): return x.words > 0 or x.clips > 0 end
+
+-- Whether a row still waits for its script: not floated, not marked ready, and nothing written.
+func unwritten(my, row): return not show.is_break(row) and not row.floated and not row.ready and not written(script(my, row)) end
+
+-- To the next row that has no script yet, round to the first.
+func next_unwritten(w, my):
+    if settle(w, my): return end
+    let n = rows(my)
+    for k in 1 until n + 1:
+        let i = (chosen(my) + k) % n
+        if unwritten(my, get(my.show.rows, i)):
+            do choose(my, i)
+            w.focus = at_grid()
+            do say(my, concat(named(row(my)), " is not written yet. Enter goes into its script; F6 marks it ready when it needs none."))
+            return
+        end
+    end
+end
+
+func ask_keys(w, my):
+    do settle(w, my)
+    my.dialog = 3
+end
+
+-- How it looks and where the divider stands, for the next time.
+func settings(w, my):
+    let b = new_buffer()
+    do extend(b, "look: ")
+    if my.dark: do extend(b, "dark") else: do extend(b, "light") end
+    do extend(b, "\nletters: ", w.size, "\nclock: ")
+    if my.twelve: do extend(b, "12") else: do extend(b, "24") end
+    do extend(b, "\ngrid: ", my.split, "\n")
+    let r = keep.put(my.keep, ".settings", b)
+    if r != 0 and r != 1: do tell(my, concat("The settings could not be saved: ", keep.reason(r), ".")) end
+end
+
+func read_settings(my, content):
+    let size = 16
+    for line in text.split_lines(content):
+        if line == "look: light": my.dark = false end
+        if line == "clock: 24": my.twelve = false end
+        if text.begins(line, "letters: ") and text.is_whole(slice(line, 9, count(line))): size = text.whole(slice(line, 9, count(line))) end
+        if text.begins(line, "grid: ") and text.is_whole(slice(line, 6, count(line))): my.split = text.whole(slice(line, 6, count(line))) end
+    end
+    if my.split < 150 or my.split > 850: my.split = 630 end
+    if size < 10 or size > 40: size = 16 end
+    return size
+end
+
+-- What to say when he quits and the show cannot be saved: why, and what of it is kept all the same.
+func not_saved(my):
+    let k = my.keep
+    let b = new_buffer()
+    do extend(b, "NOT SAVED: ", k.trouble, ". ")
+    if k.held:
+        do extend(b, "Quit once more to leave all the same; what you typed is kept aside and comes back.")
+    elif k.held_to != 0:
+        do extend(b, "Kept aside is what you typed up to ")
+        do show.put_clock(b, k.held_to, my.twelve, true)
+        do extend(b, ": quit once more, and what came after that is lost.")
+    else:
+        do extend(b, "IT IS KEPT NOWHERE ELSE: quit once more, and what you typed since the last save is lost.")
+    end
+    return freeze(b)
+end
+
+func quit(w, my):
+    if my.run.on and my.run.rehearsal:
+        my.leave_at = w.now
+        do leave(w, my)
+    end
+    if my.run.on and my.run.current != -1 and (my.quit_at == -1 or w.now - my.quit_at > 4000):
+        my.quit_at = w.now
+        w.closing = false
+        do say(my, "A row is on the air. Once more within four seconds closes the program; started again, the show goes on.")
+        return
+    end
+    let first = not my.leaving
+    my.leaving = true
+    my.keep.parted = false
+    if not put_away(w, my) and first:
+        w.closing = false
+        do tell(my, not_saved(my))
+        return
+    end
+    if my.keep.parted:
+        -- Another program's version was put aside at this very moment: he is told before the window goes.
+        my.keep.parted = false
+        w.closing = false
+        do tell(my, concat(my.said, " Quit once more to close."))
+        return
+    end
+    do keep.leave(my.keep)
+    do panes.close(w)
+end

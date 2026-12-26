@@ -1,0 +1,1859 @@
+use utf8, text, clock
+
+-- A news show as a rundown: its rows and scripts, its times, and the plain text file it is kept in. No window here:
+-- the program that has one hands in what time it is.
+--
+-- Lengths and times are whole seconds. A time counts from the midnight before the show and is never wrapped, so
+-- five past midnight in a show that starts at 23:50 is 86700; only what writes a time for people wraps it.
+
+-- One row. est is the length that was typed, or -1. script is a place in the show's texts. hit is the time of day
+-- at which it must start, when that was typed, or none(). A row in show.rows is never changed: a changed copy
+-- takes its place, so an array kept from before is the show as it was, for undo. Only page, and the number of a
+-- break, are written into it, for they are worked out from where it stands; put_back sets them right when rows
+-- from before come back while the numbers stand still.
+record Row:
+    id: int
+    page: string
+    slug: string
+    format: string
+    talent: string
+    est: int
+    floated: bool
+    ready: bool
+    notes: string
+    script: int
+    hit: int
+end
+
+-- A script: size bytes of bytes, and what measure found there: the words to read, and the seconds of the clips.
+-- own is the buffer that is its alone; bytes is another one while a page to write on has it (desk.herb).
+record ShowText:
+    bytes: buffer
+    size: int
+    words: int
+    clips: int
+    own: buffer
+end
+
+-- finish is a time of day, as start is; at or before start it is the next day's. speed is the words a minute of a
+-- reader who has none of his own in readers and speeds. extra holds lines of the file's head that are not ours.
+-- complaint says what was not understood when the file was read. practice: it is the made-up show to try things on.
+-- same: its file gave one time as start and as end, which is no show; a half hour stands in until he says.
+record Show:
+    name: string
+    date: int
+    start: int
+    finish: int
+    speed: int
+    readers: array(string)
+    speeds: array(int)
+    locked: bool
+    rows: array(Row)
+    texts: array(ShowText)
+    next: int
+    practice: bool
+    extra: string
+    complaint: string
+    same: bool
+end
+
+-- The show against the clock. order holds the ids of the rows that were taken, in turn; took, due and ran are kept by
+-- id: when a row began, when it had to begin as things stood then, and how long it ran (-1 while it still runs).
+-- current is the row on the air, or -1. off is when the show went off. shift is how far a rehearsal's clock is from
+-- the real one. day is the date whose midnight the times count from.
+record Run:
+    on: bool
+    rehearsal: bool
+    shift: int
+    day: int
+    current: int
+    off: int
+    order: array(int)
+    took: array(int)
+    due: array(int)
+    ran: array(int)
+end
+
+-- What times works out, row by row. state: 0 to come, 1 floated, 2 aired, 3 on the air, 4 skipped. plan is
+-- what a row should take, counts what it takes as things stand. over is above zero when the show ends too late.
+-- heavy is, for a row to come that must hit a time, how much the rows since the one before it that must are over
+-- (below zero: light), and none() for the others; tail is the same for the rows behind the last such row, up to
+-- the end; pins is how many there are. The parts add up to over.
+record Times:
+    state: array(int)
+    plan: array(int)
+    counts: array(int)
+    front: array(int)
+    back: array(int)
+    heavy: array(int)
+    total: int
+    breaks: int
+    off: int
+    finish: int
+    over: int
+    current: int
+    next: int
+    tail: int
+    pins: int
+end
+
+-- No time at all, where 0 and numbers below it are times.
+func none(): return -1000000000 end
+
+func text_of(s):
+    let b = new_buffer()
+    do extend(b, s)
+    let x = ShowText(b, count(s), 0, 0, b)
+    do measure(x)
+    return x
+end
+
+func new(name, date, start, finish):
+    return Show(name, date, start, finish, 160, new_array(string), new_array(int), false, new_array(Row), new_array(ShowText), 0, false, "", "", false)
+end
+
+func new_run():
+    return Run(false, false, 0, 0, -1, none(), new_array(int), new_array(int), new_array(int), new_array(int))
+end
+
+func new_times():
+    return Times(new_array(int), new_array(int), new_array(int), new_array(int), new_array(int), new_array(int), 0, 0, 0, 0, 0, -1, -1, 0, 0)
+end
+
+-- A new row with a script of its own, not in the rows yet.
+func row(show, slug, format, talent, est, script):
+    do add(show.texts, text_of(script))
+    let row = Row(show.next, "", slug, format, talent, est, false, false, "", count(show.texts) - 1, none())
+    show.next = show.next + 1
+    return row
+end
+
+func copy(r): return Row(r.id, r.page, r.slug, r.format, r.talent, r.est, r.floated, r.ready, r.notes, r.script, r.hit) end
+
+-- A row like r, with an id and a script of its own; not in the rows yet, and without a page.
+func row_like(show, r, script):
+    let row = row(show, r.slug, r.format, r.talent, r.est, script)
+    row.floated = r.floated
+    row.ready = r.ready
+    row.notes = r.notes
+    row.hit = r.hit
+    return row
+end
+
+func place(show, id):
+    for i, row in show.rows:
+        if row.id == id: return i end
+    end
+    return -1
+end
+
+func is_break(row): return row.format == "BREAK" end
+
+-- The formats there are. A show may have others of its own.
+func formats(): return ["READER", "VO", "VOSOT", "SOT", "PKG", "LIVE", "WX", "SPORTS", "TEASE", "BREAK"] end
+
+-- Words and lengths --------------------------------------------------------------------------------------------------
+
+-- Whether a character makes a run of them a word: a letter or a digit does, a lone dash or a tick does not.
+func wordly(cp):
+    if cp < 128: return (cp >= '0' and cp <= '9') or (cp >= 'A' and cp <= 'Z') or (cp >= 'a' and cp <= 'z') end
+    if cp < 192: return cp == 170 or cp == 178 or cp == 179 or cp == 181 or cp == 185 or cp == 186 or (cp >= 188 and cp <= 190) end
+    if cp == 215 or cp == 247: return false end
+    return not (cp >= 8192 and cp < 11264) and not (cp >= 12288 and cp < 12352) and cp < 126976
+end
+
+-- Where the cue ends whose [ stands at p: behind its ], or, when none comes before the next [, at the end of its
+-- line, so that a bracket still being typed does not swallow the script.
+func cue_end(b, p, size):
+    let line = -1
+    let q = p + 1
+    while q < size:
+        let c = buffer_get(b, q)
+        if c == ']': return q + 1 end
+        if c == '[': break end
+        if c == '\n' and line == -1: line = q end
+        q = q + 1
+    end
+    if line != -1: return line end
+    return q
+end
+
+-- The length written at p, :12 or 1:30 or 1:02:30: (seconds or -1, where the figures and colons end). :90 is a minute and a
+-- half, as it is said; 1:90 is nothing.
+func length_at(b, p, stop):
+    let q = p
+    let seconds = 0
+    let digits = 0
+    let colons = 0
+    let good = true
+    while q < stop:
+        let c = buffer_get(b, q)
+        if c == ':':
+            if colons > 0 and digits != 2: good = false end
+            colons = colons + 1
+            digits = 0
+        elif c >= '0' and c <= '9':
+            digits = digits + 1
+            if digits > 4: good = false end
+        else:
+            break
+        end
+        q = q + 1
+    end
+    if not good or colons == 0 or colons > 2 or digits != 2: return (-1, q) end
+    let alone = colons == 1 and buffer_get(b, p) == ':'
+    -- The figures again, now that their shape is right.
+    let part = 0
+    let parts = 0
+    let i = p
+    while i <= q:
+        let c = ':' + 0
+        if i < q: c = buffer_get(b, i) + 0 end
+        if c == ':':
+            if parts > 0 and part >= 60 and not alone: return (-1, q) end
+            seconds = seconds * 60 + part
+            part = 0
+            parts = parts + 1
+        else:
+            part = part * 10 + c - '0'
+        end
+        i = i + 1
+    end
+    if colons == 2 and buffer_get(b, p) == ':': return (-1, q) end
+    return (seconds, q)
+end
+
+-- Whether the word that ends in front of s is this one, small or capital.
+func word_ends(b, s, word):
+    let from = s - count(word)
+    if from < 0: return false end
+    for i in 0 until count(word):
+        if (buffer_get(b, from + i) | 32) != (get(word, i) | 32): return false end
+    end
+    return from == 0 or not wordly(buffer_get(b, from - 1))
+end
+
+-- Whether AM or PM stands behind q, with or without points and blanks.
+func half_behind(b, q, stop):
+    while q < stop and buffer_get(b, q) == ' ': q = q + 1 end
+    if q + 1 >= stop: return false end
+    let half = (buffer_get(b, q) | 32)
+    let m = q + 1
+    if buffer_get(b, m) == '.' and m + 1 < stop: m = m + 1 end
+    if (half != 'a' and half != 'p') or (buffer_get(b, m) | 32) != 'm': return false end
+    return m + 1 >= stop or not wordly(buffer_get(b, m + 1))
+end
+
+-- What stands in front of a length at p, over blanks and a colon: where that ends.
+func before(b, p):
+    while p > 0 and (buffer_get(b, p - 1) == ' ' or buffer_get(b, p - 1) == ':'): p = p - 1 end
+    return p
+end
+
+-- Whether the length at p has the word IN, or OUT, in front, as in IN 4:12 or IN TC 4:12; a LEAD-IN is a word of its own.
+func tape_word(b, p, word):
+    let s = before(b, p)
+    if s == p: return false end
+    if word_ends(b, s, "tc"): s = before(b, s - 2) end
+    if not word_ends(b, s, word): return false end
+    let at = s - count(word)
+    return at == 0 or buffer_get(b, at - 1) != '-'
+end
+
+-- Where the length begins that a dash or TO joins to the one that ends at q, 4:12-4:24, or -1.
+func joined(b, q, stop):
+    while q < stop and buffer_get(b, q) == ' ': q = q + 1 end
+    if text.starts(b, q, stop, "–") or text.starts(b, q, stop, "—"):
+        q = q + 3
+    elif text.starts(b, q, stop, "-"):
+        q = q + 1
+    elif q + 2 < stop and (buffer_get(b, q) | 32) == 't' and (buffer_get(b, q + 1) | 32) == 'o' and buffer_get(b, q + 2) == ' ':
+        q = q + 2
+    else:
+        return -1
+    end
+    while q < stop and buffer_get(b, q) == ' ': q = q + 1 end
+    if q >= stop or length_at(b, q, stop).0 == -1: return -1 end
+    return q
+end
+
+-- Whether the length that stands from p to q in a cue may be a clip's: :12, 1:05 or 12:30. One with two colons, 6:10:30, is a
+-- time of day and counts for nothing.
+func is_clip(b, p, q):
+    if q - p > 5: return false end
+    let colons = 0
+    for i in p until q:
+        if buffer_get(b, i) == ':': colons = colons + 1 end
+    end
+    return colons == 1
+end
+
+-- The seconds of the clips in a cue, from p to its end. A length is a clip's, but not with AM or PM behind it, or AT or HIT
+-- before it; and not one that says where on the tape the bite is: behind IN, OUT, TC or @, or on either side of a dash. Where
+-- the cue gives no length of its own such places do, out less in: [SOT IN 4:12 OUT 4:24] is twelve seconds.
+func cue_clips(b, p, stop):
+    let clips = 0
+    let between = 0
+    let begins = -1
+    let joined = false
+    while p < stop:
+        let c = buffer_get(b, p) + 0
+        if c == ':' or (c >= '0' and c <= '9'):
+            let seconds, next = length_at(b, p, stop)
+            if c == ':' and seconds == -1:
+                -- TRT:1:32 is a word, a colon and a length; SOT:12 was read as one above.
+                p = p + 1
+                seconds = length_at(b, p, stop).0
+            end
+            let joins = seconds != -1 and joined(b, next, stop) != -1
+            let s = before(b, p)
+            if seconds == -1:
+                -- (The colon alone of IN: 4:12 is nothing.)
+                if next > p: begins = -1 end
+            elif half_behind(b, next, stop) or (s != p and (word_ends(b, s, "at") or word_ends(b, s, "hit"))):
+                begins = -1
+            elif joined or tape_word(b, p, "out"):
+                if begins != -1 and seconds > begins: between = between + seconds - begins end
+                begins = -1
+            elif joins or tape_word(b, p, "in"):
+                begins = seconds
+            elif s > 0 and (buffer_get(b, s - 1) == '@' or (s != p and word_ends(b, s, "tc"))):
+                begins = -1
+            elif is_clip(b, p, next):
+                clips = clips + seconds
+            end
+            joined = joins
+            p = next
+        elif quote_end(b, p, stop) != -1:
+            p = quote_end(b, p, stop)
+        else:
+            p = p + 1
+        end
+    end
+    if clips == 0: return between end
+    return clips
+end
+
+-- Behind the closing mark of a quotation that opens at p, "so" or “so”, or -1 when none opens there or it is not closed.
+func quote_end(b, p, stop):
+    let straight = buffer_get(b, p) == '"'
+    if not straight and not text.starts(b, p, stop, "“"): return -1 end
+    let q = p + 1
+    while q < stop:
+        if straight and buffer_get(b, q) == '"': return q + 1 end
+        if not straight and text.starts(b, q, stop, "”"): return q + 3 end
+        q = q + 1
+    end
+    return -1
+end
+
+-- Count a script's words and clips. What stands in [brackets] is a cue and is not read; a length in it is a clip, but
+-- not one in quotation marks: OUT: "...HOME BY 5:30" is what is said last. A graphic, [CG: SCORE 21:14], has none.
+func measure(x):
+    let b = x.bytes
+    let words = 0
+    let clips = 0
+    let inside = false
+    let p = 0
+    while p < x.size:
+        let c = buffer_get(b, p) + 0
+        if c == '[':
+            if inside: words = words + 1 end
+            inside = false
+            let stop = cue_end(b, p, x.size)
+            p = p + 1
+            if p + 2 < stop and word_ends(b, p + 2, "cg") and not wordly(buffer_get(b, p + 2)): p = stop end
+            clips = clips + cue_clips(b, p, stop)
+            p = stop
+        elif c == ' ' or c == '\n' or c == '\t':
+            if inside: words = words + 1 end
+            inside = false
+            p = p + 1
+        elif c < 128:
+            if wordly(c): inside = true end
+            p = p + 1
+        else:
+            let cp, next = utf8.decode(b, p, x.size)
+            if cp < 0:
+                next = p + 1
+            elif cp == 160:
+                if inside: words = words + 1 end
+                inside = false
+            elif wordly(cp):
+                inside = true
+            end
+            p = next
+        end
+    end
+    if inside: words = words + 1 end
+    x.words = words
+    x.clips = clips
+end
+
+-- The words of a part of a script, for timing a marked piece: (words, seconds of clips).
+func measure_part(whole, part, from, stop):
+    do shorten(part.bytes, 0)
+    for p in from until stop: do append(part.bytes, buffer_get(whole, p)) end
+    part.size = stop - from
+    do measure(part)
+end
+
+func reads_in(words, clips, speed): return floor((words * 60 + speed - 1) / speed) + clips end
+
+-- A length as it is typed: 90, :90 and 1:30 are the same, 115 is 1:55, :45 is forty-five seconds, and 1.30 will do for
+-- 1:30 on the number block. (whether it is one, seconds)
+func read_length(s):
+    if count(s) == 0 or count(s) > 9: return (false, 0) end
+    let b = new_buffer()
+    let marks = 0
+    for c in s:
+        if c == '.' or c == ':':
+            do append(b, ':')
+            marks = marks + 1
+        elif c >= '0' and c <= '9':
+            do append(b, c)
+        else:
+            return (false, 0)
+        end
+    end
+    if marks == 0:
+        let n = 0
+        for c in s: n = n * 10 + c - '0' end
+        return (n < 10000000, n)
+    end
+    let seconds, stop = length_at(b, 0, buffer_length(b))
+    return (seconds >= 0 and stop == buffer_length(b), seconds)
+end
+
+-- Nobody types a row of a day or more; but a show that was left on the air has run for one, and its file says so.
+func typed_length(s):
+    let ok, seconds = read_length(s)
+    return (ok and seconds < 86400, seconds)
+end
+
+-- The readers --------------------------------------------------------------------------------------------------------
+
+-- The next name in a talent cell from at on, MARA/DELL or MARA & DELL: (where it begins, where it ends, where to go on).
+func name_at(s, at):
+    let n = count(s)
+    while at < n and (get(s, at) == ' ' or get(s, at) == '/' or get(s, at) == ',' or get(s, at) == '&' or get(s, at) == '+'): at = at + 1 end
+    let stop = at
+    while stop < n and get(s, stop) != '/' and get(s, stop) != ',' and get(s, stop) != '&' and get(s, stop) != '+': stop = stop + 1 end
+    let next = stop
+    while stop > at and get(s, stop - 1) == ' ': stop = stop - 1 end
+    return (at, stop, next)
+end
+
+func reader(show, name):
+    for i, reader in show.readers:
+        if reader == name: return i end
+    end
+    return -1
+end
+
+-- Whose speed a row is read at: its reader's, the slower one's when there are two: (his name, words a minute), or the
+-- show's own, ("", words a minute).
+func slowest(show, talent):
+    let name = ""
+    let speed = 0
+    let at = 0
+    while at < count(talent):
+        let from, stop, next = name_at(talent, at)
+        if stop > from:
+            let own = show.speed
+            let i = reader(show, slice(talent, from, stop))
+            if i != -1: own = get(show.speeds, i) end
+            if speed == 0 or own < speed:
+                speed = own
+                name = slice(talent, from, stop)
+            end
+        end
+        at = next + 1
+    end
+    if speed == 0: return ("", show.speed) end
+    return (name, speed)
+end
+
+func speed(show, talent): return slowest(show, talent).1 end
+
+func set_speed(show, name, speed):
+    if speed < 60: speed = 60 end
+    if speed > 400: speed = 400 end
+    if name == "":
+        show.speed = speed
+        return
+    end
+    let i = reader(show, name)
+    if i != -1:
+        do set(show.speeds, i, speed)
+    else:
+        do add(show.readers, name)
+        do add(show.speeds, speed)
+    end
+end
+
+func read(show, row):
+    let x = get(show.texts, row.script)
+    return reads_in(x.words, x.clips, speed(show, row.talent))
+end
+
+-- What a row counts for: nothing when floated, else the length that was typed, else what its script takes.
+func planned(show, row):
+    if row.floated: return 0 end
+    if row.est >= 0: return row.est end
+    return read(show, row)
+end
+
+-- Whether nobody has said how long a row is, in no way.
+func untimed(show, row): return row.est < 0 and read(show, row) == 0 end
+
+-- The times ----------------------------------------------------------------------------------------------------------
+
+func slot(show):
+    if show.finish > show.start: return show.finish - show.start end
+    return show.finish - show.start + 86400
+end
+
+-- The moment meant by the time of day a row must hit: the one within the show, or, when there is none, the one nearest
+-- to it.
+func hit_time(show, time):
+    let after = (time - show.start) % 86400
+    let slot = slot(show)
+    if after <= slot or after - slot < 86400 - after: return show.start + after end
+    return show.start + after - 86400
+end
+
+-- A time of day written in bare figures, 6, 630 or 61030, with its colons: 6:00, 6:30, 6:10:30. Anything else stays.
+func figures(words):
+    let n = count(words)
+    if n == 0 or n > 6: return words end
+    for c in words:
+        if c < '0' or c > '9': return words end
+    end
+    if n <= 2: return concat(words, ":00") end
+    if n <= 4: return concat(slice(words, 0, n - 2), ":", slice(words, n - 2, n)) end
+    return concat(slice(words, 0, n - 4), ":", slice(words, n - 4, n - 2), ":", slice(words, n - 2, n))
+end
+
+-- Whether a time of day was written with its half of the day, AM or P.M.
+func has_half(words):
+    let last = get(words, count(words) - 1)
+    return last == 'm' or last == 'M' or last == '.'
+end
+
+-- A time of day typed for a row that must start then: 6:10:30, 61030, 6:10 PM. One without AM or PM is taken in the
+-- half of the day that lies nearer to the show. (whether it is one, the time)
+func typed_hit(show, words):
+    let ok, time = clock.read_time(figures(words))
+    if not ok: return (false, 0) end
+    if has_half(words): return (true, time) end
+    let middle = show.start + floor(slot(show) / 2)
+    let other = (time + 43200) % 86400
+    if abs(hit_time(show, other) - middle) < abs(hit_time(show, time) - middle): time = other end
+    return (true, time)
+end
+
+func know(run, id):
+    while count(run.took) <= id:
+        do add(run.took, none())
+        do add(run.due, none())
+        do add(run.ran, -1)
+    end
+end
+
+-- Work out all of t. now matters only while the show runs. Nothing is taken from the heap but when there are more
+-- rows than ever before.
+func times(t, show, run, now):
+    let n = count(show.rows)
+    while count(t.state) < n:
+        do add(t.state, 0)
+        do add(t.plan, 0)
+        do add(t.counts, 0)
+        do add(t.front, 0)
+        do add(t.back, 0)
+        do add(t.heavy, 0)
+    end
+    t.finish = show.start + slot(show)
+    t.current = -1
+    t.next = -1
+    let last = -1
+    if run.on:
+        let taken = count(run.order)
+        if taken > 0: last = place(show, get(run.order, taken - 1)) end
+        if run.off == none(): t.current = last end
+    end
+    for i, row in show.rows:
+        do know(run, row.id)
+        let state = 0
+        if run.on and get(run.took, row.id) != none():
+            state = 2
+            if i == t.current: state = 3 end
+        elif row.floated:
+            state = 1
+        elif run.on and (i < last or run.off != none()):
+            state = 4
+        elif t.next == -1:
+            t.next = i
+        end
+        do set(t.state, i, state)
+        let plan = planned(show, row)
+        do set(t.plan, i, plan)
+        if state == 1 or state == 4: plan = 0 end
+        if state == 2: plan = get(run.ran, row.id) end
+        if state == 3 and now - get(run.took, row.id) > plan: plan = now - get(run.took, row.id) end
+        do set(t.counts, i, plan)
+    end
+    let at = show.start
+    if run.on:
+        if now > at: at = now end
+        if t.current != -1: at = get(run.took, get(show.rows, t.current).id) + get(t.counts, t.current) end
+        if run.off != none(): at = run.off end
+    end
+    t.total = 0
+    t.breaks = 0
+    for i, row in show.rows:
+        let state = get(t.state, i)
+        let front = none()
+        if state == 2 or state == 3: front = get(run.took, row.id) end
+        if state == 0:
+            front = at
+            at = at + get(t.counts, i)
+        end
+        do set(t.front, i, front)
+        t.total = t.total + get(t.counts, i)
+        if is_break(row): t.breaks = t.breaks + get(t.counts, i) end
+    end
+    t.off = at
+    t.over = at - t.finish
+    at = t.finish
+    for up in 1 until n + 1:
+        let i = n - up
+        let state = get(t.state, i)
+        let back = none()
+        if state == 0:
+            at = at - get(t.counts, i)
+            -- A row that must hit a time starts then, and the rows above count back from there.
+            let fixed = get(show.rows, i).hit
+            if fixed != none(): at = hit_time(show, fixed) end
+            back = at
+        end
+        if state == 2 or state == 3: back = get(run.due, get(show.rows, i).id) end
+        do set(t.back, i, back)
+    end
+    -- At a row that must hit, the show is so much over by then; what of that the rows before the last such row did
+    -- not bring is the share of the rows between the two.
+    let carried = 0
+    t.pins = 0
+    for i, row in show.rows:
+        let share = none()
+        if get(t.state, i) == 0 and row.hit != none():
+            share = get(t.front, i) - get(t.back, i) - carried
+            carried = carried + share
+            t.pins = t.pins + 1
+        end
+        do set(t.heavy, i, share)
+    end
+    t.tail = t.over - carried
+end
+
+-- On the air ---------------------------------------------------------------------------------------------------------
+
+func start(run, rehearsal, day, shift):
+    run.on = true
+    run.rehearsal = rehearsal
+    run.day = day
+    run.shift = shift
+    run.current = -1
+    run.off = none()
+    do shorten(run.order, 0)
+    do shorten(run.took, 0)
+    do shorten(run.due, 0)
+    do shorten(run.ran, 0)
+end
+
+-- The row on the air ends. A clock that was put back meanwhile does not make it shorter than nothing.
+func end_row(run, now):
+    if run.current == -1: return end
+    let ran = now - get(run.took, run.current)
+    if ran < 0: ran = 0 end
+    do set(run.ran, run.current, ran)
+end
+
+-- Take row place i now: the one before it ends in the same second. t must be worked out for now.
+func take(run, show, t, i, now):
+    let id = get(show.rows, i).id
+    do end_row(run, now)
+    do set(run.took, id, now)
+    do set(run.due, id, get(t.back, i))
+    do set(run.ran, id, -1)
+    do add(run.order, id)
+    run.current = id
+end
+
+func go_off(run, now):
+    do end_row(run, now)
+    run.current = -1
+    run.off = now
+end
+
+-- Take back the last step, a take or going off: the row before is on again, with its own start. False when there
+-- is none.
+func step_back(run):
+    let n = count(run.order)
+    if n == 0: return false end
+    if run.off != none():
+        run.off = none()
+    else:
+        let id = get(run.order, n - 1)
+        do set(run.took, id, none())
+        do set(run.due, id, none())
+        do set(run.ran, id, -1)
+        n = n - 1
+        do shorten(run.order, n)
+    end
+    run.current = -1
+    if n > 0:
+        run.current = get(run.order, n - 1)
+        do set(run.ran, run.current, -1)
+    end
+    return true
+end
+
+-- Page numbers -------------------------------------------------------------------------------------------------------
+
+func block(n):
+    let c = letter('A' + n % 26)
+    if n < 26: return c end
+    return concat(c, c)
+end
+
+-- BREAK, or BREAK and a number: a name that is counted anew when breaks come and go.
+func counted_break(row):
+    if not is_break(row) or not text.begins(row.slug, "BREAK"): return false end
+    if row.slug == "BREAK": return true end
+    if get(row.slug, 5) != ' ' or count(row.slug) == 6: return false end
+    for c in slice(row.slug, 6, count(row.slug)):
+        if c < '0' or c > '9': return false end
+    end
+    return true
+end
+
+-- Give every row its page: the block's letter and its place, a break none. While the numbers are locked only a row
+-- without one gets it: the number before it with a letter behind, A3A.
+func number(show, locked):
+    let block = 0
+    let n = 0
+    let last = ""
+    for i, row in show.rows:
+        if is_break(row):
+            row.page = ""
+            block = block + 1
+            n = 0
+            last = ""
+            if not locked and counted_break(row): row.slug = concat("BREAK ", block) end
+        else:
+            n = n + 1
+            if not locked:
+                row.page = concat(block(block), n)
+            elif row.page == "":
+                row.page = page_between(show, last, block(block))
+            end
+            last = row.page
+        end
+    end
+end
+
+func has_page(show, page):
+    for row in show.rows:
+        if row.page == page: return true end
+    end
+    return false
+end
+
+-- Name the break at a place while the numbers stand still: one above the highest number there is.
+func name_break(show, at):
+    let n = 0
+    for row in show.rows:
+        if counted_break(row) and count(row.slug) > 6 and count(row.slug) < 12:
+            let own = text.whole(slice(row.slug, 6, count(row.slug)))
+            if own > n: n = own end
+        end
+    end
+    let made = get(show.rows, at)
+    made.slug = concat("BREAK ", n + 1)
+end
+
+-- A break whose number another one has by now is a plain BREAK, to be named by name_break.
+func free_break(show, row):
+    if not counted_break(row): return end
+    for each in show.rows:
+        if each.slug == row.slug and each.id != row.id: row.slug = "BREAK" end
+    end
+end
+
+-- Put rows from before back into the show. Numbers may stand still by now, so a row that is there now keeps the page,
+-- or the number of its break, that it has now; one that comes back keeps its own only when no other has it meanwhile.
+func put_back(show, rows, still):
+    for row in rows:
+        let i = place(show, row.id)
+        if i != -1:
+            let now = get(show.rows, i)
+            row.page = now.page
+            if counted_break(row) and counted_break(now): row.slug = now.slug end
+        elif has_page(show, row.page):
+            row.page = ""
+        end
+        if i == -1: do free_break(show, row) end
+    end
+    show.rows = rows
+    if not still: return end
+    for i, row in rows:
+        if is_break(row) and row.slug == "BREAK": do name_break(show, i) end
+    end
+end
+
+-- A free page number behind last, for a new row while the numbers are locked.
+func page_between(show, last, block):
+    let stem = last
+    if stem == "": stem = concat(block, 0) end
+    if get(stem, count(stem) - 1) >= 'A': stem = slice(stem, 0, count(stem) - 1) end
+    for k in 0 until 26:
+        let page = concat(stem, letter('A' + k))
+        if not has_page(show, page): return page end
+    end
+    return concat(stem, "+")
+end
+
+-- A row typed on one line ---------------------------------------------------------------------------------------------
+
+-- What a slug has in common with the other rows of its story: FERRY FIRE of FERRY FIRE-PKG.
+func stem(slug):
+    let at = count(slug)
+    while at > 0:
+        at = at - 1
+        if get(slug, at) == '-': return text.trim(slice(slug, 0, at)) end
+    end
+    return slug
+end
+
+-- Every name that reads in the show: the readers with a speed, and each name in a talent cell.
+func names(show):
+    let names = new_array(string)
+    for reader in show.readers: do add(names, reader) end
+    for row in show.rows:
+        let at = 0
+        while at < count(row.talent):
+            let from, stop, next = name_at(row.talent, at)
+            if stop > from:
+                let name = slice(row.talent, from, stop)
+                if not has(names, name): do add(names, name) end
+            end
+            at = next + 1
+        end
+    end
+    return names
+end
+
+-- MARA, or MARA/DELL when both are known.
+func is_talent(names, content):
+    let any = false
+    let at = 0
+    while at < count(content):
+        let from, stop, next = name_at(content, at)
+        if stop > from:
+            if not has(names, slice(content, from, stop)): return false end
+            any = true
+        end
+        at = next + 1
+    end
+    return any
+end
+
+-- How many of the first n words, from their end, are a known reader's name; 0 when none is. One word at least is
+-- left for the slug.
+func name_words(names, words, n):
+    let best = 0
+    for name in names:
+        let k = text.how_many(name, ' ') + 1
+        if k < n and k > best:
+            if join(slice(words, n - k, n), " ") == name: best = k end
+        end
+    end
+    if best == 0 and n > 1:
+        if is_talent(names, get(words, n - 1)): best = 1 end
+    end
+    return best
+end
+
+func plain_format(word):
+    if word == "VO/SOT" or word == "VO-SOT": return "VOSOT" end
+    if word == "RDR": return "READER" end
+    return word
+end
+
+-- BREAK, BREAK 2:30, BREAK 90, or BREAK and a name of its own. BREAK 2 is only its number, and that it finds itself.
+func typed_break(words):
+    let n = count(words)
+    let est = 120
+    if n > 1:
+        let last = get(words, n - 1)
+        let ok, seconds = typed_length(last)
+        if ok and (seconds > 9 or has(last, ":")):
+            est = seconds
+            n = n - 1
+        end
+    end
+    if n == 2:
+        if text.is_whole(get(words, 1)): n = 1 end
+    end
+    let slug = "BREAK"
+    if n > 1: slug = join(slice(words, 0, n), " ") end
+    return (slug, "BREAK", "", est)
+end
+
+-- Whether a line that was typed is a break's: BREAK first, but not BREAK IN AT THE BANK, and not with a format behind the
+-- words that follow, as in BREAK DOWN ON 9 VO DELL 25.
+func is_break_line(formats, words):
+    if get(words, 0) != "BREAK": return false end
+    let n = count(words)
+    if n > 2 and get(words, 1) == "IN": return false end
+    for i in 2 until n:
+        if has(formats, plain_format(get(words, i))): return false end
+    end
+    return true
+end
+
+-- A whole row typed on one line, BRIDGE TOLL VOSOT MARA 45: (slug, format, talent, est or -1). text is in capitals,
+-- formats are the formats known. The last word that is a format parts the line: before it stands the slug, behind it
+-- the talent and the length, in either order. A name that is new here is taken too, but not behind LIVE without a
+-- length, for LIVE MUSIC may be a slug: there it must be known, or have an @ in front. With no format only the end
+-- is looked at: a length, and before it a name that is known. A number without a colon is a length only behind a
+-- format or a name, so TEASE 1 and ROUTE 9 stay slugs; and the first word is always the slug's. Only WX is both by itself:
+-- WX FINN 3:30.
+func typed_row(show, formats, content):
+    let words = text.words(content)
+    let n = count(words)
+    if n == 0: return ("", "", "", -1) end
+    if is_break_line(formats, words): return typed_break(words) end
+    let names = names(show)
+    let most = n
+    if get(words, 0) == "WX": most = n + 1 end
+    for back in 1 until most:
+        let p = n - back
+        let format = plain_format(get(words, p))
+        if has(formats, format) and format != "BREAK":
+            let length = -1
+            let behind = new_array(string)
+            for i in p + 1 until n:
+                let ok, seconds = typed_length(get(words, i))
+                if ok and length == -1: length = seconds else: do add(behind, get(words, i)) end
+            end
+            let who = join(behind, " ")
+            let sure = who == "" or is_talent(names, who)
+            if count(who) > 1:
+                if get(who, 0) == '@':
+                    who = slice(who, 1, count(who))
+                    sure = true
+                end
+            end
+            if sure or length != -1 or (count(behind) < 3 and format != "LIVE" and p > 0):
+                if p == 0: p = 1 end
+                return (join(slice(words, 0, p), " "), format, who, length)
+            end
+        end
+    end
+    let est = -1
+    let talent = ""
+    if n > 1:
+        let last = get(words, n - 1)
+        let ok, seconds = typed_length(last)
+        let marked = has(last, ":") or has(last, ".")
+        if not marked and n > 2:
+            marked = get(get(words, n - 2), 0) == '@' or name_words(names, words, n - 1) > 0
+        end
+        if ok and marked:
+            est = seconds
+            n = n - 1
+        end
+    end
+    if n > 1:
+        let end_word = get(words, n - 1)
+        let known = name_words(names, words, n)
+        if get(end_word, 0) == '@' and count(end_word) > 1:
+            talent = slice(end_word, 1, count(end_word))
+            n = n - 1
+        elif known > 0 and est != -1:
+            talent = join(slice(words, n - known, n), " ")
+            n = n - known
+        end
+    end
+    return (join(slice(words, 0, n), " "), "", talent, est)
+end
+
+-- What to float ---------------------------------------------------------------------------------------------------------
+
+-- Up to three ways to get off on time, the best first. Float a row or one or two stories when over. Bring a row or
+-- story back when under. A story is the rows that stand together under one name, FERRY
+-- FIRE-INTRO, -PKG and -TAG. from to upto are the rows of the first story, more to most those of the second, or -1;
+-- left is what the over would be then. firsts, lasts and sums are the stories it chose from. Its arrays are made once.
+-- Rows that must hit a time part the show into stretches, each with its own over: what is floated behind such a row does
+-- not help the break before it. The offers are for the first stretch that is heavy, from row begin to before row close,
+-- and need is how much it is over; below zero need is the whole show's, and a story comes back where there is room for it.
+record Offers:
+    from: array(int)
+    upto: array(int)
+    more: array(int)
+    most: array(int)
+    left: array(int)
+    score: array(int)
+    firsts: array(int)
+    lasts: array(int)
+    sums: array(int)
+    -- For a spare row, the start of its story. Otherwise -1. tags counts the leading tag offers.
+    story: array(int)
+    tags: int
+    begin: int
+    close: int
+    need: int
+end
+
+func new_offers(): return Offers(new_array(int), new_array(int), new_array(int), new_array(int), new_array(int), new_array(int), new_array(int), new_array(int), new_array(int), new_array(int), 0, 0, 0, 0) end
+
+-- What a row takes when it is in the show, floated or not.
+func duration(show, row):
+    if row.est >= 0: return row.est end
+    return read(show, row)
+end
+
+-- Whether a row is one a producer would think of floating: not a break, a tease or the weather.
+func cuttable(row): return not is_break(row) and row.format != "TEASE" and row.format != "WX" end
+
+-- Whether a text has these words in it, small or capital. (For the heap's sake not by text.upper: this is asked at
+-- every key.)
+func says(content, words):
+    for i in 0 until count(content) - count(words) + 1:
+        let k = 0
+        while k < count(words) and (get(content, i + k) | 32) == (get(words, k) | 32): k = k + 1 end
+        if k == count(words): return true end
+    end
+    return false
+end
+
+-- What speaks for floating a story, below zero, or against it: its own note says CAN BE CUT or CAN CUT; or it is the
+-- first of its block and the same reader goes on behind it, as in SPORTS OPEN, which is his hello.
+func offer_word(show, from, upto):
+    for i in from until upto + 1:
+        if get(show.rows, i).floated: continue end
+        let notes = get(show.rows, i).notes
+        if says(notes, "can be cut") or says(notes, "can cut"): return -60 end
+    end
+    let i = from - 1
+    while i >= 0 and get(show.rows, i).floated: i = i - 1 end
+    if i >= 0:
+        if not is_break(get(show.rows, i)): return 0 end
+    end
+    i = upto + 1
+    while i < count(show.rows) and get(show.rows, i).floated: i = i + 1 end
+    if i == count(show.rows): return 0 end
+    let next = get(show.rows, i)
+    if is_break(next) or next.talent == "" or next.talent != get(show.rows, upto).talent: return 0 end
+    return 40
+end
+
+-- Whether one of these words, small or capital, stands in a text as a word: OPEN in COLD OPEN, but not in REOPENS.
+func has_word(content, word):
+    for i in 0 until count(content) - count(word) + 1:
+        let k = 0
+        while k < count(word) and (get(content, i + k) | 32) == (get(word, k) | 32): k = k + 1 end
+        if k == count(word):
+            let free = i == 0 or not wordly(get(content, i - 1))
+            if free and i + k < count(content): free = not wordly(get(content, i + k)) end
+            if free: return true end
+        end
+    end
+    return false
+end
+
+-- The last row at the top that nobody floats to save time: the open, the headlines and teases there, and the first story
+-- behind them, which is the lead. -1 when the show has none.
+func lead_end(show):
+    let i = 0
+    let last = -1
+    while i < count(show.rows):
+        let row = get(show.rows, i)
+        if is_break(row): return last end
+        if not row.floated:
+            last = i
+            let opens = row.format == "TEASE" or has_word(row.slug, "open") or has_word(row.slug, "headlines") or has_word(row.slug, "headline")
+            if not opens:
+                while last + 1 < count(show.rows) and stem(get(show.rows, last + 1).slug) == stem(row.slug): last = last + 1 end
+                return last
+            end
+        end
+        i = i + 1
+    end
+    return last
+end
+
+-- How many of these rows are marked ready: written, read through, and not what goes first.
+func ready_rows(show, from, upto):
+    let n = 0
+    for i in from until upto + 1:
+        if not get(show.rows, i).floated and get(show.rows, i).ready: n = n + 1 end
+    end
+    return n
+end
+
+-- What changes on a click. When floating a story, a row already out costs nothing.
+func sum(show, from, upto):
+    let sum = 0
+    let back = get(show.rows, from).floated
+    for i in from until upto + 1:
+        let row = get(show.rows, i)
+        if row.floated == back: sum = sum + duration(show, row) end
+    end
+    return sum
+end
+
+func offer_put(o, show, a, b, left, score):
+    -- Tags that do it alone stand first. Within each group the usual score decides.
+    let at = count(o.score)
+    let floor = o.tags
+    let from = get(o.firsts, a)
+    let story = get(o.story, from)
+    let row = get(show.rows, from)
+    let tag = story != -1 and tag(row)
+    if tag:
+        at = o.tags
+        floor = 0
+    end
+    while at > floor and get(o.score, at - 1) > score: at = at - 1 end
+    if at >= 3: return end
+    -- Two extra bites or two VOs of the same story: keep only the better fit.
+    let drop = 3
+    if tag:
+        if o.tags < 3: o.tags = o.tags + 1 end
+    elif story != -1:
+        for k in o.tags until count(o.from):
+            let other = get(o.from, k)
+            if get(o.story, other) == story and get(show.rows, other).format == row.format:
+                if k < at: return end
+                drop = k + 1
+            end
+        end
+    end
+    let more = -1
+    let most = -1
+    if b != -1:
+        more = get(o.firsts, b)
+        most = get(o.lasts, b)
+    end
+    do insert(o.from, at, from)
+    do insert(o.upto, at, get(o.lasts, a))
+    do insert(o.more, at, more)
+    do insert(o.most, at, most)
+    do insert(o.left, at, left)
+    do insert(o.score, at, score)
+    if count(o.score) > drop:
+        do remove(o.from, drop)
+        do remove(o.upto, drop)
+        do remove(o.more, drop)
+        do remove(o.most, drop)
+        do remove(o.left, drop)
+        do remove(o.score, drop)
+    end
+end
+
+-- The stretch that the offers are for, into o: the first that is heavy; or with none heavy the whole show.
+func offers_stretch(o, show, t):
+    let n = count(show.rows)
+    let from = 0
+    for i, row in show.rows:
+        let share = get(t.heavy, i)
+        if share != none():
+            if share > 0:
+                o.begin = from
+                o.close = i
+                o.need = share
+                return
+            end
+            from = i
+        end
+    end
+    o.begin = 0
+    o.close = n
+    o.need = t.over
+    if t.tail > 0:
+        o.begin = from
+        o.need = t.tail
+    end
+end
+
+-- How much the stretch is over that a row at place i belongs to.
+func share_at(show, t, i):
+    for j in i + 1 until count(show.rows):
+        if get(t.heavy, j) != none(): return get(t.heavy, j) end
+    end
+    return t.tail
+end
+
+-- The word after the last dash, in either case. This is asked at every key.
+func part(row, word):
+    let at = count(row.slug) - count(word)
+    if at < 1: return false end
+    for i in 0 until count(word):
+        if (get(row.slug, at + i) | 32) != get(word, i): return false end
+    end
+    while at > 0 and get(row.slug, at - 1) == ' ': at = at - 1 end
+    return at > 0 and get(row.slug, at - 1) == '-'
+end
+
+func tag(row): return row.format == "TAG" or part(row, "tag") end
+
+func choice(o, show, from, upto):
+    do add(o.firsts, from)
+    do add(o.lasts, upto)
+    do add(o.sums, sum(show, from, upto))
+end
+
+func may_change(o, t, row, i, lead, final):
+    if o.need < 0: return get(t.state, i) == 1 end
+    return i > lead and i != final and i >= o.begin and i < o.close and get(t.state, i) == 0 and row.hit == none()
+end
+
+-- A LIVE or READER can be the tag. In front of the package, take only an explicit VO or reader.
+func spare(row, i, stop, first, package, bite):
+    if row.format == "PKG" or part(row, "pkg") or part(row, "intro") or part(row, "toss") or part(row, "live"): return false end
+    if tag(row): return i == stop - 1 and first < i end
+    if row.format == "SOT": return bite != -1 and bite < i end
+    if package == -1 or (row.format != "VO" and row.format != "READER") or part(row, "sot"): return false end
+    return i > package or part(row, "vo") or part(row, "reader") or part(row, "rdr")
+end
+
+-- Look at the whole story first. A toss on the air still needs its package. If a single row does
+-- the job, do not also offer the story it belongs to.
+func story_choices(o, show, t, start, stop, lead, final, aired):
+    let first = -1
+    let last = -1
+    let package = -1
+    let missing = -1
+    let bite = -1
+    let whole = true
+    let one = get(show.rows, start)
+    if stop == start + 1:
+        if may_change(o, t, one, start, lead, final): do choice(o, show, start, start) end
+        return
+    end
+    let same = true
+    for i in start until stop:
+        let row = get(show.rows, i)
+        if row.slug != one.slug or row.format != one.format: same = false end
+        if row.format == "PKG" and row.floated: missing = i end
+        if not row.floated:
+            if first == -1: first = i end
+            last = i
+            if not may_change(o, t, row, i, lead, final): whole = false end
+            if row.format == "PKG": package = i end
+            if row.format == "SOT" and bite == -1: bite = i end
+        end
+    end
+    let before = count(o.sums)
+    let held = o.need < 0 and missing != -1 and package == -1
+    if first != -1:
+        for i in start until stop:
+            let row = get(show.rows, i)
+            if not may_change(o, t, row, i, lead, final): continue end
+            if not spare(row, i, stop, first, package, bite): continue end
+            if held and tag(row): continue end
+            let seconds = duration(show, row)
+            if seconds <= 0 or seconds < o.need: continue end
+            if o.need < 0:
+                let at = i
+                if at < aired: at = aired end
+                if share_at(show, t, at) + seconds > 0: continue end
+            end
+            do set(o.story, i, start)
+            do choice(o, show, i, i)
+        end
+    end
+    if count(o.sums) != before: return end
+    if o.need > 0 and (not same or bite != -1):
+        if whole and first != -1: do choice(o, show, first, last) end
+        return
+    end
+    -- Bring back adjacent floated rows together. The ones already passed move behind the row on air.
+    -- Repeats without distinct parts keep their old grouping between fixed rows. A second bite is a part.
+    let from = -1
+    for i in start until stop:
+        let fits = may_change(o, t, get(show.rows, i), i, lead, final)
+        if from != -1 and (not fits or i == aired + 1):
+            do choice(o, show, from, i - 1)
+            from = -1
+        end
+        if fits and from == -1: from = i end
+    end
+    if from != -1:
+        -- A tag whose package is out can come back with it, never ahead of it.
+        if held and missing < from and tag(get(show.rows, stop - 1)): return end
+        do choice(o, show, from, stop - 1)
+    end
+end
+
+-- Work out o for the show as t has it. Tags first, then the least left. Of two alike the one later in the show, a story of the
+-- first block last, one that is not marked ready before one that is, and one story before two; and what offer_word
+-- knows of a story counts. The top of the show up to its lead, its last row, and a row that must hit a time itself are
+-- never offered. On the air a floated story that the show has passed can come back too: it goes behind the row on the air.
+func offers(o, show, run, t):
+    do shorten(o.from, 0)
+    do shorten(o.upto, 0)
+    do shorten(o.more, 0)
+    do shorten(o.most, 0)
+    do shorten(o.left, 0)
+    do shorten(o.score, 0)
+    do shorten(o.firsts, 0)
+    do shorten(o.lasts, 0)
+    do shorten(o.sums, 0)
+    do shorten(o.story, 0)
+    o.tags = 0
+    do offers_stretch(o, show, t)
+    if o.need == 0 or (run.on and run.off != none()): return end
+    let heavy = o.need > 0
+    let n = count(show.rows)
+    let aired = -1
+    if run.on and count(run.order) > 0: aired = place(show, get(run.order, count(run.order) - 1)) end
+    let lead = lead_end(show)
+    let final = -1
+    let wall = n
+    for i, row in show.rows:
+        do add(o.story, -1)
+        if is_break(row):
+            if wall == n: wall = i end
+        elif not row.floated:
+            final = i
+        end
+    end
+    let start = 0
+    while start < n:
+        let row = get(show.rows, start)
+        let stop = start + 1
+        if cuttable(row):
+            let name = stem(row.slug)
+            while stop < n and cuttable(get(show.rows, stop)) and stem(get(show.rows, stop).slug) == name: stop = stop + 1 end
+            do story_choices(o, show, t, start, stop, lead, final, aired)
+        end
+        start = stop
+    end
+    for a, sum in o.sums:
+        if sum > 0:
+            let from = get(o.firsts, a)
+            let upto = get(o.lasts, a)
+            let worth = floor((n - from) / 4)
+            if from < wall: worth = worth + 15 end
+            if not heavy:
+                let room = share_at(show, t, from)
+                if from < aired: room = share_at(show, t, aired) end
+                if sum + room <= 0: do offer_put(o, show, a, -1, room + sum, 0 - room - sum + worth) end
+            elif sum >= o.need:
+                do offer_put(o, show, a, -1, o.need - sum, sum - o.need + worth + offer_word(show, from, upto) + 10 * ready_rows(show, from, upto))
+            else:
+                let own = offer_word(show, from, upto)
+                for b in a + 1 until count(o.sums):
+                    let other = get(o.sums, b)
+                    if other > 0 and other < o.need and sum + other >= o.need:
+                        let word = own + offer_word(show, get(o.firsts, b), get(o.lasts, b))
+                        -- That one of the two can be cut does not make the other one go: it only makes up for their being two.
+                        if (own < 0) != (word - own < 0): word = word + 40 end
+                        let ready = ready_rows(show, from, upto) + ready_rows(show, get(o.firsts, b), get(o.lasts, b))
+                        do offer_put(o, show, a, b, o.need - sum - other, sum + other - o.need + worth + word + 20 + 10 * ready)
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- What a time looks like ---------------------------------------------------------------------------------------------
+
+-- 1:05, 0:07, 1:02:30. Never a minus sign: the word beside it says OVER or UNDER.
+func put_length(b, seconds):
+    if seconds < 0: seconds = -seconds end
+    if seconds < 3600:
+        do extend(b, floor(seconds / 60), ":", zeros(seconds % 60, 2))
+    else:
+        do extend(b, floor(seconds / 3600), ":", zeros(floor(seconds / 60) % 60, 2), ":", zeros(seconds % 60, 2))
+    end
+end
+
+-- 6:02:05 or 18:02:05, and with half behind it AM or PM.
+func put_clock(b, time, twelve, half):
+    let t = time % 86400
+    if not twelve:
+        do extend(b, zeros(floor(t / 3600), 2), ":", zeros(floor(t / 60) % 60, 2), ":", zeros(t % 60, 2))
+        return
+    end
+    do extend(b, (floor(t / 3600) + 11) % 12 + 1, ":", zeros(floor(t / 60) % 60, 2), ":", zeros(t % 60, 2))
+    if half:
+        if t >= 43200: do extend(b, " PM") else: do extend(b, " AM") end
+    end
+end
+
+func put_over(b, over):
+    if over == 0:
+        do extend(b, "ON TIME")
+        return
+    end
+    if over > 0: do extend(b, "OVER ") else: do extend(b, "UNDER ") end
+    do put_length(b, over)
+end
+
+-- The file -----------------------------------------------------------------------------------------------------------
+
+func first_line(): return "A rundown. Notes may change it too: keep >>> in front of each row, and the words before the colons." end
+
+-- One line of a script into the file. One that looks like a row of the rundown gets a \ in front.
+func put_line(b, x, from, stop):
+    let p = from
+    while p < stop and buffer_get(x.bytes, p) == 92: p = p + 1 end
+    if p + 3 <= stop:
+        if buffer_get(x.bytes, p) == '>' and buffer_get(x.bytes, p + 1) == '>' and buffer_get(x.bytes, p + 2) == '>': do append(b, 92) end
+    end
+    let at = buffer_length(b)
+    do buffer_fill(b, stop - from, 0)
+    do buffer_copy(b, at, x.bytes, from, stop - from)
+end
+
+func put_script(b, x):
+    let from = 0
+    while true:
+        let stop = from
+        while stop < x.size and buffer_get(x.bytes, stop) != 10: stop = stop + 1 end
+        do put_line(b, x, from, stop)
+        do append(b, 10)
+        if stop >= x.size: return end
+        from = stop + 1
+    end
+end
+
+-- The whole show as text, behind what is in b. Takes nothing from the heap once b is large enough.
+func write_file(b, show, run):
+    do extend(b, first_line(), "\n\nshow: ", show.name, "\ndate: ")
+    let date = clock.split(show.date)
+    do extend(b, date.0, "-", zeros(date.1, 2), "-", zeros(date.2, 2), "\nstart: ")
+    do put_clock(b, show.start, true, true)
+    do extend(b, "\nend: ")
+    do put_clock(b, show.finish, true, true)
+    do extend(b, "\nwords a minute: ", show.speed, "\n")
+    for i, reader in show.readers: do extend(b, "reader: ", reader, " ", get(show.speeds, i), "\n") end
+    if show.locked: do extend(b, "page numbers: locked\n") end
+    if show.practice: do extend(b, "practice: yes\n") end
+    -- A rehearsal leaves no trace in the file, and a run of which every row is deleted since has none left.
+    let kept = run.on
+    for row in show.rows:
+        if row.id < count(run.took):
+            if get(run.took, row.id) != none(): kept = true end
+        end
+    end
+    if run.rehearsal: kept = false end
+    if kept:
+        if run.on: do extend(b, "run: on air\n") else: do extend(b, "run: done\n") end
+        let day = clock.split(run.day)
+        do extend(b, "run day: ", day.0, "-", zeros(day.1, 2), "-", zeros(day.2, 2), "\n")
+        if run.off != none():
+            do extend(b, "went off: ")
+            do put_moment(b, show, run.off)
+            do extend(b, "\n")
+        end
+    end
+    do extend(b, show.extra)
+    for row in show.rows: do put_row(b, show, run, row, kept) end
+end
+
+-- One row as it stands in the file: its >>> line, what is known of it, and its script; with aired, what it did on the air.
+func put_row(b, show, run, row, aired):
+    do extend(b, "\n>>> ", row.slug, "\n")
+    if row.page != "": do extend(b, "page: ", row.page, "\n") end
+    if row.format != "": do extend(b, "format: ", row.format, "\n") end
+    if row.talent != "": do extend(b, "talent: ", row.talent, "\n") end
+    if row.est >= 0:
+        do extend(b, "est: ")
+        do put_length(b, row.est)
+        do extend(b, "\n")
+    end
+    if row.hit != none():
+        do extend(b, "must hit: ")
+        do put_clock(b, row.hit, true, true)
+        do extend(b, "\n")
+    end
+    if row.floated: do extend(b, "float: yes\n") end
+    if row.ready: do extend(b, "ready: yes\n") end
+    if row.notes != "": do extend(b, "notes: ", row.notes, "\n") end
+    if aired and row.id < count(run.took):
+        if get(run.took, row.id) != none():
+            do extend(b, "on at: ")
+            do put_moment(b, show, get(run.took, row.id))
+            do extend(b, "\nhad to be on at: ")
+            do put_moment(b, show, get(run.due, row.id))
+            do extend(b, "\n")
+            if get(run.ran, row.id) >= 0:
+                do extend(b, "ran: ")
+                do put_length(b, get(run.ran, row.id))
+                do extend(b, "\n")
+            end
+        end
+    end
+    let x = get(show.texts, row.script)
+    if x.size > 0:
+        do extend(b, "script:\n")
+        do put_script(b, x)
+    end
+end
+
+-- A line of s from at on, without its end: (the line, where the next begins, or count(s) + 1 after the last).
+func line(s, at):
+    let stop = at
+    while stop < count(s) and get(s, stop) != 10: stop = stop + 1 end
+    return (slice(s, at, stop), stop + 1)
+end
+
+-- A line of the file, WORD: WHAT, as (the word, what stands behind the colon); ("", "") when it has no colon.
+func parts(line):
+    let at = find(line, ":")
+    if at == -1: return ("", "") end
+    return (slice(line, 0, at), text.trim(slice(line, at + 1, count(line))))
+end
+
+-- A time of day as a moment of the show: the one nearest to the show's start.
+func near(show, time): return time + floor((show.start + 43199 - time) / 86400) * 86400 end
+
+-- A moment of the run into the file: its time of day, and where that would be taken for another day's, how many days off
+-- it is: a show put on the air the evening before says 8:00:11 PM, 1 day early.
+func put_moment(b, show, time):
+    do put_clock(b, time, true, true)
+    let days = floor((time - near(show, time)) / 86400)
+    let word = " late"
+    if days < 0:
+        days = -days
+        word = " early"
+    end
+    if days == 1: do extend(b, ", 1 day", word) end
+    if days > 1: do extend(b, ", ", days, " days", word) end
+end
+
+-- And out of it: (whether it is one, the moment).
+func read_moment(show, value):
+    let days = 0
+    let comma = find(value, ",")
+    if comma != -1:
+        let words = text.words(slice(value, comma + 1, count(value)))
+        if count(words) != 3: return (false, 0) end
+        let ok, n = text.read_whole(get(words, 0))
+        let way = get(words, 2)
+        if not ok or (way != "early" and way != "late"): return (false, 0) end
+        days = n
+        if way == "early": days = -n end
+        value = text.trim(slice(value, 0, comma))
+    end
+    let good, time = clock.read_time(value)
+    return (good, near(show, time) + days * 86400)
+end
+
+-- A line of the file's head. False when it is not understood.
+func read_head(show, run, line):
+    if text.trim(line) == "" or line == first_line(): return true end
+    let word, value = parts(line)
+    let good = true
+    if word == "show":
+        show.name = value
+    elif word == "date" or word == "run day":
+        good = clock.is_date(value)
+        if good and word == "date": show.date = clock.date(value) end
+        if good and word == "run day": run.day = clock.date(value) end
+    elif word == "start" or word == "end":
+        let ok, time = clock.read_time(value)
+        good = ok
+        if ok and word == "start": show.start = time end
+        if ok and word == "end": show.finish = time end
+    elif word == "words a minute":
+        let ok, n = text.read_whole(value)
+        good = ok and n >= 60 and n <= 400
+        if good: show.speed = n end
+    elif word == "reader":
+        let cut = count(value)
+        while cut > 0 and get(value, cut - 1) != ' ': cut = cut - 1 end
+        let ok, n = text.read_whole(slice(value, cut, count(value)))
+        good = ok and n >= 60 and n <= 400 and cut >= 2
+        if good: do set_speed(show, text.upper(text.trim(slice(value, 0, cut))), n) end
+    elif word == "page numbers":
+        show.locked = value == "locked"
+        good = show.locked
+    elif word == "practice":
+        show.practice = value == "yes"
+        good = is_yes(value)
+    elif word == "run":
+        run.on = value == "on air"
+        good = run.on or value == "done"
+    elif word == "went off":
+        let ok, time = read_moment(show, value)
+        good = ok
+        if ok: run.off = time end
+    else:
+        good = false
+    end
+    return good
+end
+
+-- What a line that says yes or no may say. Another word is not understood, and stays in the file.
+func is_yes(value): return value == "yes" or value == "no" end
+
+-- A line of a row, before its script. False when it is not understood.
+func read_row(show, run, row, line):
+    let word, value = parts(line)
+    let good = true
+    if word == "page":
+        row.page = value
+    elif word == "format":
+        row.format = text.upper(value)
+    elif word == "talent":
+        row.talent = text.upper(value)
+    elif word == "notes":
+        row.notes = value
+    elif word == "float":
+        row.floated = value == "yes"
+        good = is_yes(value)
+    elif word == "ready":
+        row.ready = value == "yes"
+        good = is_yes(value)
+    elif word == "est" or word == "ran":
+        let ok, n = read_length(value)
+        good = ok
+        if ok and word == "est": row.est = n end
+        if ok and word == "ran":
+            do know(run, row.id)
+            do set(run.ran, row.id, n)
+        end
+    elif word == "must hit":
+        let ok, time = clock.read_time(value)
+        good = ok
+        if ok: row.hit = time end
+    elif word == "on at" or word == "had to be on at":
+        let ok, time = read_moment(show, value)
+        good = ok
+        if ok:
+            do know(run, row.id)
+            if word == "on at":
+                do set(run.took, row.id, time)
+                do add(run.order, row.id)
+            end
+            if word != "on at" or get(run.due, row.id) == none(): do set(run.due, row.id, time) end
+        end
+    else:
+        good = false
+    end
+    return good
+end
+
+-- The script of the last row so far, collected in text line by line. Before another row stands an empty line.
+func end_script(show, content, more):
+    if count(show.rows) == 0: return end
+    let n = buffer_length(content)
+    if n > 0: n = n - 1 end
+    if more and n > 0:
+        if buffer_get(content, n - 1) == 10: n = n - 1 end
+    end
+    do shorten(content, n)
+    let row = get(show.rows, count(show.rows) - 1)
+    do set(show.texts, row.script, text_of(freeze(content)))
+    do shorten(content, 0)
+end
+
+-- What a line of the file is about: the word before its colon, and of a reader his name too.
+func line_word(line):
+    let word = parts(line).0
+    if word != "reader": return word end
+    let cut = count(line)
+    while cut > 0 and get(line, cut - 1) != ' ': cut = cut - 1 end
+    return text.upper(text.trim(slice(line, 0, cut)))
+end
+
+-- Read a show from the text of a file, whose line ends are \n: (whether it is one, the show, its run). Nothing is
+-- dropped: a line in the head that is not known is kept there, one in a row goes to the top of its script, and the
+-- show's complaint names the first of these. A word that stands twice counts the first time, and the second line is one
+-- that is not known; but a second note goes behind the first.
+func parse(s):
+    let show = new("", 0, -1, -1)
+    let run = new_run()
+    let content = new_buffer()
+    let extra = new_buffer()
+    let sure = false
+    let inside = false
+    let number = 0
+    -- The words that stood in the head, or in this row, so far, each between two strokes.
+    let seen = "|"
+    let at = 0
+    while at < count(s):
+        let line, next = line(s, at)
+        at = next
+        number = number + 1
+        let known = true
+        let word = ""
+        if not inside: word = line_word(line) end
+        let again = word != "" and has(seen, concat("|", word, "|"))
+        if word != "": seen = concat(seen, word, "|") end
+        if text.begins(line, ">>>"):
+            do end_script(show, content, true)
+            inside = false
+            sure = true
+            seen = "|"
+            do add(show.rows, row(show, text.trim(slice(line, 3, count(line))), "", "", -1, ""))
+        elif count(show.rows) == 0:
+            if parts(line).0 == "show": sure = true end
+            known = not again
+            if known: known = read_head(show, run, line) end
+            if not known: do extend(extra, line, "\n") end
+        elif inside:
+            let p = 0
+            while p < count(line) and get(line, p) == 92: p = p + 1 end
+            if p > 0 and text.begins(slice(line, p, count(line)), ">>>"): line = slice(line, 1, count(line)) end
+            do extend(content, line, "\n")
+        elif line == "script:":
+            inside = true
+        elif text.trim(line) != "":
+            let row = get(show.rows, count(show.rows) - 1)
+            known = not again or word == "notes"
+            if again and known: row.notes = concat(row.notes, " / ", parts(line).1) end
+            if known and not again: known = read_row(show, run, row, line) end
+            if not known: do extend(content, line, "\n") end
+        end
+        if not known and show.complaint == "":
+            show.complaint = concat("Line ", number, " of the file is not understood: \"", text.first(line, 40), "\". It is kept as it is, at the top of its script or of the file.")
+        end
+    end
+    do end_script(show, content, false)
+    show.extra = freeze(extra)
+    if show.start == -1: show.start = 64800 end
+    -- The same time as start and as end is no show. It is not guessed at in silence: the program asks.
+    show.same = show.finish == show.start
+    if show.finish == -1 or show.same: show.finish = (show.start + 1800) % 86400 end
+    if run.on and run.off == none() and count(run.order) > 0: run.current = get(run.order, count(run.order) - 1) end
+    if run.current != -1: do set(run.ran, run.current, -1) end
+    -- Locked numbers are those in the file; when it has none, they are worked out first.
+    let paged = false
+    for row in show.rows:
+        if row.page != "": paged = true end
+    end
+    do number(show, paged and (show.locked or run.on))
+    return (sure, show, run)
+end
+
+-- The text of a file with \r\n, or \r alone, made into \n, and without the mark some programs put in front.
+func line_ends(b, size):
+    let out = new_buffer()
+    let p = 0
+    if size >= 3:
+        if buffer_get(b, 0) == 239 and buffer_get(b, 1) == 187 and buffer_get(b, 2) == 191: p = 3 end
+    end
+    while p < size:
+        let c = buffer_get(b, p) + 0
+        p = p + 1
+        if c == 13:
+            c = 10
+            if p < size:
+                if buffer_get(b, p) == 10: p = p + 1 end
+            end
+        end
+        do append(out, c)
+    end
+    return freeze(out)
+end
+
+-- The sheet ----------------------------------------------------------------------------------------------------------
+
+func put_column(b, width, content, right):
+    let letters = 0
+    for c in content:
+        if (c & 192) != 128: letters = letters + 1 end
+    end
+    if right:
+        for i in letters until width: do append(b, ' ') end
+    end
+    for c in content: do append(b, c) end
+    if not right:
+        for i in letters until width: do append(b, ' ') end
+    end
+    do append(b, ' ')
+end
+
+-- The rundown with its times as a page of plain text, to print or to look at.
+func sheet(b, show, run, t, twelve):
+    let s = new_buffer()
+    do extend(b, show.name, "\n")
+    if clock.known(show.date): do extend(b, clock.long_date(show.date), "\n") end
+    do put_clock(b, show.start, twelve, true)
+    do extend(b, " to ")
+    do put_clock(b, show.finish, twelve, true)
+    do extend(b, "\n\n")
+    let slugs = 4
+    for row in show.rows:
+        if text.letter_count(row.slug) > slugs: slugs = text.letter_count(row.slug) end
+    end
+    do put_column(b, 5, "PAGE", false)
+    do put_column(b, slugs, "SLUG", false)
+    do put_column(b, 7, "FORMAT", false)
+    do put_column(b, 11, "TALENT", false)
+    do put_column(b, 7, "EST", true)
+    do put_column(b, 7, "READ", true)
+    do put_column(b, 7, "ACTUAL", true)
+    do put_column(b, 8, "FRONT", true)
+    do put_column(b, 8, "BACK", true)
+    do extend(b, "\n")
+    for i, row in show.rows:
+        do put_column(b, 5, row.page, false)
+        do put_column(b, slugs, row.slug, false)
+        do put_column(b, 7, row.format, false)
+        do put_column(b, 11, row.talent, false)
+        do shorten(s, 0)
+        if row.est >= 0: do put_length(s, row.est) end
+        do put_column(b, 7, freeze(s), true)
+        do shorten(s, 0)
+        if read(show, row) > 0: do put_length(s, read(show, row)) end
+        do put_column(b, 7, freeze(s), true)
+        do shorten(s, 0)
+        if get(run.ran, row.id) >= 0: do put_length(s, get(run.ran, row.id)) end
+        do put_column(b, 7, freeze(s), true)
+        do shorten(s, 0)
+        if get(t.front, i) != none(): do put_clock(s, get(t.front, i), twelve, false) end
+        do put_column(b, 8, freeze(s), true)
+        do shorten(s, 0)
+        if get(t.back, i) != none(): do put_clock(s, get(t.back, i), twelve, false) end
+        do put_column(b, 8, freeze(s), true)
+        if get(t.state, i) == 0 and row.hit != none(): do extend(b, " MUST HIT") end
+        if get(t.state, i) == 1: do extend(b, " FLOATED") end
+        if get(t.state, i) == 3: do extend(b, " ON THE AIR") end
+        if get(t.state, i) == 4: do extend(b, " SKIPPED") end
+        if get(t.state, i) == 0 and untimed(show, row): do extend(b, " NO TIME") end
+        do extend(b, "\n")
+    end
+    do extend(b, "\nTOTAL ")
+    do put_length(b, t.total)
+    do extend(b, "   SLOT ")
+    do put_length(b, slot(show))
+    do extend(b, "   OFF AT ")
+    do put_clock(b, t.off, twelve, false)
+    do extend(b, "   ")
+    do put_over(b, t.over)
+    do extend(b, "\n")
+end
+
+-- Every script behind it, under its page and slug.
+func sheet_scripts(b, show):
+    for row in show.rows:
+        let x = get(show.texts, row.script)
+        if x.size > 0 and not row.floated:
+            do extend(b, "\n----------------------------------------------------------------------\n", row.page, "  ", row.slug, "  ", row.format, "  ", row.talent, "\n\n")
+            let at = buffer_length(b)
+            do buffer_fill(b, x.size, 0)
+            do buffer_copy(b, at, x.bytes, 0, x.size)
+            do extend(b, "\n")
+        end
+    end
+end

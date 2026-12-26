@@ -50,6 +50,7 @@ JSON, the terminal's window and chance.
 
 ```sh
 make notes && ./build/notes ~/my-notes.txt
+make rundown && ./build/rundown
 make maze && ./build/maze
 make first-steps && ./build/first-steps
 make scope && ./build/scope
@@ -59,6 +60,7 @@ make scope && ./build/scope
   undo, find, go to line, careful saves and crash-recovery copies. Keep your notes outside this checkout: Notes writes
   its recovery and rescue copies beside the file it opens (`.herbert-notes-*/`, `herbert-rescue-*.txt`); the
   repository ignores those names in case you do not.
+- [Rundown](examples/rundown.md) lets a news producer plan a show, time the scripts, rehearse and take each row on air.
 - [Maze](examples/maze.md) is a small game played on an editable text map.
 - [First steps](examples/first_steps.md) is the first, smallest window: one character to move.
 - [Scope](examples/scope.md) is a window to leave open: this computer's name, how busy its processor is and

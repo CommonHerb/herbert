@@ -1,0 +1,618 @@
+use linux, text, clock, file_io, show
+
+-- Keeping a show: its text file in the folder of shows, and beside it a spare that has every change at once.
+--
+-- The file is written whole, onto the disk, a moment after he stops typing. Until then each change goes into the
+-- spare, .NAME.unsaved, which costs no waiting: it survives the end of the program, however that comes. The spare is
+-- emptied when the file is saved. Its lock also tells a second window that the show is already open, and a megabyte of
+-- the disk is put by for it, so that a disk that fills up while he writes takes nothing from him: it is never made
+-- shorter while the file cannot be saved, and the newest text in it is never written over.
+--
+-- In the folder "Earlier copies" stands the show as it was before each sitting changed it, and again every ten minutes
+-- of work, and "Killed stories.txt" with the script of every row that was deleted. Nothing is ever taken out of there.
+
+-- file is the show's; next is where a show is read before it is the one that is open, and side is for other files
+-- (settings, a sheet). out is where a show is written before it goes to a file. spare is the open spare, or -1; newest is
+-- where the newest text in it begins, tail where that ends (both 0: it is empty) and serial its number. held: the last
+-- change is in it; held_to: when the newest text there came, on the clock here, or 0 when nothing came since the last save.
+-- since and touched are when the first and the last unsaved change came, retry when to try again after trouble, look when
+-- to look next whether another program changed the file; all in milliseconds. trouble says why it is not saved, note what
+-- else he should know, and parted that a version of another program was put aside.
+-- last is what the file held when it was last read or written here, and copied when the last earlier copy was made
+-- (0: none in this sitting). foreign: last is another program's, and no copy of it is anywhere yet. mine: something typed
+-- here was saved since the file was last read. A show whose name is "" has no file yet, for its folder could not be
+-- written. room is where a folder is listed.
+record Keep:
+    folder: string
+    name: string
+    file: file_io.File
+    next: file_io.File
+    side: file_io.File
+    out: buffer
+    head: buffer
+    stat: buffer
+    spare: int
+    newest: int
+    tail: int
+    serial: int
+    held: bool
+    held_to: int
+    changed: bool
+    since: int
+    touched: int
+    retry: int
+    look: int
+    saved: int
+    trouble: string
+    note: string
+    parted: bool
+    last: buffer
+    copied: int
+    foreign: bool
+    mine: bool
+    room: buffer
+end
+
+record Found:
+    name: string
+    time: int
+end
+
+func new(folder):
+    let out = new_buffer()
+    do buffer_fill(out, 262144, 0)
+    return Keep(folder, "", file_io.new(2097152), file_io.new(2097152), file_io.new(2097152), out, linux.bytes(32), linux.bytes(144), -1, 0, 0, 0, false, 0, false, 0, 0, 0, 0, -1, "", "", false, new_buffer(), 0, false, false, linux.bytes(32768))
+end
+
+func reason(r):
+    let e = 0 - r
+    if e == 28 or e == 122: return "the disk is full" end
+    if e == 13 or e == 1: return "this account may not write there" end
+    if e == 30: return "the disk can only be read" end
+    if e == 2: return "its folder is gone" end
+    if e == 27: return "it is larger than 2 million letters" end
+    if e == 5: return "the disk has a fault" end
+    if e == 31: return "the file has a second name (a hard link), and saving would part the two" end
+    if e == 40: return "it is only a link to a file somewhere else" end
+    if e == 22: return "that name belongs to something that is no plain file" end
+    if e == 20: return "a plain file stands where its folder belongs" end
+    if e == 36: return "its name is too long" end
+    if e == 116: return "it was being changed at that moment" end
+    return concat("the disk refused it (error ", e, ")")
+end
+
+func path(k, name): return concat(k.folder, "/", name) end
+
+func there(k, name):
+    return linux_syscall6(262, -100, buffer_address(linux.cstring(path(k, name))), buffer_address(k.stat), 256, 0, 0) == 0
+end
+
+-- The folder itself, made when it is not there. 0, or Linux's error.
+func folder(k):
+    let r = linux_syscall6(83, buffer_address(linux.cstring(k.folder)), 493, 0, 0, 0, 0)
+    if r == -17: return 0 end
+    return r
+end
+
+-- The practice show goes by name alone. A real show has its date in front.
+func name_for(news):
+    let b = new_buffer()
+    for c in text.first(news.name, 60):
+        if c == '/' or c < 32: do append(b, '-') else: do append(b, c) end
+    end
+    let name = text.trim(freeze(b))
+    if name == "": name = "Rundown" end
+    if news.practice or not clock.known(news.date): return name end
+    return concat(clock.date_text(news.date), " ", name)
+end
+
+-- Whether the spare of a show of that name holds words; k.stat is the spare's then.
+func typed(k, name): return there(k, concat(".", name, ".unsaved")) and linux.u64(k.stat, 48) > 24 end
+
+-- stem.txt, or stem 2.txt and so on when that is taken: by a file, or by the spare of one that is gone, for that may be all
+-- there is of a show.
+func free(k, stem):
+    let name = concat(stem, ".txt")
+    let n = 2
+    while there(k, name) or typed(k, name):
+        name = concat(stem, " ", n, ".txt")
+        n = n + 1
+    end
+    return name
+end
+
+func stem(name):
+    if text.ends(name, ".txt"): return slice(name, 0, count(name) - 4) end
+    return name
+end
+
+-- When the file that k.stat tells of was last changed, in milliseconds.
+func changed_at(k): return linux.u64(k.stat, 88) * 1000 + floor(linux.u64(k.stat, 96) / 1000000) end
+
+-- The shows in the folder, the one changed last in front; what was typed into a show and is only in its spare counts too. A
+-- show whose file is gone while its spare still holds what was typed (the program ended in the middle of a save, or the
+-- file was moved away) stands before all others.
+func list(k):
+    let found = new_array(Found)
+    let times = new_array(int)
+    let fd = linux.open(linux.cstring(k.folder), 589824, 0)
+    if linux.is_error(fd): return found end
+    let room = k.room
+    let got = 1
+    while got > 0:
+        got = linux_syscall6(217, fd, buffer_address(room), 32768, 0, 0, 0)
+        let at = 0
+        while at < got:
+            let name = text.of(room, at + 19, linux.nul_end(room, at + 19, got))
+            at = at + linux.u16(room, at + 16)
+            if text.ends(name, ".txt") and not text.begins(name, "."):
+                if there(k, name) and (linux.u32(k.stat, 24) & 61440) == 32768:
+                    let time = changed_at(k)
+                    if typed(k, name):
+                        if changed_at(k) > time: time = changed_at(k) end
+                    end
+                    do add(found, Found(name, floor(time / 1000)))
+                    do add(times, time)
+                end
+            elif text.begins(name, ".") and text.ends(name, ".txt.unsaved"):
+                let only = slice(name, 1, count(name) - 8)
+                let typed = typed(k, only)
+                let time = linux.u64(k.stat, 88)
+                if typed and not there(k, only):
+                    do add(found, Found(only, time))
+                    do add(times, time * 1000 + 86400000000)
+                end
+            end
+        end
+    end
+    do linux.close(fd)
+    return falling(found, times)
+end
+
+-- Earlier copies ------------------------------------------------------------------------------------------------------
+
+-- Day and time for a file's name: 12-24 17.30.05. second counts from 1970 on the clock here.
+func stamp(second):
+    let day = clock.date_text(719163 + floor(second / 86400))
+    let t = second % 86400
+    return concat(slice(day, 5, 10), " ", zeros(floor(t / 3600), 2), ".", zeros(floor(t / 60) % 60, 2), ".", zeros(t % 60, 2))
+end
+
+func folder_in(k, name):
+    let r = linux_syscall6(83, buffer_address(linux.cstring(path(k, name))), 493, 0, 0, 0, 0)
+    if r == -17: return 0 end
+    return r
+end
+
+-- Keep n bytes of b as an earlier copy of the show that is open. Never over a file that is there. 0 or Linux's error.
+func earlier(k, b, n, what, second):
+    if n == 0 or k.name == "": return 0 end
+    let made = folder_in(k, "Earlier copies")
+    if made != 0: return made end
+    let path = linux.cstring(path(k, free(k, concat("Earlier copies/", stem(k.name), ", ", what, " ", stamp(second)))))
+    let fd = linux.open(path, 524481, 420)
+    if linux.is_error(fd): return fd end
+    let r = linux.write_all(fd, b, 0, n)
+    do linux.close(fd)
+    -- Half a copy is none.
+    if r != 0: do linux_syscall6(87, buffer_address(path), 0, 0, 0, 0, 0) end
+    return r
+end
+
+-- What the show's file holds now: the next earlier copy is made of it. foreign: what stands here takes its place, so that
+-- the copy is all there will be of it.
+func remember(k, content, foreign):
+    do shorten(k.last, 0)
+    if find(content, "\n>>> ") != -1: do extend(k.last, content) end
+    k.copied = 0
+    k.foreign = foreign
+    k.mine = false
+end
+
+-- Put b at the end of a file of the folder, made when it is not there. 0 or Linux's error.
+func add_to(k, name, b):
+    let fd = linux.open(linux.cstring(path(k, name)), 525377, 420)
+    if linux.is_error(fd): return fd end
+    let r = linux.write_all(fd, b, 0, buffer_length(b))
+    do linux.close(fd)
+    return r
+end
+
+-- The scripts of the rows that are about to go, those not in rows, into "Earlier copies/Killed stories.txt": undo
+-- reaches them only until the program closes. Gives what to say of it: nothing, that they are there, or that they are not.
+func remember_gone(k, news, run, rows, second):
+    let b = new_buffer()
+    for row in news.rows:
+        if get(news.texts, row.script).size > 0:
+            let stays = false
+            for each in rows:
+                if each.id == row.id: stays = true end
+            end
+            if not stays:
+                do extend(b, "--- killed ", stamp(second), ", from ", news.name, "\n")
+                do show.put_row(b, news, run, row, false)
+                do extend(b, "\n")
+            end
+        end
+    end
+    if buffer_length(b) == 0: return "" end
+    let r = -2
+    if k.name != "": r = folder_in(k, "Earlier copies") end
+    if r == 0: r = add_to(k, "Earlier copies/Killed stories.txt", b) end
+    if r == 0: return " The script is also kept in Earlier copies/Killed stories.txt." end
+    return concat(" THE SCRIPT IS KEPT NOWHERE ELSE: ", reason(r), ".")
+end
+
+-- The spare ----------------------------------------------------------------------------------------------------------
+
+-- A sum over n bytes of b from a place on, and over the number of the text, when it has one.
+func check(b, from, n, serial):
+    let sum = 1469598103934665603
+    for i in from until from + n: sum = (sum ^ buffer_get(b, i)) * 1099511628211 end
+    if serial != 0: sum = (sum ^ serial) * 1099511628211 end
+    return sum
+end
+
+func spare_path(k, name): return linux.cstring(concat(k.folder, "/.", name, ".unsaved")) end
+
+-- Open and lock a show's spare: the descriptor, -11 when another window has the show, or Linux's error.
+func lock(k, name):
+    let fd = linux.open(spare_path(k, name), 655426, 384)
+    if linux.is_error(fd): return fd end
+    let r = linux_syscall6(73, fd, 6, 0, 0, 0, 0)
+    if linux.is_error(r):
+        do linux.close(fd)
+        return -11
+    end
+    return fd
+end
+
+-- Let go of a spare that was opened for nothing; an empty one goes.
+func unlock(k, name, fd):
+    if linux.fstat(fd, k.stat) == 0:
+        if linux.u64(k.stat, 48) == 0: do linux_syscall6(87, buffer_address(spare_path(k, name)), 0, 0, 0, 0, 0) end
+    end
+    do linux.close(fd)
+end
+
+-- Put a megabyte of the disk by for the spare, without making it longer.
+func put_by(k): do linux_syscall6(285, k.spare, 1, 0, 1048576, 0, 0) end
+
+-- Whether what goes into the spare can be found again. A spare that was deleted, alone or with its folder, still takes
+-- all that is written, and is gone with the program: then a new one is made, and the folder too.
+func spare_there(k):
+    if k.spare < 0: return false end
+    if linux.fstat(k.spare, k.stat) == 0 and linux.u64(k.stat, 16) > 0: return true end
+    let made = folder(k)
+    if made != 0: return false end
+    let fd = lock(k, k.name)
+    if linux.is_error(fd): return false end
+    do linux.close(k.spare)
+    k.spare = fd
+    k.newest = 0
+    k.tail = 0
+    do put_by(k)
+    return true
+end
+
+-- Put what is in k.out into the spare; k.held says whether it is there. It goes behind the newest text. When it does not
+-- fit there, for the disk is full and what was put by is used up, or because the spare is large enough, it goes to the
+-- front, over older ones. The newest is never written over: when there is no room beside it, it stays the last one kept.
+func spare_put(k, second):
+    k.held = false
+    if not spare_there(k): return end
+    let size = buffer_length(k.out) + 32
+    if k.tail + size <= 67108864: k.held = spare_write(k, k.tail) end
+    if not k.held and size <= k.newest: k.held = spare_write(k, 0) end
+    if k.held: k.held_to = second end
+end
+
+-- One more text into the spare at a place, true when all of it went in. Its head goes last, so that a program that ends in
+-- the middle leaves the one before to be found: RUNDOWN2, how long the text is, a sum over it, and its number.
+func spare_write(k, place):
+    let n = buffer_length(k.out)
+    let done = 0
+    while done < n:
+        let put = linux_syscall6(18, k.spare, buffer_address(k.out) + done, n - done, place + 32 + done, 0, 0)
+        if put <= 0 and put != -4: return false end
+        if put > 0: done = done + put end
+    end
+    do linux.put_text(k.head, 0, "RUNDOWN2")
+    do linux.put64(k.head, 8, n)
+    do linux.put64(k.head, 16, check(k.out, 0, n, k.serial + 1))
+    do linux.put64(k.head, 24, k.serial + 1)
+    if linux_syscall6(18, k.spare, buffer_address(k.head), 32, place, 0, 0) != 32: return false end
+    k.serial = k.serial + 1
+    k.newest = place
+    k.tail = place + 32 + n
+    return true
+end
+
+func spare_empty(k):
+    if k.spare < 0: return end
+    do linux_syscall6(77, k.spare, 0, 0, 0, 0, 0)
+    do put_by(k)
+    k.newest = 0
+    k.tail = 0
+end
+
+-- The text whose head stands at p, when it is whole: (where it begins, where it ends, its number), else (-1, 0, 0). One
+-- with the mark RUNDOWN1 is from the version before, and has no number.
+func spare_at(b, p, size):
+    if not text.starts(b, p, size, "RUNDOWN") or p + 24 >= size: return (-1, 0, 0) end
+    let from = p + 24
+    let serial = 0
+    if buffer_get(b, p + 7) == '2':
+        from = p + 32
+        if from >= size: return (-1, 0, 0) end
+        serial = linux.u64(b, p + 24)
+    end
+    let n = linux.u64(b, p + 8)
+    if n < 1 or n > size - from: return (-1, 0, 0) end
+    if check(b, from, n, serial) != linux.u64(b, p + 16): return (-1, 0, 0) end
+    return (from, from + n, serial)
+end
+
+-- The newest whole text in an open spare: (the text, where its head begins, where it ends, its number), or ("", 0, 0, 0)
+-- when there is none. Older ones stand before it and, after a disk was full, behind it.
+func spare_last(fd):
+    let stat = linux.bytes(144)
+    if linux.fstat(fd, stat) != 0: return ("", 0, 0, 0) end
+    let size = linux.u64(stat, 48)
+    if size < 25: return ("", 0, 0, 0) end
+    let b = linux.bytes(size)
+    let have = 0
+    while have < size:
+        let got = linux_syscall6(17, fd, buffer_address(b) + have, size - have, have, 0, 0)
+        if got <= 0: return ("", 0, 0, 0) end
+        have = have + got
+    end
+    let content = -1
+    let newest = 0
+    let tail = 0
+    let serial = 0
+    let p = 0
+    while p + 24 < size:
+        let from, stop, number = spare_at(b, p, size)
+        if from == -1:
+            p = p + 1
+        else:
+            if content == -1 or number >= serial:
+                content = from
+                newest = p
+                tail = stop
+                serial = number
+            end
+            p = stop
+        end
+    end
+    if content == -1: return ("", 0, 0, 0) end
+    return (text.of(b, content, tail), newest, tail, serial)
+end
+
+-- Open, save, look ---------------------------------------------------------------------------------------------------
+
+-- Read a file of the folder into k.next: 0, also when there is no such file, or Linux's error.
+func fetch(k, name):
+    let path = linux.cstring(path(k, name))
+    return file_io.load(k.next, path, buffer_length(path) - 1)
+end
+
+-- A show's text as it is in its file: ("" when all is well, the text), and no text when there is no such file. The very
+-- bytes that were read are what take then goes on from, so that nothing another program writes in between is
+-- overlooked.
+func read(k, name):
+    let r = fetch(k, name)
+    if r == -13 or r == -1: return ("cannot be opened: it belongs to another account, or may not be read", "") end
+    if r != 0: return (concat("cannot be opened: ", reason(r)), "") end
+    if not k.next.state.exists: return ("", "") end
+    return ("", show.line_ends(k.next.bytes, file_io.size(k.next)))
+end
+
+-- What was read last is the file that is open from now on.
+func swap(k):
+    let old = k.file
+    k.file = k.next
+    k.next = old
+    do file_io.close(old)
+end
+
+-- Take the show called name from now on, which fetch or read has just read; spare is its spare, locked, in which
+-- the text from newest to tail, number serial, is still wanted (0, 0, 0: none). The one before must have been left.
+func take(k, name, spare, newest, tail, serial):
+    k.name = name
+    k.spare = spare
+    k.newest = newest
+    k.tail = tail
+    k.serial = serial
+    k.held = true
+    k.held_to = 0
+    if tail == 0: do linux_syscall6(77, spare, 0, 0, 0, 0, 0) end
+    do put_by(k)
+    k.changed = false
+    k.trouble = ""
+    do swap(k)
+end
+
+-- Leave the show that is open. Its spare goes, unless something in it is not in the file.
+func leave(k):
+    if k.spare < 0: return end
+    if not k.changed: do linux_syscall6(87, buffer_address(spare_path(k, k.name)), 0, 0, 0, 0, 0) end
+    do linux.close(k.spare)
+    k.spare = -1
+end
+
+-- Whether k.out is just what the show's file holds, as it was last read or written here.
+func same(k):
+    let n = buffer_length(k.out)
+    if n != buffer_length(k.last): return false end
+    for i in 0 until n:
+        if buffer_get(k.out, i) != buffer_get(k.last, i): return false end
+    end
+    return true
+end
+
+-- Something changed: into the spare with it. When nothing waits and the show is what its file holds, as after a rehearsal in
+-- which nothing was typed, there is nothing to save: another program may have written to that file meanwhile.
+func change(k, news, run, ms, second):
+    do shorten(k.out, 0)
+    do show.write_file(k.out, news, run)
+    if not k.changed and same(k): return end
+    do spare_put(k, second)
+    if not k.changed: k.since = ms end
+    k.changed = true
+    k.touched = ms
+end
+
+-- Whether it is time to save: he has stopped for a moment, it has been long enough, or the spare has grown large.
+func due(k, ms): return k.changed and ms >= k.retry and (ms - k.touched >= 600 or ms - k.since >= 4000 or k.tail > 4194304) end
+
+-- Save the show into its file. True when it is there. A version that another program put there meanwhile is kept
+-- under a name of its own; so is one that was taken in here, when no earlier copy of it can be made.
+func save(k, news, run, ms, second):
+    do shorten(k.out, 0)
+    do show.write_file(k.out, news, run)
+    let n = buffer_length(k.out)
+    if k.name == "":
+        if not home(k, news, ms): return false end
+    end
+    let f = k.file
+    let anew = folder_anew(k)
+    -- The show as it was before this sitting changed it, and then again every ten minutes of work.
+    let aside = false
+    if k.copied == 0 or ms - k.copied > 600000:
+        let kept = earlier(k, k.last, buffer_length(k.last), "as it was", second)
+        -- On a full disk the show itself cannot be saved either: that is told, and both are tried again.
+        if kept == -28 and k.foreign: return not_saved(k, reason(kept), ms, second) end
+        aside = kept != 0 and kept != -28 and k.foreign
+        if kept != 0 and kept != -28: k.note = concat("The show as it was could not be put into Earlier copies: ", reason(kept), ".") end
+        if kept != -28: k.copied = ms + 1 end
+    end
+    let r = file_io.recheck(f)
+    if there(k, k.name) and (linux.u32(k.stat, 24) & 128) == 0:
+        return not_saved(k, "the file is marked read-only", ms, second)
+    end
+    if aside and r == 0:
+        r = -116
+    elif r == 0 or r == -116:
+        r = file_io.save(f, k.out, n)
+    end
+    if r == -116 or r == -17 or r == -2:
+        let path = linux.cstring(path(k, k.name))
+        let note = "The file was gone, so it was written again."
+        if anew: note = "The folder of this show was gone. It was made again, with this show in it." end
+        let part = r != -2
+        if part:
+            let other = free(k, concat(stem(k.name), " - other version"))
+            let dir = f.state.dirfd
+            r = linux_syscall6(316, dir, buffer_address(linux.cstring(k.name)), dir, buffer_address(linux.cstring(other)), 1, 0)
+            note = concat("Another program changed this file meanwhile. What it wrote is kept as \"", other, "\"; the show here is what you see.")
+        else:
+            r = 0
+        end
+        if r == 0: r = file_io.load(f, path, buffer_length(path) - 1) end
+        if r == 0: r = file_io.save(f, k.out, n) end
+        if r == 0:
+            k.note = note
+            if part: k.parted = true end
+        end
+    end
+    if r != 0 and r != 1: return not_saved(k, reason(r), ms, second) end
+    k.changed = false
+    k.trouble = ""
+    k.saved = second
+    k.look = ms + 1500
+    k.held_to = 0
+    k.foreign = false
+    k.mine = true
+    if r == 0: do spare_empty(k) end
+    do shorten(k.last, 0)
+    do buffer_fill(k.last, n, 0)
+    do buffer_copy(k.last, 0, k.out, 0, n)
+    return true
+end
+
+-- What a save that failed leaves behind: why, when to try again, and the show in the spare, when it is not there yet.
+-- Always false, for save to hand on.
+func not_saved(k, why, ms, second):
+    k.trouble = why
+    k.retry = ms + 3000
+    if not k.held: do spare_put(k, second) end
+    return false
+end
+
+-- The folder of the show that is open, made again when it was deleted (a folder that only moved goes on under its new
+-- name). True when it was made.
+func folder_anew(k):
+    if k.file.state.dirfd < 0: return false end
+    if linux.fstat(k.file.state.dirfd, k.stat) != 0 or linux.u64(k.stat, 16) > 0: return false end
+    return folder(k) == 0
+end
+
+-- A show that has no file yet, because its folder could not be written when it was made: give it one now, with what
+-- is in k.out. True when it has one.
+func home(k, news, ms):
+    k.retry = ms + 3000
+    let made = folder(k)
+    if made != 0:
+        k.trouble = concat(reason(made), ", so the folder ", k.folder, " cannot be made")
+        return false
+    end
+    let name = free(k, name_for(news))
+    let r = put(k, name, k.out)
+    if r != 0 and r != 1:
+        k.trouble = concat(reason(r), ": nothing can be written in ", k.folder)
+        return false
+    end
+    let spare = lock(k, name)
+    if linux.is_error(spare):
+        k.trouble = concat(reason(spare), ": nothing can be written in ", k.folder)
+        return false
+    end
+    let loaded = fetch(k, name)
+    if loaded != 0:
+        do unlock(k, name, spare)
+        k.trouble = reason(loaded)
+        return false
+    end
+    do take(k, name, spare, 0, 0, 0)
+    k.changed = true
+    k.held = false
+    return true
+end
+
+-- Whether another program has changed the file since; asked now and then while nothing here waits to be saved.
+func changed_outside(k, ms):
+    if k.name == "" or k.changed or ms < k.look: return false end
+    k.look = ms + 1500
+    return file_io.recheck(k.file) == -116
+end
+
+-- Give the show that is open another file name, the one its date and name ask for. "" or what went wrong.
+func rename(k, news):
+    let stem = name_for(news)
+    if k.name == "" or stem(k.name) == stem: return "" end
+    let name = free(k, stem)
+    let spare = lock(k, name)
+    if linux.is_error(spare): return "The file keeps its old name: that of the new one is in use." end
+    let dir = k.file.state.dirfd
+    let r = linux_syscall6(316, dir, buffer_address(linux.cstring(k.name)), dir, buffer_address(linux.cstring(name)), 1, 0)
+    if r != 0:
+        do unlock(k, name, spare)
+        return concat("The file keeps its old name: ", reason(r), ".")
+    end
+    do leave(k)
+    let loaded = fetch(k, name)
+    do take(k, name, spare, 0, 0, 0)
+    if loaded != 0: k.trouble = reason(loaded) end
+    return ""
+end
+
+-- Write b whole into another file of the folder. 0 or Linux's error.
+func put(k, name, b):
+    let path = linux.cstring(path(k, name))
+    let r = file_io.load(k.side, path, buffer_length(path) - 1)
+    if r == 0: r = file_io.save(k.side, b, buffer_length(b)) end
+    do file_io.close(k.side)
+    return r
+end

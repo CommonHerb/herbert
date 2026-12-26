@@ -1,0 +1,1476 @@
+use linux, x11, x11_clipboard, utf8, text_buffer, letters
+
+-- The parts of a window: buttons, menus, a line to type in, a page to write on, a grid. For an X11 window from
+-- lib/x11.herb.
+--
+-- A program has one function that lays out its page, and runs it over and over:
+--
+--   let w = panes.open(1200, 800, "Shopping", panes.light(), 16)
+--   while true:
+--       do panes.next(w)
+--       if w.closing: do panes.close(w) end
+--       do page(w, my)
+--   end
+--
+--   func page(w, my):
+--       if panes.button(w, 1, "Add", 20, 20, 90, 32): my.count = my.count + 1 end
+--       if w.drawing: do panes.text(w, w.body, w.look.ink, "Milk", 20, 70) end
+--   end
+--
+-- Every pass is one of two kinds. In a listening pass (w.drawing false) one key or one movement of the mouse is
+-- there; the part it belongs to takes it, answers, and nothing is drawn. When nothing waits any more, one drawing
+-- pass (w.drawing true) draws the whole page from what the program knows by then, and no part answers. So the page
+-- is always right, and keys that come faster than it can be drawn are never lost. What a part does not take stays
+-- in w.key, w.mods and w.mouse for the program: ask for a key with key, best before the parts are called.
+--
+-- A part has a number of its own, from 1 to 9999, given by the program. w.focus is the number of the part that has
+-- the keyboard: a click gives it, and so does the program (w.focus = 3).
+--
+-- Nothing is taken from the heap by a pass. Texts are given as a string or as a buffer; make a changing one in
+-- line(w), a buffer that is there for it: let b = line(w), do extend(b, "Over ", n), and draw b.
+
+-- The colours, each red * 65536 + green * 256 + blue (colour).
+record PanesLook:
+    page: int
+    paper: int
+    band: int
+    line: int
+    ink: int
+    faint: int
+    chosen: int
+    resting: int
+    over: int
+    mark: int
+    accent: int
+    button: int
+end
+
+-- what is the event of this pass: 0 none, 1 the button went down, 2 it is held and the mouse moved, 3 it came up,
+-- 4 the wheel, 5 the mouse moved, 6 a key; mouse is the same for 1 to 5 until a part takes it, key the key's number
+-- until one takes it. x, y is where the mouse is, ticks how far the wheel went (down is above zero), clicks 2 for a
+-- double click. held is the part the button went down on. over is what the mouse was over when the page was drawn,
+-- seen what it is over now. due and again are the clock times of the next drawing and the next repeat of a drag, or
+-- -1. said is what a part has to tell (a paste that did not fit): show it, and make it "" when it was seen.
+-- menu is the open menu, name the display's word for a window's title.
+record Panes:
+    c: x11.X11
+    l: letters.Letters
+    look: PanesLook
+    width: int
+    height: int
+    size: int
+    small: letters.LettersFont
+    body: letters.LettersFont
+    strong: letters.LettersFont
+    fonts: array(PanesFont)
+    event: buffer
+    line: buffer
+    text: buffer
+    clip: buffer
+    drawing: bool
+    dirty: bool
+    closing: bool
+    now: int
+    due: int
+    again: int
+    what: int
+    key: int
+    mods: int
+    time: int
+    mouse: int
+    x: int
+    y: int
+    ticks: int
+    clicks: int
+    pressed_at: int
+    pressed_x: int
+    pressed_y: int
+    held: int
+    focus: int
+    over: int
+    seen: int
+    said: string
+    menu: PanesMenu
+    name: int
+end
+
+-- One size of letters, made once.
+record PanesFont:
+    size: int
+    bold: bool
+    font: letters.LettersFont
+end
+
+-- The open menu: open is the number of the part it belongs to, 0 when there is none; at the item under the mouse or
+-- the arrow keys, or -1. bar: it hangs from a title of a menu bar. ready: the mouse has been in it, so letting the
+-- button go chooses. picked and picked_by hold a choice until its part asks for it; shut is the part whose menu
+-- this very press has closed, so that a click on an open menu's title does not open it again.
+record PanesMenu:
+    open: int
+    items: array(string)
+    x: int
+    y: int
+    wide: int
+    at: int
+    bar: bool
+    ready: bool
+    picked: int
+    picked_by: int
+    shut: int
+end
+
+func colour(red, green, blue): return red * 65536 + green * 256 + blue end
+
+func light():
+    return PanesLook(colour(236, 238, 241), colour(255, 255, 255), colour(225, 229, 234), colour(200, 206, 214), colour(24, 28, 34), colour(98, 108, 120), colour(204, 224, 250), colour(226, 230, 236), colour(243, 246, 250), colour(178, 208, 247), colour(26, 98, 200), colour(250, 251, 252))
+end
+
+func dark():
+    return PanesLook(colour(24, 27, 32), colour(32, 36, 42), colour(44, 49, 57), colour(66, 73, 84), colour(232, 235, 239), colour(150, 160, 173), colour(38, 74, 122), colour(54, 60, 69), colour(40, 45, 53), colour(48, 92, 152), colour(98, 166, 255), colour(52, 58, 67))
+end
+
+-- The window and its loop -----------------------------------------------------------------------------------------
+
+-- A window that the desktop may make larger and smaller. size is the height of its letters in pixels: 16 is easy to
+-- read at an arm's length, 13 is small. The colours are its own from here on: change w.look at any time.
+func open(width, height, title, look, size):
+    let c = x11.open(width, height, title)
+    do x11.enable_text(c)
+    do x11_clipboard.enable(c, 65536)
+    do x11.enable_pointer(c)
+    let l = letters.open(c)
+    let f = letters.font(l, l.plain, size)
+    let line = linux.bytes(4096)
+    let text = linux.bytes(4096)
+    let menu = PanesMenu(0, new_array(string), 0, 0, 0, -1, false, false, -1, 0, 0)
+    let w = Panes(c, l, look, width, height, size, f, f, f, [PanesFont(size, false, f)], linux.bytes(16), line, text, linux.bytes(65536), false, true, false, 0, -1, -1, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", menu, x11.intern(c, "_NET_WM_NAME"))
+    let class = x11.property(c, 67, 31, 8, 9 + count(title))
+    do linux.put_text(c.requests, class, "herbert")
+    do linux.put_text(c.requests, class + 8, title)
+    do title(w, title)
+    do set_size(w, size)
+    do loosen(w)
+    return w
+end
+
+-- What x11.herb set up for a window that keeps its size, changed: no largest size and no smallest but a small one;
+-- the mouse is followed while no button is down; and the display does not paint the window dark before we draw it.
+func loosen(w):
+    let c = w.c
+    let hints = x11.property(c, 40, 41, 32, 18)
+    do linux.put32(c.requests, hints, 16)
+    do linux.put32(c.requests, hints + 20, 480)
+    do linux.put32(c.requests, hints + 24, 320)
+    let p = x11.request(c, 2, 0, 20)
+    do linux.put32(c.requests, p + 4, c.state.window)
+    do linux.put32(c.requests, p + 8, 2049)
+    do linux.put32(c.requests, p + 12, 0)
+    do linux.put32(c.requests, p + 16, 2261327)
+    do x11.flush(c)
+end
+
+-- The window's title, a string or a buffer, any letters. Give it when it changes, not in every pass.
+func title(w, title):
+    let c = w.c
+    let n = hold(w, title)
+    let p = x11.property(c, w.name, c.state.clip.utf8, 8, n)
+    do linux.copy(c.requests, p, w.text, 0, n)
+    let q = x11.property(c, 39, c.state.clip.utf8, 8, n)
+    do linux.copy(c.requests, q, w.text, 0, n)
+end
+
+func close(w):
+    do x11.close(w.c)
+    do process_exit(0)
+end
+
+-- The size of the letters from now on. Each size is made once and kept.
+func set_size(w, size):
+    if size < 10: size = 10 end
+    if size > 40: size = 40 end
+    w.size = size
+    w.small = font(w, false, size - floor(size / 6))
+    w.body = font(w, false, size)
+    w.strong = font(w, true, size)
+    w.dirty = true
+end
+
+-- Letters of another size, plain or bold, for a clock or a heading.
+func font(w, bold, size):
+    let face = w.l.plain
+    if bold: face = w.l.strong end
+    for f in w.fonts:
+        if f.size == size and f.bold == bold: return f.font end
+    end
+    let f = letters.font(w.l, face, size)
+    do add(w.fonts, PanesFont(size, bold, f))
+    return f
+end
+
+-- Draw again after at most this many milliseconds, for a page with a clock on it. Ask in every drawing pass.
+func wake(w, ms):
+    let at = w.now + ms
+    if w.due == -1 or at < w.due: w.due = at end
+end
+
+-- Wait for what comes next, and set up the pass for it. What was drawn in the pass before is shown first.
+func next(w):
+    let c = w.c
+    if w.drawing:
+        do unclip(w)
+        do menu_draw(w)
+        do x11.present(c)
+        w.drawing = false
+    else:
+        if w.what != 5 or w.seen != w.over: w.dirty = true end
+        w.over = w.seen
+        if w.what == 3: w.held = 0 end
+    end
+    w.what = 0
+    w.key = 0
+    w.mouse = 0
+    w.seen = 0
+    w.menu.picked = -1
+    w.menu.shut = 0
+    while true:
+        if c.state.queue_count == 0:
+            do x11.events(c)
+            do x11_clipboard.serve(c)
+        end
+        if x11.next_key(c, w.event):
+            if event(w): return end
+        elif x11.closed(c):
+            do x11.ack_close(c)
+            w.closing = true
+            return
+        else:
+            do measure(w)
+            w.now = linux.clock_ms(c.clock)
+            if w.again != -1 and w.now >= w.again:
+                w.again = -1
+                if w.held != 0:
+                    w.what = 2
+                    w.mouse = 2
+                    return
+                end
+            end
+            if w.due != -1 and w.now >= w.due: w.dirty = true end
+            if w.dirty:
+                w.dirty = false
+                w.due = -1
+                w.drawing = true
+                do box(w, w.look.page, 0, 0, w.width, w.height)
+                return
+            end
+            let until_then = -1
+            if w.due != -1: until_then = w.due - w.now end
+            if w.again != -1 and (until_then == -1 or w.again - w.now < until_then): until_then = w.again - w.now end
+            do x11.flush(c)
+            do linux.poll(c.state.fd, c.poll, 1, until_then)
+        end
+    end
+end
+
+-- x11.herb does not tell when the window changes its size, but the display then always asks for the page again.
+-- So ask it for the size each time it does, and draw on a new sheet of that size.
+func measure(w):
+    let c = w.c
+    let st = c.state
+    if not st.exposed or st.clip.asking != 0: return end
+    do x11_clipboard.settle(c)
+    st.exposed = false
+    w.dirty = true
+    let p = x11.request(c, 14, 0, 8)
+    do linux.put32(c.requests, p + 4, st.window)
+    do x11.flush(c)
+    do x11_clipboard.reply_runtime(c, st.sequence)
+    let width = linux.u16(c.replies, 16)
+    let height = linux.u16(c.replies, 18)
+    if width == st.width and height == st.height: return end
+    st.width = width
+    st.height = height
+    w.width = width
+    w.height = height
+    do linux.put32(c.requests, x11.request(c, 54, 0, 8) + 4, st.pixmap)
+    let q = x11.request(c, 53, 24, 16)
+    do linux.put32(c.requests, q + 4, st.pixmap)
+    do linux.put32(c.requests, q + 8, st.window)
+    do linux.put16(c.requests, q + 12, width)
+    do linux.put16(c.requests, q + 14, height)
+    do letters.surface(w.l)
+end
+
+-- Take one entry from the window's queue. False when it is nothing for a page: a Shift key alone, say.
+func event(w):
+    let symbol = linux.u32(w.event, 0)
+    let code = linux.u32(w.event, 8)
+    w.mods = linux.u32(w.event, 4)
+    w.time = linux.u32(w.event, 12)
+    if symbol < 4294967041:
+        if (symbol >= 65505 and symbol <= 65518) or symbol == 65027 or symbol == 65407 or symbol == 0: return false end
+        w.what = 6
+        w.key = keypad(w, symbol, code)
+        if w.menu.open != 0: do menu_key(w) end
+        return true
+    end
+    if symbol >= 4294967044:
+        w.what = 4
+        w.ticks = code
+        if symbol == 4294967044: w.ticks = -code end
+        if w.menu.open != 0: return false end
+        w.mouse = 4
+        return true
+    end
+    w.x = code % 65536
+    w.y = floor(code / 65536)
+    if symbol == 4294967041:
+        w.what = 1
+        let near = letters.size_of(w.x - w.pressed_x) < 5 and letters.size_of(w.y - w.pressed_y) < 5
+        if near and (w.time - w.pressed_at) % 4294967296 < 400: w.clicks = w.clicks + 1 else: w.clicks = 1 end
+        w.pressed_at = w.time
+        w.pressed_x = w.x
+        w.pressed_y = w.y
+        w.held = 0
+    elif symbol == 4294967043:
+        w.what = 3
+        w.again = -1
+    elif (w.mods & 256) != 0:
+        w.what = 2
+    else:
+        w.what = 5
+    end
+    w.mouse = w.what
+    if w.menu.open != 0: do menu_mouse(w) end
+    return true
+end
+
+-- The number block types numbers while Num Lock is on, and moves while it is off; x11.herb gives both as they are
+-- printed on the keys. Shift with Tab is Tab too.
+func keypad(w, symbol, code):
+    if symbol == 65056: return 65289 end
+    if symbol < 65408 or symbol > 65469: return symbol end
+    if (w.mods & 16) != 0:
+        let digit = linux.u32(w.c.shifted, (code & 255) * 4)
+        if digit >= 65456 and digit <= 65465: return digit - 65456 + '0' end
+        if digit == 65454 or digit == 65452: return '.' end
+    end
+    if symbol >= 65456 and symbol <= 65465: return symbol - 65456 + '0' end
+    if symbol == 65421: return enter() end
+    if symbol >= 65429 and symbol <= 65436: return symbol - 65429 + home() end
+    if symbol == 65439: return delete() end
+    if symbol == 65438: return 65379 end
+    if symbol == 65450: return '*' end
+    if symbol == 65451: return '+' end
+    if symbol == 65453: return '-' end
+    if symbol == 65455: return '/' end
+    return symbol
+end
+
+func enter(): return 65293 end
+func escape(): return 65307 end
+func tab(): return 65289 end
+func backspace(): return 65288 end
+func delete(): return 65535 end
+func home(): return 65360 end
+func left(): return 65361 end
+func up(): return 65362 end
+func right(): return 65363 end
+func down(): return 65364 end
+func page_up(): return 65365 end
+func page_down(): return 65366 end
+func end_key(): return 65367 end
+func f(n): return 65469 + n end
+
+-- The modifiers to ask key for, added together: ctrl() + shift().
+func shift(): return 1 end
+func ctrl(): return 4 end
+func alt(): return 8 end
+
+-- Whether this pass brings this key with exactly these modifiers; if so it is taken. A letter is asked for small.
+func key(w, mods, key):
+    if w.key == 0 or (w.mods & 77) != mods: return false end
+    let have = w.key
+    if have >= 'A' and have <= 'Z': have = have + 32 end
+    if have != key: return false end
+    w.key = 0
+    return true
+end
+
+-- Drawing ---------------------------------------------------------------------------------------------------------
+
+func box(w, colour, x, y, width, height):
+    do x11.color(w.c, colour)
+    do x11.rect(w.c, x, y, width, height)
+end
+
+-- A box with a thin line round it and its corners off.
+func frame(w, fill, line, x, y, width, height):
+    do box(w, line, x + 1, y, width - 2, height)
+    do x11.rect(w.c, x, y + 1, width, height - 2)
+    do box(w, fill, x + 1, y + 1, width - 2, height - 2)
+end
+
+-- Draw only inside this part of the window, until unclip.
+func clip(w, x, y, width, height):
+    let c = w.c
+    if width < 0: width = 0 end
+    if height < 0: height = 0 end
+    let p = x11.request(c, 59, 0, 20)
+    do linux.put32(c.requests, p + 4, c.state.gc)
+    do linux.put16(c.requests, p + 12, x)
+    do linux.put16(c.requests, p + 14, y)
+    do linux.put16(c.requests, p + 16, width)
+    do linux.put16(c.requests, p + 18, height)
+    do letters.only(w.l, x, y, width, height)
+end
+
+func unclip(w):
+    let c = w.c
+    let p = x11.request(c, 56, 0, 16)
+    do linux.put32(c.requests, p + 4, c.state.gc)
+    do linux.put32(c.requests, p + 8, 524288)
+    do letters.everywhere(w.l)
+end
+
+-- An empty buffer to make a text in. There is one: draw what is in it before the next is made.
+func line(w):
+    do shorten(w.line, 0)
+    return w.line
+end
+
+-- The text as bytes in w.text.
+func hold(w, text):
+    do shorten(w.text, 0)
+    for byte in text: do append(w.text, byte) end
+    return buffer_length(w.text)
+end
+
+func width(w, f, text):
+    let n = hold(w, text)
+    return letters.width(w.l, f, w.text, 0, n)
+end
+
+-- A text with its line's top at y. Gives the x behind it.
+func text(w, f, colour, text, x, y):
+    let n = hold(w, text)
+    return letters.draw(w.l, f, colour, w.text, 0, n, x, y + f.rise)
+end
+
+-- A text on one line of a box, in the middle of its height: side 0 at the left, 1 at the right, 2 in the middle.
+-- One that is too wide is cut and ends in three dots.
+func words(w, f, colour, text, x, y, width, height, side):
+    let n = hold(w, text)
+    let wide = letters.width(w.l, f, w.text, 0, n)
+    let foot = y + floor((height - f.cap_rows) / 2) + f.cap_rows
+    if wide > width:
+        let dots = letters.advance(w.l, f, 8230)
+        let at = 0
+        wide = dots
+        while at < n:
+            let cp, next = letters.next(w.text, at, n)
+            let step = letters.advance(w.l, f, cp)
+            if wide + step > width: break end
+            wide = wide + step
+            at = next
+        end
+        while at > 0 and buffer_get(w.text, at - 1) == ' ': at = at - 1 end
+        do shorten(w.text, at)
+        if dots <= width: do extend(w.text, "…") end
+        n = buffer_length(w.text)
+        side = 0
+    end
+    if side == 1: x = x + width - wide end
+    if side == 2: x = x + floor((width - wide) / 2) end
+    do letters.draw(w.l, f, colour, w.text, 0, n, x, foot)
+end
+
+-- The mouse -------------------------------------------------------------------------------------------------------
+
+func inside(w, x, y, width, height): return w.x >= x and w.y >= y and w.x < x + width and w.y < y + height end
+
+-- Whether the mouse is over a place: what a part asks to look different then. mark is a number of the place's own.
+func over(w, mark, x, y, width, height):
+    if w.drawing: return w.over == mark and w.menu.open == 0 end
+    if inside(w, x, y, width, height): w.seen = mark end
+    return false
+end
+
+-- Whether the button went down in this place; if so the press is taken, and its movements belong to part id.
+func pressed(w, id, x, y, width, height):
+    if w.mouse != 1 or not inside(w, x, y, width, height): return false end
+    w.mouse = 0
+    w.held = id
+    return true
+end
+
+func mark(id, n): return id * 1000000 + n + 1 end
+
+-- Buttons and menus -----------------------------------------------------------------------------------------------
+
+-- A button. True in the pass where it was clicked: pressed, and let go over it.
+func button(w, id, text, x, y, width, height):
+    let over = over(w, mark(id, 0), x, y, width, height)
+    if w.drawing:
+        let fill = w.look.button
+        if over: fill = w.look.over end
+        if w.held == id and inside(w, x, y, width, height): fill = w.look.chosen end
+        do frame(w, fill, w.look.line, x, y, width, height)
+        do words(w, w.body, w.look.ink, text, x + 6, y, width - 12, height, 2)
+        return false
+    end
+    if pressed(w, id, x, y, width, height): return false end
+    if w.mouse == 3 and w.held == id:
+        w.mouse = 0
+        return inside(w, x, y, width, height)
+    end
+    return false
+end
+
+-- One title of a menu bar, with the menu that opens under it. Gives the place of the item that was chosen, or -1.
+-- An item is a text; "Save\tCtrl+S" puts what stands behind the tab at the right, and "-" is a thin line.
+func menu(w, id, title, items, x, y, width, height):
+    let over = over(w, mark(id, 0), x, y, width, height)
+    if w.drawing:
+        if w.menu.open == id: do box(w, w.look.chosen, x, y, width, height) elif over: do box(w, w.look.over, x, y, width, height) end
+        do words(w, w.body, w.look.ink, title, x, y, width, height, 2)
+        return -1
+    end
+    let slid = w.what == 5 and w.menu.open != 0 and w.menu.open != id and w.menu.bar and inside(w, x, y, width, height)
+    if slid or (pressed(w, id, x, y, width, height) and w.menu.shut != id):
+        do popup(w, id, items, x, y + height)
+        w.menu.bar = true
+        if slid: w.dirty = true end
+    end
+    return picked(w, id)
+end
+
+-- Open a menu at a place, for a choice of a few things. picked(w, id) then tells what was chosen.
+func popup(w, id, items, x, y):
+    let wide = 120
+    for item in items:
+        let n = width(w, w.body, item) + 44
+        if n > wide: wide = n end
+    end
+    w.menu.open = id
+    w.menu.items = items
+    w.menu.wide = wide
+    w.menu.at = -1
+    w.menu.bar = false
+    w.menu.ready = false
+    let high = menu_top(w, count(items)) + 5
+    if x + wide > w.width: x = w.width - wide end
+    if y + high > w.height: y = w.height - high end
+    if x < 0: x = 0 end
+    if y < 0: y = 0 end
+    w.menu.x = x
+    w.menu.y = y
+end
+
+func picked(w, id):
+    if w.menu.picked == -1 or w.menu.picked_by != id: return -1 end
+    let picked = w.menu.picked
+    w.menu.picked = -1
+    return picked
+end
+
+func menu_row(w, item):
+    if item == "-": return 9 end
+    return w.body.height + 6
+end
+
+-- How far below the menu's top item i begins.
+func menu_top(w, i):
+    let y = 5
+    for k in 0 until i: y = y + menu_row(w, get(w.menu.items, k)) end
+    return y
+end
+
+-- The item under the mouse, or -1.
+func menu_under(w):
+    if w.x < w.menu.x or w.x >= w.menu.x + w.menu.wide: return -1 end
+    let y = w.menu.y + 5
+    for i, item in w.menu.items:
+        let high = menu_row(w, item)
+        if w.y >= y and w.y < y + high and item != "-": return i end
+        y = y + high
+    end
+    return -1
+end
+
+func menu_choose(w, i):
+    w.menu.picked = i
+    w.menu.picked_by = w.menu.open
+    w.menu.open = 0
+end
+
+func menu_mouse(w):
+    let i = menu_under(w)
+    let inside = inside(w, w.menu.x, w.menu.y, w.menu.wide, menu_top(w, count(w.menu.items)) + 5)
+    if w.what == 1 and not inside:
+        w.menu.shut = w.menu.open
+        w.menu.open = 0
+        return
+    end
+    if w.what == 1: w.menu.ready = true end
+    if w.what == 3 and i != -1 and w.menu.ready: do menu_choose(w, i) end
+    if (w.what == 2 or w.what == 5) and i != w.menu.at:
+        w.menu.at = i
+        w.menu.ready = true
+        w.dirty = true
+    end
+    if w.what != 5 or inside: w.mouse = 0 end
+end
+
+-- Let the page take its shortcuts, even with a menu open.
+func menu_key(w):
+    let key = w.key
+    if (key >= f(1) and key <= f(12)) or (w.mods & (ctrl() + alt())) != 0:
+        w.menu.open = 0
+        return
+    end
+    w.key = 0
+    let n = count(w.menu.items)
+    if key == escape():
+        w.menu.open = 0
+    elif key == enter():
+        if w.menu.at != -1: do menu_choose(w, w.menu.at) end
+    elif key == down() or key == up():
+        let step = 1
+        if key == up(): step = n - 1 end
+        let at = w.menu.at
+        if at == -1 and key == up(): at = 0 end
+        for i in 0 until n:
+            at = (at + step + n) % n
+            if get(w.menu.items, at) != "-": break end
+        end
+        w.menu.at = at
+    else:
+        -- A letter goes to the next item that begins with it.
+        if key >= 'A' and key <= 'Z': key = key + 32 end
+        for i in 1 until n + 1:
+            let at = (w.menu.at + i + n) % n
+            let item = get(w.menu.items, at)
+            if count(item) > 0 and item != "-":
+                let first = get(item, 0) + 0
+                if first >= 'A' and first <= 'Z': first = first + 32 end
+                if first == key:
+                    w.menu.at = at
+                    break
+                end
+            end
+        end
+    end
+end
+
+func menu_draw(w):
+    if w.menu.open == 0: return end
+    let look = w.look
+    let x = w.menu.x
+    let y = w.menu.y
+    do frame(w, look.paper, look.line, x, y, w.menu.wide, menu_top(w, count(w.menu.items)) + 5)
+    y = y + 5
+    for i, item in w.menu.items:
+        let high = menu_row(w, item)
+        if item == "-":
+            do box(w, look.line, x + 8, y + floor(high / 2), w.menu.wide - 16, 1)
+        else:
+            if i == w.menu.at: do box(w, look.chosen, x + 1, y, w.menu.wide - 2, high) end
+            let tab = find(item, "\t")
+            if tab == -1:
+                do words(w, w.body, look.ink, item, x + 14, y, w.menu.wide - 28, high, 0)
+            else:
+                do words(w, w.body, look.ink, slice(item, 0, tab), x + 14, y, w.menu.wide - 28, high, 0)
+                do words(w, w.body, look.faint, slice(item, tab + 1, count(item)), x + 14, y, w.menu.wide - 28, high, 1)
+            end
+        end
+        y = y + high
+    end
+end
+
+-- Text that is typed ----------------------------------------------------------------------------------------------
+
+-- A line to type in (single) or a page to write on. text is the text and its undo, from lib/text_buffer.new.herb. The
+-- letters from anchor to the cursor are selected; -1 is none. top is the first row shown, or for a line how many
+-- pixels are scrolled away at the left. goal is the x that Up and Down keep to, or -1. rows holds where each row
+-- begins, 4 bytes a row, worked out again in every pass, so it is always right. follow: the cursor stays in view,
+-- until the wheel moves the page.
+record PanesEdit:
+    text: text_buffer.Text
+    single: bool
+    anchor: int
+    top: int
+    goal: int
+    rows: buffer
+    row_count: int
+    follow: bool
+end
+
+-- capacity is the most bytes it holds. Start-up only: it takes about ten times that from the heap.
+func edit(capacity, single):
+    return PanesEdit(text_buffer.new_with_history(capacity, 2 * capacity), single, -1, 0, -1, linux.bytes(4 * capacity + 8), 1, true)
+end
+
+-- Put another text there: n bytes of b. False when they are no text or too many, and then nothing changes. The undo
+-- begins anew.
+func edit_set(e, b, n):
+    if text_buffer.load(e.text, b, n) != 0: return false end
+    e.anchor = -1
+    e.top = 0
+    e.goal = -1
+    e.follow = true
+    return true
+end
+
+func edit_bytes(e): return e.text.bytes end
+func edit_length(e): return e.text.state.length end
+
+func selection_start(e):
+    let cursor = e.text.state.cursor
+    if e.anchor == -1 or e.anchor > cursor: return cursor end
+    return e.anchor
+end
+
+func selection_end(e):
+    let cursor = e.text.state.cursor
+    if e.anchor == -1 or e.anchor < cursor: return cursor end
+    return e.anchor
+end
+
+func edit_all(e):
+    e.anchor = 0
+    do text_buffer.seek(e.text, e.text.state.length)
+end
+
+-- Rows of a page this wide: a row ends at a line's end, or behind the last blank that leaves its words room.
+func rows(w, f, e, width):
+    let t = e.text
+    let b = t.bytes
+    let size = t.state.length
+    let n = 1
+    do linux.put32(e.rows, 0, 0)
+    if e.single:
+        e.row_count = 1
+        return
+    end
+    let start = 0
+    let x = 0
+    let cut = 0
+    let cut_x = 0
+    let p = 0
+    while p < size:
+        let cp, next = letters.next(b, p, size)
+        if cp == 10:
+            start = next
+            cut = next
+            x = 0
+            cut_x = 0
+            do linux.put32(e.rows, n * 4, next)
+            n = n + 1
+        else:
+            let step = letters.advance(w.l, f, cp)
+            if cp == 32 or cp == 9:
+                x = x + step
+                cut = next
+                cut_x = x
+            else:
+                while x + step > width and p > start and buffer_get(t.marks, p) != 0:
+                    if cut > start:
+                        start = cut
+                        x = x - cut_x
+                    else:
+                        start = p
+                        x = 0
+                    end
+                    cut = start
+                    cut_x = 0
+                    do linux.put32(e.rows, n * 4, start)
+                    n = n + 1
+                end
+                x = x + step
+            end
+        end
+        p = next
+    end
+    e.row_count = n
+end
+
+func row_start(e, row): return linux.u32(e.rows, row * 4) end
+
+-- The last place on a row where the cursor can stand: before its line's end, or before its last letter.
+func row_stop(e, row):
+    let t = e.text
+    if row + 1 >= e.row_count: return t.state.length end
+    let next = row_start(e, row + 1)
+    if buffer_get(t.bytes, next - 1) == 10: return next - 1 end
+    return text_buffer.previous(t, next)
+end
+
+func row_of(e, p):
+    let low = 0
+    let high = e.row_count
+    while high - low > 1:
+        let middle = floor((low + high) / 2)
+        if row_start(e, middle) <= p: low = middle else: high = middle end
+    end
+    return low
+end
+
+-- The place on a row nearest to x pixels from its beginning.
+func place(w, f, e, row, x):
+    let t = e.text
+    let p = row_start(e, row)
+    let stop = row_stop(e, row)
+    let at = 0
+    while p < stop:
+        let next = text_buffer.next(t, p)
+        let step = letters.width(w.l, f, t.bytes, p, next)
+        if at + floor((step + 1) / 2) > x: return p end
+        at = at + step
+        p = next
+    end
+    return stop
+end
+
+func x_of(w, f, e, p): return letters.width(w.l, f, e.text.bytes, row_start(e, row_of(e, p)), p) end
+
+func blank(byte): return byte == 32 or byte == 9 or byte == 10 end
+
+-- The beginning of the word before p, and the end of the word after it.
+func word_left(t, p):
+    while p > 0 and blank(buffer_get(t.bytes, p - 1)): p = p - 1 end
+    while p > 0 and not blank(buffer_get(t.bytes, p - 1)): p = p - 1 end
+    return p
+end
+
+func word_right(t, p):
+    while p < t.state.length and blank(buffer_get(t.bytes, p)): p = p + 1 end
+    while p < t.state.length and not blank(buffer_get(t.bytes, p)): p = p + 1 end
+    return p
+end
+
+-- Put n bytes of src in the place of what is selected. Tells in w.said why not when it cannot.
+func put(w, e, src, n):
+    let r = text_buffer.replace(e.text, selection_start(e), selection_end(e), src, 0, n)
+    if r == 1: e.anchor = -1 end
+    if r == 0 and n > 0: w.said = "Not added: there is no more room in this text." end
+    if r == 2: w.said = "Not done: that is too much to undo in one step." end
+    return r == 1
+end
+
+-- One typed letter. text_buffer.new.herb keeps 256 steps of undo and makes each letter one; here the letters of a word
+-- and the blanks behind it become one step, so an undo takes back a word.
+func type(w, e, cp):
+    let t = e.text
+    if selection_start(e) != selection_end(e):
+        return put(w, e, t.scratch, utf8.store(t.scratch, 0, cp))
+    end
+    e.anchor = -1
+    let p = t.state.cursor
+    let fresh = p == 0 or cp == 10
+    if p > 0 and blank(buffer_get(t.bytes, p - 1)) and cp != 32: fresh = true end
+    if text_buffer.insert_scalar(t, cp) == 0:
+        w.said = "Not added: there is no more room in this text."
+        return false
+    end
+    let st = t.state
+    if fresh or st.applied < 2: return true end
+    let old = text_buffer.history_at(t, st.applied - 2)
+    let new = text_buffer.history_at(t, st.applied - 1)
+    let n = linux.u64(t.history, old + 16)
+    if text_buffer.history_kind(t, old) != 1 or linux.u64(t.history, old + 8) + n != linux.u64(t.history, new + 8) or linux.u64(t.history, old + 32) != p: return true end
+    do linux.put64(t.history, old + 16, n + linux.u64(t.history, new + 16))
+    do linux.put64(t.history, old + 32, linux.u64(t.history, new + 32))
+    do linux.put64(t.history, old + 48, linux.u64(t.history, old + 48) + linux.u64(t.history, new + 48))
+    st.applied = st.applied - 1
+    st.retained = st.applied
+    return true
+end
+
+-- Text from another program as text for here: any kind of line end becomes ours (a blank in a line to type in), and
+-- what is no letter is left out. Gives how many bytes of w.clip it takes.
+func clean(w, src, p, stop, single):
+    let n = 0
+    while p < stop:
+        let got = utf8.decode(src, p, stop)
+        let cp = got.0
+        let next = got.1
+        if cp == 13:
+            cp = 10
+            if next < stop and buffer_get(src, next) == 10: next = next + 1 end
+        end
+        if cp == 8232 or cp == 8233: cp = 10 end
+        if single and (cp == 10 or cp == 9): cp = 32 end
+        if cp < 0: next = p + 1 end
+        if cp >= 0 and utf8.text_allowed(cp) and cp != 65279: n = utf8.store(w.clip, n, cp) end
+        p = next
+    end
+    if single:
+        while n > 0 and buffer_get(w.clip, n - 1) == 32: n = n - 1 end
+    end
+    return n
+end
+
+func paste(w, e):
+    let c = w.c
+    let n = 0
+    if x11_clipboard.owned(c):
+        n = clean(w, x11_clipboard.data(c), 0, x11_clipboard.size(c), e.single)
+    else:
+        let got = x11_clipboard.request(c, w.time, 2000)
+        if got == -1: w.said = "Nothing to paste." end
+        if got == 0 - 2: w.said = "Not pasted: the other program did not answer." end
+        if got == 0 - 3: w.said = "Not pasted: more than 65,000 letters at once. Copy it in parts." end
+        if got == 0 - 4: w.said = "Not pasted: what was copied is no text." end
+        if got < 0: return false end
+        n = clean(w, c.replies, 32, 32 + got, e.single)
+    end
+    if n == 0: return false end
+    return put(w, e, w.clip, n)
+end
+
+func copy(w, e):
+    let from = selection_start(e)
+    let n = selection_end(e) - from
+    if n == 0: return false end
+    if n > buffer_length(x11_clipboard.data(w.c)):
+        w.said = "Not copied: more than 65,000 letters at once."
+        return false
+    end
+    do x11_clipboard.own(w.c, e.text.bytes, from, n, w.time)
+    return true
+end
+
+-- Move the cursor to p; with Shift the selection grows or shrinks with it.
+func go(w, e, p):
+    let t = e.text
+    if (w.mods & 1) != 0:
+        if e.anchor == -1: e.anchor = t.state.cursor end
+    else:
+        e.anchor = -1
+    end
+    t.state.cursor = text_buffer.at_or_before(t, p)
+end
+
+-- The key of this pass, if it is one for a text. True when the text is another one now. A line leaves Enter, Up and
+-- Down to the program, and both leave Tab, Escape and the function keys.
+func edit_key(w, f, e, page):
+    let key = w.key
+    let t = e.text
+    let st = t.state
+    let ctrl = (w.mods & 4) != 0
+    let shift = (w.mods & 1) != 0
+    if key == 0 or (w.mods & 72) != 0: return false end
+    let goal = e.goal
+    e.goal = -1
+    w.key = 0
+    e.follow = true
+    let from = selection_start(e)
+    let to = selection_end(e)
+    let some = from != to
+    if ctrl:
+        let small = key
+        if small >= 'A' and small <= 'Z': small = small + 32 end
+        if small == 'a':
+            do edit_all(e)
+            return false
+        elif small == 'c':
+            do copy(w, e)
+            return false
+        elif small == 'x':
+            if not copy(w, e): return false end
+            return put(w, e, w.clip, 0)
+        elif small == 'v':
+            return paste(w, e)
+        elif small == 'z' or small == 'y':
+            e.anchor = -1
+            if shift or small == 'y': return text_buffer.redo(t) == 1 end
+            return text_buffer.undo(t) == 1
+        elif key == left():
+            do go(w, e, word_left(t, st.cursor))
+            return false
+        elif key == right():
+            do go(w, e, word_right(t, st.cursor))
+            return false
+        elif key == home():
+            do go(w, e, 0)
+            return false
+        elif key == end_key():
+            do go(w, e, st.length)
+            return false
+        elif key == backspace() or key == delete():
+            if not some:
+                e.anchor = word_left(t, st.cursor)
+                if key == delete(): e.anchor = word_right(t, st.cursor) end
+            end
+            return put(w, e, w.clip, 0)
+        end
+        w.key = key
+        return false
+    end
+    if key == backspace():
+        if some: return put(w, e, w.clip, 0) end
+        e.anchor = -1
+        return text_buffer.backspace(t) == 1
+    elif key == delete():
+        if some: return put(w, e, w.clip, 0) end
+        e.anchor = -1
+        return text_buffer.delete(t) == 1
+    elif key == left():
+        let p = text_buffer.previous(t, st.cursor)
+        if some and not shift: p = from end
+        do go(w, e, p)
+        return false
+    elif key == right():
+        let p = text_buffer.next(t, st.cursor)
+        if some and not shift: p = to end
+        do go(w, e, p)
+        return false
+    elif key == home():
+        do go(w, e, row_start(e, row_of(e, st.cursor)))
+        return false
+    elif key == end_key():
+        do go(w, e, row_stop(e, row_of(e, st.cursor)))
+        return false
+    end
+    if not e.single:
+        let step = 0
+        if key == up(): step = -1 end
+        if key == down(): step = 1 end
+        if key == page_up(): step = 1 - page end
+        if key == page_down(): step = page - 1 end
+        if step != 0:
+            if goal == -1: goal = x_of(w, f, e, st.cursor) end
+            let row = row_of(e, st.cursor) + step
+            if row < 0:
+                do go(w, e, 0)
+            elif row >= e.row_count:
+                do go(w, e, st.length)
+            else:
+                do go(w, e, place(w, f, e, row, goal))
+            end
+            e.goal = goal
+            return false
+        end
+        if key == enter(): return type(w, e, 10) end
+    end
+    let cp = x11.text_scalar(key)
+    if cp == -1:
+        w.key = key
+        return false
+    end
+    return type(w, e, cp)
+end
+
+-- The mouse in a text whose first letter shown stands at (x, y).
+func edit_mouse(w, f, e, id, x, y, rows):
+    if w.mouse != 2 or w.held != id: return end
+    let t = e.text
+    let row = e.top + floor((w.y - y) / f.height)
+    let across = w.x - x
+    if e.single:
+        row = 0
+        across = across + e.top
+    else:
+        if (w.y < y and e.top > 0) or (w.y >= y + rows * f.height and e.top + rows < e.row_count):
+            w.again = w.now + 50
+        end
+    end
+    if row < 0: row = 0 end
+    if row >= e.row_count: row = e.row_count - 1 end
+    let p = place(w, f, e, row, across)
+    w.mouse = 0
+    e.goal = -1
+    e.follow = true
+    if w.clicks >= 2:
+        -- A double click takes a word, a third one the line; moving on after it takes no more.
+        if w.what == 1:
+            let from = p
+            let to = p
+            if w.clicks == 2:
+                while from > 0 and not blank(buffer_get(t.bytes, from - 1)): from = from - 1 end
+                while to < t.state.length and not blank(buffer_get(t.bytes, to)): to = to + 1 end
+            else:
+                from = text_buffer.line_start(t, p)
+                to = text_buffer.line_end(t, p)
+            end
+            e.anchor = from
+            t.state.cursor = to
+        end
+        return
+    end
+    if w.what == 1 and (w.mods & 1) == 0:
+        e.anchor = p
+    elif e.anchor == -1:
+        e.anchor = t.state.cursor
+    end
+    t.state.cursor = p
+end
+
+func edit_press(w, e, id, x, y, width, height):
+    if pressed(w, id, x, y, width, height):
+        w.focus = id
+        w.mouse = 2
+    end
+end
+
+-- One row of a text: what is selected behind it, its letters, and the cursor.
+func edit_row(w, f, e, row, x, y, colour, active):
+    let t = e.text
+    let b = t.bytes
+    let start = row_start(e, row)
+    let stop = t.state.length
+    let ended = false
+    if row + 1 < e.row_count:
+        stop = row_start(e, row + 1)
+        if buffer_get(b, stop - 1) == 10:
+            stop = stop - 1
+            ended = true
+        end
+    end
+    let from = selection_start(e)
+    let to = selection_end(e)
+    if from < to and from <= stop and to > start:
+        let a = from
+        if a < start: a = start end
+        let z = to
+        if z > stop: z = stop end
+        let left = letters.width(w.l, f, b, start, a)
+        let wide = letters.width(w.l, f, b, a, z)
+        if ended and to > stop: wide = wide + 6 end
+        let mark = w.look.mark
+        if not active: mark = w.look.resting end
+        do box(w, mark, x + left, y, wide, f.height)
+    end
+    do letters.draw(w.l, f, colour, b, start, stop, x, y + f.rise)
+    if active and row_of(e, t.state.cursor) == row:
+        do box(w, w.look.accent, x + letters.width(w.l, f, b, start, t.state.cursor), y + 1, 2, f.height - 2)
+    end
+end
+
+-- A line to type in. True in the pass where its text changed. Enter, Tab, Escape, Up and Down are left in w.key.
+func field(w, id, e, x, y, width, height):
+    let f = w.body
+    let left = x + 8
+    let wide = width - 16
+    do rows(w, f, e, wide)
+    let changed = false
+    if not w.drawing:
+        do edit_press(w, e, id, x, y, width, height)
+        do edit_mouse(w, f, e, id, left, y, 1)
+        if w.focus == id: changed = edit_key(w, f, e, 1) end
+        return changed
+    end
+    let active = w.focus == id
+    let cursor = letters.width(w.l, f, e.text.bytes, 0, e.text.state.cursor)
+    let all = letters.width(w.l, f, e.text.bytes, 0, e.text.state.length) + 2
+    if cursor + 2 - e.top > wide: e.top = cursor + 2 - wide end
+    if all - e.top < wide: e.top = all - wide end
+    if cursor < e.top: e.top = cursor end
+    if e.top < 0: e.top = 0 end
+    let line = w.look.line
+    if active: line = w.look.accent end
+    do frame(w, w.look.paper, line, x, y, width, height)
+    do clip(w, left - 1, y + 1, wide + 2, height - 2)
+    do edit_row(w, f, e, 0, left - e.top, y + floor((height - f.height) / 2), w.look.ink, active)
+    do unclip(w)
+    return false
+end
+
+-- A page to write on, its lines broken at its width, with a scroll bar. True in the pass where its text changed.
+-- f is its letters: a script wants larger ones than a list. Tab and Escape are left in w.key.
+func area(w, id, e, f, x, y, width, height):
+    let left = x + 10
+    let top = y + 8
+    let wide = width - 20 - bar()
+    let rows = floor((height - 16) / f.height)
+    if rows < 1: rows = 1 end
+    do rows(w, f, e, wide)
+    let changed = false
+    if not w.drawing:
+        e.top = scroll(w, id, x + width - bar() - 1, y + 1, height - 2, e.row_count, rows, e.top)
+        if w.held == 0 - id: e.follow = false end
+        do edit_press(w, e, id, x, y, width - bar(), height)
+        do edit_mouse(w, f, e, id, left, top, rows)
+        if w.focus == id: changed = edit_key(w, f, e, rows) end
+        if w.mouse == 4 and inside(w, x, y, width, height):
+            e.top = e.top + w.ticks * 3
+            e.follow = false
+            w.mouse = 0
+        end
+        if changed: do rows(w, f, e, wide) end
+    end
+    if e.follow:
+        let row = row_of(e, e.text.state.cursor)
+        if row < e.top: e.top = row end
+        if row >= e.top + rows: e.top = row - rows + 1 end
+    end
+    if e.top > e.row_count - rows: e.top = e.row_count - rows end
+    if e.top < 0: e.top = 0 end
+    if not w.drawing: return changed end
+    let active = w.focus == id
+    let line = w.look.line
+    if active: line = w.look.accent end
+    do frame(w, w.look.paper, line, x, y, width, height)
+    do clip(w, x + 1, y + 1, width - 2, height - 2)
+    for row in e.top until e.top + rows:
+        if row < e.row_count: do edit_row(w, f, e, row, left, top + (row - e.top) * f.height, w.look.ink, active) end
+    end
+    do scroll(w, id, x + width - bar() - 1, y + 1, height - 2, e.row_count, rows, e.top)
+    do unclip(w)
+    return false
+end
+
+-- A scroll bar ----------------------------------------------------------------------------------------------------
+
+func bar(): return 12 end
+
+-- The bar at the right of part id, for total rows of which seen are shown from top on. Gives the row to show first.
+func scroll(w, id, x, y, height, total, seen, top):
+    if total <= seen: return top end
+    let size = floor(height * seen / total)
+    if size < 28: size = 28 end
+    let room = height - size
+    let at = floor(room * top / (total - seen))
+    if at > room: at = room end
+    let over = over(w, mark(id, 999998), x, y, bar(), height)
+    if w.drawing:
+        let colour = w.look.line
+        if over or w.held == 0 - id: colour = w.look.faint end
+        do box(w, colour, x + 3, y + at + 2, bar() - 6, size - 4)
+        return top
+    end
+    if pressed(w, 0 - id, x, y, bar(), height): w.mouse = 2 end
+    if w.mouse == 2 and w.held == 0 - id:
+        w.mouse = 0
+        if room < 1: return top end
+        let to = w.y - y - floor(size / 2)
+        if to < 0: to = 0 end
+        if to > room: to = room end
+        return floor((to * (total - seen) + floor(room / 2)) / room)
+    end
+    return top
+end
+
+-- A grid ----------------------------------------------------------------------------------------------------------
+
+-- Rows and columns. The program keeps the rows; the grid knows which is chosen, which are in view, and whether one
+-- is being dragged to another place. widths are in pixels, and a column of width 0 takes what the others leave;
+-- sides are where its words stand, as in words. row is a row's height, 0 for one that fits the letters.
+-- chosen and column are the cell with the keyboard. from and to: row from was dragged to stand before row to.
+record PanesGrid:
+    titles: array(string)
+    widths: array(int)
+    sides: array(int)
+    row: int
+    chosen: int
+    column: int
+    top: int
+    follow: bool
+    moving: bool
+    from: int
+    to: int
+    lefts: array(int)
+    rows: int
+    seen: int
+    high: int
+    x: int
+    y: int
+    width: int
+    height: int
+    inner: int
+end
+
+func grid_new(titles, widths, sides):
+    let lefts = new_array(int)
+    for i in 0 until count(widths) + 1: do add(lefts, 0) end
+    return PanesGrid(titles, widths, sides, 0, 0, 0, 0, true, false, -1, -1, lefts, 0, 0, 0, 0, 0, 0, 0, 0)
+end
+
+-- Choose a row, and bring it into view.
+func grid_choose(g, row):
+    g.chosen = row
+    g.follow = true
+end
+
+-- The grid's frame and heading, and what was done to it in this pass: 0 nothing, 1 another cell was chosen, 2 the
+-- chosen one was opened (Enter or a double click), 3 row g.from was dragged to stand before row g.to. The program
+-- then draws the rows from g.top up to, not including, grid_end(g), each with row and a cell for
+-- each column, and calls grid_done. Keys with Ctrl or Alt are left to the program.
+func grid(w, id, g, rows, x, y, width, height):
+    let high = g.row
+    if high == 0: high = w.body.height + 6 end
+    let head = w.small.height + 8
+    let left = 0
+    for each in g.widths: left = left + each end
+    g.seen = floor((height - 2 - head) / high)
+    if g.seen < 1: g.seen = 1 end
+    -- The scroll bar has its place only while there is something to scroll.
+    g.inner = width - 2
+    if rows > g.seen: g.inner = g.inner - bar() end
+    left = g.inner - left
+    let at = x + 1
+    for i, each in g.widths:
+        do set(g.lefts, i, at)
+        at = at + each
+        if each == 0 and left > 0: at = at + left end
+    end
+    do set(g.lefts, count(g.widths), at)
+    g.x = x
+    g.y = y + 1 + head
+    g.width = width
+    g.height = height - 2 - head
+    g.high = high
+    g.rows = rows
+    let answer = 0
+    if not w.drawing: answer = grid_hear(w, id, g) end
+    if g.chosen >= rows: g.chosen = rows - 1 end
+    if g.chosen < 0: g.chosen = 0 end
+    if g.follow:
+        if g.chosen < g.top: g.top = g.chosen end
+        if g.chosen >= g.top + g.seen: g.top = g.chosen - g.seen + 1 end
+        g.follow = false
+    end
+    if g.top > rows - g.seen: g.top = rows - g.seen end
+    if g.top < 0: g.top = 0 end
+    if not w.drawing: return answer end
+    let line = w.look.line
+    if w.focus == id: line = w.look.accent end
+    do frame(w, w.look.paper, line, x, y, width, height)
+    do box(w, w.look.band, x + 1, y + 1, width - 2, head)
+    for i, title in g.titles:
+        do words(w, w.small, w.look.faint, title, get(g.lefts, i) + 8, y + 1, get(g.lefts, i + 1) - get(g.lefts, i) - 16, head, get(g.sides, i))
+    end
+    do scroll(w, id, x + width - bar() - 1, g.y, g.height, rows, g.seen, g.top)
+    do clip(w, x + 1, g.y, g.inner, g.height)
+    return 0
+end
+
+func grid_hear(w, id, g):
+    let row = g.top + floor((w.y - g.y) / g.high)
+    g.top = scroll(w, id, g.x + g.width - bar() - 1, g.y, g.height, g.rows, g.seen, g.top)
+    let inside = inside(w, g.x, g.y, g.width, g.height)
+    if inside and w.held == 0: w.seen = mark(id, row) end
+    if w.mouse == 4 and inside:
+        w.mouse = 0
+        g.top = g.top + w.ticks * 3
+        return 0
+    end
+    if pressed(w, id, g.x, g.y, g.inner + 1, g.height):
+        w.focus = id
+        g.from = -1
+        g.moving = false
+        if row >= g.rows: return 0 end
+        g.from = row
+        g.chosen = row
+        for i in 0 until count(g.widths):
+            if w.x >= get(g.lefts, i) and w.x < get(g.lefts, i + 1): g.column = i end
+        end
+        if w.clicks == 2: return 2 end
+        return 1
+    end
+    if w.mouse == 2 and w.held == id and g.from != -1:
+        w.mouse = 0
+        if letters.size_of(w.y - w.pressed_y) > 5: g.moving = true end
+        if not g.moving: return 0 end
+        if (w.y < g.y and g.top > 0) or (w.y >= g.y + g.height and g.top + g.seen < g.rows):
+            if w.y < g.y: g.top = g.top - 1 else: g.top = g.top + 1 end
+            w.again = w.now + 60
+        end
+        g.to = g.top + floor((w.y - g.y + floor(g.high / 2)) / g.high)
+        if g.to < 0: g.to = 0 end
+        if g.to > g.rows: g.to = g.rows end
+        return 0
+    end
+    if w.what == 3 and w.held == id and g.moving:
+        g.moving = false
+        w.mouse = 0
+        if g.to == g.from or g.to == g.from + 1: return 0 end
+        return 3
+    end
+    if w.focus != id or w.key == 0 or (w.mods & 76) != 0: return 0 end
+    let chosen = g.chosen
+    let column = g.column
+    let key = w.key
+    if key == enter():
+        w.key = 0
+        if g.rows == 0: return 0 end
+        return 2
+    elif key == escape() and g.moving:
+        g.moving = false
+        g.from = -1
+    elif key == up():
+        chosen = chosen - 1
+    elif key == down():
+        chosen = chosen + 1
+    elif key == page_up():
+        chosen = chosen - g.seen
+    elif key == page_down():
+        chosen = chosen + g.seen
+    elif key == home():
+        chosen = 0
+    elif key == end_key():
+        chosen = g.rows - 1
+    elif key == left():
+        column = column - 1
+    elif key == right():
+        column = column + 1
+    else:
+        return 0
+    end
+    w.key = 0
+    if chosen >= g.rows: chosen = g.rows - 1 end
+    if chosen < 0: chosen = 0 end
+    if column >= count(g.widths): column = count(g.widths) - 1 end
+    if column < 0: column = 0 end
+    g.follow = true
+    if chosen == g.chosen and column == g.column: return 0 end
+    g.chosen = chosen
+    g.column = column
+    return 1
+end
+
+-- The row after the last one in view, a row that is only partly in view counted.
+func grid_end(g):
+    let stop = g.top + floor(g.height / g.high) + 1
+    if stop > g.rows: return g.rows end
+    return stop
+end
+
+-- Where a cell is: (x, y, width, height), to put a line to type in or a menu there.
+func grid_cell(g, row, column):
+    return (get(g.lefts, column), g.y + (row - g.top) * g.high, get(g.lefts, column + 1) - get(g.lefts, column), g.high)
+end
+
+-- The ground of a row, in a colour of its own, or in the look's when that is -1. The chosen row has the look's
+-- colour for it, and the chosen cell a line round it while the grid has the keyboard.
+func row(w, id, g, row, colour):
+    if not w.drawing: return end
+    let y = g.y + (row - g.top) * g.high
+    if colour != -1: do box(w, colour, g.x + 1, y, g.inner, g.high) end
+    if w.over == mark(id, row) and w.held == 0 and w.menu.open == 0 and colour == -1: do box(w, w.look.over, g.x + 1, y, g.inner, g.high) end
+    if row == g.chosen:
+        let ground = w.look.resting
+        if w.focus == id: ground = w.look.chosen end
+        do box(w, ground, g.x + 1, y, g.inner, g.high)
+        if w.focus == id:
+            let cell = grid_cell(g, row, g.column)
+            do frame(w, w.look.paper, w.look.accent, cell.0, cell.1, cell.2, cell.3 - 1)
+        end
+    end
+    do box(w, w.look.line, g.x + 1, y + g.high - 1, g.inner, 1)
+end
+
+func cell(w, g, row, column, f, colour, text):
+    if not w.drawing: return end
+    let cell = grid_cell(g, row, column)
+    do words(w, f, colour, text, cell.0 + 8, cell.1, cell.2 - 16, cell.3 - 1, get(g.sides, column))
+end
+
+-- After the rows: the line where a dragged row would go.
+func grid_done(w, g):
+    if not w.drawing: return end
+    if g.moving:
+        do box(w, w.look.accent, g.x + 1, g.y + (g.to - g.top) * g.high - 2, g.inner, 3)
+    end
+    do unclip(w)
+end

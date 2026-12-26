@@ -39,7 +39,7 @@ check: $(SCANNER) $(BUILD)/scans compiler-source-check
 # every case that is not refused, and its program must be the first's byte for
 # byte (run --same); with SAME unset, build/same is a copy of the seed that is
 # never run. VERIFYING.md says what a case is.
-ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/decimals.cases checks/nothing.cases checks/words.cases checks/parts.cases checks/messages.cases checks/libraries.cases checks/fragments.cases checks/memory.cases checks/memory_long.cases checks/planted.cases
+ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/decimals.cases checks/nothing.cases checks/words.cases checks/parts.cases checks/messages.cases checks/libraries.cases checks/rundown.cases checks/fragments.cases checks/memory.cases checks/memory_long.cases checks/planted.cases
 .PHONY: answers
 answers:
 	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/herbert-answers.XXXXXX") && mkdir "$$work/build" "$$work/run" && \
@@ -87,14 +87,14 @@ stress stress-part: compiler-source-check $(BUILD)/run
 	done
 
 # The window checks, written in Herbert (checks/hands.herb). The committed seed
-# builds Notes, Scope, Maze, First steps, the check and its stand-in; the check
+# builds Notes, Rundown, Scope, Maze, First steps, the check and its stand-in; the check
 # starts a display nobody sees (Xvfb, a host tool as the desktop's own display
 # server is), opens the programs on it and presses their keys. It makes its own
 # folder under the one given here and, when every check passes, removes from it
 # what it made, name by name. VERIFYING.md says what it holds the programs to.
 .PHONY: hands
-hands: notes scope maze first-steps $(BUILD)/hands $(BUILD)/stand-in
-	@$(BUILD)/hands "$(CURDIR)/$(BUILD)/notes" "$(CURDIR)/$(BUILD)/scope" "$(CURDIR)/$(BUILD)/maze" "$(CURDIR)/$(BUILD)/first-steps" "$(CURDIR)/$(BUILD)/stand-in" "$${TMPDIR:-/tmp}"
+hands: notes scope maze first-steps rundown $(BUILD)/hands $(BUILD)/stand-in
+	@$(BUILD)/hands "$(CURDIR)/$(BUILD)/notes" "$(CURDIR)/$(BUILD)/scope" "$(CURDIR)/$(BUILD)/maze" "$(CURDIR)/$(BUILD)/first-steps" "$(CURDIR)/$(BUILD)/rundown" "$(CURDIR)/$(BUILD)/stand-in" "$${TMPDIR:-/tmp}"
 
 # Scope's helper's checks, written in Herbert (checks/helper.herb). The committed
 # seed builds the helper and the check; the check starts the helper on this
@@ -318,6 +318,7 @@ DESKTOP_LIBS := lib/linux.herb lib/x11.herb lib/pixel_text.herb
 first-steps_SOURCES := $(DESKTOP_LIBS) examples/first_steps.herb
 maze_SOURCES := $(DESKTOP_LIBS) lib/grid_map.herb examples/maze.herb
 notes_SOURCES := $(DESKTOP_LIBS) lib/x11_clipboard.herb lib/utf8.herb lib/unicode_tables.herb lib/unicode_grapheme.herb lib/unicode_display.herb lib/file_io.herb lib/text_buffer.herb lib/session_recovery.herb examples/notes.herb
+rundown_SOURCES := $(DESKTOP_LIBS) lib/x11_clipboard.herb lib/utf8.herb lib/unicode_tables.herb lib/unicode_grapheme.herb lib/unicode_display.herb lib/text_buffer.herb lib/text.herb lib/clock.herb lib/file_io.herb examples/rundown/letters.herb examples/rundown/panes.herb examples/rundown/show.herb examples/rundown/keep.herb examples/rundown/sample.herb examples/rundown/desk.herb examples/rundown/rundown.herb
 scope_SOURCES := $(DESKTOP_LIBS) lib/text.herb lib/net.herb lib/figures.herb examples/scope.herb
 scope-helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb examples/scope_helper.herb
 knock_SOURCES := lib/linux.herb lib/text.herb lib/net.herb examples/knock.herb
@@ -336,19 +337,21 @@ herbert_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb tools/herbert
 command_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb lib/fault.herb checks/herbert.herb
 learn_SOURCES := lib/linux.herb lib/text.herb lib/sha256.herb lib/files.herb lib/folder.herb lib/child.herb lib/stage.herb checks/learn.herb
 helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb lib/fault.herb checks/helper.herb
-.PHONY: first-steps maze notes scope scope-helper knock $(EVERYDAY_APPS) hosted-apps
+.PHONY: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS) hosted-apps
 first-steps: $(BUILD)/first-steps
 maze: $(BUILD)/maze
 notes: $(BUILD)/notes
+rundown: $(BUILD)/rundown
 scope: $(BUILD)/scope
 scope-helper: $(BUILD)/scope-helper
 knock: $(BUILD)/knock
 $(EVERYDAY_APPS): %: $(BUILD)/%
-hosted-apps: first-steps maze notes scope scope-helper knock $(EVERYDAY_APPS)
+hosted-apps: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS)
 
 $(BUILD)/first-steps: $(first-steps_SOURCES)
 $(BUILD)/maze: $(maze_SOURCES)
 $(BUILD)/notes: $(notes_SOURCES)
+$(BUILD)/rundown: $(rundown_SOURCES)
 $(BUILD)/scope: $(scope_SOURCES)
 $(BUILD)/scope-helper: $(scope-helper_SOURCES)
 $(BUILD)/knock: $(knock_SOURCES)
@@ -368,7 +371,7 @@ $(BUILD)/learn: $(learn_SOURCES)
 $(BUILD)/scans: $(scans_SOURCES)
 $(BUILD)/core-text: $(core-text_SOURCES)
 $(SCANNER): $(scan_SOURCES)
-$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/herbert $(BUILD)/command $(BUILD)/learn $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
+$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/rundown $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/herbert $(BUILD)/command $(BUILD)/learn $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
 	@cd bootstrap/seed && sha256sum -c gen1.seed.sha256
 	@set -eu; \
 	  mkdir -p $@-work; \

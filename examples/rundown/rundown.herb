@@ -1,0 +1,2223 @@
+use linux, x11, x11_clipboard, text, clock, panes, show, keep, sample, desk
+
+-- Rundown: a news show on one desk. The grid of the show on top, the script of the chosen row below, and over them a
+-- band with the clock and the over or under that is never out of sight.
+--
+--   rundown                 the shows in ~/Rundowns, the one worked on last; the first time, a made-up one to try
+--   rundown FOLDER          the shows in another folder
+--   rundown FOLDER/SHOW.txt that show
+--   rundown --clock 5:59:50PM ...    as if it were that time now, to try things out at any hour
+--   rundown --sheet FOLDER/SHOW.txt  no window: the show's page with its times, written out
+--
+-- show.herb has the rows, the times and the text file; keep.herb saves; desk.herb does what is asked; here is the page.
+
+-- The strip on top: menus, the five things done most, and whether all is saved ---------------------------------------------
+
+func page_title(w, my, id, title, items, x, high):
+    let wide = panes.width(w, w.body, title) + 26
+    return (panes.menu(w, id, title, items, x, 0, wide, high), x + wide)
+end
+
+func page_tool(w, id, content, x, high):
+    let wide = panes.width(w, w.body, content) + 26
+    return (panes.button(w, id, content, x, 5, wide, high - 10), x + wide + 6)
+end
+
+func page_strip(w, my, wide, high):
+    if w.drawing:
+        do panes.box(w, w.look.band, 0, 0, w.width, high)
+    end
+    let news, x1 = page_title(w, my, 1, "Show", my.menu_show, 6, high)
+    let rows, x2 = page_title(w, my, 2, "Rundown", my.menu_rows, x1, high)
+    let script, x3 = page_title(w, my, 3, "Script", my.menu_script, x2, high)
+    let air, x4 = page_title(w, my, 4, "On air", my.menu_air, x3, high)
+    let view, x5 = page_title(w, my, 5, "View", my.menu_view, x4, high)
+    let x10 = x5
+    let tool = 0
+    if wide > w.size * 64:
+        let new, x6 = page_tool(w, 101, "New row", x5 + 24, high)
+        let break_in, x7 = page_tool(w, 102, "Break", x6, high)
+        let float, x8 = page_tool(w, 103, "Float", x7, high)
+        let kill, x9 = page_tool(w, 104, "Delete row", x8, high)
+        let undo, x_end = page_tool(w, 105, "Undo", x9, high)
+        x10 = x_end
+        if new: tool = 1 end
+        if break_in: tool = 2 end
+        if float: tool = 3 end
+        if kill: tool = 4 end
+        if undo: tool = 5 end
+    end
+    if w.drawing:
+        let b = panes.line(w)
+        let k = my.keep
+        if k.trouble != "":
+            if k.held:
+                do extend(b, "NOT SAVED: ")
+            elif k.held_to != 0:
+                do extend(b, "NOT SAVED, AND KEPT ASIDE ONLY UP TO ")
+                do show.put_clock(b, k.held_to, my.twelve, true)
+                do extend(b, ": ")
+            else:
+                do extend(b, "NOT SAVED, AND KEPT NOWHERE ELSE: ")
+            end
+            do extend(b, k.trouble)
+            do panes.box(w, my.paint.red, x10 + 10, 5, wide - x10 - 22, high - 10)
+            do panes.words(w, w.strong, my.paint.text, b, x10 + 22, 0, wide - x10 - 46, high, 1)
+        else:
+            if k.changed or my.touched: do extend(b, "Saving…") elif k.name != "": do extend(b, "Saved") end
+            if not k.changed and k.saved != -1:
+                do extend(b, " ")
+                do show.put_clock(b, k.saved, my.twelve, true)
+            end
+            do panes.words(w, w.small, w.look.faint, b, x10 + 10, 0, wide - x10 - 24, high, 1)
+        end
+        return
+    end
+    if tool == 1: do desk.new_row(w, my, true) end
+    if tool == 2: do desk.new_break(w, my) end
+    if tool == 3: do desk.float(w, my) end
+    if tool == 4: do desk.kill(w, my, false) end
+    if tool == 5: do desk.undo_here(w, my, true) end
+    if news == 0: do desk.ask(w, my, true) end
+    if news == 1: do desk.ask_open(w, my) end
+    if news == 2: do desk.ask(w, my, false) end
+    if news == 4:
+        do desk.settle(w, my)
+        do desk.times(my)
+        do desk.tell(my, desk.sheet_to(my, "Sheets"))
+    end
+    if news == 6: do desk.quit(w, my) end
+    if rows == 0: do desk.new_row(w, my, true) end
+    if rows == 1: do desk.new_row(w, my, false) end
+    if rows == 2: do desk.new_break(w, my) end
+    if rows == 4: do desk.float(w, my) end
+    if rows == 5: do desk.kill(w, my, false) end
+    if rows == 6: do desk.nudge(w, my, false) end
+    if rows == 7: do desk.nudge(w, my, true) end
+    if rows == 8: do desk.nudge_est(w, my, 5) end
+    if rows == 9: do desk.nudge_est(w, my, -5) end
+    if rows == 11: do desk.cut(w, my) end
+    if rows == 12: do desk.copy(w, my) end
+    if rows == 13: do desk.paste(w, my) end
+    if rows == 15: do desk.group(w, my) end
+    if rows == 16: do desk.ask_find(w, my) end
+    if rows == 17: do desk.lock(my) end
+    if rows == 19 or rows == 20: do desk.undo_here(w, my, rows == 19) end
+    -- "Shell for a VO": its last word is the format.
+    if script >= 0 and script <= 5:
+        let words = text.words(get(my.menu_script, script))
+        do desk.put_shell(w, my, get(words, count(words) - 1))
+    end
+    if script == 7: do desk.est_read(w, my) end
+    if script == 8: do desk.ready(w, my) end
+    if script == 10: do desk.other(w, my, 1) end
+    if script == 11: do desk.other(w, my, -1) end
+    if air == 0: do desk.air(w, my) end
+    if air == 1: do page_rehearse(w, my) end
+    if air == 3: do desk.next(w, my) end
+    if air == 4: do desk.jump(w, my) end
+    if air == 5: do desk.back(w, my) end
+    if view >= 0 and view <= 1:
+        my.dark = view == 1
+        do desk.dress(w, my)
+    end
+    if view == 3 or view == 4: my.twelve = view == 3 end
+    if view == 6: do panes.set_size(w, w.size + 1) end
+    if view == 7: do panes.set_size(w, w.size - 1) end
+    if view == 6 or view == 7: do page_smallest(w) end
+    if view == 9: do page_turn_view(w, my) end
+    if view == 11: do desk.ask_keys(w, my) end
+    if view >= 0 and view < 11: do desk.settings(w, my) end
+end
+
+func page_rehearse(w, my):
+    if my.run.on: do desk.leave(w, my) else: do desk.go(w, my, true) end
+end
+
+func page_turn_view(w, my):
+    my.view = 1 - my.view
+    if my.view == 1 and w.focus == desk.at_script(): w.focus = desk.at_grid() end
+end
+
+-- The band -----------------------------------------------------------------------------------------------------------------
+
+-- A small word over a larger one.
+func page_stat(w, my, label, b, colour, x, y, wide, high):
+    let f = panes.font(w, true, floor(w.size * 11 / 8))
+    do panes.words(w, f, colour, b, x, y + floor(high * 2 / 5), wide, floor(high * 3 / 5), 0)
+    do panes.words(w, w.small, my.paint.dim, label, x, y, wide, floor(high * 2 / 5), 0)
+end
+
+func page_band(w, my, y, wide, high):
+    let p = my.paint
+    let t = my.t
+    let live = my.run.on
+    let off = my.run.off != show.none()
+    let u = w.size
+    if w.drawing: do panes.box(w, p.band, 0, y, w.width, high) end
+    let top = y + floor(high / 10)
+    let tall = floor(high * 4 / 5)
+    let pad = floor(u * 3 / 4)
+    -- The clock, at the right.
+    let clock_wide = u * 14
+    let x = wide - clock_wide - pad
+    if w.drawing:
+        let b = panes.line(w)
+        do show.put_clock(b, my.now, my.twelve, false)
+        do panes.words(w, panes.font(w, true, floor(u * 11 / 4)), p.text, b, x, top + floor(tall / 4), clock_wide, floor(tall * 3 / 4), 1)
+        let label = "CLOCK"
+        let colour = p.dim
+        if my.twelve:
+            label = "CLOCK AM"
+            if my.now % 86400 >= 43200: label = "CLOCK PM" end
+        end
+        -- A rehearsal must not run into the show itself: from five minutes before its start the label says so, in red.
+        let near = false
+        if live and my.run.rehearsal:
+            label = "REHEARSAL CLOCK"
+            colour = p.amber
+            let to_show = my.show.start - desk.air_now(my)
+            near = to_show <= 300 and to_show + show.slot(my.show) > 0
+            if near:
+                b = panes.line(w)
+                if to_show > 0:
+                    do extend(b, "THE REAL SHOW IS IN ")
+                    do show.put_length(b, to_show)
+                else:
+                    do extend(b, "THE REAL SHOW IS ON")
+                end
+                do panes.words(w, w.small, desk.hue(255, 104, 100), b, x, top - 2, clock_wide, floor(tall / 4), 1)
+            end
+        end
+        if not near: do panes.words(w, w.small, colour, label, x, top - 2, clock_wide, floor(tall / 4), 1) end
+    end
+    -- The over or under, beside it.
+    let over_wide = u * 17
+    x = x - over_wide - pad * 2
+    if w.drawing:
+        let ground = p.green
+        let word = "UNDER"
+        if t.over > 0:
+            ground = p.red
+            word = "OVER"
+        end
+        if t.over == 0: word = "ON TIME" end
+        do panes.frame(w, ground, ground, x, top, over_wide, tall)
+        do panes.words(w, panes.font(w, true, floor(u * 3 / 2)), p.text, word, x + pad, top, over_wide - pad * 2, tall, 0)
+        let b = panes.line(w)
+        do show.put_length(b, t.over)
+        -- An hour or more has two figures more: smaller, so that the word beside it keeps its place.
+        let f = panes.font(w, true, u * 3)
+        if t.over >= 3600 or t.over <= -3600: f = panes.font(w, true, u * 2) end
+        do panes.words(w, f, p.text, b, x + pad, top, over_wide - pad * 2, tall, 1)
+    end
+    let right = x - pad
+    -- The show, at the left: a click opens its name and times.
+    let name_wide = u * 21
+    if wide < u * 80: name_wide = u * 15 end
+    if name_wide > right - pad: name_wide = right - pad end
+    -- On the air what is on comes first, where there is no room for both.
+    if live and wide < u * 74: name_wide = 0 end
+    let hot = panes.over(w, panes.mark(110, 0), 6, top, name_wide, tall)
+    if name_wide == 0:
+        x = pad
+    elif w.drawing:
+        if hot: do panes.frame(w, p.panel, p.panel, 6, top, name_wide, tall) end
+        do panes.words(w, panes.font(w, true, floor(u * 11 / 8)), p.text, my.show.name, pad + 2, top + 2, name_wide - pad, floor(tall / 2), 0)
+        let b = panes.line(w)
+        let date = clock.split(my.show.date)
+        do extend(b, slice("SunMonTueWedThuFriSat", my.show.date % 7 * 3, my.show.date % 7 * 3 + 3), " ", date.1, "/", date.2, "   ")
+        do show.put_clock(b, my.show.start, my.twelve, false)
+        do extend(b, " – ")
+        do show.put_clock(b, my.show.finish, my.twelve, true)
+        do panes.words(w, w.body, p.dim, b, pad + 2, top + floor(tall / 2), name_wide - pad, floor(tall / 2), 0)
+    else:
+        if panes.pressed(w, 110, 6, top, name_wide, tall): do desk.ask(w, my, false) end
+    end
+    if name_wide > 0: x = name_wide + pad * 2 end
+    if not live or off:
+        do page_band_plan(w, my, x, top, right, tall)
+    else:
+        do page_band_air(w, my, x, top, right, tall)
+    end
+end
+
+-- Between the show and the over while it is planned: its sums, and the two ways to run it.
+func page_band_plan(w, my, x, y, right, high):
+    let p = my.paint
+    let t = my.t
+    let u = w.size
+    let buttons = u * 9
+    let off = my.run.on
+    if right - x > buttons:
+        right = right - buttons
+        if off:
+            if panes.button(w, 112, "Plan again", right, y, buttons - 6, floor(high / 2) - 2): do desk.leave(w, my) end
+            if panes.button(w, 113, "Back on", right, y + floor(high / 2) + 2, buttons - 6, floor(high / 2) - 2): do desk.back(w, my) end
+        else:
+            if panes.button(w, 112, "Rehearse", right, y, buttons - 6, floor(high / 2) - 2): do desk.go(w, my, true) end
+            if panes.button(w, 113, "On air", right, y + floor(high / 2) + 2, buttons - 6, floor(high / 2) - 2): do desk.air(w, my) end
+        end
+    end
+    let step = u * 7
+    -- How many rows still wait for a script. A click goes to the next of them.
+    let waits = 0
+    let at = x + step * 4 + u * 3
+    if not off and at + u * 8 <= right:
+        for row in my.show.rows:
+            if desk.unwritten(my, row): waits = waits + 1 end
+        end
+    end
+    if waits > 0:
+        let hot = panes.over(w, panes.mark(111, 0), at - floor(u / 2), y, u * 8, high)
+        if w.drawing:
+            if hot: do panes.frame(w, p.panel, p.panel, at - floor(u / 2), y, u * 8, high) end
+            let b = panes.line(w)
+            do extend(b, waits)
+            do page_stat(w, my, "NOT WRITTEN", b, p.amber, at, y, u * 8, high)
+        elif panes.pressed(w, 111, at - floor(u / 2), y, u * 8, high):
+            do desk.next_unwritten(w, my)
+        end
+    end
+    if not w.drawing: return end
+    if off:
+        let b = panes.line(w)
+        do extend(b, "OFF THE AIR")
+        do page_stat(w, my, "THE SHOW IS", b, p.amber, x, y, u * 11, high)
+        x = x + u * 11
+    end
+    for k in 0 until 4:
+        if x + step <= right:
+            let b = panes.line(w)
+            let label = "TOTAL"
+            if k == 0: do show.put_length(b, t.total) end
+            if k == 1:
+                label = "SLOT"
+                do show.put_length(b, show.slot(my.show))
+            end
+            if k == 2:
+                label = "OFF AT"
+                do show.put_clock(b, t.off, my.twelve, false)
+            end
+            if k == 3:
+                label = "WITHOUT BREAKS"
+                do show.put_length(b, t.total - t.breaks)
+            end
+            do page_stat(w, my, label, b, p.text, x, y, step + u, high)
+            x = x + step
+            if k == 2: x = x + u end
+        end
+    end
+end
+
+-- The same place on the air: what is on, how long it has, what comes next and when that must start.
+func page_band_air(w, my, x, y, right, high):
+    let p = my.paint
+    let t = my.t
+    let u = w.size
+    let buttons = u * 9
+    if right - x > buttons + u * 16:
+        right = right - buttons
+        let take = "Next   Space"
+        if w.focus != desk.at_grid(): take = "Next   F9" end
+        if panes.button(w, 114, take, right, y, buttons - 6, floor(high / 2) - 2): do desk.next(w, my) end
+        if panes.button(w, 115, "Undo take   F8", right, y + floor(high / 2) + 2, buttons - 6, floor(high / 2) - 2): do desk.back(w, my) end
+        right = right - floor(u / 2)
+    end
+    if not w.drawing or right - x < u * 13: return end
+    let next_wide = u * 20
+    if right - x < next_wide + u * 22: next_wide = u * 15 end
+    if right - x < next_wide + u * 17: next_wide = 0 end
+    let now_wide = right - x - next_wide
+    let big = panes.font(w, true, floor(u * 11 / 4))
+    let name = panes.font(w, true, floor(u * 9 / 8))
+    let tag = p.red
+    let word = "ON AIR"
+    if my.run.rehearsal:
+        tag = p.amber
+        word = "REHEARSAL"
+    end
+    do panes.frame(w, p.panel, p.panel, x, y, now_wide - floor(u / 2), high)
+    let tag_wide = panes.width(w, w.small, word) + 14
+    let tag_high = w.small.height + 2
+    let left = 0
+    let count_down = "LEFT"
+    let colour = p.text
+    if t.current != -1:
+        let row = get(my.show.rows, t.current)
+        left = get(t.plan, t.current) - (my.now - get(my.run.took, row.id))
+        if left < 0:
+            count_down = "PAST"
+            colour = desk.hue(255, 104, 100)
+        end
+    else:
+        left = my.show.start - my.now
+        count_down = "TO AIR"
+        if left < 0: count_down = "LATE" end
+        if left < 0: colour = desk.hue(255, 104, 100) end
+        if not my.run.rehearsal:
+            tag = p.amber
+            word = "STANDING BY"
+            tag_wide = panes.width(w, w.small, word) + 14
+        end
+    end
+    let b = panes.line(w)
+    do show.put_length(b, left)
+    let digits = panes.width(w, big, b)
+    let edge = x + now_wide - floor(u / 2) - floor(u / 2)
+    do panes.words(w, big, colour, b, edge - digits, y + floor(u / 2), digits + 2, high - floor(u / 2), 0)
+    do panes.words(w, w.small, p.dim, count_down, edge - digits - u * 5, y + 4, digits + u * 5, tag_high, 1)
+    let room = now_wide - digits - floor(u * 5 / 2)
+    do panes.frame(w, tag, tag, x + floor(u / 2), y + 7, tag_wide, tag_high)
+    let tag_ink = p.text
+    if tag == p.amber: tag_ink = desk.hue(30, 22, 4) end
+    do panes.words(w, w.small, tag_ink, word, x + floor(u / 2), y + 7, tag_wide, tag_high, 2)
+    -- While he writes, Space is a space: say so where he looks for the row on the air.
+    if w.focus != desk.at_grid() and my.dialog == 0: do panes.words(w, w.small, p.amber, "F9 takes", x + u + tag_wide, y + 7, now_wide - tag_wide - u * 7, tag_high, 0) end
+    if t.current != -1:
+        let row = get(my.show.rows, t.current)
+        let line = panes.line(w)
+        if row.page != "": do extend(line, row.page, "  ") end
+        do extend(line, row.slug)
+        do panes.words(w, name, p.text, line, x + floor(u / 2), y + floor(high * 2 / 5), room, floor(high * 3 / 5), 0)
+        -- How much of it is gone, as a line at the foot.
+        let plan = get(t.plan, t.current)
+        let gone = my.now - get(my.run.took, row.id)
+        let all = now_wide - floor(u / 2) - 2
+        if plan > 0:
+            if gone > plan: gone = plan end
+            do panes.box(w, tag, x + 1, y + high - 4, floor(all * gone / plan), 3)
+        end
+    else:
+        let hint = "Space takes the first row"
+        if panes.width(w, w.body, hint) > room - floor(u / 2): hint = "Space: first row" end
+        do panes.words(w, w.body, p.dim, hint, x + floor(u / 2), y + floor(high * 2 / 5), room - floor(u / 2), floor(high * 3 / 5), 0)
+    end
+    if next_wide == 0: return end
+    x = right - next_wide + floor(u / 2)
+    let wide = next_wide - floor(u / 2)
+    let words = panes.line(w)
+    if t.next == -1:
+        do panes.words(w, w.small, p.dim, "NEXT", x, y + 4, wide, tag_high, 0)
+        do panes.words(w, name, p.text, "Off the air", x, y + tag_high + 4, wide, w.strong.height + 2, 0)
+    else:
+        let row = get(my.show.rows, t.next)
+        do extend(words, "NEXT")
+        if get(t.front, t.next) > my.now:
+            do extend(words, " IN ")
+            do show.put_length(words, get(t.front, t.next) - my.now)
+        end
+        do panes.words(w, w.small, p.dim, words, x, y + 4, wide, tag_high, 0)
+        -- When it must start for the show to get off on time: red once that is past.
+        if next_wide > u * 15:
+            let late = p.dim
+            if get(t.front, t.next) > get(t.back, t.next): late = desk.hue(255, 104, 100) end
+            words = panes.line(w)
+            do extend(words, "MUST START ")
+            do show.put_clock(words, get(t.back, t.next), my.twelve, false)
+            do panes.words(w, w.small, late, words, x, y + 4, wide, tag_high, 1)
+        end
+        words = panes.line(w)
+        if row.page != "": do extend(words, row.page, "  ") end
+        do extend(words, row.slug)
+        do panes.words(w, name, p.text, words, x, y + tag_high + 4, wide, w.strong.height + 2, 0)
+    end
+    words = panes.line(w)
+    let found = false
+    for i in t.current + 1 until count(my.show.rows):
+        if not found and get(t.state, i) == 0 and show.is_break(get(my.show.rows, i)):
+            found = true
+            do extend(words, get(my.show.rows, i).slug, " IN ")
+            do show.put_length(words, get(t.front, i) - my.now)
+        end
+    end
+    if not found:
+        do extend(words, "OFF IN ")
+        do show.put_length(words, t.off - my.now)
+    end
+    do panes.words(w, w.small, p.dim, words, x, y + high - tag_high - 6, wide, tag_high, 0)
+end
+
+-- The show as a line --------------------------------------------------------------------------------------------------------
+
+-- Half of one colour and half of another.
+func page_mix(a, b): return desk.hue(floor((floor(a / 65536) + floor(b / 65536)) / 2), floor((floor(a / 256) % 256 + floor(b / 256) % 256) / 2), floor((a % 256 + b % 256) / 2)) end
+
+-- The whole show from its start to its end, every row as long as it takes: how it is paced, where the breaks are, what
+-- stands out behind the end, and on the air how far it is. A click chooses the row there.
+func page_line(w, my, x, y, wide, high):
+    let t = my.t
+    let p = my.paint
+    if w.drawing: do panes.box(w, p.band, 0, y, w.width, high) end
+    if desk.rows(my) == 0: return end
+    let from = my.show.start
+    let first = true
+    for i, row in my.show.rows:
+        if first and get(t.front, i) != show.none():
+            first = false
+            if get(t.front, i) < from: from = get(t.front, i) end
+        end
+    end
+    let to = t.finish
+    if t.off > to: to = t.off end
+    let all = to - from
+    if all < 1: return end
+    let bar = high - 6
+    let hit = -1
+    if w.drawing: do panes.box(w, p.panel, x, y, wide, bar) end
+    for i, row in my.show.rows:
+        let state = get(t.state, i)
+        if state != 1 and state != 4:
+            let left = x + floor((get(t.front, i) - from) * wide / all)
+            let right = x + floor((get(t.front, i) + get(t.counts, i) - from) * wide / all)
+            if w.drawing and right > left:
+                let tint = desk.tint(my, row.format)
+                let colour = page_mix(tint.0, tint.1)
+                if show.is_break(row): colour = p.panel end
+                if state == 2 and not show.is_break(row): colour = page_mix(p.band, colour) end
+                if state == 3: colour = p.red end
+                do panes.box(w, colour, left, y, right - left - 1, bar)
+                if desk.is_chosen(my, i): do panes.box(w, p.text, left, y + bar + 1, right - left - 1, 2) end
+            end
+            if not w.drawing and w.x >= left and w.x < right: hit = i end
+        end
+    end
+    if w.drawing:
+        -- Behind the end it is red, and the end itself is a line.
+        let end_x = x + floor((t.finish - from) * wide / all)
+        if t.off > t.finish: do panes.box(w, p.red, end_x, y + floor(bar / 2), x + wide - end_x, bar - floor(bar / 2)) end
+        do panes.box(w, p.text, end_x - 1, y - 2, 2, bar + 4)
+        if my.run.on and my.now >= from and my.now <= to: do panes.box(w, p.amber, x + floor((my.now - from) * wide / all) - 1, y - 2, 3, bar + 4) end
+        return
+    end
+    if panes.pressed(w, 141, x, y - 2, wide, high) and hit != -1:
+        let id = get(my.show.rows, hit).id
+        do desk.settle(w, my)
+        do desk.choose(my, show.place(my.show, id))
+        w.focus = desk.at_grid()
+    end
+end
+
+-- The grid ------------------------------------------------------------------------------------------------------------------
+
+-- How high a row of the grid is. With the whole show in view the rows are as low as it takes to see all of it, down
+-- to the smallest letters.
+func page_rows_high(w, my, room):
+    let g = my.grid
+    g.row = w.body.height + 5
+    my.tight = false
+    if my.view != 1 or desk.rows(my) == 0: return end
+    let fit = floor((room - w.small.height - 10) / (desk.rows(my) + 1))
+    if fit >= g.row: return end
+    -- A little closer still, when that shows all of it: the letters leave that much room.
+    if fit < w.small.height - 3: fit = w.small.height + 1 end
+    g.row = fit
+    my.tight = fit < w.body.height + 2
+end
+
+func page_columns(w, my, wide):
+    let g = my.grid
+    let u = w.size
+    let mark = u * 2
+    if mark < 30: mark = 30 end
+    do set(g.widths, desk.col_ready(), mark)
+    do set(g.widths, desk.col_page(), floor(u * 7 / 2))
+    do set(g.widths, desk.col_slug(), 0)
+    do set(g.widths, desk.col_format(), u * 6)
+    do set(g.widths, desk.col_talent(), floor(u * 15 / 2))
+    do set(g.widths, desk.col_est(), floor(u * 9 / 2))
+    do set(g.widths, desk.col_read(), floor(u * 9 / 2))
+    do set(g.widths, desk.col_actual(), u * 5)
+    do set(g.widths, desk.col_front(), floor(u * 23 / 4))
+    do set(g.widths, desk.col_back(), floor(u * 23 / 4))
+    do set(g.widths, desk.col_float(), u * 4)
+    -- No length and no time is cut: at small letters, or with a row of an hour and more, these take what they need.
+    let longest = 0
+    for row in my.show.rows:
+        let x = desk.script(my, row)
+        if row.est > longest: longest = row.est end
+        -- (Read as slowly as may be, a word a second: near enough, and quickly asked.)
+        if x.words + x.clips > longest: longest = x.words + x.clips end
+        if row.id < count(my.run.ran):
+            if get(my.run.ran, row.id) > longest: longest = get(my.run.ran, row.id) end
+        end
+    end
+    let figures = "88:88"
+    if longest >= 3600: figures = "8:88:88" end
+    if longest >= 36000: figures = "88:88:88" end
+    let length = panes.width(w, w.strong, figures) + 17
+    let time = panes.width(w, w.strong, "88:88:88") + 17
+    for column in desk.col_est() until desk.col_back() + 1:
+        let need = length
+        if column >= desk.col_front(): need = time end
+        if get(g.widths, column) < need: do set(g.widths, column, need) end
+    end
+    -- In a small window, or with large letters, the columns that can be missed go first.
+    if wide < u * 64: do set(g.widths, desk.col_talent(), 1) end
+    if wide < u * 56: do set(g.widths, desk.col_read(), 1) end
+    if wide < u * 51: do set(g.widths, desk.col_format(), 1) end
+    if wide < u * 45: do set(g.widths, desk.col_float(), 1) end
+    let left = wide - u * 49
+    if left > u * 26:
+        -- Slug and notes share what is left; the slug has enough at 26, so that the eye has not far to go.
+        left = floor(left * 3 / 5)
+        if left > u * 26: left = u * 26 end
+        do set(g.widths, desk.col_slug(), left)
+        do set(g.widths, desk.col_notes(), 0)
+    else:
+        do set(g.widths, desk.col_notes(), 1)
+    end
+end
+
+-- A word on a small ground of its own colour.
+func page_chip(w, f, tint, content, x, y, high):
+    let wide = panes.width(w, f, content) + 14
+    do panes.frame(w, tint.0, tint.0, x, y, wide, high)
+    do panes.words(w, f, tint.1, content, x, y, wide, high, 2)
+    return x + wide
+end
+
+func page_cell(w, my, i, column, f, colour, content): do panes.cell(w, my.grid, i, column, f, colour, content) end
+
+-- Whether the mouse is on an offer that this row is part of.
+func page_lit(w, my, i):
+    let o = my.offers
+    if w.menu.open != 0 or my.dialog != 0: return false end
+    for k, from in o.from:
+        if w.over == panes.mark(150 + k, 0):
+            if i >= from and i <= get(o.upto, k): return true end
+            if get(o.more, k) != -1 and i >= get(o.more, k) and i <= get(o.most, k): return true end
+        end
+    end
+    return false
+end
+
+-- A or A–C, and a blank.
+func page_put_blocks(b, from, to):
+    do extend(b, letter('A' + from % 26))
+    if from != to: do extend(b, "–", letter('A' + to % 26)) end
+    do extend(b, " ")
+end
+
+-- The last block that the rows before row i stand in: its own, block, or the one before when it is the first of its block;
+-- from is the block where they begin.
+func page_before(my, i, block, from):
+    let k = i - 1
+    while k >= 0 and get(my.show.rows, k).floated: k = k - 1 end
+    let to = block
+    if k >= 0:
+        if show.is_break(get(my.show.rows, k)) and not show.is_break(get(my.show.rows, i)): to = block - 1 end
+    end
+    if to < from: to = from end
+    return to
+end
+
+-- How much the rows up to one that must hit its time are over: HEAVY, LIGHT or ON TIME on a ground of its own, with
+-- its right edge at edge. When they are not just those of its own block, but from block from to block to, it says which.
+-- Gives where it begins.
+func page_share(w, my, share, from, to, own, edge, y, high):
+    let p = my.paint
+    let f = panes.font(w, true, w.small.size)
+    let b = panes.line(w)
+    if from != to or to != own: do page_put_blocks(b, from, to) end
+    let ground = p.green
+    if share > 0:
+        do extend(b, "HEAVY ")
+        ground = p.red
+    elif share < 0:
+        do extend(b, "LIGHT ")
+    else:
+        do extend(b, "ON TIME")
+    end
+    if share != 0: do show.put_length(b, share) end
+    let wide = panes.width(w, f, b) + 14
+    do panes.frame(w, ground, ground, edge - wide, y + 2, wide, high - 4)
+    do panes.words(w, f, p.text, b, edge - wide, y + 2, wide, high - 4, 2)
+    return edge - wide
+end
+
+func page_row(w, my, i, block, sum, span):
+    let g = my.grid
+    let look = w.look
+    let p = my.paint
+    let t = my.t
+    let row = get(my.show.rows, i)
+    let state = get(t.state, i)
+    let y = g.y + (i - g.top) * g.high
+    let high = g.high - 1
+    let active = w.focus == desk.at_grid() or w.focus == desk.at_cell()
+    let is_break = show.is_break(row)
+    let body = w.body
+    let strong = w.strong
+    if my.tight:
+        body = w.small
+        strong = panes.font(w, true, w.small.size)
+    end
+    let lit = page_lit(w, my, i)
+    let ground = -1
+    if is_break: ground = look.band end
+    if ground == -1 and w.over == panes.mark(desk.at_grid(), i) and w.held == 0 and w.menu.open == 0 and my.dialog == 0: ground = look.over end
+    if lit: ground = look.resting end
+    if desk.is_chosen(my, i):
+        ground = look.resting
+        if active: ground = look.chosen end
+    end
+    if state == 3: ground = p.air end
+    if ground != -1: do panes.box(w, ground, g.x + 1, y, g.inner, high) end
+    do panes.box(w, look.line, g.x + 1, y + high, g.inner, 1)
+    if i == g.chosen and active and my.dialog == 0:
+        let cell = panes.grid_cell(g, i, g.column)
+        do panes.frame(w, look.paper, look.accent, cell.0, cell.1, cell.2, cell.3 - 1)
+    end
+    let ink = look.ink
+    let faint = look.faint
+    if state == 1 or state == 2 or state == 4: ink = faint end
+    if state == 3:
+        ink = p.air_ink
+        faint = p.air_ink
+        do panes.box(w, p.red, g.x + 1, y, 5, high)
+    end
+    if my.run.on and i == t.next: do panes.box(w, p.amber, g.x + 1, y, 5, high) end
+    if lit: do panes.box(w, look.accent, g.x + 1, y, 5, high) end
+    let x = desk.script(my, row)
+    -- What a row has: ready, a script, or none yet, which is what he looks for and so the one that stands out.
+    if not is_break:
+        if row.ready:
+            do page_cell(w, my, i, desk.col_ready(), strong, p.good, "✓")
+        elif desk.written(x):
+            do page_cell(w, my, i, desk.col_ready(), w.small, p.box, "●")
+        elif state == 0 or state == 3:
+            do page_cell(w, my, i, desk.col_ready(), strong, p.warn, "○")
+        else:
+            do page_cell(w, my, i, desk.col_ready(), w.small, p.box, "○")
+        end
+        do page_cell(w, my, i, desk.col_page(), body, faint, row.page)
+    end
+    do page_cell(w, my, i, desk.col_slug(), strong, ink, row.slug)
+    let slug = panes.grid_cell(g, i, desk.col_slug())
+    let written = panes.width(w, strong, row.slug)
+    if written > slug.2 - 16: written = slug.2 - 16 end
+    if state == 1: do panes.box(w, faint, slug.0 + 8, y + floor(high / 2), written, 1) end
+    -- At the right of the slug: how heavy the show is up to a row that must hit its time, and a block's total on its break.
+    let edge = slug.0 + slug.2 - 10
+    let share = get(t.heavy, i)
+    if share != show.none() and written + w.size * 16 < slug.2: edge = page_share(w, my, share, span, page_before(my, i, block, span), block, edge, y, high) - 8 end
+    if is_break and written + w.size * 9 < edge - slug.0:
+        let total = panes.line(w)
+        do extend(total, "block ", letter('A' + block % 26), " ")
+        do show.put_length(total, sum)
+        do panes.words(w, w.small, look.faint, total, slug.0, y, edge - slug.0, high, 1)
+    end
+    -- While a row is typed on one line, its other cells show how the line is understood.
+    let format = row.format
+    let talent = row.talent
+    let est = row.est
+    let typed = my.quick and my.editing == row.id and desk.line(my)
+    if typed:
+        if my.q_format != "": format = my.q_format end
+        if my.q_talent != "": talent = my.q_talent end
+        if my.q_est != -1: est = my.q_est end
+        ink = look.accent
+    end
+    if format != "" and (typed or not is_break) and get(g.widths, desk.col_format()) != 1:
+        let f = panes.font(w, true, w.small.size)
+        let tint = desk.tint(my, format)
+        if state == 1 or state == 2 or state == 4: tint = desk.tint(my, "BREAK") end
+        let cell = panes.grid_cell(g, i, desk.col_format())
+        if panes.width(w, f, format) + 24 <= cell.2: do page_chip(w, f, tint, format, cell.0 + 6, y + 3, high - 6) else: do page_cell(w, my, i, desk.col_format(), w.small, ink, format) end
+    end
+    do page_cell(w, my, i, desk.col_talent(), body, ink, talent)
+    let read = show.read(my.show, row)
+    let b = panes.line(w)
+    if est >= 0:
+        do show.put_length(b, est)
+        do page_cell(w, my, i, desk.col_est(), body, ink, b)
+    elif show.untimed(my.show, row):
+        if state == 0 and my.editing != row.id: do page_cell(w, my, i, desk.col_est(), w.small, p.warn, "no time") end
+    end
+    if read > 0:
+        let colour = ink
+        if row.est >= 0:
+            colour = faint
+            if state == 0 and (read - row.est >= 5 or row.est - read >= 5): colour = p.warn end
+        end
+        b = panes.line(w)
+        do show.put_length(b, read)
+        do page_cell(w, my, i, desk.col_read(), body, colour, b)
+    end
+    let ran = get(my.run.ran, row.id)
+    if state == 3: ran = my.now - get(my.run.took, row.id) end
+    if ran >= 0:
+        let colour = look.ink
+        if ran - get(t.plan, i) >= 5: colour = p.bad end
+        if get(t.plan, i) - ran >= 5 and state != 3: colour = p.good end
+        if state == 3 and colour == look.ink: colour = p.air_ink end
+        b = panes.line(w)
+        do show.put_length(b, ran)
+        do page_cell(w, my, i, desk.col_actual(), strong, colour, b)
+    end
+    if get(t.front, i) != show.none():
+        b = panes.line(w)
+        do show.put_clock(b, get(t.front, i), my.twelve, false)
+        do page_cell(w, my, i, desk.col_front(), body, ink, b)
+        b = panes.line(w)
+        do show.put_clock(b, get(t.back, i), my.twelve, false)
+        -- A time that was typed, and must be hit, stands out.
+        if state == 0 and row.hit != show.none(): do page_cell(w, my, i, desk.col_back(), strong, look.accent, b) else: do page_cell(w, my, i, desk.col_back(), body, ink, b) end
+    end
+    -- The box to float a row with.
+    let box = panes.grid_cell(g, i, desk.col_float())
+    let side = floor(high / 2)
+    let bx = box.0 + floor((box.2 - side) / 2)
+    let by = y + floor((high - side) / 2)
+    if box.2 < side:
+        bx = 0
+    elif row.floated:
+        do panes.frame(w, p.amber, p.amber, bx, by, side, side)
+        do panes.words(w, panes.font(w, true, w.small.size), desk.hue(40, 28, 0), "✓", bx - 4, by, side + 8, side, 2)
+    else:
+        do panes.frame(w, look.paper, p.box, bx, by, side, side)
+    end
+    if state == 4:
+        do page_cell(w, my, i, desk.col_notes(), w.small, look.faint, "skipped")
+        return
+    end
+    -- An aired row says how far it ran from its plan, where its notes leave room.
+    let notes = panes.grid_cell(g, i, desk.col_notes())
+    let taken = 0
+    if state == 2 and notes.2 > w.size * 12:
+        let apart = get(my.run.ran, row.id) - get(t.plan, i)
+        if apart >= 5 or apart <= -5:
+            b = panes.line(w)
+            let colour = p.bad
+            if apart > 0: do extend(b, "ran long ") else: do extend(b, "ran short ") end
+            if apart < 0: colour = p.good end
+            do show.put_length(b, apart)
+            taken = panes.width(w, w.small, b) + 12
+            do panes.words(w, w.small, colour, b, notes.0, y, notes.2 - 10, high, 1)
+        end
+    end
+    if notes.2 > 16 + taken: do panes.words(w, w.small, faint, row.notes, notes.0 + 8, y, notes.2 - 16 - taken, high, 0) end
+end
+
+func page_hidden(g): return get(g.widths, g.column) == 1 end
+
+-- The row whose cell is typed in stays in view, however it was chosen and whatever became of the page meanwhile: seen
+-- is how many rows go into the grid as high as it is now.
+func page_hold_cell(w, my, high):
+    let g = my.grid
+    let place = show.place(my.show, my.editing)
+    let seen = floor((high - w.small.height - 10) / g.row)
+    if seen < 1: seen = 1 end
+    if place >= g.top + seen: g.top = place - seen + 1 end
+    if place != -1 and place < g.top: g.top = place end
+end
+
+func page_grid(w, my, x, y, wide, high):
+    let g = my.grid
+    do page_columns(w, my, wide)
+    if my.editing != -1:
+        do page_hold_cell(w, my, high)
+        if not w.drawing: do desk.cell(w, my) end
+    end
+    -- Enter in a new row's line has just made the next row: the rows are counted behind it.
+    let n = desk.rows(my)
+    let before = g.chosen
+    let column = g.column
+    let shift = (w.mods & 1) != 0
+    let key = w.key
+    let pressed = w.mouse == 1
+    let ranging = shift and w.what == 6 and w.focus == desk.at_grid()
+    let adding = (w.mods & 4) != 0
+    -- One row more than there are, for the end of the show; it cannot be chosen.
+    let rows = n
+    if n > 0: rows = n + 1 end
+    if g.follow and g.chosen == n - 1 and g.seen > 0 and g.top < rows - g.seen: g.top = rows - g.seen end
+    let what = panes.grid(w, desk.at_grid(), g, rows, x, y, wide, high)
+    if n > 0 and g.chosen >= n:
+        g.chosen = n - 1
+        if w.what == 1: g.chosen = before end
+        g.follow = w.what == 6
+        what = 0
+    end
+    if g.to > n: g.to = n end
+    -- Over a column that is not shown the choice goes on to the next.
+    let way = 1
+    if g.column < column: way = -1 end
+    while g.column >= 0 and g.column <= desk.col_notes() and page_hidden(g): g.column = g.column + way end
+    if g.column < 0 or g.column > desk.col_notes(): g.column = column end
+    if page_hidden(g): g.column = desk.col_slug() end
+    pressed = pressed and w.mouse == 0 and what != 0
+    if g.from >= n:
+        g.from = -1
+        g.moving = false
+    end
+    if w.drawing:
+        -- block and sum are the block a row is in and what it holds so far; span is the block in which the rows begin
+        -- that the next row which must hit its time speaks for.
+        let sum = 0
+        let block = 0
+        let span = 0
+        for i, row in my.show.rows:
+            if i >= g.top and i < panes.grid_end(g): do page_row(w, my, i, block, sum, span) end
+            if show.is_break(row):
+                sum = 0
+                block = block + 1
+            else:
+                sum = sum + get(my.t.counts, i)
+            end
+            if get(my.t.heavy, i) != show.none(): span = block end
+        end
+        do page_foot_row(w, my, block, sum, span)
+        if my.editing != -1:
+            do desk.cell(w, my)
+            do panes.clip(w, x + 1, g.y, g.inner, g.height)
+        end
+        do panes.grid_done(w, g)
+        return
+    end
+    if n == 0: return end
+    if my.editing != -1:
+        -- Only the wheel or the bar takes a cell that is typed in out of sight, and then it is closed.
+        let place = show.place(my.show, my.editing)
+        if place < g.top or place >= g.top + g.seen:
+            do desk.settle(w, my)
+            return
+        end
+    end
+    if g.chosen != before:
+        my.timing = -1
+        my.timed = 0
+    end
+    if pressed or g.chosen != before:
+        -- What was typed in a cell goes into its row; and a new row with nothing in it goes, and moves those below it.
+        let id = get(my.show.rows, g.chosen).id
+        let went = false
+        if my.editing == id: do desk.end_cell(w, my, true) elif my.editing != -1: went = desk.settle(w, my) elif my.filling != id: went = desk.drop_empty(my) end
+        if went: before = g.chosen end
+        let at = show.place(my.show, id)
+        g.chosen = at
+        if pressed: g.from = at end
+        if (pressed and shift) or ranging:
+            if my.mark == -1: my.mark = before end
+            do shorten(my.picked, 0)
+            my.from = my.mark
+            my.to = at
+            if at < my.mark:
+                my.from = at
+                my.to = my.mark
+            end
+        elif pressed and adding:
+            do desk.pick(my, at)
+        elif pressed and my.to > my.from and desk.is_chosen(my, at) and what != 2:
+            my.holding = true
+        else:
+            do desk.only(my, at)
+        end
+    end
+    if w.what == 3 and my.holding:
+        my.holding = false
+        if what != 3: do desk.only(my, g.chosen) end
+    end
+    if what == 3:
+        if not desk.is_chosen(my, g.from): do desk.only(my, g.from) end
+        let to = g.to
+        if desk.free(w, my, false): do desk.move(my, to) end
+    end
+    if pressed and what != 0 and not shift and not adding:
+        if g.column == desk.col_ready():
+            do desk.ready(w, my)
+        elif g.column == desk.col_float():
+            do desk.float(w, my)
+        elif what == 2 and g.column == desk.col_format():
+            do page_formats(w, my)
+        elif what == 2 and desk.typed_in(g.column):
+            do desk.open_cell(w, my, g.column, false)
+        elif what == 2:
+            do desk.into_script(w, my)
+        end
+    end
+    let pick = panes.picked(w, 13)
+    if pick != -1 and n > 0:
+        do desk.open_cell(w, my, desk.col_format(), false)
+        do desk.put(my.cell, get(my.formats, pick))
+        do desk.close_cell(w, my, true)
+    end
+end
+
+func page_formats(w, my):
+    let cell = panes.grid_cell(my.grid, desk.chosen(my), desk.col_format())
+    do panes.popup(w, 13, my.formats, cell.0, cell.1 + cell.3)
+end
+
+-- Behind the last row: when the show gets off, and when it has to.
+func page_foot_row(w, my, block, sum, span):
+    let g = my.grid
+    let n = desk.rows(my)
+    let y = g.y + (n - g.top) * g.high
+    if y + g.high > g.y + g.height: return end
+    if n == 0:
+        do panes.words(w, w.body, w.look.faint, "Nothing here yet. Ctrl+N makes the first row: type it on one line, as in BRIDGE TOLL VOSOT MARA 45.", g.x, g.y + g.high, g.inner, g.high * 2, 2)
+        -- No show could be opened: that is what he looks for first.
+        if my.keep.name == "" and my.said != "": do panes.words(w, w.strong, my.paint.warn, my.said, g.x, g.y + g.high * 3, g.inner, g.high * 2, 2) end
+        return
+    end
+    let slug = panes.grid_cell(g, n, desk.col_slug())
+    do panes.words(w, w.small, w.look.faint, "END OF SHOW", slug.0 + 8, y, slug.2, g.high, 0)
+    let edge = slug.0 + slug.2 - 10
+    if my.t.pins > 0: edge = page_share(w, my, my.t.tail, span, block, block, edge, y, g.high - 1) - 8 end
+    let b = panes.line(w)
+    do extend(b, "block ", letter('A' + block % 26), " ")
+    do show.put_length(b, sum)
+    do panes.words(w, w.small, w.look.faint, b, slug.0, y, edge - slug.0, g.high, 1)
+    let strong = w.strong
+    if my.tight: strong = panes.font(w, true, w.small.size) end
+    b = panes.line(w)
+    do show.put_clock(b, my.t.off, my.twelve, false)
+    let colour = my.paint.good
+    if my.t.over > 0: colour = my.paint.bad end
+    do page_cell(w, my, n, desk.col_front(), strong, colour, b)
+    b = panes.line(w)
+    do show.put_clock(b, my.t.finish, my.twelve, false)
+    do page_cell(w, my, n, desk.col_back(), strong, w.look.faint, b)
+end
+
+-- The script and what is known of it ----------------------------------------------------------------------------------------
+
+func page_script(w, my, x, y, wide, high):
+    let look = w.look
+    let u = w.size
+    -- The page is as wide as a script is good to read; what is left of a wide window goes to the two panels beside it.
+    let side = u * 21
+    let advice = 0
+    let page = wide
+    if wide >= u * 56: page = wide - side - 8 end
+    if wide >= u * 84:
+        advice = u * 20
+        page = wide - side - advice - 16
+        if page > u * 78:
+            advice = advice + page - u * 78
+            page = u * 78
+        end
+    end
+    if advice > 0: do page_advice(w, my, x + wide - advice, y, advice, high) end
+    if desk.rows(my) == 0:
+        if w.drawing: do panes.frame(w, look.paper, look.line, x, y, wide - advice - 8, high) end
+        return
+    end
+    let row = desk.row(my)
+    let content = desk.script(my, row)
+    let head = w.body.height + 12
+    let f = panes.font(w, false, floor(w.size * 5 / 4))
+    let bare = show.is_break(row) and content.size == 0 and w.focus != desk.at_script()
+    if w.drawing:
+        do panes.frame(w, look.band, look.line, x, y, page, head)
+        let b = panes.line(w)
+        do extend(b, row.page)
+        if row.page != "": do extend(b, "   ") end
+        do extend(b, row.slug)
+        if row.slug == "": do extend(b, "(no slug yet)") end
+        do panes.words(w, w.strong, look.ink, b, x + 12, y, page - w.size * 16, head, 0)
+        let at = x + 12 + panes.width(w, w.strong, b) + 14
+        if row.format != "" and at < x + page - w.size * 22: at = page_chip(w, panes.font(w, true, w.small.size), desk.tint(my, row.format), row.format, at, y + 6, head - 12) + 12 end
+        if at < x + page - w.size * 22: do panes.words(w, w.body, look.faint, row.talent, at, y, x + page - w.size * 12 - at, head, 0) end
+        b = panes.line(w)
+        if content.words == 1: do extend(b, "1 word") else: do extend(b, content.words, " words") end
+        if not bare: do panes.words(w, w.small, look.faint, b, x, y, page - 12, head, 1) end
+    end
+    if bare:
+        do page_behind(w, my, x, y + head - 1, page, high - head + 1)
+    elif desk.script_page(w, my, row, f, x, y + head - 1, page, high - head + 1):
+        do desk.measure(my, row)
+        do desk.times(my)
+    end
+    if w.drawing and content.size == 0 and w.focus != desk.at_script() and not bare:
+        do panes.words(w, f, look.faint, "No script yet. Enter, or a click here, and write.", x + 14, y + head + 8, page - 40, f.height, 0)
+    end
+    if page != wide and bare: do page_side_break(w, my, row, x + page + 8, y, side, high) end
+    if page != wide and not bare: do page_side(w, my, row, content, x + page + 8, y, side, high) end
+end
+
+-- In the place of a break's script, which it seldom has: the block that comes after it, for a break is when he decides
+-- what dies. Each row with its length, and those that have no script yet. Enter or a click writes there all the same.
+func page_behind(w, my, x, y, wide, high):
+    if not w.drawing:
+        if panes.pressed(w, desk.at_script(), x, y, wide, high): do desk.into_script(w, my) end
+        return
+    end
+    let look = w.look
+    let u = w.size
+    do panes.frame(w, look.paper, look.line, x, y, wide, high)
+    do panes.clip(w, x + 1, y + 1, wide - 2, high - 2)
+    let from = desk.chosen(my) + 1
+    let block = 0
+    for i in 0 until from:
+        if show.is_break(get(my.show.rows, i)): block = block + 1 end
+    end
+    let upto = from
+    let sum = 0
+    while upto < desk.rows(my):
+        if show.is_break(get(my.show.rows, upto)): break end
+        sum = sum + get(my.t.counts, upto)
+        upto = upto + 1
+    end
+    let line = w.body.height + 7
+    let at = y + floor(u / 2)
+    let b = panes.line(w)
+    if upto == from:
+        do extend(b, "NOTHING STANDS BEHIND THIS BREAK")
+    else:
+        do extend(b, "AFTER IT: BLOCK ", letter('A' + block % 26), ", ")
+        do show.put_length(b, sum)
+    end
+    do panes.words(w, w.small, look.faint, b, x + 14, at, wide - 28, w.small.height + 4, 0)
+    at = at + w.small.height + 8
+    let small = panes.font(w, true, w.small.size)
+    for i in from until upto:
+        if at + line <= y + high:
+            let row = get(my.show.rows, i)
+            let ink = look.ink
+            if row.floated: ink = look.faint end
+            do panes.words(w, w.body, look.faint, row.page, x + 14, at, u * 3, line, 0)
+            do panes.words(w, w.strong, ink, row.slug, x + 14 + u * 3, at, u * 20, line, 0)
+            if row.format != "" and wide > u * 46: do page_chip(w, small, desk.tint(my, row.format), row.format, x + 14 + u * 24, at + 3, line - 6) end
+            if wide > u * 54: do panes.words(w, w.body, look.faint, row.talent, x + 14 + u * 30, at, u * 9, line, 0) end
+            b = panes.line(w)
+            do show.put_length(b, show.duration(my.show, row))
+            let edge = x + 14 + u * 43
+            if edge > x + wide - u * 7: edge = x + wide - u * 7 end
+            do panes.words(w, w.body, ink, b, edge - u * 5, at, u * 5, line, 1)
+            if row.floated: do panes.words(w, w.small, look.faint, "floated", edge + u, at, u * 6, line, 0) end
+            if desk.unwritten(my, row): do panes.words(w, w.small, my.paint.warn, "no script", edge + u, at, u * 6, line, 0) end
+        end
+        at = at + line
+    end
+    do panes.unclip(w)
+end
+
+-- And beside it: how long the break is, and when the show is back.
+func page_side_break(w, my, row, x, y, wide, high):
+    if not w.drawing: return end
+    let look = w.look
+    let u = w.size
+    let i = desk.chosen(my)
+    let small = w.small.height + 2
+    let big = panes.font(w, true, floor(u * 9 / 4))
+    do panes.frame(w, look.paper, look.line, x, y, wide, high)
+    do panes.clip(w, x + 1, y + 1, wide - 2, high - 2)
+    y = y + floor(u * 2 / 3)
+    do panes.words(w, w.small, look.faint, "THE BREAK", x + u, y, wide - u * 2, small, 0)
+    let b = panes.line(w)
+    do show.put_length(b, show.duration(my.show, row))
+    do panes.words(w, big, look.ink, b, x + u, y + small, wide - u * 2, big.height, 0)
+    if get(my.t.front, i) != show.none():
+        y = y + small + big.height + floor(u / 2)
+        do panes.words(w, w.small, look.faint, "BACK FROM IT AT", x + u, y, wide - u * 2, small, 0)
+        b = panes.line(w)
+        do show.put_clock(b, get(my.t.front, i) + get(my.t.counts, i), my.twelve, false)
+        do panes.words(w, big, look.ink, b, x + u, y + small, wide - u * 2, big.height, 0)
+    end
+    do panes.unclip(w)
+end
+
+-- One way to get off on time, to click: the story and its length, and what the show would be then.
+func page_offer(w, my, k, x, y, wide, high):
+    let o = my.offers
+    let id = 150 + k
+    let hot = panes.over(w, panes.mark(id, 0), x, y, wide, high)
+    if w.drawing:
+        let fill = w.look.button
+        if hot: fill = w.look.over end
+        if w.held == id and panes.inside(w, x, y, wide, high): fill = w.look.chosen end
+        do panes.frame(w, fill, w.look.line, x, y, wide, high)
+        let b = panes.line(w)
+        if my.t.pins == 0 or get(o.left, k) == 0:
+            do show.put_over(b, get(o.left, k))
+        else:
+            -- What becomes of the blocks that must hit a time, not of the whole show.
+            if get(o.left, k) > 0: do extend(b, "HEAVY ") else: do extend(b, "LIGHT ") end
+            do show.put_length(b, get(o.left, k))
+        end
+        let colour = my.paint.good
+        if get(o.left, k) > 0: colour = my.paint.bad end
+        let result = panes.width(w, w.small, b) + 12
+        do panes.words(w, w.small, colour, b, x, y, wide - 8, high, 1)
+        -- Two stories stand on two lines.
+        let each = high
+        if get(o.more, k) != -1: each = floor(high / 2) end
+        -- A long name is set in the smaller letters before it is cut.
+        let room = wide - 14 - result
+        b = panes.line(w)
+        do page_offer_words(my, b, get(o.from, k), get(o.upto, k))
+        let f = w.body
+        if panes.width(w, f, b) > room: f = w.small end
+        do panes.words(w, f, w.look.ink, b, x + 10, y, room, each, 0)
+        if get(o.more, k) != -1:
+            b = panes.line(w)
+            do extend(b, "+ ")
+            do page_offer_words(my, b, get(o.more, k), get(o.most, k))
+            f = w.body
+            if panes.width(w, f, b) > room: f = w.small end
+            do panes.words(w, f, w.look.ink, b, x + 10, y + each, room, each, 0)
+        end
+        return false
+    end
+    if panes.pressed(w, id, x, y, wide, high): return false end
+    if w.mouse == 3 and w.held == id:
+        w.mouse = 0
+        return panes.inside(w, x, y, wide, high)
+    end
+    return false
+end
+
+-- Put TAG and its length first so a long story name cannot push them out of sight.
+func page_offer_words(my, b, from, upto):
+    let first = get(my.show.rows, from)
+    let seconds = show.sum(my.show, from, upto)
+    if get(my.offers.story, from) != -1:
+        let part = first.format
+        let name = show.stem(first.slug)
+        if show.tag(first):
+            part = "TAG"
+        elif first.slug != name:
+            let word = text.trim(slice(first.slug, count(name) + 1, count(first.slug)))
+            if text.begins(word, part): part = word else: name = first.slug end
+        end
+        do extend(b, part, " ")
+        do show.put_length(b, seconds)
+        do extend(b, "  ", name)
+        return
+    end
+    if from == upto: do extend(b, first.slug, " ") else: do extend(b, show.stem(first.slug), " ") end
+    do show.put_length(b, seconds)
+end
+
+-- What stands over the offers. Where rows must hit a time it names the blocks that are heavy: that the end is on time does
+-- not help a break that is not. Every one of these fits its panel at any size of letters.
+func page_put_head(my, b):
+    let o = my.offers
+    let offers = count(o.from)
+    if o.need > 0:
+        if my.t.pins > 0:
+            let from = 0
+            let to = 0
+            for i, row in my.show.rows:
+                if show.is_break(row):
+                    if i <= o.begin and o.begin > 0: from = from + 1 end
+                    if i < o.close: to = to + 1 end
+                end
+            end
+            if o.close < desk.rows(my): to = page_before(my, o.close, to, from) end
+            do page_put_blocks(b, from, to)
+            do extend(b, "HEAVY ")
+            do show.put_length(b, o.need)
+            if offers > 0: do extend(b, ": FLOAT") elif count(o.sums) == 0: do extend(b, ": NOTHING TO FLOAT") else: do extend(b, ": TOO MUCH FOR TWO") end
+        elif offers > 0:
+            do extend(b, "TO GET OFF ON TIME, FLOAT")
+        elif count(o.sums) == 0:
+            do extend(b, "OVER: NOTHING LEFT TO FLOAT")
+        else:
+            do extend(b, "OVER: TOO MUCH FOR TWO STORIES")
+        end
+    elif o.need == 0:
+        do extend(b, "ON TIME: NOTHING TO DO")
+    elif offers > 0:
+        do extend(b, "UNDER: THERE IS ROOM TO BRING BACK")
+    else:
+        do extend(b, "UNDER: ROOM TO SPARE")
+    end
+end
+
+-- What to do about the over, and where the show is heavy: beside the script, or beside the whole show.
+func page_advice(w, my, x, y, wide, high):
+    let look = w.look
+    let t = my.t
+    let o = my.offers
+    let u = w.size
+    let small = w.small.height + 4
+    let line = w.body.height + 10
+    let left = x + floor(u * 3 / 4)
+    let inner = wide - floor(u * 3 / 2)
+    let foot = y + high
+    if w.drawing:
+        do panes.frame(w, look.paper, look.line, x, y, wide, high)
+        do panes.clip(w, x + 1, y + 1, wide - 2, high - 2)
+    end
+    y = y + floor(u / 2)
+    let offers = count(o.from)
+    let off = my.run.on and my.run.off != show.none()
+    if w.drawing and not off:
+        let head = panes.line(w)
+        do page_put_head(my, head)
+        do panes.words(w, w.small, look.faint, head, left, y, inner, small, 0)
+    end
+    y = y + small + 2
+    -- The blocks stand below the offers and must not be pushed off by them: only the first offer may do that.
+    let blocks = small * 2 + floor(u / 2) + 5
+    for i, row in my.show.rows:
+        if show.is_break(row) or get(t.heavy, i) != show.none(): blocks = blocks + small + 3 end
+    end
+    for k in 0 until offers:
+        let tall = line
+        if get(o.more, k) != -1: tall = line + w.body.height end
+        if y + tall < foot - blocks or (k == 0 and y + tall < foot):
+            if page_offer(w, my, k, left, y, inner, tall):
+                do desk.take_offer(w, my, k)
+                return
+            end
+            y = y + tall + 4
+        end
+    end
+    if not w.drawing: return end
+    -- The blocks: what each takes, and where a row at a block's end must hit a time, how heavy or light it is.
+    y = y + floor(u / 2)
+    if y + small < foot: do panes.words(w, w.small, look.faint, "THE BLOCKS", left, y, inner, small, 0) end
+    y = y + small + 2
+    let n = desk.rows(my)
+    let sum = 0
+    let block = 0
+    let span = 0
+    for i in 0 until n + 1:
+        let ends = i == n
+        let share = show.none()
+        if i < n:
+            ends = show.is_break(get(my.show.rows, i))
+            if not ends: sum = sum + get(t.counts, i) end
+            share = get(t.heavy, i)
+        elif t.pins > 0:
+            share = t.tail
+        end
+        if not ends and share != show.none() and y + small < foot:
+            -- A row inside a block that must hit its time has a line of its own.
+            do panes.words(w, w.small, look.faint, get(my.show.rows, i).slug, left + u, y, inner - u * 9, small, 0)
+            do page_share(w, my, share, span, page_before(my, i, block, span), block, left + inner, y - 1, small + 2)
+            y = y + small + 3
+        end
+        if ends:
+            if y + small < foot:
+                let b = panes.line(w)
+                do extend(b, letter('A' + block % 26), "    ")
+                do show.put_length(b, sum)
+                do panes.words(w, w.body, look.ink, b, left, y, inner, small, 0)
+                if share != show.none(): do page_share(w, my, share, span, block, block, left + inner, y - 1, small + 2) end
+            end
+            y = y + small + 3
+            sum = 0
+            block = block + 1
+        end
+        if share != show.none(): span = block end
+    end
+    y = y + floor(u / 2)
+    if t.pins == 0 and not my.run.on and y + small * 2 < foot:
+        do panes.words(w, w.small, look.faint, "Must a break hit a time? Type it in its BACK", left, y, inner, small, 0)
+        do panes.words(w, w.small, look.faint, "cell: each block then says HEAVY or LIGHT.", left, y + small, inner, small, 0)
+    end
+    do panes.unclip(w)
+end
+
+func page_side(w, my, row, content, x, y, wide, high):
+    let look = w.look
+    let p = my.paint
+    let u = w.size
+    let foot = y + high
+    let speed = show.speed(my.show, row.talent)
+    let read = show.reads_in(content.words, content.clips, speed)
+    let small = w.small.height + 2
+    let button = w.body.height + 10
+    let half = floor((wide - u * 2 - 8) / 2)
+    -- READ and EST are five seconds apart or more, whether it is words or a clip that says so.
+    let apart = read - row.est
+    let parted = row.est >= 0 and read > 0 and (apart >= 5 or apart <= -5)
+    if w.drawing:
+        do panes.frame(w, look.paper, look.line, x, y, wide, high)
+        do panes.clip(w, x + 1, y + 1, wide - 2, high - 2)
+    end
+    let left = x + u
+    let inner = wide - u * 2
+    y = y + floor(u * 2 / 3)
+    let big = panes.font(w, true, floor(u * 9 / 4))
+    if w.drawing:
+        do panes.words(w, w.small, look.faint, "READ", left, y, half, small, 0)
+        do panes.words(w, w.small, look.faint, "EST", left + half + 8, y, half, small, 0)
+        let b = panes.line(w)
+        do show.put_length(b, read)
+        let colour = look.ink
+        if parted: colour = p.warn end
+        do panes.words(w, big, colour, b, left, y + small, half, big.height, 0)
+        b = panes.line(w)
+        if row.est >= 0: do show.put_length(b, row.est) else: do extend(b, "–") end
+        do panes.words(w, big, look.faint, b, left + half + 8, y + small, half, big.height, 0)
+    end
+    y = y + small + big.height + 2
+    if w.drawing:
+        let b = panes.line(w)
+        let e = desk.edit(my, row)
+        let from = panes.selection_start(e)
+        let to = panes.selection_end(e)
+        let ink = look.faint
+        if to > from:
+            do show.measure_part(content.bytes, my.part, from, to)
+            do extend(b, "Marked: ", my.part.words, " words, ")
+            do show.put_length(b, show.reads_in(my.part.words, my.part.clips, speed))
+            ink = look.accent
+        else:
+            do extend(b, content.words, " words at ", speed)
+            if content.clips > 0:
+                do extend(b, ", clips ")
+                do show.put_length(b, content.clips)
+            end
+        end
+        do panes.words(w, w.small, ink, b, left, y, inner, small, 0)
+    end
+    y = y + small + 4
+    if y + button < foot:
+        if w.drawing:
+            let b = panes.line(w)
+            let name = show.slowest(my.show, row.talent).0
+            if name == "": do extend(b, "No reader: ", speed, " a minute") else: do extend(b, name, " reads ", speed, " a minute") end
+            do panes.words(w, w.body, look.ink, b, left, y, inner - button * 2 - 12, button, 0)
+        end
+        if panes.button(w, 121, "–", left + inner - button * 2 - 6, y, button, button): do desk.faster(w, my, -5) end
+        if panes.button(w, 122, "+", left + inner - button, y, button, button): do desk.faster(w, my, 5) end
+    end
+    y = y + button + 6
+    if y + button < foot:
+        if my.timed != 0:
+            -- A speed was measured: it is kept only when he says so.
+            let store = panes.line(w)
+            do extend(store, "Keep ", my.timed, " a minute")
+            if panes.button(w, 126, store, left, y, inner - u * 4 - 8, button): do desk.keep_timed(my, true) end
+            if panes.button(w, 127, "No", left + inner - u * 4, y, u * 4, button): do desk.keep_timed(my, false) end
+        elif my.timing != -1 and w.drawing:
+            let b = panes.line(w)
+            do extend(b, "Stop at the last word   ")
+            do show.put_length(b, floor((w.now - my.timing) / 1000))
+            do panes.wake(w, 200)
+            do page_button_buffer(w, 123, b, left, y, inner, button)
+        elif panes.button(w, 123, "Time my reading", left, y, inner, button):
+            do desk.time_read(w, my)
+        end
+    end
+    y = y + button + 6
+    if y + button + 4 < foot:
+        let words = "Mark ready   F6"
+        if row.ready: words = "Ready ✓   F6" end
+        let ready_wide = inner
+        if desk.shell(row.format) != "": ready_wide = half end
+        if panes.button(w, 124, words, left, y, ready_wide, button): do desk.ready(w, my) end
+        if ready_wide != inner:
+            if panes.button(w, 125, "Script shell", left + half + 8, y, half, button): do desk.put_shell(w, my, row.format) end
+        end
+    end
+    -- Below the others, so that they stand where they are from row to row, and nobody presses this one for another.
+    y = y + button + 6
+    if parted and y + small + button < foot:
+        if w.drawing:
+            let b = panes.line(w)
+            do extend(b, "READ is ")
+            do show.put_length(b, apart)
+            if apart > 0: do extend(b, " longer than EST") else: do extend(b, " shorter than EST") end
+            do panes.words(w, w.small, p.warn, b, left, y, inner, small, 0)
+        end
+        y = y + small + 2
+        if panes.button(w, 120, "Make EST the read time   F7", left, y, inner, button): do desk.est_read(w, my) end
+    end
+    if w.drawing: do panes.unclip(w) end
+end
+
+-- A button whose words change while it is there; drawn only, panes.button answers for it.
+func page_button_buffer(w, id, b, x, y, wide, high):
+    do panes.frame(w, w.look.chosen, w.look.accent, x, y, wide, high)
+    do panes.words(w, w.body, w.look.ink, b, x + 6, y, wide - 12, high, 2)
+end
+
+-- The line at the foot ------------------------------------------------------------------------------------------------------
+
+func page_foot(w, my, y, wide, high):
+    if not w.drawing: return end
+    let hint = "Ctrl+N: new row    digits: its length    Enter: script    F4: float    Alt+↑↓: move    Ctrl+Z: undo    F1: all keys"
+    let in_grid = w.focus == desk.at_grid()
+    if my.run.on:
+        hint = "Space: next row    Shift+Space: undo the take    F9, F8: the same from anywhere    Ctrl+Enter: take the chosen row    F5: leave"
+        if in_grid and my.t.current != -1 and desk.chosen(my) != my.t.current: hint = "Space: next row    Shift+Space: undo the take    Esc: to the row on the air    Ctrl+Enter: take the chosen row    F5: leave" end
+        if my.run.rehearsal: hint = "Rehearsal: its times are not kept.    Space: next row    Shift+Space: undo the take    F5: end it" end
+        if not my.run.rehearsal and count(my.run.order) == 0 and my.show.start - my.now > 1800: hint = "This is not the show's hour yet: it stands by until its start.    Space: first row    F5: leave" end
+        if w.focus == desk.at_script(): hint = "Space writes here.    F9: next row    F8: undo the take    Esc: back to the rundown" end
+        if w.focus == desk.at_cell(): hint = "Typing in a cell.    F9: next row    F8: undo the take    Enter: done    Esc: as it was" end
+    elif w.focus == desk.at_script():
+        hint = "Esc: back to the rundown    Alt+Page Down: next script    [SOT :12]: a cue, its time counts    F1: all keys"
+    elif w.focus == desk.at_cell() and desk.line(my):
+        hint = "A row on one line: BRIDGE TOLL VOSOT MARA 45    Enter: put it in, and the next    Tab: cell by cell    Esc: done"
+    elif w.focus == desk.at_cell() and desk.line_over(my):
+        hint = "That is a whole row. Enter: put it in as a new row below    Esc: as it was"
+    elif w.focus == desk.at_cell():
+        hint = "Enter: done    Tab: next cell    Esc: as it was"
+    elif my.grid.column == desk.col_back():
+        hint = "BACK is when a row must start. Type a time here and it is set: the rows above count back from it."
+    elif my.grid.column == desk.col_ready():
+        hint = "○ no script yet    ● a script    ✓ ready: a click here or F6 marks it"
+    elif desk.rows(my) > 0:
+        if desk.row(my).slug == "": hint = "This row waits for its story. Type it on one line, BRIDGE TOLL VOSOT MARA 45; Enter goes on to the next that waits." end
+    end
+    let room = wide - 28
+    let said = 0
+    if my.said != "":
+        said = panes.width(w, w.small, my.said) + 30
+        do panes.words(w, w.small, w.look.ink, my.said, 14, y, room, high, 0)
+    end
+    let hinted = panes.width(w, w.small, hint)
+    -- Several rows chosen together: what they take together, before the hint, or in its place when there is no room.
+    if my.to > my.from and my.to < desk.rows(my):
+        let b = panes.line(w)
+        do extend(b, desk.many(my), " rows chosen, ")
+        let sum = 0
+        for i in my.from until my.to + 1:
+            if desk.is_chosen(my, i): sum = sum + show.duration(my.show, get(my.show.rows, i)) end
+        end
+        do show.put_length(b, sum)
+        do extend(b, " together")
+        if panes.width(w, w.small, b) + 30 + hinted + said >= room: hinted = 0 end
+        if panes.width(w, w.small, b) + 30 + hinted + said < room: do panes.words(w, w.small, w.look.accent, b, 14, y, room - hinted - 30, high, 1) end
+        if hinted == 0: return end
+    end
+    if hinted + said < room: do panes.words(w, w.small, w.look.faint, hint, 14, y, room, high, 1) end
+end
+
+-- The dialogs ---------------------------------------------------------------------------------------------------------------
+
+func page_panel(w, my, wide, high, title):
+    let x = floor((w.width - wide) / 2)
+    let y = floor((w.height - high) / 3)
+    if x < 0: x = 0 end
+    if y < 0: y = 0 end
+    if w.drawing:
+        do panes.box(w, desk.hue(0, 0, 0), x - 2, y - 2, wide + 4, high + 4)
+        do panes.frame(w, w.look.page, w.look.line, x, y, wide, high)
+        do panes.words(w, panes.font(w, true, floor(w.size * 5 / 4)), w.look.ink, title, x + 24, y + 12, wide - 48, w.size * 2, 0)
+    end
+    return (x + 24, y + 12 + floor(w.size * 5 / 2))
+end
+
+func page_shut(w, my):
+    my.dialog = 0
+    w.focus = desk.at_grid()
+end
+
+func page_dialog(w, my):
+    if my.dialog == 1: do page_ask(w, my) elif my.dialog == 2: do page_open(w, my) elif my.dialog == 3: do page_keys(w, my) elif my.dialog == 5: do page_air_ask(w, my) elif my.dialog == 6: do page_air_again(w, my) else: do page_find(w, my) end
+end
+
+-- On the air at an hour that is not the show's: a rehearsal is likely what is wanted, and it is one key away.
+func page_air_ask(w, my):
+    let line = w.body.height + 14
+    let wide = w.size * 44
+    let x, y = page_panel(w, my, wide, w.size * 4 + 3 * (line + 8), "Not the show's hour")
+    let inner = wide - 48
+    let now = desk.air_now(my)
+    let finish = my.show.start + show.slot(my.show)
+    if not w.drawing:
+        if panes.key(w, 0, panes.escape()):
+            do page_shut(w, my)
+            return
+        end
+        if panes.key(w, 0, panes.enter()):
+            do desk.go(w, my, true)
+            return
+        end
+    else:
+        let b = panes.line(w)
+        if now < my.show.start:
+            do extend(b, "The show starts at ")
+            do show.put_clock(b, my.show.start, my.twelve, true)
+            do extend(b, ", in ")
+            do show.put_length(b, my.show.start - now)
+            do extend(b, ".")
+        else:
+            do extend(b, "The show's time, ")
+            do show.put_clock(b, my.show.start, my.twelve, false)
+            do extend(b, " to ")
+            do show.put_clock(b, finish, my.twelve, true)
+            do extend(b, ", ended ")
+            do show.put_length(b, now - finish)
+            do extend(b, " ago.")
+        end
+        do panes.words(w, w.body, w.look.ink, b, x, y, inner, line, 0)
+        do panes.words(w, w.small, w.look.faint, "A rehearsal runs it now on a clock of its own, set at ten seconds to air. Its times are not kept.", x, y + line, inner, line, 0)
+    end
+    y = y + line * 2 + 12
+    let third = floor((inner - 16) / 3)
+    if panes.button(w, 161, "Rehearse now   Enter", x, y, third, line): do desk.go(w, my, true) end
+    if panes.button(w, 162, "On the air all the same", x + third + 8, y, third, line): do desk.go(w, my, false) end
+    if panes.button(w, 163, "Not now   Esc", x + third * 2 + 16, y, third, line): do page_shut(w, my) end
+end
+
+-- F5 when the show was on the air a moment ago: on again where it was, or from the top.
+func page_air_again(w, my):
+    let line = w.body.height + 14
+    let wide = w.size * 44
+    let x, y = page_panel(w, my, wide, w.size * 4 + 3 * (line + 8), "This show was just on the air")
+    let inner = wide - 48
+    let act = 0
+    if w.drawing:
+        let b = panes.line(w)
+        do extend(b, "It went off at ")
+        do show.put_clock(b, my.run.off, my.twelve, true)
+        if count(my.run.order) == 1: do extend(b, ", and one row had run.") else: do extend(b, ", and ", count(my.run.order), " rows had run.") end
+        do panes.words(w, w.body, w.look.ink, b, x, y, inner, line, 0)
+        do panes.words(w, w.small, w.look.faint, "Back on goes on with the last of them. From the top is a new run, without these times.", x, y + line, inner, line, 0)
+    else:
+        if panes.key(w, 0, panes.enter()): act = 1 end
+        if panes.key(w, 0, panes.escape()): act = 3 end
+    end
+    y = y + line * 2 + 12
+    let third = floor((inner - 16) / 3)
+    if panes.button(w, 161, "Back on   Enter", x, y, third, line): act = 1 end
+    if panes.button(w, 162, "From the top", x + third + 8, y, third, line): act = 2 end
+    if panes.button(w, 163, "Not now   Esc", x + third * 2 + 16, y, third, line): act = 3 end
+    if act == 2: do desk.go(w, my, false) end
+    if act == 1 or act == 3: do page_shut(w, my) end
+    if act == 1: do desk.back_on(w, my) end
+end
+
+func page_ask(w, my):
+    let line = w.body.height + 14
+    let label = w.size * 7
+    let wide = w.size * 42
+    let title = "The show"
+    let rows = 7
+    if my.making:
+        title = "A new show"
+        rows = 8
+    end
+    let x, y = page_panel(w, my, wide, w.size * 3 + rows * (line + 8) - 24, title)
+    let field = wide - 48 - label
+    if not w.drawing:
+        if panes.key(w, 0, panes.escape()):
+            do page_shut(w, my)
+            return
+        end
+        if panes.key(w, 0, panes.enter()):
+            do desk.answered(w, my)
+            return
+        end
+        -- The keyboard reaches the date and the beginning too.
+        if panes.key(w, 0, panes.page_up()) and clock.known(my.date - 1): my.date = my.date - 1 end
+        if panes.key(w, 0, panes.page_down()) and clock.known(my.date + 1): my.date = my.date + 1 end
+        if my.making and panes.key(w, 0, panes.down()): my.base = (my.base + 1) % count(my.menu_base) end
+        if my.making and panes.key(w, 0, panes.up()): my.base = (my.base + count(my.menu_base) - 1) % count(my.menu_base) end
+        let back = panes.key(w, panes.shift(), panes.tab())
+        if back or panes.key(w, 0, panes.tab()):
+            let step = 1
+            if back: step = 2 end
+            w.focus = desk.at_name() + (w.focus - desk.at_name() + step) % 3
+            if w.focus == desk.at_name(): do panes.edit_all(my.name) end
+            if w.focus == desk.at_begins(): do panes.edit_all(my.begins) end
+            if w.focus == desk.at_ends(): do panes.edit_all(my.ends) end
+        end
+    end
+    let ink = w.look.faint
+    if w.drawing: do panes.words(w, w.body, ink, "Name", x, y, label, line, 0) end
+    do panes.field(w, desk.at_name(), my.name, x + label, y, field, line)
+    y = y + line + 8
+    if w.drawing:
+        do panes.words(w, w.body, ink, "Date", x, y, label, line, 0)
+        let b = panes.line(w)
+        let date = clock.split(my.date)
+        do extend(b, clock.weekday(my.date), ", ", clock.month_name(date.1), " ", date.2, ", ", date.0)
+        do panes.words(w, w.body, w.look.ink, b, x + label + 8, y, field, line, 0)
+    end
+    if panes.button(w, 131, "Earlier", x + label + field - w.size * 10, y, w.size * 5 - 4, line) and clock.known(my.date - 1): my.date = my.date - 1 end
+    if panes.button(w, 132, "Later", x + label + field - w.size * 5, y, w.size * 5, line) and clock.known(my.date + 1): my.date = my.date + 1 end
+    y = y + line + 8
+    if w.drawing: do panes.words(w, w.body, ink, "Starts", x, y, label, line, 0) end
+    if panes.field(w, desk.at_begins(), my.begins, x + label, y, w.size * 11, line): do desk.end_follows(my) end
+    y = y + line + 8
+    if w.drawing: do panes.words(w, w.body, ink, "Ends", x, y, label, line, 0) end
+    if panes.field(w, desk.at_ends(), my.ends, x + label, y, w.size * 11, line): my.ended = true end
+    y = y + line + 8
+    if my.making:
+        if w.drawing: do panes.words(w, w.body, ink, "Begin with", x, y, label, line, 0) end
+        if panes.button(w, 133, get(my.menu_base, my.base), x + label, y, field, line): do panes.popup(w, 134, my.menu_base, x + label, y + line) end
+        let pick = panes.picked(w, 134)
+        if pick != -1: my.base = pick end
+        y = y + line + 8
+    end
+    if w.drawing:
+        -- Read again only when a drawing shows them: a few hundred bytes each time a key is typed here.
+        let ok, start, finish = desk.answers(my)
+        let b = panes.line(w)
+        if ok:
+            do show.put_clock(b, start, my.twelve, true)
+            do extend(b, " to ")
+            do show.put_clock(b, finish, my.twelve, true)
+            do extend(b, ", ")
+            if finish <= start: finish = finish + 86400 end
+            do show.put_length(b, finish - start)
+            do extend(b, " long")
+            -- Few shows are longer than six hours: more likely an AM is a PM.
+            let colour = w.look.ink
+            if finish - start > 21600: colour = my.paint.warn end
+            do panes.words(w, w.body, colour, b, x + label + 8, y, field, line, 0)
+        else:
+            let colour = my.paint.bad
+            if panes.edit_length(my.name) == 0: colour = ink end
+            do panes.words(w, w.body, colour, my.problem, x + label + 8, y, field, line, 0)
+        end
+    end
+    y = y + line + 8
+    let act = "Done"
+    let hint = "Page Up, Page Down: the date"
+    if my.making:
+        act = "Make the show"
+        hint = "↑↓: begin with    Page Up, Down: date"
+    end
+    if w.drawing: do panes.words(w, w.small, ink, hint, x, y, wide - 48 - w.size * 17, line, 0) end
+    if panes.button(w, 135, act, x + label + field - w.size * 10, y, w.size * 10, line): do desk.answered(w, my) end
+    if panes.button(w, 136, "Cancel", x + label + field - w.size * 17, y, w.size * 6, line): do page_shut(w, my) end
+end
+
+func page_open(w, my):
+    let wide = w.size * 48
+    let high = floor(w.height * 3 / 5)
+    let x, y = page_panel(w, my, wide, high, "Open a show")
+    let g = my.list
+    let line = w.body.height + 14
+    let foot = y + high - w.size * 8 - line
+    let inner = wide - 48
+    if not w.drawing:
+        if panes.key(w, 0, panes.escape()):
+            do page_shut(w, my)
+            return
+        end
+    end
+    do set(g.widths, 1, w.size * 14)
+    let what = panes.grid(w, desk.at_list(), g, count(my.found), x, y, inner, foot - y)
+    if w.drawing:
+        for i in g.top until panes.grid_end(g):
+            let each = get(my.found, i)
+            do panes.row(w, desk.at_list(), g, i, -1)
+            do panes.cell(w, g, i, 0, w.strong, w.look.ink, keep.stem(each.name))
+            let b = panes.line(w)
+            let then = each.time + my.ahead
+            let day = 719163 + floor(then / 86400)
+            if day == my.day: do extend(b, "today ") else: do extend(b, clock.split(day).1, "/", clock.split(day).2, "/", clock.split(day).0, " ") end
+            do show.put_clock(b, then, my.twelve, true)
+            do panes.cell(w, g, i, 1, w.body, w.look.faint, b)
+        end
+        do panes.grid_done(w, g)
+        do panes.words(w, w.small, my.paint.bad, my.problem, x, foot + 4, inner, w.small.height + 4, 0)
+    end
+    y = foot + w.small.height + 12
+    let act = panes.button(w, 141, "Open", x + inner - w.size * 7, y, w.size * 7, line)
+    if (act or what == 2) and count(my.found) > 0:
+        let name = get(my.found, g.chosen).name
+        if name == my.keep.name:
+            do page_shut(w, my)
+            return
+        end
+        my.problem = desk.open(w, my, name)
+        if my.problem != "":
+            my.dialog = 2
+            w.focus = desk.at_list()
+        end
+        return
+    end
+    if panes.button(w, 142, "Cancel", x + inner - w.size * 14, y, w.size * 6, line): do page_shut(w, my) end
+end
+
+-- A small bar over the script, so that the row it finds is seen in the grid.
+func page_find(w, my):
+    let line = w.body.height + 14
+    let wide = w.size * 40
+    let high = line + w.size * 2
+    let x = floor((w.width - wide) / 2)
+    let y = w.height - high - w.size * 4
+    if w.drawing:
+        do panes.box(w, desk.hue(0, 0, 0), x - 2, y - 2, wide + 4, high + 4)
+        do panes.frame(w, w.look.page, w.look.accent, x, y, wide, high)
+        do panes.words(w, w.body, w.look.ink, "Find", x + w.size, y, w.size * 3, high, 0)
+        do panes.words(w, w.small, w.look.faint, my.problem, x + w.size * 17, y, wide - w.size * 18, high, 0)
+    else:
+        if panes.key(w, 0, panes.escape()) or (w.mouse == 1 and not panes.inside(w, x, y, wide, high)):
+            w.mouse = 0
+            do page_shut(w, my)
+            return
+        end
+        if panes.key(w, 0, panes.enter()) or panes.key(w, 0, panes.down()): do desk.find_row(my, desk.chosen(my) + 1) end
+    end
+    if panes.field(w, desk.at_find(), my.find, x + w.size * 4, y + w.size, w.size * 12, line): do desk.find_row(my, desk.chosen(my)) end
+end
+
+func page_keys(w, my):
+    if not w.drawing:
+        if w.what == 6 or w.what == 1: do page_shut(w, my) end
+        return
+    end
+    let wide = w.size * 70
+    let line = w.body.height + 3
+    let x, y = page_panel(w, my, wide, floor(w.size * 9 / 2) + 21 * line, "The keys")
+    let top = y
+    for i in 0 until count(my.menu_keys):
+        let item = get(my.menu_keys, i)
+        if item == "|":
+            x = x + floor((wide - 48) / 2)
+            y = top
+        else:
+            let tab = find(item, "\t")
+            if tab == -1:
+                do panes.words(w, w.strong, w.look.accent, item, x, y, floor(wide / 2), line, 0)
+            else:
+                do panes.words(w, w.body, w.look.ink, slice(item, 0, tab), x, y, w.size * 10, line, 0)
+                do panes.words(w, w.body, w.look.faint, slice(item, tab + 1, count(item)), x + w.size * 10, y, floor(wide / 2) - w.size * 11, line, 0)
+            end
+            y = y + line
+        end
+    end
+end
+
+-- The page ------------------------------------------------------------------------------------------------------------------
+
+-- A key that counts once for each press, however long it is held.
+func page_once(w, my, mods, key): return panes.key(w, mods, key) and desk.fresh_press(w, my) end
+
+-- F9 takes the next row and F8 undoes the take, even in a dialog on the air.
+func page_takes(w, my):
+    if page_once(w, my, 0, panes.f(8)): do desk.back(w, my) end
+    if page_once(w, my, 0, panes.f(9)): do desk.next(w, my) end
+end
+
+-- On the air Space takes the next row, also when a stray key has opened a cell: from an empty one, and from one for a
+-- length, where a blank has no business. A single figure is such a stray and is dropped; more of them are a length, and
+-- go into the row. In a slug, a note or a time, 6:05 PM, that is being typed a Space is a space, and F9 takes.
+func page_leave_stray(w, my):
+    let typed = panes.edit_length(my.cell)
+    if typed > 0 and my.column != desk.col_est(): return end
+    do desk.close_cell(w, my, typed > 1)
+    do desk.times(my)
+end
+
+-- The keys that work wherever the keyboard is, and those of the grid. Asked before the parts, which would take them.
+func page_shortcuts(w, my):
+    if w.key == 0: return end
+    if panes.key(w, 0, panes.f(1)): do desk.ask_keys(w, my) end
+    if panes.key(w, 0, panes.f(3)): do page_turn_view(w, my) end
+    if panes.key(w, 0, panes.f(4)): do desk.float(w, my) end
+    if page_once(w, my, 0, panes.f(5)): do desk.air(w, my) end
+    if page_once(w, my, panes.shift(), panes.f(5)): do page_rehearse(w, my) end
+    if panes.key(w, 0, panes.f(6)): do desk.ready(w, my) end
+    if panes.key(w, 0, panes.f(7)): do desk.est_read(w, my) end
+    if page_once(w, my, panes.ctrl(), panes.enter()): do desk.jump(w, my) end
+    if page_once(w, my, panes.ctrl(), 'n'): do desk.new_row(w, my, true) end
+    if panes.key(w, panes.ctrl() + panes.shift(), 'n'): do desk.ask(w, my, true) end
+    if panes.key(w, panes.ctrl(), 'o'): do desk.ask_open(w, my) end
+    if panes.key(w, panes.ctrl(), 'f'): do desk.ask_find(w, my) end
+    if panes.key(w, panes.ctrl(), 's'):
+        do desk.settle(w, my)
+        if my.touched: do desk.note(w, my) end
+        if desk.save(my, w.now) and my.said == "": do desk.say(my, "Saved, as it is all the time.") end
+    end
+    if page_once(w, my, panes.ctrl(), 'q'):
+        do desk.quit(w, my)
+        return
+    end
+    if panes.key(w, panes.ctrl(), '=') or panes.key(w, panes.ctrl() + panes.shift(), '+') or panes.key(w, panes.ctrl(), '+'):
+        do panes.set_size(w, w.size + 1)
+        do page_smallest(w)
+        do desk.settings(w, my)
+    end
+    if panes.key(w, panes.ctrl(), '-'):
+        do panes.set_size(w, w.size - 1)
+        do page_smallest(w)
+        do desk.settings(w, my)
+    end
+    if panes.key(w, panes.alt(), panes.page_down()): do desk.other(w, my, 1) end
+    if panes.key(w, panes.alt(), panes.page_up()): do desk.other(w, my, -1) end
+    if w.focus == desk.at_script() and panes.key(w, 0, panes.escape()): w.focus = desk.at_grid() end
+    -- With the keyboard in the rundown, or in one of its cells: what stands in the cell goes into its row first.
+    if w.focus != desk.at_grid() and w.focus != desk.at_cell(): return end
+    if my.run.on and my.editing != -1 and w.key == ' ' and (w.mods & 76) == 0: do page_leave_stray(w, my) end
+    if panes.key(w, 0, panes.tab()): do desk.next_cell(w, my, false) end
+    if panes.key(w, panes.shift(), panes.tab()): do desk.next_cell(w, my, true) end
+    if page_once(w, my, panes.ctrl(), 'i'): do desk.new_row(w, my, false) end
+    if page_once(w, my, panes.ctrl(), 'b'): do desk.new_break(w, my) end
+    if page_once(w, my, panes.ctrl(), 'k') or page_once(w, my, panes.ctrl() + panes.shift(), 'd'): do desk.kill(w, my, false) end
+    if panes.key(w, panes.ctrl(), 'g'): do desk.group(w, my) end
+    if panes.key(w, panes.alt(), panes.up()): do desk.nudge(w, my, false) end
+    if panes.key(w, panes.alt(), panes.down()): do desk.nudge(w, my, true) end
+    if w.focus != desk.at_grid(): return end
+    if my.timed != 0:
+        if panes.key(w, 0, panes.enter()): do desk.keep_timed(my, true) end
+        if panes.key(w, 0, panes.escape()): do desk.keep_timed(my, false) end
+    end
+    if page_once(w, my, 0, panes.delete()): do desk.kill(w, my, false) end
+    if panes.key(w, panes.ctrl(), 'c'): do desk.copy(w, my) end
+    if page_once(w, my, panes.ctrl(), 'x'): do desk.cut(w, my) end
+    if page_once(w, my, panes.ctrl(), 'v'): do desk.paste(w, my) end
+    if panes.key(w, panes.ctrl(), 'z'): do desk.undo(my, true) end
+    if panes.key(w, panes.ctrl(), 'y') or panes.key(w, panes.ctrl() + panes.shift(), 'z'): do desk.undo(my, false) end
+    if page_once(w, my, panes.shift(), ' '): do desk.back(w, my) end
+    if page_once(w, my, 0, ' '): do desk.next(w, my) end
+    if panes.key(w, 0, panes.enter()): do desk.into_script(w, my) end
+    if panes.key(w, 0, panes.escape()):
+        do desk.choose(my, desk.chosen(my))
+        -- On the air Escape goes back to the row that is on, and the choice follows the show again.
+        if my.run.on and my.t.current != -1: do desk.choose(my, my.t.current) end
+        do desk.say(my, "")
+    end
+    if desk.rows(my) == 0:
+        -- On an empty page the first letter begins the first row.
+        if (w.mods & 76) == 0 and x11.text_scalar(w.key) > 32: do desk.new_row(w, my, true) end
+        return
+    end
+    let column = my.grid.column
+    if panes.key(w, 0, panes.f(2)):
+        if column == desk.col_format():
+            do page_formats(w, my)
+        elif desk.typed_in(column):
+            do desk.open_cell(w, my, column, false)
+        else:
+            do desk.open_cell(w, my, desk.col_slug(), false)
+        end
+    end
+    if panes.key(w, 0, panes.backspace()) and desk.typed_in(column): do desk.open_cell(w, my, column, true) end
+    -- A letter opens the cell, and is its first. A digit is a length wherever the cell stands, but for the notes and
+    -- for BACK, where it is a time; + and - make the row five seconds longer or shorter. On the air a letter opens
+    -- nothing: one that is hit by mistake would take the Space after it for a space, and the show would run on alone.
+    if (w.mods & 76) == 0 and x11.text_scalar(w.key) > 32:
+        let key = w.key
+        let figure = (key >= '0' and key <= '9') or key == ':'
+        let airing = my.run.on and my.run.off == show.none()
+        if airing and not figure and key != '+' and key != '=' and key != '-':
+            w.key = 0
+            do desk.say(my, "On the air a letter by itself changes nothing: F2 or a double click opens the cell. Space takes the next row.")
+        elif column == desk.col_notes() and not airing:
+            do desk.open_cell(w, my, column, true)
+        elif key == '+' or key == '=' or key == '-':
+            w.key = 0
+            if key == '-': do desk.nudge_est(w, my, -5) else: do desk.nudge_est(w, my, 5) end
+        elif figure and column == desk.col_back():
+            do desk.open_cell(w, my, desk.col_back(), true)
+        elif figure:
+            do desk.open_cell(w, my, desk.col_est(), true)
+        elif column == desk.col_slug() or column == desk.col_format() or column == desk.col_talent():
+            do desk.open_cell(w, my, column, true)
+        else:
+            w.key = 0
+            do desk.say(my, "Letters go in SLUG, FORMAT, TALENT and NOTES. Digits set the length from any cell; in BACK they are the time a row must start.")
+        end
+    end
+end
+
+func page(w, my):
+    -- panes.next looks at the clock before it waits for a key and not after: a key must be judged by when it came.
+    w.now = linux.clock_ms(w.c.clock)
+    do desk.read_clock(my)
+    -- While the button is down on an offer the offers stand still, or the one that is let go would be another.
+    my.still = w.held >= 150 and w.held <= 152 and w.what != 6
+    do desk.times(my)
+    let wide = w.width
+    if wide < w.size * 40: wide = w.size * 40 end
+    let tall = w.height
+    if tall < w.size * 26: tall = w.size * 26 end
+    let strip = w.body.height + 14
+    let band = w.size * 6
+    let foot = w.small.height + 8
+    if not w.drawing and (my.dialog == 0 or my.run.on): do page_takes(w, my) end
+    if my.dialog != 0 and not w.drawing:
+        do page_dialog(w, my)
+        do page_after(w, my)
+        return
+    end
+    if not w.drawing: do page_shortcuts(w, my) end
+    do page_strip(w, my, wide, strip)
+    -- A key or a menu may have changed the rows: what follows wants the times of the rows as they are.
+    if not w.drawing: do desk.times(my) end
+    do page_band(w, my, strip, wide, band)
+    let line = w.size + 2
+    do page_line(w, my, 9, strip + band, wide - 18, line)
+    let y = strip + band + line + 6
+    let room = tall - y - foot
+    do page_rows_high(w, my, room)
+    let row = my.grid.row
+    if my.view == 1:
+        -- The whole show, as many whole rows as go, and beside it what to do about the over.
+        let advice = 0
+        if wide >= w.size * 84: advice = w.size * 23 + 8 end
+        let grid = floor((room - w.small.height - 10) / row) * row + w.small.height + 10
+        do page_grid(w, my, 8, y, wide - 16 - advice, grid)
+        if not w.drawing: do desk.times(my) end
+        if advice > 0: do page_advice(w, my, wide - advice, y, advice - 8, room) end
+    else:
+        -- As many whole rows as go into the grid's part.
+        let grid = floor(room * my.split / 1000) - 5
+        grid = floor((grid - w.small.height - 10) / row) * row + w.small.height + 10
+        do page_grid(w, my, 8, y, wide - 16, grid)
+        -- The grid may have changed the rows as well.
+        if not w.drawing: do desk.times(my) end
+        do page_divider(w, my, y, grid, room, wide)
+        do page_script(w, my, 8, y + grid + 10, wide - 16, room - grid - 10)
+    end
+    do page_foot(w, my, tall - foot, wide, foot)
+    if w.drawing:
+        if my.dialog != 0: do page_dialog(w, my) end
+        do page_time(w, my)
+    else:
+        do page_after(w, my)
+    end
+end
+
+-- The bar between the grid and the script: drag it.
+func page_divider(w, my, y, grid, room, wide):
+    let at = y + grid
+    let hot = panes.over(w, panes.mark(140, 0), 8, at, wide - 16, 10)
+    if w.drawing:
+        let colour = w.look.line
+        if hot or w.held == 140: colour = w.look.accent end
+        do panes.box(w, colour, floor(wide / 2) - 30, at + 4, 60, 3)
+        return
+    end
+    if panes.pressed(w, 140, 8, at, wide - 16, 10): return end
+    if w.mouse == 2 and w.held == 140:
+        my.split = floor((w.y - y) * 1000 / room)
+        if my.split < 250: my.split = 200 end
+        if my.split > 800: my.split = 800 end
+        w.mouse = 0
+    end
+    if w.what == 3 and w.held == 140: do desk.settings(w, my) end
+end
+
+-- After each key: what a part had to tell, and what changed goes into the spare at once.
+func page_after(w, my):
+    -- The keyboard went elsewhere by a click: what stands in the cell goes into its row.
+    if my.editing != -1 and w.focus != desk.at_cell():
+        if w.focus == desk.at_script() and my.editing == my.filling and desk.line(my) and desk.field_text(my.cell) == "":
+            -- A new row without a slug goes when it is left, and the words would go into another story's script.
+            w.focus = desk.at_cell()
+            do desk.say(my, "The new row wants its slug first. Esc lets the row go.")
+        else:
+            do desk.settle(w, my)
+        end
+    end
+    if w.said != "":
+        do desk.say(my, w.said)
+        w.said = ""
+    end
+    if my.touched: do desk.note(w, my) end
+    do desk.said(w, my)
+end
+
+-- After each drawing: save when he has stopped for a moment, look whether the file changed, and be back in time.
+func page_time(w, my):
+    let k = my.keep
+    if my.touched:
+        do desk.note(w, my)
+        do panes.wake(w, 1)
+    end
+    if keep.due(k, w.now):
+        do desk.save(my, w.now)
+        do panes.wake(w, 1)
+    end
+    if k.changed:
+        let soon = 600
+        if k.trouble != "": soon = 3000 end
+        do panes.wake(w, soon)
+    end
+    let rehearsing = my.run.on and my.run.rehearsal
+    if my.editing == -1 and my.dialog == 0 and w.held == 0 and not rehearsing and keep.changed_outside(k, w.now):
+        do desk.reload(w, my)
+        do panes.wake(w, 1)
+    end
+    -- A key that took a row is watched until it is let go, so that the next press of it counts.
+    do desk.watch_key(w, my)
+    if my.key != 0: do panes.wake(w, 60) end
+    do desk.past_time(w, my)
+    do desk.said(w, my)
+    do panes.wake(w, 1000 - floor(linux.u64(my.clock, 8) / 1000000) + 2)
+end
+
+func main():
+    let args = linux.arguments()
+    let path = ""
+    let at = -1
+    let sheet = false
+    let i = 1
+    while i < linux.argument_count(args):
+        let word = linux.argument(args, i)
+        if word == "--clock":
+            i = i + 1
+            let ok, time = clock.read_time(linux.argument(args, i))
+            if not ok: do stop("--clock wants a time of day: --clock 5:59:50PM") end
+            at = time
+        elif word == "--sheet":
+            sheet = true
+        elif text.begins(word, "-"):
+            do stop("rundown [--clock 5:59:50PM] [--sheet] [FOLDER or SHOW.txt]; without a folder, the shows in ~/Rundowns")
+        else:
+            path = word
+        end
+        i = i + 1
+    end
+    if sheet: do main_sheet(path, at) end
+    let home = linux.env(linux.environment(), "HOME")
+    let folder = concat(home, "/Rundowns")
+    let first = ""
+    if text.ends(path, ".txt"):
+        folder = files_part(path, true)
+        first = files_part(path, false)
+    elif path != "":
+        folder = path
+        while count(folder) > 1 and text.ends(folder, "/"): folder = slice(folder, 0, count(folder) - 1) end
+    end
+    let store = keep.new(folder)
+    -- A folder that cannot be made is told in the window, in red, where somebody sees it.
+    let made = keep.folder(store)
+    if made != 0: store.trouble = concat(keep.reason(made), ", so the folder ", folder, " cannot be made") end
+    let time_buf = linux.bytes(16)
+    let ahead = clock.ahead(clock.look(0, time_buf))
+    let moved = 0
+    if at != -1: moved = at - (clock.look(0, time_buf) + ahead) % 86400 end
+    ahead = ahead + moved
+    let grid = panes.grid_new(["", "PAGE", "SLUG", "FORMAT", "TALENT", "EST", "READ", "ACTUAL", "FRONT", "BACK", "FLOAT", "NOTES"], [30, 60, 0, 100, 120, 70, 70, 80, 90, 90, 60, 200], [2, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 0])
+    let list = panes.grid_new(["SHOW", "CHANGED"], [0, 200], [0, 1])
+    let menu_show = ["New show…\tCtrl+Shift+N", "Open…\tCtrl+O", "Name, date and times…", "-", "Write a sheet to print", "-", "Quit\tCtrl+Q"]
+    let menu_rows = ["New row below\tCtrl+N", "New row above\tCtrl+I", "Break\tCtrl+B", "-", "Float, or bring back\tF4", "Delete\tDel", "Move up\tAlt+↑", "Move down\tAlt+↓", "Five seconds longer\t+", "Five seconds shorter\t-", "-", "Cut\tCtrl+X", "Copy\tCtrl+C", "Paste below\tCtrl+V", "-", "Choose the whole story\tCtrl+G", "Find…\tCtrl+F", "Lock the page numbers", "-", "Undo\tCtrl+Z", "Redo\tCtrl+Y"]
+    let menu_script = ["Shell for a VO", "Shell for a VOSOT", "Shell for a SOT", "Shell for a PKG", "Shell for a LIVE", "Shell for a TEASE", "-", "Make EST the read time\tF7", "Ready, or not\tF6", "-", "Next script\tAlt+PgDn", "Script before\tAlt+PgUp"]
+    let menu_air = ["On air, or leave it\tF5", "Rehearse now\tShift+F5", "-", "Next row\tSpace, F9", "Take the chosen row\tCtrl+Enter", "Undo the take\tShift+Space, F8"]
+    let menu_view = ["Light", "Dark", "-", "6:00:00 PM", "18:00:00", "-", "Larger letters\tCtrl +", "Smaller letters\tCtrl -", "-", "The whole show, or rundown and script\tF3", "-", "All keys\tF1"]
+    let menu_base = ["", "", "A half hour with its breaks and usual rows", "Nothing"]
+    let menu_keys = ["In the rundown", "arrows\tgo about", "Ctrl+N\ta new row: type it on one line,", "\tBRIDGE TOLL VOSOT MARA 45, Enter", "Ctrl+I, Ctrl+B\ta new row above; a break", "any letter\twrite over the cell", "any digit\tthe row's length: 45, 130, 1:30", "+  -\tfive seconds longer, shorter", "F2, Tab\tchange the cell; the next cell", "Enter\tinto the script", "Shift+↑↓, Ctrl+click\tchoose several rows", "Ctrl+G\tchoose the whole story", "Alt+↑↓\tmove what is chosen; or drag it", "F4\tfloat, or bring back", "Del, Ctrl+K\tdelete", "Ctrl+X, C, V\tcut, copy, paste rows", "Ctrl+Z, Ctrl+Y\tundo, redo", "Ctrl+F\tfind a word, in scripts too", "a time in BACK\tthe row must start then", "○   ●   ✓\tno script, a script, ready", "|", "In the script", "Esc\tback to the rundown", "Alt+PgDn, PgUp\tnext script, script before", "[SOT :12]\ta cue: not read, its time counts", "Ctrl+Z, Ctrl+Y\tundo, redo: words", "F6\tmark ready", "F7\tEST becomes the read time", "", "On the air", "F5\ton air, and leave it", "Shift+F5\trehearse, at any hour", "Space, F9\ttake the next row", "Shift+Space, F8\tundo the last take", "Ctrl+Enter\ttake the chosen row", "Esc\tback to the row on the air", "F2\topen a cell: a letter alone does not", "", "Everywhere", "Ctrl+O, Ctrl+Shift+N\topen, new show", "F3\tthe whole show, or rundown and script", "Ctrl +, Ctrl -\tlarger, smaller letters"]
+    let formats = show.formats()
+    let today = 719163 + floor((clock.look(0, time_buf) + ahead) / 86400)
+    let empty = show.new("New Show", today, 64800, 66600)
+    let my = desk.Desk(empty, show.new_run(), show.new_times(), store, new_array(panes.PanesEdit), panes.edit(32768, false), grid, 0, 0, -1, false, panes.edit(1000, true), -1, 0, -1, new_array(desk.Step), new_array(desk.Step), new_array(desk.Held), show.text_of(""), linux.bytes(32768), time_buf, ahead, moved, 0, 0, today, 0, false, "", true, true, 0, 630, 0, false, 0, panes.edit(120, true), panes.edit(120, true), panes.edit(40, true), panes.edit(40, true), today, "", list, new_array(keep.Found), -1, -1, -1, 0, false, desk.paint(true), formats, menu_show, menu_rows, menu_script, menu_air, menu_view, menu_base, menu_keys, new_array(int), new_array(int), 0, -1, -1, false, "", "", -1, show.new_run(), 0, 0, 0, 0, show.new_offers(), 0, "", -1, false, new_array(show.Row), false, 1800, false, new_array(int), false, false, 0, -1, false, false)
+    let trouble, content = keep.read(store, ".settings")
+    let size = 16
+    if trouble == "": size = desk.read_settings(my, content) end
+    let w = panes.open(1760, 960, "Rundown", desk.look(my.dark), size)
+    do page_fit(w)
+    do page_smallest(w)
+    do desk.plain_repeat(w)
+    my.paint = desk.paint(my.dark)
+    do desk.read_clock(my)
+    my.grid.column = desk.col_slug()
+    w.focus = desk.at_grid()
+    do page_begin(w, my, first)
+    while true:
+        do panes.next(w)
+        if w.closing: do desk.quit(w, my) end
+        do page(w, my)
+    end
+end
+
+-- rundown --sheet SHOW.txt: the show's page with its times as plain text, and no window. A show that is on the air goes by
+-- the clock, as in the window; at is what --clock asked for, or -1.
+func main_sheet(path, at):
+    if not text.ends(path, ".txt"): do stop("--sheet wants a show: rundown --sheet FOLDER/SHOW.txt") end
+    let got = linux.read_file(path, 2097152)
+    if got.0 != 0: do stop("cannot read ", path) end
+    let ok, news, run = show.parse(show.line_ends(got.1, got.2))
+    if not ok: do stop(path, " is no rundown: no line in it starts with show: or >>>") end
+    let t = show.new_times()
+    let now = news.start
+    if run.on and run.off == show.none():
+        let time_buf = linux.bytes(16)
+        let real = clock.look(0, time_buf)
+        let second = real + clock.ahead(real)
+        if at != -1: second = second - second % 86400 + at end
+        second = second - (run.day - 719163) * 86400
+        -- One that nobody took off the air, days ago: as it was at its start.
+        if second <= news.start + show.slot(news) + 3600: now = second end
+    end
+    do show.times(t, news, run, now)
+    let b = new_buffer()
+    do show.sheet(b, news, run, t, true)
+    if news.complaint != "": do extend(b, "\n", news.complaint, "\n") end
+    do linux.write_out(b)
+    do process_exit(0)
+end
+
+-- The page is whole down to 40 letters by 30: the desktop is told not to make the window smaller than that.
+func page_smallest(w):
+    let c = w.c
+    let hints = x11.property(c, 40, 41, 32, 18)
+    do linux.put32(c.requests, hints, 16)
+    do linux.put32(c.requests, hints + 20, w.size * 40)
+    do linux.put32(c.requests, hints + 24, w.size * 30)
+    do x11.flush(c)
+end
+
+-- A window that is larger than the screen is made to fit it.
+func page_fit(w):
+    let c = w.c
+    let p = x11.request(c, 14, 0, 8)
+    do linux.put32(c.requests, p + 4, c.state.root)
+    do x11.flush(c)
+    do x11_clipboard.reply_runtime(c, c.state.sequence)
+    let width = linux.u16(c.replies, 16) - 80
+    let height = linux.u16(c.replies, 18) - 110
+    if width >= w.width and height >= w.height: return end
+    if width > w.width: width = w.width end
+    if height > w.height: height = w.height end
+    let q = x11.request(c, 12, 0, 20)
+    do linux.put32(c.requests, q + 4, c.state.window)
+    do linux.put16(c.requests, q + 8, 12)
+    do linux.put32(c.requests, q + 12, width)
+    do linux.put32(c.requests, q + 16, height)
+    do x11.flush(c)
+end
+
+-- The folder of a path, or the name in it.
+func files_part(path, folder):
+    let at = count(path)
+    while at > 0 and get(path, at - 1) != '/': at = at - 1 end
+    if not folder: return slice(path, at, count(path)) end
+    if at == 0: return "." end
+    if at == 1: return "/" end
+    return slice(path, 0, at - 1)
+end
+
+-- The show to begin with: the one asked for, or the one worked on last that can be opened. The made-up one is for a
+-- folder that has no show at all; where there are shows and none opens, the page is empty and says why.
+func page_begin(w, my, first):
+    let why = ""
+    if first != "":
+        why = desk.open(w, my, first)
+        if why == "": return end
+    end
+    let found = keep.list(my.keep)
+    for each in found:
+        if each.name != first:
+            let trouble = desk.open(w, my, each.name)
+            if trouble == "":
+                if why != "": do desk.tell(my, why) end
+                return
+            end
+            if why == "": why = trouble end
+        end
+    end
+    if count(found) > 0 or first != "":
+        do desk.tell(my, why)
+        return
+    end
+    let b = new_buffer()
+    do sample.write_show(b, my.day)
+    let ok, news, run = show.parse(freeze(b))
+    let name = keep.free(my.keep, keep.name_for(news))
+    do shorten(b, 0)
+    do show.write_file(b, news, run)
+    let r = keep.put(my.keep, name, b)
+    let wrong = ""
+    if r == 0 or r == 1: wrong = desk.open(w, my, name) else: wrong = keep.reason(r) end
+    if wrong == "":
+        do desk.tell(my, "This half hour is made up, to try things on. Show > New show begins a real one.")
+        if not keep.there(my.keep, ".settings"): do desk.settings(w, my) end
+        return
+    end
+    -- Nothing can be written there. The show is on the desk all the same, and the window says in red that it is not
+    -- saved; it gets its file as soon as the folder takes one.
+    do desk.take_in(w, my, news, run)
+    my.keep.name = ""
+    if my.keep.trouble == "": my.keep.trouble = concat("nothing can be written in ", my.keep.folder, ": ", wrong) end
+    do desk.touch(my)
+    do panes.title(w, concat(my.show.name, " – Rundown"))
+end
