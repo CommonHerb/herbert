@@ -341,11 +341,10 @@ instead, with `use files` as well:
   end
   ```
 - **When the compiler shows a line of a file in `lib/`,** a call of yours gave the function there the wrong kind of
-  value, or took what it gives back for another kind. The call is marked too, [first or second](#function-tables), but
-  for what lies in an array: `text_table` with a number for a cell shows only lines of `lib/text.herb`. Most often a
-  number went in where a text is wanted (`text_commas(n)` or `show(n)` makes one), or a mark is written the other way: a
-  text, `","`, for `text_split`, `text_replace`, `text_before` and `text_after`; one byte, `','`, for `text_count`,
-  `text_piece` and `text_nth`.
+  value, or took what it gives back for another kind. The call is marked too, [above those lines or below
+  them](#function-tables). Most often a number went in where a text is wanted (`text_commas(n)` or `show(n)` makes one),
+  or a mark is written the other way: a text, `","`, for `text_split`, `text_replace`, `text_before` and `text_after`;
+  one byte, `','`, for `text_count`, `text_piece` and `text_nth`.
 - **When the compiler asks `did you mean`,** the name it gives may be an internal step of the library. The functions to
   call are the ones in the tables below.
 - **When it stops at a line,** `herbert: raffle.herb line 6: division by zero`, the file is named: it is yours, or one of the
@@ -427,7 +426,7 @@ shows below it where the library uses it. For some functions it is the other way
 to `text_count` for the byte `'|'`: a line of `lib/text.herb` first, and under it your call, `'text_count' was called
 here with (string, string)`. ERR 430 is a value of another kind than the one wanted: a number for a string, a string for
 a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 or 435 a buffer where a string is wanted.
-What the function takes out of an array that you gave it is marked in the library alone, and your call is not shown: a line
+What the function takes out of an array that you gave it is marked in the library first, and your call comes last: a line
 of `text_table` there says that a cell is no text, or a row no array.
 
 ### linux.herb
@@ -538,7 +537,7 @@ library](#the-everyday-library)). A *mark* is a string of one letter or more (`"
 | `text_trim_end(s)` | `s` without the spaces and tabs at its end |
 | `text_is_whole(s)` | true when all of `s` is a whole number from 0 up and below 2^63, with commas at its thousands (`1,500`), where `text_commas` puts them, or with none |
 | `text_to_whole(s)` | that number; stops when it is not one, or too large. Where a program can name the line, it asks `text_is_whole` first; for a cell of a table there is `csv_whole` |
-| `text_rounded(s, places)` | the number written in `s` (`1,249.50`, `-30.25`, `880`) to the nearest with `places` digits behind its point, and without the point: cents with 2, tenths with 1. A half goes away from 0. A `$` in front (`$1,249.50`, `-$30.25`) is passed over. Stops when `s` is no number, and `48%` and `(30.25)` are none |
+| `text_rounded(s, places)` | the number written in `s` (`1,249.50`, `-30.25`, `880`) to the nearest with `places` digits behind its point, and without the point: cents with 2, tenths with 1. A half goes away from 0. `places` must be from 0 to 18 or the program stops. A `$` in front (`$1,249.50`, `-$30.25`) is passed over. Stops when `s` is no number, and `48%` and `(30.25)` are none |
 | `text_with_point(n, places)` | the other way: `1249.50` for 124950 and 2, `-0.05` for -5 and 2 |
 | `text_dollars(cents)` | cents as money is written: `$1,249.50` for 124950, `-$0.05` for -5 |
 | `text_lower(s)` | `s` in small letters, the letters `text_upper` knows; a Greek `Σ` at a word's end is `ς` by [Unicode’s rule](../docs/UNICODE.md), so `Α.Σ.` becomes `α.ς.` and `ΑΣ’Α` becomes `ασ’α` |

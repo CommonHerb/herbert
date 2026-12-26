@@ -178,14 +178,12 @@ end
 
 -- Value k of the call idx is a place in an array or a text.
 func nc_core_place(cx, idx, k):
-    if nc_core_arg(cx, k) != nc_type_unknown():
-        do nc_core_fit(cx, 8430, idx, k, nc_type_int())
-    end
+    do nc_core_fit(cx, 8430, idx, k, nc_type_int())
 end
 
 -- Value k of the call idx must be of type want.
 func nc_core_fit(cx, code, idx, k, want):
-    if nc_core_arg(cx, k) != want:
+    if nc_core_arg(cx, k) != nc_type_unknown() and nc_core_arg(cx, k) != want:
         do nc_misfit(cx, code, idx, k, nc_core_arg(cx, k), want)
     end
 end
@@ -399,15 +397,9 @@ func nc_core_pick_new(cx, idx, name, t):
     let key = nc_type_array_elem(cx.pool, t)
     let to = ".empty_map"
     if equal(name, ".written"):
-        key = get(nc_type_children(cx.pool, key), 0)
         to = ".map_of"
-    end
-    if not nc_core_is_key(key):
-        let at = nc_infer_kid(cx, nc_infer_kid(cx, idx, 0), 0)
-        if equal(name, ".written"):
-            at = nc_infer_kid(cx, at, 0)
-        end
-        do refuse_word(cx.pool, 471, nc_infer_place(cx, at), nc_type_name(cx.pool, cx.nodes, key))
+    elif not nc_core_is_key(key):
+        do nc_bad_key(cx, nc_infer_kid(cx, nc_infer_kid(cx, idx, 0), 0), key)
     end
     return to
 end
@@ -632,7 +624,15 @@ func nc_infer_word(cx, env, idx):
         end
         return nc_core_call(cx, idx, ".stop_said", 1)
     end
-    if not nc_infer_parts(cx, env, node.2):
+    if not nc_infer_parts(cx, env, node.2, false):
+        -- As for add and set, check the values that do have a type.
+        if name == ".insert" or name == ".remove":
+            if nc_core_arg(cx, 0) != nc_type_unknown():
+                do nc_core_pick(cx, idx, name)
+            elif name == ".insert":
+                do nc_core_place(cx, idx, 1)
+            end
+        end
         cx.ended = cx.ended or cx.asks < 0
         return nc_type_unknown()
     end
@@ -715,8 +715,8 @@ end
 func nc_infer_piece(cx, env, idx, i):
     let kid = nc_infer_kid(cx, idx, i)
     let t = nc_infer_expr(cx, env, kid)
-    if t == nc_type_int() and nc_infer_is_byte(cx, env, kid) and cx.asks < 0:
-        do nc_byte_piece(cx.pool, cx.nodes, kid)
+    if t == nc_type_int() and nc_infer_is_byte(cx, env, kid) and cx.asks < 0 and cx.first >= count(cx.copies):
+        do nc_byte_piece(cx, kid)
     end
     if t == nc_type_int() or t == nc_type_string() or t == nc_type_unknown():
         return t
@@ -804,20 +804,26 @@ end
 -- and stand in the array by then.
 func nc_infer_array(cx, env, idx):
     let kids = get(cx.nodes, idx).2
-    let known = nc_infer_parts(cx, env, kids)
+    -- parse_brackets puts the call that makes the map just behind its array.
+    let next = get(cx.nodes, idx + 1)
+    let pairs = next.0 == "call" and get(next.1, 0) == ".written" and get(next.2, 0) == idx
+    let known = nc_infer_parts(cx, env, kids, pairs)
+    let held = false
     let first = nc_type_unknown()
     for i, kid in kids:
         let t = nc_core_arg(cx, i)
         if first == nc_type_unknown():
             first = t
-        elif t != first and t != nc_type_unknown() and cx.first >= count(cx.copies):
-            do nc_unlike(cx, kid, first, t, nc_core_arg(cx, 0) != nc_type_unknown())
+        elif t != first and t != nc_type_unknown():
+            held = true
+            if cx.first >= count(cx.copies): do nc_unlike(cx, kid, first, t, nc_core_arg(cx, 0) != nc_type_unknown(), pairs) end
         end
     end
     if first != nc_type_unknown():
         do nc_note(cx, idx, nc_type_intern_array(cx.pool, first), 0)
     end
-    if not known:
+    if held: cx.ended = true end
+    if held or not known:
         return nc_type_unknown()
     end
     return nc_type_intern_array(cx.pool, first)
@@ -925,10 +931,13 @@ end
 -- ERR 477: a call that never comes back as a value of a word that only answers. The word
 -- never comes to give its answer, and get works its third value out though it needs none.
 func nc_core_never_answers(cx):
-    for i, copy in cx.copies:
-        for call in copy.calls:
-            if copy.live and get(cx.copies, call.1).returns == nc_type_unknown():
-                do nc_core_waits(cx, i, call.0)
+    -- A stop used as a value may itself be why the caller never comes back.
+    for direct in [true, false]:
+        for i, copy in cx.copies:
+            for call in copy.calls:
+                if copy.live and get(cx.copies, call.1).returns == nc_type_unknown() and nc_core_has(cx, call.1) == direct:
+                    do nc_core_waits(cx, i, call.0)
+                end
             end
         end
     end

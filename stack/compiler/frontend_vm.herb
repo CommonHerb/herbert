@@ -1405,7 +1405,9 @@ end
 
 func nc_emit_ast_dump_program(source):
     let nodes = pool_new()
-    let program = files_parse(files_read(source), nodes)
+    let files = files_read(source)
+    let program = files_parse(files, nodes)
+    do nc_check_tree(nc_type_pool_new(source, files, program), nodes)
     let buf = new_buffer()
     buf = ser_dump(buf, retag_record_calls(nodes, program), program)
     do flogger(freeze(buf))
@@ -3137,6 +3139,9 @@ func lex_escape_end(source, i, quote, place):
         end
         return refuse(source, 111, place, atoms0())
     end
+    if quote == '"' and c == '0' and i + 2 < length(source) and is_digit(index(source, i + 2)):
+        return refuse(source, 115, place, atoms0())
+    end
     if c == quote or c == 'n' or c == '\\' or c == 't' or c == 'r' or c == '0':
         return i + 2
     end
@@ -3298,9 +3303,22 @@ func lex_file(source, i, n, line):
             if lex_comment_glued(source, i, line, out):
                 do refuse(source, 113, place_of(line, j - line_start), say_three(slice(source, i + 2, say_least(i + 3, n)), get(out, count(out) - 1).1, ""))
             end
-            j = end_of_line(source, j, n)
+            while j < n and index(source, j) != '\n':
+                if index(source, j) == '\r' and j + 1 < n and index(source, j + 1) != '\n':
+                    do refuse(source, 117, place_of(line, j + 1 - line_start), atoms0())
+                end
+                j = j + 1
+            end
         elif not is_ws(c):
             let place = place_of(line, j - line_start)
+            if c == '-' and j < n and count(out) > 0:
+                let last = count(out) - 1
+                if is_ws(next) and index(source, i - 1) == '=' and tok_is_op_text(out, last, "="):
+                    do refuse(source, 114, place, atoms0())
+                elif not is_ws(next) and place_line(get(out, last).2) != line and err_ends_value(out, last):
+                    do refuse(source, 116, place, atoms0())
+                end
+            end
             let kind = 5
             if is_ident_start(c):
                 kind = 0
@@ -3663,7 +3681,7 @@ func err_parse_assign(cx, pos):
         if last > pos: return err_refuse(cx, 1229, last + 1) end
         return err_refuse(cx, 229, last + 1)
     end
-    if last > pos + 2 and not say_goes_on(cx.tokens, pos):
+    if last > pos and not say_goes_on(cx.tokens, pos) and (last > pos + 2 or tok_is_op_text(cx.tokens, last + 1, "==") or tok_is_punct_text(cx.tokens, last + 1, ":")):
         return err_refuse(cx, 6212, last + 1)
     end
     return err_refuse(cx, 212, pos)
@@ -3748,6 +3766,9 @@ func err_parse_for(cx, at):
     if has_place:
         pos = pos + 2
     end
+    if has_place and err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ",") and err_is_valid_name_token(cx.tokens, pos + 2):
+        return err_refuse(cx, 2216, pos + 2)
+    end
     if not (err_is_valid_name_token(cx.tokens, pos) and tok_is_ident_text(cx.tokens, pos + 1, "in")):
         if err_for_reserved_name(cx.tokens, pos) or tok_is_punct_text(cx.tokens, pos, "("):
             return err_refuse(cx, 1216, pos)
@@ -3762,7 +3783,12 @@ func err_parse_for(cx, at):
     if tok_is_ident_text(cx.tokens, pos, "until") and not has_place:
         let until_at = pos
         pos = err_parse_expr(cx, until_at + 1).0
+        if say_goes_on(cx.tokens, pos) and (tok_is_ident_text(cx.tokens, pos, "by") or tok_is_ident_text(cx.tokens, pos, "step")):
+            return err_refuse(cx, 3216, pos)
+        end
         do err_for_counts_down(cx, start, until_at, pos)
+    elif not has_place and say_goes_on(cx.tokens, pos) and tok_is_ident_text(cx.tokens, pos, "untill"):
+        return err_refuse(cx, 4216, pos)
     end
     if tok_is_punct_text(cx.tokens, pos, "("):
         return err_refuse(cx, 205, pos)

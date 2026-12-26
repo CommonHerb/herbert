@@ -113,7 +113,9 @@ To add a message:
    which blames the caller, or the function when it is certain that this uses the parameter as it was given
    (`say_uses`); what to do about it is a row numbered 6, held against the value's type (or what `say_what` calls the
    value), the word and the type that belongs there.
-3. Take out or mend every row your change makes false: search the table for the words you replace. A new builtin
+3. Take out or mend every row your change makes false: search the table for the words you replace. What the library does
+   under a name of its own, `text_middle` for `center`, is a row of `say_library_rows`: 419 for a call, and 1484 for a
+   name asked of a file of the library, `random.choice`. A new builtin
    or word goes into `say_builtins` too, written as it is called: near names and the refusals of a wrong call are read
    from there. What a word takes, when more than one type will do, is a number of its own beside the types
    (`nc_core_wants`), with its name and, in `say_kinds`, its kinds. For a word of the core that is not all:
@@ -158,6 +160,7 @@ source that is one text has the plain line and neither of the two.
 once for each list of parameter types it is called with, a `Copy` each time. `nc_infer_visit` walks one copy's
 statements in order, starting with `main`. A statement that calls a copy nobody has visited has it visited there and
 then, and is typed again (`nc_infer_own_stmt`), so what a call gives back is mostly known where it is needed.
+An `if` or loop does this for its header before its body. A statement whose inner statements have visited all the new copies needs no second pass.
 
 **A function that gives nothing** has a result like any other, `nc_type_nothing`: a bare `return` gives it, and so does
 the end of the body when a path comes there (`nc_infer_gives`). No value may be of it: `nc_infer_value` refuses the call
