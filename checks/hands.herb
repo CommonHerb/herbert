@@ -224,13 +224,13 @@ func hands_wait(h, ms):
     let st = h.c.state
     if st.fd == 0: do hands_sleep(h, ms) return end
     let n = linux.poll_entry(h.polls, 0, st.fd, 1)
-    let i = 0
-    while i < count(h.socks) and n < 64:
-        let s = get(h.socks, i)
-        if s.fd != 0 - 1 and (s.lis != 0 - 1 or (s.role >= 1 and s.role <= 7)):
+    for s in h.socks:
+        if n >= 64:
+            break
+        end
+        if s.fd != -1 and (s.lis != -1 or (s.role >= 1 and s.role <= 7)):
             n = linux.poll_entry(h.polls, n, s.fd, 1)
         end
-        i = i + 1
     end
     do linux.poll_many(h.polls, n, ms)
     do hands_pump(h)
@@ -269,7 +269,7 @@ func hands_start(h, path, argv, envp, log, signal, keep):
             do linux_syscall6(33, o, 2, 0, 0, 0, 0)
             do linux.close(i)
             do linux.close(o)
-            if keep == 0 - 1:
+            if keep == -1:
                 do linux_syscall6(436, 3, 4294967295, 0, 0, 0, 0)
             else:
                 if keep > 3: do linux_syscall6(436, 3, keep - 1, 0, 0, 0, 0) end
@@ -295,7 +295,7 @@ end
 -- runs.
 func hands_look(h, pid):
     let w = linux_syscall6(61, pid, buffer_address(h.status), 1, 0, 0, 0)
-    while w == 0 - 4:
+    while w == -4:
         w = linux_syscall6(61, pid, buffer_address(h.status), 1, 0, 0, 0)
     end
     if linux.is_error(w): do hands_lost(h, "Linux lost a process the check started") end
@@ -311,7 +311,7 @@ func hands_stop(h, pid, signal):
     if pid < 2 or pid > 4194304: do hands_lost(h, "the check would have stopped a process it did not start") end
     do linux_syscall6(62, pid, signal, 0, 0, 0, 0)
     let w = linux_syscall6(61, pid, buffer_address(h.status), 0, 0, 0, 0)
-    while w == 0 - 4:
+    while w == -4:
         w = linux_syscall6(61, pid, buffer_address(h.status), 0, 0, 0, 0)
     end
 end
@@ -351,7 +351,7 @@ func hands_halt(h):
     if h.app < 2 or h.app > 4194304: do hands_lost(h, "the check would have stopped a process it did not start") end
     do linux_syscall6(62, h.app, 19, 0, 0, 0, 0)
     let w = linux_syscall6(61, h.app, buffer_address(h.status), 2, 0, 0, 0)
-    while w == 0 - 4:
+    while w == -4:
         w = linux_syscall6(61, h.app, buffer_address(h.status), 2, 0, 0, 0)
     end
     if linux.is_error(w): do hands_lost(h, "Linux lost a process the check started") end
@@ -405,9 +405,9 @@ func hands_display(h, xvfb, log):
         let left = 20000 - (hands_now(h) - started)
         if left <= 0 or used == 16: do hands_lost(h, "the display server did not say which display it is") end
         let ready = linux.poll(reader, h.pipe, 1, left)
-        if ready != 0 and ready != 0 - 4:
+        if ready != 0 and ready != -4:
             let r = linux.read(reader, h.got, used, 16 - used)
-            if r == 0 or (linux.is_error(r) and r != 0 - 4): do hands_lost(h, "the display server could not be started") end
+            if r == 0 or (linux.is_error(r) and r != -4): do hands_lost(h, "the display server could not be started") end
             if not linux.is_error(r): used = used + r end
         end
     end
@@ -542,7 +542,7 @@ func hands_pump(h):
     let c = h.c
     let st = c.state
     let ready = linux.poll(st.fd, h.opt, 1, 0)
-    while ready != 0 and ready != 0 - 4:
+    while ready != 0 and ready != -4:
         if linux.read_exact(st.fd, c.replies, 0, 32, c.poll, c.clock) != 0: do hands_lost(h, "the display stopped answering") end
         let kind = buffer_get(c.replies, 0)
         if kind == 1: do hands_lost(h, "the display answered out of turn") end
@@ -598,15 +598,11 @@ end
 -- key gives it.
 func hands_find(c, symbol):
     let st = c.state
-    let code = st.min_keycode
-    while code <= st.max_keycode:
+    for code in st.min_keycode until st.max_keycode + 1:
         if linux.u32(c.keymap, code * 4) == symbol: return (code, false) end
-        code = code + 1
     end
-    code = st.min_keycode
-    while code <= st.max_keycode:
+    for code in st.min_keycode until st.max_keycode + 1:
         if linux.u32(c.shifted, code * 4) == symbol: return (code, true) end
-        code = code + 1
     end
     return (0, false)
 end
@@ -636,12 +632,10 @@ end
 
 -- Type the text s, a key for each of its bytes; a newline is the Enter key.
 func hands_type(h, s):
-    let i = 0
-    while i < length(s):
+    for i in 0 until length(s):
         let b = index(s, i)
         if b == 10: b = 65293 end
         do hands_press(h, b, false)
-        i = i + 1
     end
 end
 
@@ -687,14 +681,12 @@ func hands_window(h):
     let n = linux.u16(c.replies, 16)
     if n > 64 or r.1 < n * 4: do hands_lost(h, "the display lists more windows than the check has room for") end
     do linux.copy(h.kids, 0, c.replies, 32, n * 4)
-    let i = 0
-    while i < n:
+    for i in 0 until n:
         let w = linux.u32(h.kids, i * 4)
         let q = x11.request(c, 3, 0, 8)
         do linux.put32(c.requests, q + 4, w)
         let a = hands_answer(h)
         if a.0 and buffer_get(c.replies, 26) == 2: return w end
-        i = i + 1
     end
     return 0
 end
@@ -718,7 +710,7 @@ func hands_file(h, path, want):
     while more:
         let r = linux.read(fd, h.got, used, h.cap - used)
         if linux.is_error(r):
-            if r != 0 - 4: more = false end
+            if r != -4: more = false end
         elif r == 0 or used + r == h.cap:
             used = used + r
             more = false
@@ -728,10 +720,8 @@ func hands_file(h, path, want):
     end
     do linux.close(fd)
     if used != length(want): return 1 end
-    let i = 0
-    while i < used:
+    for i in 0 until used:
         if buffer_get(h.got, i) != index(want, i): return 1 end
-        i = i + 1
     end
     return 0
 end
@@ -740,13 +730,13 @@ end
 -- 0 - 1 when it cannot be read.
 func hands_entries(h, path):
     let fd = linux.open(path, 589824, 0)
-    if linux.is_error(fd): return 0 - 1 end
+    if linux.is_error(fd): return -1 end
     let total = 0
     let more = true
     while more:
         let r = linux_syscall6(217, fd, buffer_address(h.got), h.cap, 0, 0, 0)
         if linux.is_error(r):
-            total = 0 - 1
+            total = -1
             more = false
         elif r == 0:
             more = false
@@ -891,7 +881,7 @@ func hands_sweep(h):
         let call = 87
         if get(h.folders, i): call = 84 end
         let r = linux_syscall6(call, buffer_address(get(h.made, i)), 0, 0, 0, 0, 0)
-        if linux.is_error(r) and r != 0 - 2: fine = false end
+        if linux.is_error(r) and r != -2: fine = false end
     end
     h.mark = count(h.made)
     return fine
@@ -932,7 +922,7 @@ func hands_launch(h, program, args, envp, limit):
     do linux.put64(h.argv, (n + 1) * 8, 0)
     h.ended = 0
     h.value = 0
-    h.app = hands_start(h, program, h.argv, envp, h.log, 9, 0 - 1)
+    h.app = hands_start(h, program, h.argv, envp, h.log, 9, -1)
     started = hands_now(h)
     while true:
         if hands_gone(h): return "the program ended before it showed a window" end
@@ -1053,8 +1043,7 @@ func hands_rescue(pid): return concat("herbert-rescue-", pid, "-") end
 -- the finding.
 func hands_ping(h, limit):
     let c = h.c
-    let i = 0
-    while i < 2:
+    for i in 0 until 2:
         let mark = h.token + 1
         let started = hands_now(h)
         let asked = 0
@@ -1074,7 +1063,6 @@ func hands_ping(h, limit):
             end
             do hands_wait(h, 10)
         end
-        i = i + 1
     end
     return ""
 end
@@ -1370,21 +1358,18 @@ func hands_left(h, strict):
     if hands_entries(h, hands_path(h.work, "home/.config/herbert")) != 1: fine = false end
     if hands_file(h, hands_path(h.work, "home/.config/herbert/computers.txt"), hands_list()) != 0: fine = false end
     let desk = hands_entries(h, hands_path(h.work, "desk"))
-    if desk == 0 - 1 or (strict and desk != 5): fine = false end
+    if desk == -1 or (strict and desk != 5): fine = false end
     if fine: return "" end
     return "the run left something no check expected"
 end
 
 -- Close every socket Scope knocked on.
 func hands_hang_up(h):
-    let i = 0
-    while i < count(h.socks):
-        let s = get(h.socks, i)
-        if s.fd != 0 - 1:
+    for s in h.socks:
+        if s.fd != -1:
             do linux.close(s.fd)
-            s.fd = 0 - 1
+            s.fd = -1
         end
-        i = i + 1
     end
 end
 
@@ -1638,13 +1623,13 @@ func hands_listen(h, role, backlog, last):
     if role != 9: do linux.set_option(fd, 1, 2, h.opt, 1) end
     let port = 47800
     let bound = linux.bind(fd, hands_address(h, port), 16)
-    while bound == 0 - 98 and port < 47899:
+    while bound == -98 and port < 47899:
         port = port + 1
         bound = linux.bind(fd, hands_address(h, port), 16)
     end
     if bound != 0: do hands_lost(h, "the check could not take a port from 47800 to 47899") end
     if role != 9 and linux.is_error(linux.listen(fd, backlog)): do hands_lost(h, "the check could not listen on its port") end
-    let s = Sock(fd, role, 0 - 1, port, 0, 0, 0, 0, linux.largest(), 0, last)
+    let s = Sock(fd, role, -1, port, 0, 0, 0, 0, linux.largest(), 0, last)
     do add(h.socks, s)
     return s
 end
@@ -1657,9 +1642,9 @@ func hands_hole(h):
     let fd = linux.socket(2, 526337, 0)
     if linux.is_error(fd): do hands_lost(h, "Linux gave the check no socket") end
     let r = linux.connect(fd, hands_address(h, s.port), 16)
-    if r != 0 and r != 0 - 115: do hands_lost(h, "the check could not fill its own listener's queue") end
+    if r != 0 and r != -115: do hands_lost(h, "the check could not fill its own listener's queue") end
     do linux.poll(fd, h.peer, 4, 2000)
-    do add(h.socks, Sock(fd, 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0))
+    do add(h.socks, Sock(fd, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0))
     return s
 end
 
@@ -1682,14 +1667,11 @@ end
 
 -- A connection's place in socks: a closed connection's, or a new one.
 func hands_slot(h, k):
-    let i = 0
-    while i < count(h.socks):
-        let s = get(h.socks, i)
-        if s.fd == 0 - 1 and s.lis != 0 - 1:
+    for i, s in h.socks:
+        if s.fd == -1 and s.lis != -1:
             do set(h.socks, i, k)
             return
         end
-        i = i + 1
     end
     do add(h.socks, k)
 end
@@ -1703,22 +1685,22 @@ func hands_talk(h, k, now):
     let going = true
     while going:
         let r = linux.receive(k.fd, h.net, 0, 1024, 64)
-        if r == 0 - 11:
+        if r == -11:
             going = false
-        elif r != 0 - 4:
+        elif r != -4:
             if linux.is_error(r) or r == 0:
                 let held = now - k.since
                 if held > lis.longest: lis.longest = held end
                 if held < lis.shortest: lis.shortest = held end
                 do linux.close(k.fd)
-                k.fd = 0 - 1
+                k.fd = -1
                 going = false
             else:
                 lis.got = lis.got + r
             end
         end
     end
-    if k.fd != 0 - 1 and k.role == 5 and k.sent < length(hands_line_one()) and now - k.since >= 300 * k.sent:
+    if k.fd != -1 and k.role == 5 and k.sent < length(hands_line_one()) and now - k.since >= 300 * k.sent:
         do buffer_set(h.net, 0, index(hands_line_one(), k.sent))
         do linux.send(k.fd, h.net, 0, 1, 16448)
         k.sent = k.sent + 1
@@ -1750,7 +1732,7 @@ func hands_take(h, s, i, now):
             do hands_talk(h, k, now)
             if s.last != 0 and s.count >= s.last:
                 do linux.close(s.fd)
-                s.fd = 0 - 1
+                s.fd = -1
                 more = false
             end
         end
@@ -1761,17 +1743,15 @@ end
 func hands_serve(h):
     let now = hands_now(h)
     let n = count(h.socks)
-    let i = 0
-    while i < n:
+    for i in 0 until n:
         let s = get(h.socks, i)
-        if s.fd != 0 - 1:
-            if s.lis != 0 - 1:
+        if s.fd != -1:
+            if s.lis != -1:
                 do hands_talk(h, s, now)
             elif s.role >= 1 and s.role <= 7:
                 do hands_take(h, s, i, now)
             end
         end
-        i = i + 1
     end
 end
 
@@ -1785,14 +1765,14 @@ func hands_proc(pid, tail): return linux.cstring(concat("/proc/", pid, "/", tail
 -- when it cannot be read.
 func hands_slurp(path, b):
     let fd = linux.open(path, 524288, 0)
-    if linux.is_error(fd): return 0 - 1 end
+    if linux.is_error(fd): return -1 end
     let used = 0
     let more = true
     while more:
         let r = linux.read(fd, b, used, buffer_length(b) - used)
         if linux.is_error(r):
-            if r != 0 - 4:
-                used = 0 - 1
+            if r != -4:
+                used = -1
                 more = false
             end
         elif r == 0 or used + r == buffer_length(b):
@@ -1810,17 +1790,17 @@ end
 -- /proc file of a program under check), or 0 - 1 when there is none.
 func hands_figure(h, path, label):
     let n = hands_slurp(path, h.got)
-    if n == 0 - 1: return 0 - 1 end
+    if n == -1: return -1 end
     let at = 0
     while at < n:
         if text.starts(h.got, at, n, label):
             let v = text.read_whole_at(h.got, text.skip(h.got, at + length(label), n), n)
             if v.0: return v.1 end
-            return 0 - 1
+            return -1
         end
         at = text.up_to(h.got, at, n, '\n') + 1
     end
-    return 0 - 1
+    return -1
 end
 
 -- The memory of the process pid, in KiB: (its virtual size, from
@@ -1838,7 +1818,7 @@ end
 func hands_descriptors(h, pid):
     let knocks = new_array(int)
     let fd = linux.open(hands_proc(pid, "fd"), 589824, 0)
-    if linux.is_error(fd): return (0 - 1, knocks) end
+    if linux.is_error(fd): return (-1, knocks) end
     let files = 0
     let lowest = linux.largest()
     let inode = 0
@@ -1876,10 +1856,8 @@ end
 
 -- Whether the number n is in a.
 func hands_among(a, n):
-    let i = 0
-    while i < count(a):
-        if get(a, i) == n: return true end
-        i = i + 1
+    for value in a:
+        if value == n: return true end
     end
     return false
 end
@@ -2197,10 +2175,8 @@ end
 func hands_inserted(got, n, base, m, mark):
     if n != m + length(mark): return false end
     let p = hands_agree(got, 0, base, 0, m)
-    let i = 0
-    while i < length(mark):
+    for i in 0 until length(mark):
         if buffer_get(got, p + i) != index(mark, i): return false end
-        i = i + 1
     end
     return hands_agree(got, p + length(mark), base, p, m - p) == m - p
 end
@@ -2271,10 +2247,8 @@ func hands_long_line(h, notes, limit):
     why = hands_at("a mark at the start, saved", hands_expect_long(h, file, base, size + 2, got, "Q2", 0, 20000))
     if length(why) != 0: return why end
     do hands_press(h, 65360, true)
-    let i = 0
-    while i < 20:
+    for i in 0 until 20:
         do hands_press(h, 65535, false)
-        i = i + 1
     end
     do hands_press(h, 115, true)
     why = hands_at("20 characters taken off the start, saved", hands_expect_long(h, file, base, size + 4, got, "", 20, 20000))
@@ -2298,10 +2272,8 @@ func hands_fields(h, notes, limit):
     if length(why) != 0: return why end
     do hands_keep_copy(h, "fields", h.app, hands_copy_number(h, "fields", h.app))
     do hands_press(h, 102, true)
-    let i = 0
-    while i < 62:
+    for i in 0 until 62:
         do hands_press(h, 97, false)
-        i = i + 1
     end
     do hands_press(h, 85, true)
     do hands_type(h, "e9 ")
@@ -2339,9 +2311,8 @@ func hands_notes_memory(h, notes, limit):
     let low = linux.largest()
     let high = 0
     let files = 0
-    let k = 0
     let typed = ""
-    while k < 12:
+    for k in 0 until 12:
         do hands_keep_copy(h, "memory", pid, n + k)
         do hands_type(h, "ab")
         do hands_press(h, 122, true)
@@ -2361,15 +2332,11 @@ func hands_notes_memory(h, notes, limit):
         do hands_owner(h, own)
         do hands_press(h, 118, true)
         do hands_press(h, 122, true)
-        let i = 0
-        while i < 5:
+        for i in 0 until 5:
             do hands_notch(h, true)
-            i = i + 1
         end
-        i = 0
-        while i < 5:
+        for i in 0 until 5:
             do hands_notch(h, false)
-            i = i + 1
         end
         do hands_point(h, 200, 110)
         do hands_button(h, 1, true)
@@ -2392,7 +2359,7 @@ func hands_notes_memory(h, notes, limit):
         if k >= 3 and k % 2 == 1:
             let m = hands_memory(h, pid)
             let fds = hands_entries(h, hands_proc(pid, "fd"))
-            if m.0 == 0 - 1 or m.1 == 0 - 1 or fds == 0 - 1: do hands_lost(h, "the check could not read Notes' memory and descriptors in /proc") end
+            if m.0 == -1 or m.1 == -1 or fds == -1: do hands_lost(h, "the check could not read Notes' memory and descriptors in /proc") end
             if k == 3:
                 size = m.0
                 files = fds
@@ -2405,7 +2372,6 @@ func hands_notes_memory(h, notes, limit):
         end
         do hands_press(h, 111, true)
         if k % 2 == 0: do hands_type(h, "y.txt\n") else: do hands_type(h, "x.txt\n") end
-        k = k + 1
     end
     do hands_press(h, 65307, false)
     return hands_at("closing", hands_expect_close(h, limit))
@@ -2459,14 +2425,11 @@ func hands_clipboard(h, notes, limit):
     do hands_press(h, 99, true)
     do hands_press(h, 65367, true)
     do hands_press(h, 118, true)
-    let i = 0
-    while i < 300:
+    for i in 0 until 300:
         do hands_notch(h, true)
-        i = i + 1
     end
     let moved = true
-    i = 0
-    while i < 820:
+    for i in 0 until 820:
         if i == 300: do hands_ask(h, gone, h.pinging, 0) end
         if i == 560: do hands_ask(h, h.c.state.window, h.pinging, 0) end
         if i == 40: moved = hands_focus(h, h.c.state.root) and hands_focus(h, h.window) end
@@ -2479,7 +2442,6 @@ func hands_clipboard(h, notes, limit):
         if i % 2 == 1: key = 99 end
         do hands_press(h, key, false)
         do append(typed, key)
-        i = i + 1
     end
     let fine = hands_settled(h) and moved
     do hands_resume(h)
@@ -2777,7 +2739,7 @@ func hands_scope_long(h, scope, limit):
         if now >= next:
             let m = hands_memory(h, pid)
             let fds = hands_descriptors(h, pid)
-            if m.0 == 0 - 1 or m.1 == 0 - 1 or fds.0 == 0 - 1: do hands_lost(h, "the check could not read Scope's memory and descriptors in /proc") end
+            if m.0 == -1 or m.1 == -1 or fds.0 == -1: do hands_lost(h, "the check could not read Scope's memory and descriptors in /proc") end
             if samples == 0:
                 size = m.0
                 counts = (one.count, two.count, silent.count)
@@ -2789,10 +2751,8 @@ func hands_scope_long(h, scope, limit):
             if fds.0 > 1: return "more than one file it reads was open at once" end
             if fds.0 == 0: idle = true end
             if count(fds.1) > 5: return "more knocks were under way than it has computers" end
-            let i = 0
-            while i < count(fds.1):
-                if hands_among(before, get(fds.1, i)): return "a knock's socket was still open two seconds later" end
-                i = i + 1
+            for fd in fds.1:
+                if hands_among(before, fd): return "a knock's socket was still open two seconds later" end
             end
             before = fds.1
             samples = samples + 1
@@ -2903,14 +2863,12 @@ end
 -- when an earlier run that failed left a folder of the name. Its path.
 func hands_work(under):
     let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
-    let k = 1
-    while k <= 20:
+    for k in 1 until 21:
         let place = concat(under, "/herbert-hands-", me)
         if k > 1: place = concat(place, "-", k) end
         let made = linux_syscall6(83, buffer_address(linux.cstring(place)), 448, 0, 0, 0, 0)
         if made == 0: return place end
-        if made != 0 - 17: do hands_die("the check's own folder cannot be made under the folder given") end
-        k = k + 1
+        if made != -17: do hands_die("the check's own folder cannot be made under the folder given") end
     end
     do hands_die("twenty folders of earlier runs are in the way under the folder given")
 end

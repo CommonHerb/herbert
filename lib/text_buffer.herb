@@ -62,7 +62,7 @@ func new_with_history(capacity, history):
     -- the capacity at 70 columns (see text_buffer.wrap).
     let limit = floor(capacity / 288) + 2
     let wrap = Wrap(linux.largest(), 32, linux.largest(), 0, 0, limit, linux.bytes(4 * (48 + 16 * limit)), 0, 0, 0, 0, 0)
-    let t = Text(State(0, 0, 0 - 1, 0, 0, 0, false, 0, 0, 0, 0, 0, wrap), linux.bytes(capacity), linux.bytes(14336), linux.bytes(capacity), linux.bytes(capacity + 1), linux.bytes(history), linux.bytes(4))
+    let t = Text(State(0, 0, -1, 0, 0, 0, false, 0, 0, 0, 0, 0, wrap), linux.bytes(capacity), linux.bytes(14336), linux.bytes(capacity), linux.bytes(capacity + 1), linux.bytes(history), linux.bytes(4))
     do buffer_set(t.marks, 0, 1)
     return t
 end
@@ -80,16 +80,14 @@ end
 -- Borrowed output remains valid until the next edit or serialization.
 func file_bytes(t):
     if not crlf(t): return t.bytes end
-    let p = 0
     let out = 0
-    while p != size(t):
+    for p in 0 until size(t):
         let ch = buffer_get(t.bytes, p)
         if ch == 10:
             do buffer_set(t.serialized, out, 13)
             out = out + 1
         end
         do buffer_set(t.serialized, out, ch)
-        p = p + 1
         out = out + 1
     end
     return t.serialized
@@ -109,14 +107,14 @@ func style(bytes, count, p, style):
         if linux.is_error(decoded.0): return decoded.0 end
         let cp = decoded.0
         if cp == 13:
-            if decoded.1 >= count or style == 1: return 0 - 84 end
-            if buffer_get(bytes, decoded.1) != 10: return 0 - 84 end
+            if decoded.1 >= count or style == 1: return -84 end
+            if buffer_get(bytes, decoded.1) != 10: return -84 end
             p = decoded.1 + 1
             style = 2
         else:
-            if not utf8.text_allowed(cp): return 0 - 84 end
+            if not utf8.text_allowed(cp): return -84 end
             if cp == 10:
-                if style == 2: return 0 - 84 end
+                if style == 2: return -84 end
                 style = 1
             end
             p = decoded.1
@@ -140,15 +138,15 @@ func refresh(t): return unicode_grapheme.mark(t.bytes, size(t), t.marks) end
 -- Rejection leaves text, style, cursor and history intact. New/empty or
 -- newline-free files default to LF. No trailing newline or BOM is invented.
 func load(t, bytes, count):
-    if count > buffer_length(t.bytes): return 0 - 27 end
-    if not linux.in_range(bytes, 0, count): return 0 - 22 end
+    if count > buffer_length(t.bytes): return -27 end
+    if not linux.in_range(bytes, 0, count): return -22 end
     let style = style(bytes, count, 0, 0)
     if linux.is_error(style): return style end
     let copied = decode(t, bytes, count, 0, 0)
     let st = t.state
     st.length = copied
     st.cursor = 0
-    st.goal = 0 - 1
+    st.goal = -1
     st.oldest = 0
     st.retained = 0
     st.applied = 0
@@ -206,7 +204,7 @@ end
 func seek(t, pos):
     let st = t.state
     st.cursor = at_or_before(t, pos)
-    st.goal = 0 - 1
+    st.goal = -1
 end
 
 -- Move [stop, last) up by width within one buffer; the spans overlap and the
@@ -220,9 +218,8 @@ func history_kind(t, at): return linux.u64(t.history, at) & 3 end
 func history_joined(t, at): return (linux.u64(t.history, at) & 4) != 0 end
 
 func history_sum(t, i, stop, total):
-    while i != stop:
-        total = total + linux.u64(t.history, history_at(t, i) + 16)
-        i = i + 1
+    for at in i until stop:
+        total = total + linux.u64(t.history, history_at(t, at) + 16)
     end
     return total
 end
@@ -362,9 +359,8 @@ end
 func history_fits(t, need): return need >= 0 and need <= buffer_length(t.payload) end
 
 func newlines(bytes, p, stop, n):
-    while p < stop:
-        if buffer_get(bytes, p) == 10: n = n + 1 end
-        p = p + 1
+    for i in p until stop:
+        if buffer_get(bytes, i) == 10: n = n + 1 end
     end
     return n
 end
@@ -473,9 +469,8 @@ end
 
 func line_end(t, p):
     p = clamp(t, p)
-    while p < size(t):
-        if buffer_get(t.bytes, p) == 10: return p end
-        p = p + 1
+    for i in p until size(t):
+        if buffer_get(t.bytes, i) == 10: return i end
     end
     return size(t)
 end
@@ -576,7 +571,7 @@ func vertical(t, downward, steps):
         let p = cursor(t)
         let st = t.state
         let goal = st.goal
-        if goal == 0 - 1:
+        if goal == -1:
             goal = column(t, p)
             st.goal = goal
         end
@@ -599,9 +594,8 @@ end
 -- must begin AND end at document grapheme boundaries. Interior bytes cannot
 -- match a combining suffix, variation selector, or one scalar of a ZWJ cluster.
 func match(t, query, count, pos, i):
-    while i != count:
-        if buffer_get(t.bytes, pos + i) != buffer_get(query, i): return false end
-        i = i + 1
+    for at in i until count:
+        if buffer_get(t.bytes, pos + at) != buffer_get(query, at): return false end
     end
     return true
 end
@@ -616,11 +610,11 @@ func search_loop(t, query, count, pos, backward, candidates, remaining):
         pos = next
         remaining = remaining - 1
     end
-    return 0 - 1
+    return -1
 end
 
 func search(t, query, count, start, backward):
-    if count < 1 or count > size(t) or count > buffer_length(query): return 0 - 1 end
+    if count < 1 or count > size(t) or count > buffer_length(query): return -1 end
     let candidates = size(t) - count + 1
     if start < 0 or start >= candidates:
         start = 0
@@ -683,10 +677,8 @@ func wrap(t, width, every):
     w.width = width
     w.every = every
     w.touched = linux.largest()
-    let slot = 0
-    while slot != 4:
+    for slot in 0 until 4:
         do linux.put64(w.rows, wrap_base(w, slot) + 24, 0)
-        slot = slot + 1
     end
 end
 
@@ -701,7 +693,7 @@ func wrap_end(t, r, column):
     r = clamp(t, r)
     let w = t.state.wrap
     w.walked = w.walked + 1
-    return wrap_walk(t.bytes, t.marks, size(t), w.width, r, 0, column, 0 - 1, 0)
+    return wrap_walk(t.bytes, t.marks, size(t), w.width, r, 0, column, -1, 0)
 end
 
 -- col counts the row's columns and file the line's; cut is the place after the
@@ -729,7 +721,7 @@ func wrap_walk(bytes, marks, size, width, x, col, file, cut, cutfile):
             file = fe
         else:
             if col >= width:
-                if cut != 0 - 1: return (cut, false, cutfile) end
+                if cut != -1: return (cut, false, cutfile) end
                 return (x, false, file)
             end
             col = col + 1
@@ -759,8 +751,7 @@ func wrap_settle(t):
     let m = w.touched
     if m == linux.largest(): return end
     w.touched = linux.largest()
-    let slot = 0
-    while slot != 4:
+    for slot in 0 until 4:
         let base = wrap_base(w, slot)
         let known = linux.u64(w.rows, base + 24)
         if known != 0:
@@ -773,7 +764,6 @@ func wrap_settle(t):
                 do linux.put64(w.rows, base + 16, linux.largest())
             end
         end
-        slot = slot + 1
     end
 end
 
@@ -784,13 +774,11 @@ func wrap_holds(t, w, base, p):
     if known == 0 or p < linux.u64(w.rows, base): return false end
     let finish = linux.u64(w.rows, base + 16)
     if finish != linux.largest(): return p <= finish end
-    let x = linux.u64(w.rows, wrap_entry(base, known - 1))
-    while x < p:
+    for x in linux.u64(w.rows, wrap_entry(base, known - 1)) until p:
         if buffer_get(t.bytes, x) == 10:
             do linux.put64(w.rows, base + 16, x)
             return false
         end
-        x = x + 1
     end
     return true
 end
@@ -801,10 +789,9 @@ end
 -- when there is none the least recently used, so a long line's rows outlast
 -- short lines coming and going.
 func wrap_slot(t, w, p):
-    let slot = 0
     let best = 0
     let oldest = linux.largest()
-    while slot != 4:
+    for slot in 0 until 4:
         let base = wrap_base(w, slot)
         if wrap_holds(t, w, base, p): return base end
         let known = linux.u64(w.rows, base + 24)
@@ -815,7 +802,6 @@ func wrap_slot(t, w, p):
             oldest = used
             best = slot
         end
-        slot = slot + 1
     end
     let base = wrap_base(w, best)
     let start = line_start(t, p)
@@ -879,12 +865,10 @@ func wrap_index(t, w, index):
     let at = wrap_entry(base, k)
     let r = linux.u64(w.rows, at)
     let column = linux.u64(w.rows, at + 8)
-    let i = k * w.every
-    while i != index:
+    for i in k * w.every until index:
         let row = wrap_end(t, r, column)
         r = row.0
         column = row.2
-        i = i + 1
     end
     w.found_index = index
     w.found_column = column
@@ -951,7 +935,7 @@ func wrap_vertical(t, downward, steps):
     let p = st.cursor
     let r = wrap_start(t, p)
     let goal = st.goal
-    if goal == 0 - 1:
+    if goal == -1:
         goal = column_loop(t, r, p, 0)
         st.goal = goal
     end

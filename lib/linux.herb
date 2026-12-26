@@ -9,7 +9,7 @@
 
 -- Whether r, a result from Linux, is an error: -4095 to -1.
 func is_error(r):
-    return (r | 0) < 0 and r >= 0 - 4095
+    return (r | 0) < 0 and r >= -4095
 end
 
 -- The largest number there is, 2^63 - 1: for "more than any" and for what a sum
@@ -88,12 +88,12 @@ func copy(dst, offset, src, from, n):
     do buffer_copy(dst, offset, src, from, n)
 end
 
+-- Copy just the text, without a trailing zero.
 func put_text(dst, offset, s):
-    do require_range(dst, offset, length(s))
-    let i = 0
-    while i < length(s):
+    let n = length(s)
+    do require_range(dst, offset, n)
+    for i in 0 until n:
         do buffer_set(dst, offset + i, index(s, i))
-        i = i + 1
     end
 end
 
@@ -116,7 +116,7 @@ end
 -- n, a time to wait, as it is given to Linux, which reads 32 bits of it and no
 -- more: any number below zero is -1, no limit, and one past 2^31 - 1 is that.
 func timeout(n):
-    if n < 0: return 0 - 1 end
+    if n < 0: return -1 end
     if n > 2147483647: return 2147483647 end
     return n
 end
@@ -170,7 +170,7 @@ func transfer(fd, b, offset, remaining, pollbuf, clockbuf, started, sending):
         if is_error(now):
             return now
         elif now - started >= 5000:
-            return 0 - 110
+            return -110
         end
         let number = 45
         let flags = 64
@@ -181,18 +181,18 @@ func transfer(fd, b, offset, remaining, pollbuf, clockbuf, started, sending):
             events = 4
         end
         let result = linux_syscall6(number, fd, buffer_address(b) + offset, remaining, flags, 0, 0)
-        if result == 0 - 11:
+        if result == -11:
             let waited = poll(fd, pollbuf, events, 5000 - (now - started))
-            if is_error(waited) and waited != 0 - 4:
+            if is_error(waited) and waited != -4:
                 return waited
-            elif waited != 0 - 4 and (waited & 32) != 0:
-                return 0 - 9
+            elif waited != -4 and (waited & 32) != 0:
+                return -9
             end
-        elif result != 0 - 4:
+        elif result != -4:
             if is_error(result):
                 return result
             elif result == 0:
-                return 0 - 104
+                return -104
             end
             offset = offset + result
             remaining = remaining - result
@@ -206,7 +206,7 @@ end
 -- EOF before completion maps to -ECONNRESET (104), timeout to -ETIMEDOUT (110).
 func send_all(fd, b, offset, count, pollbuf, clockbuf):
     if not in_range(b, offset, count):
-        return 0 - 22
+        return -22
     end
     let started = clock_ms(clockbuf)
     if is_error(started):
@@ -217,7 +217,7 @@ end
 
 func read_exact(fd, b, offset, count, pollbuf, clockbuf):
     if not in_range(b, offset, count):
-        return 0 - 22
+        return -22
     end
     let started = clock_ms(clockbuf)
     if is_error(started):
@@ -229,13 +229,13 @@ end
 func read_file_loop(fd, b, used, cap):
     while true:
         let result = linux_syscall6(0, fd, buffer_address(b) + used, cap + 1 - used, 0, 0, 0)
-        if result != 0 - 4:
+        if result != -4:
             if is_error(result):
                 return (result, used)
             elif result == 0:
                 return (0, used)
             elif used + result > cap:
-                return (0 - 27, used + result)
+                return (-27, used + result)
             end
             used = used + result
         end
@@ -251,11 +251,11 @@ end
 -- This bounds memory, not blocking duration; do not use it for sockets/FIFOs.
 func read_file(path, cap):
     if cap < 0:
-        return (0 - 22, new_buffer(), 0)
+        return (-22, new_buffer(), 0)
     end
     let pathname = cstring(path)
     -- Linux would take the name to end at a NUL in it, and open another file.
-    if nul_end(pathname, 0, length(path)) < length(path): return (0 - 22, new_buffer(), 0) end
+    if nul_end(pathname, 0, length(path)) < length(path): return (-22, new_buffer(), 0) end
     let fd = linux_syscall6(2, buffer_address(pathname), 524288, 0, 0, 0, 0)
     if is_error(fd):
         return (fd, new_buffer(), 0)
@@ -282,11 +282,11 @@ func environment():
     return incoming.1
 end
 
+-- Where the first zero byte lies, or limit if there is none.
 func nul_end(b, from, limit):
     if from < 0: return limit end
-    while from < limit:
-        if buffer_get(b, from) == 0: return from end
-        from = from + 1
+    for i in from until limit:
+        if buffer_get(b, i) == 0: return i end
     end
     return limit
 end
@@ -300,10 +300,10 @@ func name_matches(b, offset, limit, name, i):
     return offset + i < limit and buffer_get(b, offset + i) == 61
 end
 
+-- Copy the value up to, but not including, the zero byte.
 func string_loop(b, from, limit, out):
-    while from < limit:
-        do append(out, buffer_get(b, from))
-        from = from + 1
+    for i in from until limit:
+        do append(out, buffer_get(b, i))
     end
     return freeze(out)
 end
@@ -360,7 +360,7 @@ func put_whole(b, offset, n):
     if n >= 0: return digits(b, offset, n) end
     do require_range(b, offset, 1)
     do buffer_set(b, offset, '-')
-    return digits(b, offset + 1, 0 - n)
+    return digits(b, offset + 1, -n)
 end
 
 -- The digits of a size: a number not below zero, or 0 - n for one that is. That
@@ -532,11 +532,11 @@ end
 func write_all(fd, b, at, count):
     while count != 0:
         let n = write_some(fd, b, at, count)
-        if n == 0: return 0 - 5 end
+        if n == 0: return -5 end
         if not is_error(n):
             at = at + n
             count = count - n
-        elif n != 0 - 4:
+        elif n != -4:
             return n
         end
     end

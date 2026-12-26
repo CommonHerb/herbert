@@ -201,15 +201,13 @@ func scope_cpu(st, ok, total, counts):
     else:
         let spent = 0
         let worked = 0
-        let i = 0
-        while i < 8:
+        for i in 0 until 8:
             let now = linux.u64(counts, i * 8)
             let before = linux.u64(st.prev, i * 8)
             if now > before:
                 spent = spent + (now - before)
                 if i != 3 and i != 4: worked = worked + (now - before) end
             end
-            i = i + 1
         end
         if spent != 0:
             st.cpu_percent = figures.percent(worked, spent)
@@ -349,7 +347,7 @@ end
 func scope_list_file(path):
     let data = linux.bytes(65537)
     let fd = linux.open(path, linux.o_nonblock() | linux.o_cloexec(), 0)
-    if fd == 0 - 2: return (1, data, 0) end
+    if fd == -2: return (1, data, 0) end
     if linux.is_error(fd): return (2, data, 0) end
     let stat = linux.bytes(144)
     let status = 0
@@ -359,7 +357,7 @@ func scope_list_file(path):
     let going = status == 0
     while going:
         let n = linux.read(fd, data, size, 65537 - size)
-        if n != 0 - 4:
+        if n != -4:
             if linux.is_error(n) or n > 65537 - size:
                 status = 2
                 going = false
@@ -379,10 +377,9 @@ end
 -- A name is 1 to 24 bytes of printable ASCII other than the space.
 func scope_name_ok(data, from, stop):
     if stop - from > 24: return false end
-    while from < stop:
-        let b = buffer_get(data, from)
+    for i in from until stop:
+        let b = buffer_get(data, i)
         if b < 33 or b > 126: return false end
-        from = from + 1
     end
     return true
 end
@@ -443,14 +440,12 @@ end
 func scope_list_parse(list, data, size):
     let line = 1
     let from = 0
-    let at = 0
-    while at < size:
+    for at in 0 until size:
         if buffer_get(data, at) == 10:
             do scope_list_line(list, data, from, at, line)
             line = line + 1
             from = at + 1
         end
-        at = at + 1
     end
     if from < size: do scope_list_line(list, data, from, size, line) end
 end
@@ -489,10 +484,8 @@ func scope_list_rows(list, status):
     let room = 8 - count(list.computers)
     let shown = list.problems
     if shown > room: shown = room - 1 end
-    let i = 0
-    while i < shown:
+    for i in 0 until shown:
         do scope_problem_row(list, get(list.lines, i), get(list.reasons, i))
-        i = i + 1
     end
     if list.problems > shown:
         let row = scope_row_add(list, 1, 0)
@@ -619,9 +612,7 @@ end
 -- result until the next knock ends. True if any row changed.
 func scope_knocks(list, now):
     let changed = false
-    let i = 0
-    while i < count(list.computers):
-        let it = get(list.computers, i)
+    for it in list.computers:
         let st = it.net.state
         if st.pending:
             if net.check(it.net) != 5:
@@ -634,7 +625,6 @@ func scope_knocks(list, now):
                 if scope_result(it): changed = true end
             end
         end
-        i = i + 1
     end
     return changed
 end
@@ -647,9 +637,7 @@ end
 -- it). (wait, entries).
 func scope_wait(c, list, now, wait):
     let entries = linux.poll_entry(list.polls, 0, c.state.fd, 1)
-    let i = 0
-    while i < count(list.computers):
-        let it = get(list.computers, i)
+    for it in list.computers:
         let st = it.net.state
         if st.pending:
             entries = linux.poll_entry(list.polls, entries, st.fd, st.events)
@@ -660,17 +648,14 @@ func scope_wait(c, list, now, wait):
         elif it.due - now < wait:
             wait = it.due - now
         end
-        i = i + 1
     end
     return (wait, entries)
 end
 
 -- Gives up every knock still under way, before the window closes.
 func scope_stop(list):
-    let i = 0
-    while i < count(list.computers):
-        do net.give_up(get(list.computers, i).net)
-        i = i + 1
+    for it in list.computers:
+        do net.give_up(it.net)
     end
 end
 
@@ -753,9 +738,7 @@ func scope_others(c, list, bottom):
     do x11.rect(c, 24, 458, 592, bottom - 458)
     do x11.color(c, 1384240)
     do x11.rect(c, 26, 460, 588, bottom - 462)
-    let i = 0
-    while i < count(list.rows):
-        let row = get(list.rows, i)
+    for i, row in list.rows:
         let y = 472 + i * 34
         let ink = 15265527
         if row.kind == 1: ink = 16173151 end
@@ -768,7 +751,6 @@ func scope_others(c, list, bottom):
             do x11.color(c, 11255503)
             do pixel_text.draw_buffer(c, row.detail, 0, row.detail_count, 46, y + 19, 1)
         end
-        i = i + 1
     end
 end
 
@@ -844,8 +826,16 @@ end
 -- together (scope_wait), so input, readings and knocks never wait for each
 -- other: the wait ends at a key or other display event, a knock that ends, a
 -- knock's time limit, a knock that is due, or the next reading.
-func scope_loop(c, st, event, last, pulse):
-    let list = st.list
+func scope_window(st, list):
+    st.list = list
+    do scope_sample(st)
+    let c = x11.open(640, scope_height(list), "Herbert - Scope")
+    do x11.enable_text(c)
+    let event = linux.bytes(16)
+    do scope_draw(c, st, 0)
+    let last = linux.clock_ms(c.clock)
+    do x11.need(not linux.is_error(last), "scope: monotonic clock failed\n")
+    let pulse = 0
     while true:
         do x11.events(c)
         if x11.closed(c) or scope_quit(c, event):
@@ -870,20 +860,8 @@ func scope_loop(c, st, event, last, pulse):
         do x11.ack_expose(c)
         let plan = scope_wait(c, list, now, st.interval - (now - last))
         let waited = linux.poll_many(list.polls, plan.1, plan.0)
-        do x11.need(not linux.is_error(waited) or waited == 0 - 4, "scope: input wait failed\n")
+        do x11.need(not linux.is_error(waited) or waited == -4, "scope: input wait failed\n")
     end
-end
-
-func scope_window(st, list):
-    st.list = list
-    do scope_sample(st)
-    let c = x11.open(640, scope_height(list), "Herbert - Scope")
-    do x11.enable_text(c)
-    let event = linux.bytes(16)
-    do scope_draw(c, st, 0)
-    let now = linux.clock_ms(c.clock)
-    do x11.need(not linux.is_error(now), "scope: monotonic clock failed\n")
-    return scope_loop(c, st, event, now, 0)
 end
 
 -- Test mode output, built once with lib/text.herb's growing writers; nothing
@@ -905,15 +883,13 @@ end
 func scope_sample_mode(args, count):
     let st = scope_new(linux.argument(args, 2), linux.argument(args, count - 2), linux.argument(args, count - 1), 1000)
     let out = new_buffer()
-    let k = 2
-    while k < count - 2:
+    for k in 2 until count - 2:
         if k > 2: st.stat_path = linux.cstring(linux.argument(args, k)) end
         let reading = figures.read_stat(st.scan, st.stat_path)
         do scope_cpu(st, reading.0, reading.1, st.scan.counts)
         do text.add_to(out, "stat")
         do text.add_whole(out, k - 1)
         do scope_out_pair(out, "", reading)
-        k = k + 1
     end
     let mem = figures.read_meminfo(st.scan, st.meminfo_path)
     do scope_memory(st, mem.0, mem.1, mem.2)
@@ -948,9 +924,7 @@ end
 -- is knocked at, printed here only. No knock is made.
 func scope_list_mode(list):
     let out = new_buffer()
-    let i = 0
-    while i < count(list.rows):
-        let row = get(list.rows, i)
+    for row in list.rows:
         if row.kind == 0:
             do text.add_to(out, "computer\t")
         elif row.kind == 1:
@@ -962,7 +936,6 @@ func scope_list_mode(list):
         do text.add_to(out, "\t")
         do text.add_span(out, row.detail, 0, row.detail_count)
         do text.add_to(out, "\n")
-        i = i + 1
     end
     do text.add_to(out, "height\t")
     do text.add_whole(out, scope_height(list))
@@ -984,10 +957,9 @@ func scope_replies_mode(args, count):
     let it = scope_computer_new(0, 0)
     let st = it.net.state
     let out = new_buffer()
-    let k = 2
-    while k < count:
+    for k in 2 until count:
         let file = linux.read_file(linux.argument(args, k), 256)
-        if file.0 != 0 and file.0 != 0 - 27: do linux.die("scope: cannot read a reply file\n") end
+        if file.0 != 0 and file.0 != -27: do linux.die("scope: cannot read a reply file\n") end
         let n = file.2
         if n > 256: n = 256 end
         do linux.copy(it.net.reply, 0, file.1, 0, n)
@@ -1007,7 +979,6 @@ func scope_replies_mode(args, count):
             do text.add_to(out, "answers")
         end
         do text.add_to(out, "\n")
-        k = k + 1
     end
     do write(freeze(out))
     do process_exit(0)

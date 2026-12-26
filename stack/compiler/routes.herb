@@ -49,8 +49,8 @@ func nc_heap_join(prog, metas, heap):
     for i in 1 until count(unit.0):
         let code = get(unit.0, i).4
         for k, instr in code:
-            if instr.0 == op_call(): do set(code, k, (instr.0, instr.1 + calls, instr.2)) end
-            if instr.0 == op_push_str(): do set(code, k, (instr.0, instr.1 + texts, instr.2)) end
+            if instr.0 == op_call: do set(code, k, (instr.0, instr.1 + calls, instr.2)) end
+            if instr.0 == op_push_str: do set(code, k, (instr.0, instr.1 + texts, instr.2)) end
         end
         do add(prog.0, get(unit.0, i))
         do add(metas, get(unit_metas, i))
@@ -74,7 +74,7 @@ end
 func nc_drive(source):
     if nc_is_ast_dump(source):
         do nc_emit_ast_dump_program(source)
-        return 0
+        return
     end
     -- ast-dump is the only route. Any other first line that starts "-- emit: "
     -- names a route this compiler does not have, and is refused by name rather
@@ -91,18 +91,17 @@ func nc_drive(source):
     let type_pool = nc_type_pool_new(source, files, program)
     do nc_check_tree(type_pool, nodes)
     do names_settle(type_pool, nodes)
-    nodes = retag_do_calls(retag_record_calls(nodes, program))
+    nodes = retag_do_calls(retag_record_calls(nodes, type_pool.records))
     let typed = nc_verify_ast(nodes, program, type_pool)
     let prog = lower_program_poly(nodes, program, type_pool, typed.0)
     let analyzed = nc_analyze_program(type_pool, prog, typed.1)
-    if analyzed.0 != 0:
-        do nc_fail(analyzed.0, 0, "")
-    end
-    do run_lines(type_pool, prog.0)
     let metas = analyzed.1
+    let has_clogger = analyzed.2
+    let has_heap = analyzed.3
+    do run_lines(type_pool, prog.0)
     let heap = nc_heap_maps_new(type_pool)
     let own = 0
-    if analyzed.3 != 0:
+    if has_heap != 0:
         own = nc_heap_join(prog, metas, heap)
     else:
         heap.may = nc_heap_may(prog.0, metas)
@@ -120,48 +119,42 @@ func nc_drive(source):
     if has_faultable >= 2:
         do nc_append_set_fault_rodata(prog.1)
     end
-    let pass1 = nc_pass1_program(prog, metas, analyzed.2, analyzed.3, has_faultable, main_rplan)
-    if pass1.0 != 0:
-        return 0
-    end
-    let funcs = prog.0
+    let pass1 = nc_pass1_program(prog, metas, has_clogger, has_heap, has_faultable, main_rplan)
     let layouts = pass1.1
+    let planned = pass1.2
+    let funcs = prog.0
     let main_layout = get(layouts, prog.2)
     let diag_base = 0
     if has_faultable != 0:
-        diag_base = nc_fault_helper_start(analyzed.3, has_faultable, main_ret, main_rplan)
+        diag_base = nc_fault_helper_start(has_heap, has_faultable, main_ret, main_rplan)
     end
     -- The function table and, behind it, the collector's table stand behind the
     -- code and the texts, on a word.
-    let func_table = nc_func_table(layouts, nc_func_lines(type_pool, nodes, program, typed.0, funcs), pass1.2)
+    let func_table = nc_func_table(layouts, nc_func_lines(type_pool, nodes, program, typed.0, funcs), planned)
     let ro_len = nc_rodata_len(prog.1)
-    let table_gap = (120 - pass1.2 - ro_len) % 8
-    if analyzed.3 != 0:
-        heap.doorway = nc_entry_layout(analyzed.3, has_faultable, main_ret, main_rplan).7
-        heap.full = heap.doorway + nc_heap_doorway_len()
+    let table_gap = (120 - planned - ro_len) % 8
+    if has_heap != 0:
+        heap.doorway = nc_entry_layout(has_heap, has_faultable, main_ret, main_rplan).7
+        heap.full = heap.doorway + nc_heap_doorway_len
         heap.need = nc_heap_find(prog, layouts, "heap_need", own)
         heap.rest = nc_heap_find(prog, layouts, "heap_rest", own)
         heap.pin = nc_heap_find(prog, layouts, "heap_pin", own)
-        heap.table = pass1.2 + ro_len + table_gap + length(func_table)
+        heap.table = planned + ro_len + table_gap + length(func_table)
     end
     let cbuf = new_buffer()
-    let entry = nc_emit_entry_stub(cbuf, main_layout.0, analyzed.2, analyzed.3, has_faultable, main_ret, pass1.2, prog.1, main_rplan, heap)
-    if entry.0 != 0:
-        return 0
+    cbuf = nc_emit_entry_stub(cbuf, main_layout.0, has_clogger, has_heap, has_faultable, main_ret, planned, prog.1, main_rplan, heap)
+    for i, fn in funcs:
+        cbuf = nc_emit_function(cbuf, fn, funcs, get(metas, i), metas, get(layouts, i), layouts, prog.1, planned, diag_base, heap)
     end
-    let emitted = nc_emit_functions_loop(entry.1, funcs, metas, layouts, prog.1, pass1.2, diag_base, 0, count(funcs), heap)
-    if emitted.0 != 0:
-        return 0
-    end
-    let frozen_code = freeze(emitted.1)
+    let frozen_code = freeze(cbuf)
     let code_len = length(frozen_code)
-    if code_len != pass1.2:
+    if code_len != planned:
         do nc_fail(418, 0, "program-length")
     end
     let table = new_buffer()
     do buffer_fill(table, table_gap, 0)
     do extend(table, func_table)
-    if analyzed.3 != 0:
+    if has_heap != 0:
         for word in nc_heap_table(type_pool, heap): table = nc_append_le64(table, word) end
     end
     let used = 120 + code_len + ro_len + buffer_length(table)
@@ -176,7 +169,9 @@ func nc_drive(source):
     buf = append_str(buf, frozen_code)
     buf = nc_emit_rodata(buf, prog.1)
     buf = append_str(buf, freeze(table))
-    buf = nc_emit_zeroes_loop(buf, img - used)
+    for i in used until img:
+        do append(buf, 0)
+    end
     do fwriter(freeze(buf))
-    return nc_publish_marker()
+    do nc_publish_marker()
 end

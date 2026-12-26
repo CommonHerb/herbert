@@ -41,7 +41,7 @@ func nc_core_takes(word):
     if equal(word, "min") or equal(word, "max") or equal(word, "zeros") or equal(word, "find") or equal(word, "has") or equal(word, "remove") or equal(word, "join") or equal(word, "places"):
         return (2, 2)
     end
-    return (0, 0 - 1)
+    return (0, -1)
 end
 
 -- Words of the core's own text, and .written, which the parser makes of [key: value].
@@ -102,6 +102,8 @@ end
 func nc_core_parse(pool, nodes, text):
     let prog = get(nodes, pool.program)
     let from = count(nodes)
+    let first_func = count(prog.2)
+    let first_record = count(prog.1)
     do parse_funcs(lex_source(text), 0, nodes, prog.2, prog.1)
     for i in from until count(nodes):
         let node = get(nodes, i)
@@ -120,14 +122,21 @@ func nc_core_parse(pool, nodes, text):
             end
         end
     end
+    do note_records(pool.records, nodes, prog.1, first_record)
+    for i in first_func until count(prog.2):
+        do nc_note_func(pool, nodes, get(nodes, get(prog.2, i)), i)
+    end
     do retag_do_calls_loop(nodes, from)
 end
 
 -- Whether the core has this function, its place among the program's, how many
 -- parameters it has, and its own place (nc_func_lookup).
 func nc_core_lookup(cx, name):
-    let funcs = get(cx.nodes, cx.prog).2
-    return nc_func_lookup_loop(funcs, cx.pool.core_funcs, count(funcs), name, cx.nodes)
+    let fn = nc_func_lookup(cx.pool, name)
+    if fn.1 < cx.pool.core_funcs:
+        return (0, 0, 0, 0)
+    end
+    return fn
 end
 
 -- Whether a copy's function is the core's, and not one that a person wrote.
@@ -142,17 +151,17 @@ end
 -- A map is the core's record .map with its key and value types put in: one word
 -- wherever it goes, and erased and laid out as any record.
 func nc_core_is_map(pool, t):
-    return pool.core_map != 0 and nc_type_kind(pool, t) == nc_record_kind_base() + pool.core_map
+    return pool.core_map != 0 and nc_type_kind(pool, t) == nc_record_kind_base + pool.core_map
 end
 
 func nc_core_map_type(pool, nodes, key, value):
     do nc_core_open(pool, nodes)
-    let ints = nc_type_intern_array(pool, nc_type_int())
+    let ints = nc_type_intern_array(pool, nc_type_int_id)
     let fields = kids2(ints, ints)
     do add(fields, nc_type_intern_array(pool, key))
     do add(fields, nc_type_intern_array(pool, value))
-    do add(fields, nc_type_int())
-    return nc_type_intern(pool, nc_record_kind_base() + pool.core_map, fields, 0, 5)
+    do add(fields, nc_type_int_id)
+    return nc_type_intern(pool, nc_record_kind_base + pool.core_map, fields, 0, 5)
 end
 
 func nc_core_map_key(pool, t):
@@ -164,7 +173,7 @@ func nc_core_map_value(pool, t):
 end
 
 func nc_core_is_key(t):
-    return t == nc_type_int() or t == nc_type_string()
+    return t == nc_type_int_id or t == nc_type_string_id
 end
 
 -- --------------------------------------------------------------------
@@ -178,38 +187,38 @@ end
 
 -- Value k of the call idx is a place in an array or a text.
 func nc_core_place(cx, idx, k):
-    do nc_core_fit(cx, 8430, idx, k, nc_type_int())
+    do nc_core_fit(cx, 8430, idx, k, nc_type_int_id)
 end
 
 -- Value k of the call idx must be a number (int or decimal).
 func nc_core_number(cx, idx, k):
-    if nc_core_arg(cx, k) != nc_type_unknown() and not nc_is_number(nc_core_arg(cx, k)):
-        do nc_misfit(cx, 430, idx, k, nc_core_arg(cx, k), nc_want_number())
+    if nc_core_arg(cx, k) != nc_type_unknown and not nc_is_number(nc_core_arg(cx, k)):
+        do nc_misfit(cx, 430, idx, k, nc_core_arg(cx, k), nc_want_number_id)
     end
 end
 
 -- Value k of the call idx must be of type want.
 func nc_core_fit(cx, code, idx, k, want):
-    if nc_core_arg(cx, k) != nc_type_unknown() and nc_core_arg(cx, k) != want:
+    if nc_core_arg(cx, k) != nc_type_unknown and nc_core_arg(cx, k) != want:
         do nc_misfit(cx, code, idx, k, nc_core_arg(cx, k), want)
     end
 end
 
 -- The function that does same, before, hash, put, lay, open or text for type t.
 func nc_core_for_type(cx, word, t):
-    if t == nc_type_bool():
+    if t == nc_type_bool_id:
         return concat(word, "_bool")
     end
     if equal(word, ".text"):
         return ".text_any"
     end
-    if t == nc_type_int():
+    if t == nc_type_int_id:
         return concat(word, "_int")
     end
-    if t == nc_type_decimal():
+    if t == nc_type_decimal_id:
         return concat(word, "_decimal")
     end
-    if t == nc_type_string():
+    if t == nc_type_string_id:
         return concat(word, "_text")
     end
     if nc_type_is_array(cx.pool, t):
@@ -290,19 +299,19 @@ end
 -- at once, back through reached, what t leads to, until a round finds no more.
 func nc_core_kin(pool, t):
     let kin = new_array(int)
-    let reached = nc_type_reached(pool, t)
-    if not nc_int_array_has(reached, 0, count(reached), t):
+    let reached, seen = nc_type_reached(pool, t)
+    if not has(seen, t):
         return kin
     end
     let leads = new_array(bool)
-    for i in 0 until count(pool.parts): do add(leads, i == t - nc_type_struct_base()) end
+    for i in 0 until count(pool.parts): do add(leads, i == t - nc_type_struct_base) end
     let more = true
     while more:
         more = false
         for i in 0 until count(reached):
-            let u = get(reached, count(reached) - 1 - i) - nc_type_struct_base()
+            let u = get(reached, count(reached) - 1 - i) - nc_type_struct_base
             for part in get(pool.parts, u).1:
-                if part >= nc_type_struct_base() and not get(leads, u) and get(leads, part - nc_type_struct_base()):
+                if part >= nc_type_struct_base and not get(leads, u) and get(leads, part - nc_type_struct_base):
                     do set(leads, u, true)
                     more = true
                 end
@@ -310,7 +319,7 @@ func nc_core_kin(pool, t):
         end
     end
     for u in reached:
-        if get(leads, u - nc_type_struct_base()) and nc_type_is_record(pool, u) and not nc_core_is_map(pool, u): do add(kin, u) end
+        if get(leads, u - nc_type_struct_base) and nc_type_is_record(pool, u) and not nc_core_is_map(pool, u): do add(kin, u) end
     end
     return kin
 end
@@ -376,36 +385,36 @@ func nc_core_pick(cx, idx, name):
         let word = ".most"
         if equal(name, ".min"): word = ".least" end
         if nc_core_arg(cx, 0) != nc_core_arg(cx, 1):
-            if nc_core_arg(cx, 0) == nc_type_int(): return concat(word, "_left") end
+            if nc_core_arg(cx, 0) == nc_type_int_id: return concat(word, "_left") end
             return concat(word, "_right")
         end
         return word
     end
     if equal(name, ".letter") or equal(name, ".zeros"):
-        do nc_core_fit(cx, 430, idx, 0, nc_type_int())
+        do nc_core_fit(cx, 430, idx, 0, nc_type_int_id)
         if equal(name, ".letter"):
             return ".letter_of"
         end
-        do nc_core_fit(cx, 430, idx, 1, nc_type_int())
+        do nc_core_fit(cx, 430, idx, 1, nc_type_int_id)
         return ".zeros_wide"
     end
     if equal(name, ".round") or equal(name, ".places"):
-        do nc_core_fit(cx, 430, idx, 0, nc_type_decimal())
+        do nc_core_fit(cx, 430, idx, 0, nc_type_decimal_id)
         if equal(name, ".places"):
-            do nc_core_fit(cx, 430, idx, 1, nc_type_int())
+            do nc_core_fit(cx, 430, idx, 1, nc_type_int_id)
         end
         return ".places_wide"
     end
     if nc_core_is_map(cx.pool, t):
         return nc_core_pick_map(cx, idx, name, t)
     end
-    if t == nc_type_string() and (equal(name, ".find") or equal(name, ".has")):
+    if t == nc_type_string_id and (equal(name, ".find") or equal(name, ".has")):
         do nc_core_fit(cx, 430, idx, 1, t)
         return concat(name, "_text")
     end
-    if t == nc_type_string() and equal(name, "get"):
+    if t == nc_type_string_id and equal(name, "get"):
         do nc_core_place(cx, idx, 1)
-        do nc_core_fit(cx, 430, idx, 2, nc_type_int())
+        do nc_core_fit(cx, 430, idx, 2, nc_type_int_id)
         return ".get_item_or"
     end
     if not nc_type_is_array(cx.pool, t):
@@ -469,13 +478,13 @@ func nc_core_pick_array(cx, idx, name, t):
         return nc_core_pick_order(cx, idx, name)
     end
     if equal(name, ".join"):
-        do nc_core_fit(cx, 435, idx, 0, nc_type_intern_array(cx.pool, nc_type_string()))
-        do nc_core_fit(cx, 430, idx, 1, nc_type_string())
+        do nc_core_fit(cx, 435, idx, 0, nc_type_intern_array(cx.pool, nc_type_string_id))
+        do nc_core_fit(cx, 430, idx, 1, nc_type_string_id)
         return ".join_texts"
     end
     if equal(name, ".find") or equal(name, ".has"):
-        if (nc_type_can(cx.pool, item) & nc_can_compare()) == 0:
-            do nc_misfit(cx, 470, idx, 0, t, nc_want_comparable())
+        if (nc_type_can(cx.pool, item) & nc_can_compare) == 0:
+            do nc_misfit(cx, 470, idx, 0, t, nc_want_comparable)
         end
         do nc_core_fit(cx, 436, idx, 1, item)
         return concat(name, "_item")
@@ -500,10 +509,10 @@ func nc_core_pick_order(cx, idx, name):
     let last = count(get(cx.nodes, idx).2) - 1
     let by = nc_core_arg(cx, last)
     if not nc_type_is_array(cx.pool, by):
-        do nc_misfit(cx, 435, idx, last, by, nc_want_array())
+        do nc_misfit(cx, 435, idx, last, by, nc_want_array)
     end
-    if (nc_type_can(cx.pool, nc_type_array_elem(cx.pool, by)) & nc_can_order()) == 0:
-        do nc_misfit(cx, 470, idx, last, by, nc_want_ordered())
+    if (nc_type_can(cx.pool, nc_type_array_elem(cx.pool, by)) & nc_can_order) == 0:
+        do nc_misfit(cx, 470, idx, last, by, nc_want_ordered)
     end
     if last == 1:
         return concat(name, "_by")
@@ -517,89 +526,97 @@ end
 
 -- These stand where a type does in nc_misfit, when more than one type will do. None is
 -- the type of anything.
-func nc_want_array():
-    return 0 - 10
-end
+constant nc_want_array = -10
+
+constant nc_want_writable_id = -11
 
 func nc_want_writable():
-    return 0 - 11
+    return nc_want_writable_id
 end
 
-func nc_want_comparable():
-    return 0 - 12
-end
+constant nc_want_comparable = -12
 
-func nc_want_ordered():
-    return 0 - 13
-end
+constant nc_want_ordered = -13
+
+constant nc_want_map_id = -14
 
 func nc_want_map():
-    return 0 - 14
+    return nc_want_map_id
 end
+
+constant nc_want_array_map_id = -15
 
 func nc_want_array_map():
-    return 0 - 15
+    return nc_want_array_map_id
 end
+
+constant nc_want_array_text_id = -16
 
 func nc_want_array_text():
-    return 0 - 16
+    return nc_want_array_text_id
 end
+
+constant nc_want_array_map_text_id = -17
 
 func nc_want_array_map_text():
-    return 0 - 17
+    return nc_want_array_map_text_id
 end
+
+constant nc_want_array_buffer_id = -18
 
 func nc_want_array_buffer():
-    return 0 - 18
+    return nc_want_array_buffer_id
 end
 
+constant nc_want_number_id = -19
+
 func nc_want_number():
-    return 0 - 19
+    return nc_want_number_id
 end
 
 -- What a word takes first.
 func nc_core_wants(name):
     if equal(name, "get") or equal(name, "count") or equal(name, ".has"):
-        return nc_want_array_map_text()
+        return nc_want_array_map_text_id
     end
     if equal(name, "slice") or equal(name, ".find"):
-        return nc_want_array_text()
+        return nc_want_array_text_id
     end
     if equal(name, "set") or equal(name, ".remove"):
-        return nc_want_array_map()
+        return nc_want_array_map_id
     end
     if equal(name, ".keys") or equal(name, ".values"):
-        return nc_want_map()
+        return nc_want_map_id
     end
-    return nc_want_array()
+    return nc_want_array
 end
 
 func nc_core_want_name(want):
-    if want == nc_want_writable():
+    if want == nc_want_writable_id:
         return "what can be written as text"
     end
-    if want == nc_want_comparable():
+    if want == nc_want_comparable:
         return "an array of what == compares"
     end
-    if want == nc_want_ordered():
+    if want == nc_want_ordered:
         return "an array of numbers, text, bools or tuples of them"
     end
-    if want == nc_want_map():
+    if want == nc_want_map_id:
         return "a map"
     end
-    if want == nc_want_array_map():
+    if want == nc_want_array_map_id:
         return "an array or a map"
     end
-    if want == nc_want_array_text():
+    if want == nc_want_array_text_id:
         return "an array or a string"
     end
-    if want == nc_want_array_map_text():
+    if want == nc_want_array_map_text_id:
         return "an array, a map or a string"
     end
-    if want == nc_want_array_buffer():
+    if want == nc_want_array_buffer_id:
         return "an array or a buffer"
     end
-    if want == nc_want_number():
+    if want == nc_want_number_id:
         return "a number"
     end
     return "an array"
@@ -616,7 +633,7 @@ func nc_core_call(cx, idx, name, n):
     do nc_core_open(cx.pool, cx.nodes)
     let callee = nc_core_lookup(cx, name)
     if callee.2 > n:
-        do nc_infer_part(cx, n, nc_type_int())
+        do nc_infer_part(cx, n, nc_type_int_id)
     end
     return nc_infer_call_to(cx, idx, callee.1, callee.2)
 end
@@ -648,50 +665,50 @@ func nc_infer_word(cx, env, idx):
     end
     if equal(name, ".show") or equal(name, ".stop"):
         do nc_infer_pieces(cx, env, idx, 0)
-        do nc_infer_part(cx, 0, nc_type_string())
+        do nc_infer_part(cx, 0, nc_type_string_id)
         if equal(name, ".show"):
-            return nc_type_string()
+            return nc_type_string_id
         end
         return nc_core_call(cx, idx, ".stop_said", 1)
     end
     if not nc_infer_parts(cx, env, node.2, false):
         -- As for add and set, check the values that do have a type.
         if name == ".insert" or name == ".remove":
-            if nc_core_arg(cx, 0) != nc_type_unknown():
+            if nc_core_arg(cx, 0) != nc_type_unknown:
                 do nc_core_pick(cx, idx, name)
             elif name == ".insert":
                 do nc_core_place(cx, idx, 1)
             end
         end
         cx.ended = cx.ended or cx.asks < 0
-        return nc_type_unknown()
+        return nc_type_unknown
     end
     if equal(name, ".like"):
         do nc_note(cx, idx, nc_core_arg(cx, 0), 0)
         return nc_core_arg(cx, 0)
     end
     if equal(name, ".blank"):
-        if nc_core_arg(cx, 0) == nc_type_unknown():
-            return nc_type_unknown()
+        if nc_core_arg(cx, 0) == nc_type_unknown:
+            return nc_type_unknown
         end
         do nc_note(cx, idx, nc_core_arg(cx, 0), 0)
         return nc_type_array_elem(cx.pool, nc_core_arg(cx, 0))
     end
     if equal(name, ".files"):
-        return nc_type_string()
+        return nc_type_string_id
     end
     if equal(name, ".place"):
-        return nc_type_int()
+        return nc_type_int_id
     end
     if equal(name, ".insert") or equal(name, ".reverse") or equal(name, ".remove"):
         do nc_core_kept(cx, idx)
     end
     let to = nc_core_pick(cx, idx, name)
     if equal(name, ".round"):
-        return nc_type_int()
+        return nc_type_int_id
     end
     if nc_zeros_width(cx.nodes, node) > 0 or nc_places_given(cx.nodes, node) >= 0:
-        return nc_type_string()
+        return nc_type_string_id
     end
     return nc_core_call(cx, idx, to, count(node.2))
 end
@@ -727,20 +744,19 @@ end
 -- numbers, and those that go through .text. A decimal is in both, and counts for as many
 -- as it is written with (ERR 495). (Kid 64 of an extend has bit 0, for a shift goes by
 -- its count's last six bits, and kid 0, the buffer, needs none.)
-func nc_infer_pieces(cx, env, idx, i):
+func nc_infer_pieces(cx, env, idx, first):
     let numbers = 0
     let others = 0
     let pieces = 0
-    while i < count(get(cx.nodes, idx).2):
+    for i in first until count(get(cx.nodes, idx).2):
         let t = nc_infer_piece(cx, env, idx, i)
         if nc_is_number(t):
             numbers = (numbers | (1 << i))
         end
-        if t != nc_type_int() and t != nc_type_string() and t != nc_type_unknown():
+        if t != nc_type_int_id and t != nc_type_string_id and t != nc_type_unknown:
             others = (others | (1 << i))
         end
         pieces = pieces + nc_piece_size(cx, nc_infer_kid(cx, idx, i), t)
-        i = i + 1
     end
     if pieces > 64:
         do refuse_word(cx.pool, 495, nc_infer_place(cx, idx), nc_core_spoken(get(get(cx.nodes, idx).1, 0)))
@@ -759,14 +775,14 @@ func nc_infer_piece(cx, env, idx, i):
         return nc_infer_needless(cx, env, kid)
     end
     let t = nc_infer_expr(cx, env, kid)
-    if t == nc_type_int() and nc_infer_is_byte(cx, env, kid) and cx.asks < 0 and cx.first >= count(cx.copies):
+    if t == nc_type_int_id and nc_infer_is_byte(cx, env, kid) and cx.asks < 0 and cx.first >= count(cx.copies):
         do nc_byte_piece(cx, 473, kid, nc_infer_place(cx, kid))
     end
-    if nc_is_number(t) or t == nc_type_string() or t == nc_type_unknown():
+    if nc_is_number(t) or t == nc_type_string_id or t == nc_type_unknown:
         return t
     end
-    if (nc_type_can(cx.pool, t) & nc_can_write()) == 0:
-        do nc_misfit(cx, 470, idx, i, t, nc_want_writable())
+    if (nc_type_can(cx.pool, t) & nc_can_write) == 0:
+        do nc_misfit(cx, 470, idx, i, t, nc_want_writable_id)
     end
     do nc_infer_part(cx, 0, t)
     do nc_core_call(cx, nc_piece_key(kid), nc_core_for_type(cx, ".text", t), 1)
@@ -779,8 +795,8 @@ end
 func nc_infer_needless(cx, env, idx):
     let given = nc_infer_kid(cx, idx, 0)
     let t = nc_infer_expr(cx, env, given)
-    if t == nc_type_unknown(): return t end
-    if t == nc_type_int():
+    if t == nc_type_unknown: return t end
+    if t == nc_type_int_id:
         if cx.asks < 0 and cx.first >= count(cx.copies):
             if nc_infer_is_byte(cx, env, given): do nc_byte_piece(cx, 1492, given, nc_infer_place(cx, idx)) end
             do refuse_word(cx.pool, 492, nc_infer_place(cx, idx), "")
@@ -807,13 +823,13 @@ end
 -- A piece that goes through .text has a call of its own beside the one it may be: that
 -- one is noted under the piece's node, this one under a number below zero.
 func nc_piece_key(node):
-    return 0 - 1 - node
+    return -1 - node
 end
 
 -- The node that a call is noted under, or its piece's.
 func nc_call_node(key):
     if key < 0:
-        return 0 - 1 - key
+        return -1 - key
     end
     return key
 end
@@ -828,15 +844,15 @@ end
 func nc_infer_is_byte(cx, env, idx):
     let node = get(cx.nodes, idx)
     if equal(node.0, "name"):
-        return nc_class_env_lookup_info(env, get(node.1, 0)).2 == nc_type_byte()
+        return nc_class_env_lookup_info(env, get(node.1, 0)).2 == nc_type_byte
     end
     return equal(node.0, "char") or cx.byte == idx
 end
 
 -- What a name holds that is given node idx, of type t.
 func nc_infer_held(cx, env, idx, t):
-    if t == nc_type_int() and nc_infer_is_byte(cx, env, idx):
-        return nc_type_byte()
+    if t == nc_type_int_id and nc_infer_is_byte(cx, env, idx):
+        return nc_type_byte
     end
     return t
 end
@@ -871,24 +887,24 @@ func nc_infer_array(cx, env, idx):
     let pairs = next.0 == "call" and get(next.1, 0) == ".written" and get(next.2, 0) == idx
     let known = nc_infer_parts(cx, env, kids, pairs)
     let held = false
-    let first = nc_type_unknown()
+    let first = nc_type_unknown
     let from = 0
     for i, kid in kids:
         let t = nc_core_arg(cx, i)
-        if first == nc_type_unknown():
+        if first == nc_type_unknown:
             first = t
             from = kid
-        elif t != first and t != nc_type_unknown():
+        elif t != first and t != nc_type_unknown:
             held = true
-            if cx.first >= count(cx.copies): do nc_unlike(cx, from, kid, first, t, nc_core_arg(cx, 0) != nc_type_unknown(), pairs) end
+            if cx.first >= count(cx.copies): do nc_unlike(cx, from, kid, first, t, nc_core_arg(cx, 0) != nc_type_unknown, pairs) end
         end
     end
-    if first != nc_type_unknown():
+    if first != nc_type_unknown:
         do nc_note(cx, idx, nc_type_intern_array(cx.pool, first), 0)
     end
     if held: cx.ended = true end
     if held or not known:
-        return nc_type_unknown()
+        return nc_type_unknown
     end
     return nc_type_intern_array(cx.pool, first)
 end
@@ -900,7 +916,7 @@ func nc_infer_same(cx, idx, t):
     do nc_infer_part(cx, 0, t)
     do nc_infer_part(cx, 1, t)
     do nc_core_call(cx, idx, nc_core_for_type(cx, ".same", t), 2)
-    return nc_type_bool()
+    return nc_type_bool_id
 end
 
 -- --------------------------------------------------------------------
@@ -951,9 +967,9 @@ func nc_core_new(cx, at, steps, step, by):
         return nc_core_new(cx, get(node.2, 0), steps, count(steps) - 1, by)
     end
     let asked = get(cx.nodes, get(steps, step).0)
-    let part = 0 - 1
+    let part = -1
     if asked.0 == "dot" and node.0 == "tuple": part = parse_decimal(get(asked.1, 0)) end
-    if asked.0 == "dot" and node.0 == "record-new": part = nc_record_field_index(cx.nodes, nc_record_decl_find(cx.nodes, cx.prog, get(node.1, 0)), get(asked.1, 0)) end
+    if asked.0 == "dot" and node.0 == "record-new": part = nc_record_field_index(cx.nodes, nc_record_decl_find(cx.pool, cx.nodes, get(node.1, 0)), get(asked.1, 0)) end
     if part >= 0 and part < count(node.2):
         return nc_core_new(cx, get(node.2, part), steps, get(steps, step).1, by)
     end
@@ -999,7 +1015,7 @@ func nc_core_never_answers(cx):
     for direct in [true, false]:
         for i, copy in cx.copies:
             for call in copy.calls:
-                if copy.live and get(cx.copies, call.1).returns == nc_type_unknown() and nc_core_has(cx, call.1) == direct:
+                if copy.live and get(cx.copies, call.1).returns == nc_type_unknown and nc_core_has(cx, call.1) == direct:
                     do nc_core_waits(cx, i, call.0)
                 end
             end
@@ -1011,7 +1027,7 @@ end
 func nc_core_waits(cx, copy, idx):
     -- A node stands behind its kids.
     let up = idx + 1
-    while not nc_int_array_has(get(cx.nodes, up).2, 0, count(get(cx.nodes, up).2), idx): up = up + 1 end
+    while not has(get(cx.nodes, up).2, idx): up = up + 1 end
     let user = get(cx.nodes, up)
     if not equal(user.0, "call") or not nc_core_only_answers(get(user.1, 0)):
         return
