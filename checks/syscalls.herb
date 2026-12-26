@@ -1,0 +1,946 @@
+-- syscalls ROOT HELPER UNDER
+--
+-- The system calls of programs this check starts itself, on x86-64 Linux.
+-- The seed builds a caller of fwriter and both kinds of save. At a call's
+-- entry we can shorten a real transfer or skip the call and give back one
+-- error at its exit. Check the order, descriptors and arguments in the
+-- log as well as the final bytes. Scope's helper answers loopback clients
+-- while we watch every accept, read, send and close. Four faulty writes
+-- and a helper that reads must be caught for exactly those faults.
+-- ROOT is the checkout, HELPER the built scope-helper. All paths absolute.
+-- One child at a time, each in a new folder under UNDER/herbert-syscalls-NUMBER.
+-- It stays on a failure (status 1), also if the check cannot run (status 2).
+-- No attach to a running program: the child asks to be watched before exec.
+--
+-- https://man7.org/linux/man-pages/man2/ptrace.2.html
+
+use child, files, folder, linux, net, text
+
+record Checks:
+    root: string
+    helper: string
+    work: string
+    total: int
+    failed: int
+end
+
+func cannot(work, why):
+    do stderr_write(concat("system-call checks: ", why, "\n"))
+    if work != "": do stderr_write(concat("what the run left is in ", work, "\n")) end
+    do process_exit(2)
+end
+
+-- A fault planted in a stand-in counts only for the very finding it plants.
+func tally(k, name, why, wanted):
+    k.total = k.total + 1
+    if why != wanted:
+        k.failed = k.failed + 1
+        if why == "": why = concat("missed the planted fault: ", wanted) end
+        do print("FAIL ", name, ": ", why)
+    end
+end
+
+-- The first four arguments as the program gave them. name and other hold
+-- paths copied while the child is stopped. result is what it got back,
+-- error or limit what we changed, value a socket address, option or pause.
+record Call:
+    number: int
+    a: int
+    b: int
+    c: int
+    d: int
+    name: string
+    other: string
+    result: int
+    error: int
+    limit: int
+    value: int
+end
+
+record Run:
+    work: string
+    dir: string
+    pid: int
+    status: buffer
+    regs: buffer
+    word: buffer
+    ended: int
+    calls: array(Call)
+    fault: string
+    error: int
+    fired: bool
+    short: bool
+    fallback: bool
+    refused: bool
+    temp: int
+    port: int
+    clients: array(int)
+    accepted: int
+    answers: string
+end
+
+func new_run(k, name):
+    let dir = concat(k.work, "/", name)
+    if linux_syscall6(83, buffer_address(linux.cstring(dir)), 448, 0, 0, 0, 0) != 0:
+        do cannot(k.work, concat("cannot make ", dir))
+    end
+    return Run(k.work, dir, 0, linux.bytes(8), linux.bytes(216), linux.bytes(8), 0, new_array(Call),
+               "", 0, false, false, false, false, -1, 0, new_array(int), 0, "did not return to accept after the last client")
+end
+
+func signal(pid, number):
+    if pid < 2 or pid > 4194304: return -22 end
+    return linux_syscall6(62, pid, number, 0, 0, 0, 0)
+end
+
+func wait(r):
+    while true:
+        let got = linux_syscall6(61, r.pid, buffer_address(r.status), 0, 0, 0, 0)
+        if got == -4: continue end
+        if got != r.pid: do cannot(r.work, concat("wait4 returned ", got)) end
+        let status = linux.u32(r.status, 0)
+        if (status & 127) == 127: return (status >> 8) & 65535 end
+        r.pid = 0
+        r.ended = -(status & 127)
+        if r.ended == 0: r.ended = (status >> 8) & 255 end
+        return 0
+    end
+end
+
+func lost(r, why):
+    if r.pid != 0:
+        do signal(r.pid, 9)
+        while r.pid != 0: do wait(r) end
+    end
+    do cannot(r.work, why)
+end
+
+func trace(r, request, address, data):
+    let result = linux_syscall6(101, request, r.pid, address, data, 0, 0)
+    if result != 0: do lost(r, concat("ptrace request ", request, " returned ", result, " in ", r.dir)) end
+end
+
+-- The pipe closes on exec. Before then, a byte identifies a failed setup
+-- step and the next eight give its raw Linux result, including -EPERM when
+-- the host forbids even PTRACE_TRACEME.
+func require(pipe, step, result):
+    if result < 0:
+        let message = linux.bytes(9)
+        do buffer_set(message, 0, step)
+        do linux.put64(message, 1, result)
+        do linux.write_all(pipe, message, 0, 9)
+        do process_exit(126)
+    end
+end
+
+func point(pipe, path, flags, number):
+    let fd = linux.open(linux.cstring(path), flags, 384)
+    do require(pipe, 6, fd)
+    if fd != number:
+        do require(pipe, 6, linux_syscall6(33, fd, number, 0, 0, 0, 0))
+        do linux.close(fd)
+    end
+end
+
+func start_child(r, parent, pipe, path, argv, input):
+    do require(pipe, 1, linux_syscall6(157, 1, 9, 0, 0, 0, 0))
+    if linux_syscall6(110, 0, 0, 0, 0, 0, 0) != parent: do process_exit(126) end
+    let core = linux.bytes(16)
+    do linux.put64(core, 0, 1)
+    do linux.put64(core, 8, 1)
+    do require(pipe, 2, linux_syscall6(160, 4, buffer_address(core), 0, 0, 0, 0))
+    let way = linux.bytes(32)
+    for sig in [14, 15]: do require(pipe, 3, linux_syscall6(13, sig, buffer_address(way), 0, 8, 0, 0)) end
+    do require(pipe, 3, linux_syscall6(14, 2, buffer_address(way), 0, 8, 0, 0))
+    do require(pipe, 3, linux_syscall6(37, 15, 0, 0, 0, 0, 0))
+    do require(pipe, 4, linux_syscall6(101, 0, 0, 0, 0, 0, 0))
+    do require(pipe, 5, signal(linux_syscall6(39, 0, 0, 0, 0, 0, 0), 19))
+    do require(pipe, 6, linux_syscall6(80, buffer_address(linux.cstring(r.dir)), 0, 0, 0, 0, 0))
+    do point(pipe, input, 0, 0)
+    do point(pipe, "out", 577, 1)
+    do point(pipe, "err", 577, 2)
+    do linux_syscall6(436, 3, 4294967295, 4, 0, 0, 0)
+    do require(pipe, 7, linux_syscall6(59, buffer_address(path), buffer_address(argv), 0, 0, 0, 0))
+    do process_exit(126)
+end
+
+func start(r, program, args, input):
+    let path = linux.cstring(program)
+    let argv = child.new_arguments(count(args) + 1)
+    do child.put_argument(argv, 0, path)
+    for i, arg in args: do child.put_argument(argv, i + 1, linux.cstring(arg)) end
+    let ends = linux.bytes(8)
+    if linux_syscall6(293, buffer_address(ends), 524288, 0, 0, 0, 0) != 0: do lost(r, "cannot make the startup pipe") end
+    let reader = child.high(linux.u32(ends, 0))
+    let writer = child.high(linux.u32(ends, 4))
+    if reader < 0 or writer < 0: do lost(r, "cannot keep the startup pipe clear of standard input and output") end
+    let parent = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid < 0: do lost(r, concat("fork returned ", pid)) end
+    if pid == 0:
+        do linux.close(reader)
+        do start_child(r, parent, writer, path, argv, input)
+    end
+    r.pid = pid
+    do linux.close(writer)
+    let stop = wait(r)
+    if stop == 19:
+        -- TRACESYSGOOD | TRACEEXEC | EXITKILL. Run setup straight through.
+        do trace(r, 16896, 0, 1048593)
+        do trace(r, 7, 0, 0)
+        stop = wait(r)
+    end
+    if stop == 0:
+        let message = linux.bytes(9)
+        let n = linux.read(reader, message, 0, 9)
+        while n == -4: n = linux.read(reader, message, 0, 9) end
+        if n == 9:
+            let steps = ["", "PR_SET_PDEATHSIG", "RLIMIT_CORE", "signals or alarm", "ptrace(PTRACE_TRACEME)", "SIGSTOP", "folder or redirection", "execve"]
+            do lost(r, concat(get(steps, buffer_get(message, 0)), " returned ", linux.u64(message, 1), " starting ", program))
+        end
+    end
+    do linux.close(reader)
+    if stop != 1029: do lost(r, concat("expected the exec stop starting ", program, ", got stop ", stop, " and status ", r.ended)) end
+end
+
+-- Raw PEEKDATA puts the word at the fourth argument. Read aligned words
+-- so even the last byte of a page can end a name.
+func peek(r, address):
+    do trace(r, 2, address, buffer_address(r.word))
+    return linux.u64(r.word, 0)
+end
+
+func path_at(r, address):
+    let b = new_buffer()
+    while buffer_length(b) < 4096:
+        let skip = address & 7
+        do peek(r, address - skip)
+        for i in skip until 8:
+            let byte = buffer_get(r.word, i)
+            if byte == 0: return freeze(b) end
+            do append(b, byte)
+        end
+        address = address + 8 - skip
+    end
+    do lost(r, "no end to a file name in the child")
+end
+
+func temporary(name): return text.begins(name, ".herbert") and text.ends(name, ".tmp") end
+
+-- Only the temporary file's writes, sync and close. In particular, never
+-- count an error message or a read of the old file as work on the new one.
+func operation(call, temp):
+    let n = call.number
+    if n == 257:
+        if (call.c & 4194304) != 0: return "unnamed" end
+        if call.name == ".": return "directory" end
+        if temporary(call.name): return "temporary" end
+    elif n == 318:
+        return "getrandom"
+    elif n == 264 or n == 316:
+        return "rename"
+    elif n == 288:
+        return "accept"
+    elif temp >= 0 and call.a == temp:
+        if n == 1: return "write" end
+        if n == 74: return "fsync" end
+        if n == 3: return "close" end
+    end
+    return ""
+end
+
+-- Make connections from the parent while the helper is stopped. Thus the
+-- junk is already waiting when accept returns. Clients 0 through 5 are
+-- allowed. Of those, 1 through 4 never read. Clients 6 and 7 are refused.
+constant here = "127.77.0.19"
+constant allowed = "127.77.0.20"
+constant denied = "127.77.0.21"
+constant reply = "herbert-scope 2 50 25 4096 1024 unavailable none\n"
+
+func address(ip, port):
+    let b = linux.bytes(16)
+    do net.sockaddr(b, net.ipv4(ip).1, port)
+    return b
+end
+
+func client(r, source, junk):
+    let fd = linux.socket(2, 526337, 6)
+    if fd < 0: do lost(r, concat("client socket returned ", fd)) end
+    let result = linux.bind(fd, address(source, 0), 16)
+    if result == 0: result = linux.connect(fd, address(here, r.port), 16) end
+    if result == -115:
+        let room = linux.bytes(8)
+        if linux.poll(fd, room, 4, 2000) > 0 and linux.get_option(fd, 1, 4, room) == 0:
+            result = -linux.u32(room, 0)
+        end
+    end
+    if result != 0: do lost(r, concat("cannot connect from ", source, ", Linux returned ", result)) end
+    if junk != "" and linux.send(fd, linux.cstring(junk), 0, count(junk), 16448) != count(junk):
+        do lost(r, "could not put the client's bytes on the connection")
+    end
+    do add(r.clients, fd)
+end
+
+func queue_clients(r):
+    for i in 0 until 6: do client(r, allowed, "junk-from-client\r\n") end
+    do client(r, denied, "junk\r\n")
+    do client(r, denied, "")
+end
+
+-- The first word of a sockaddr_in holds its family, port and IPv4 address.
+-- The peer's word is only available on the way OUT of accept4.
+func socket_result(r, call):
+    let n = call.number
+    if n == 288 and call.error == -4:
+        -- Connect only to the port this child actually bound.
+        for earlier in r.calls:
+            if earlier.number == 49 and earlier.result == 0 and earlier.a == call.a and earlier.value == linux.u64(address(here, r.port), 0):
+                do queue_clients(r)
+                return
+            end
+        end
+        do signal(r.pid, 15)
+    elif n == 288 and call.result >= 0:
+        call.value = peek(r, call.b)
+        r.accepted = r.accepted + 1
+    elif n == 49 and call.result == 0:
+        call.value = peek(r, call.b)
+    elif n == 54 and call.result == 0:
+        call.value = peek(r, call.d) & 4294967295
+    elif n == 35 and call.result == 0:
+        let sec = peek(r, call.a)
+        let nsec = peek(r, call.a + 8)
+        if sec > 0 and nsec >= 0 and nsec < 1000000000:
+            call.value = 1000000000
+        elif sec == 0 and nsec >= 0 and nsec < 1000000000:
+            call.value = nsec
+        else:
+            call.value = -1
+        end
+    end
+end
+
+func enter(r):
+    let b = r.regs
+    let n = linux.u64(b, 120)
+    if linux.u64(b, 80) != -38: do lost(r, "expected a system-call entry stop") end
+    let call = Call(n, linux.u64(b, 112), linux.u64(b, 104), linux.u64(b, 96), linux.u64(b, 56), "", "", -9999, 0, 0, 0)
+    do add(r.calls, call)
+    if n == 2: call.name = path_at(r, call.a) end
+    if n == 257 or n == 264 or n == 265 or n == 316: call.name = path_at(r, call.b) end
+    if n == 264 or n == 265 or n == 316: call.other = path_at(r, call.d) end
+    -- Once all clients have been served, stop at the next accept. The
+    -- ordinary signal stop below delivers SIGTERM to the helper.
+    if n == 288 and r.port != 0 and r.accepted == 8:
+        r.answers = client_answers(r)
+        if signal(r.pid, 15) != 0: do lost(r, "could not ask the helper to stop") end
+    end
+    -- Skip only the chosen call, by giving Linux an invalid orig_rax.
+    -- A short transfer, on the other hand, must really take place.
+    let what = operation(call, r.temp)
+    if r.fallback and not r.refused and what == "unnamed":
+        call.error = -95
+    elif r.error != 0 and not r.fired and what == r.fault:
+        call.error = r.error
+    elif r.short and n == 318 and call.b > 2:
+        call.limit = 2
+        do linux.put64(b, 104, 2)
+    elif r.short and what == "write" and call.c > 7:
+        call.limit = 7
+        do linux.put64(b, 96, 7)
+    end
+    if call.error != 0: do linux.put64(b, 120, -1) end
+    if call.error != 0 or call.limit != 0: do trace(r, 13, 0, buffer_address(b)) end
+    return call
+end
+
+func leave(r, call):
+    let b = r.regs
+    call.result = linux.u64(b, 80)
+    if call.error == 0 and linux.u64(b, 120) != call.number: do lost(r, "entry and exit were for different system calls") end
+    if call.error != 0:
+        if linux.u64(b, 120) != -1 or call.result != -38: do lost(r, "Linux did not skip the selected call") end
+        call.result = call.error
+        do linux.put64(b, 80, call.error)
+        do trace(r, 13, 0, buffer_address(b))
+        if call.error == -95: r.refused = true else: r.fired = true end
+    elif call.limit != 0:
+        -- Only the answer changes for the caller. In particular fwriter
+        -- subtracts the bytes it got from the count still in rsi or rdx.
+        do linux.put64(b, 104, call.b)
+        do linux.put64(b, 96, call.c)
+        do trace(r, 13, 0, buffer_address(b))
+    end
+    let what = operation(call, r.temp)
+    if (what == "temporary" or what == "unnamed") and call.result >= 0: r.temp = call.result end
+    if what == "close": r.temp = -1 end
+    if r.port != 0: do socket_result(r, call) end
+end
+
+-- The first syscall stop after the exec event is the EXIT of execve.
+-- A signal belongs to the child and never changes which stop comes next.
+func watch(r, program, args, input):
+    do start(r, program, args, input)
+    let inside = true
+    let call = Call(59, 0, 0, 0, 0, "", "", 0, 0, 0, 0)
+    let sig = 0
+    while true:
+        do trace(r, 24, 0, sig)
+        let stop = wait(r)
+        if stop == 0: return end
+        sig = 0
+        if stop == 133:
+            do trace(r, 12, 0, buffer_address(r.regs))
+            if inside:
+                if count(r.calls) == 0 and (linux.u64(r.regs, 120) != 59 or linux.u64(r.regs, 80) != 0):
+                    do lost(r, "the first system-call stop was not the return from execve")
+                end
+                do leave(r, call)
+            else:
+                if count(r.calls) >= 50000: do lost(r, concat("over 50000 calls in ", r.dir)) end
+                call = enter(r)
+            end
+            inside = not inside
+        elif stop == 1029:
+            do lost(r, "a program under check started another program")
+        else:
+            sig = stop & 255
+        end
+    end
+end
+
+func holds(r, name, wanted):
+    let got = linux.read_file(concat(r.dir, "/", name), count(wanted))
+    return got.0 == 0 and freeze(got.1) == wanted
+end
+
+-- Build each small program once. Like the Makefile, run only a copy of the
+-- committed seed and accept only its complete success answer in a new folder.
+func put(k, path, s):
+    let fd = linux.open(linux.cstring(path), 524481, 384)
+    if fd < 0 or linux.write_all(fd, linux.cstring(s), 0, count(s)) != 0 or linux.close(fd) != 0:
+        do cannot(k.work, concat("cannot write ", path))
+    end
+end
+
+func read(k, path):
+    let data = linux.read_file(path, 2097152)
+    if data.0 != 0: do cannot(k.work, concat("cannot read ", path, ", Linux returned ", data.0)) end
+    return freeze(data.1)
+end
+
+func executable(k, path):
+    if linux_syscall6(90, buffer_address(linux.cstring(path)), 448, 0, 0, 0, 0) != 0:
+        do cannot(k.work, concat("cannot make ", path, " executable"))
+    end
+end
+
+func build(k, name, units, source):
+    let r = new_run(k, name)
+    let b = new_buffer()
+    for unit in units:
+        let path = concat("lib/", unit, ".herb")
+        do extend(b, "-- part: ", path, "\n", read(k, concat(k.root, "/", path)), "\n")
+    end
+    do extend(b, "-- part: ", name, ".herb\n", source)
+    do put(k, concat(r.dir, "/source.herb"), freeze(b))
+    do watch(r, concat(k.work, "/seed"), new_array(string), "source.herb")
+    let path = concat(r.dir, "/a.out")
+    if r.ended != 0 or not holds(r, "out", "0\n") or not holds(r, "err", "") or not text.begins(read(k, path), "\x7fELF"):
+        do cannot(k.work, concat("the seed did not build ", name, ", see ", r.dir, "/err"))
+    end
+    do executable(k, path)
+    return path
+end
+
+-- Long enough for many seven-byte writes. Different neighbours on both
+-- sides of a cut make a skipped or repeated piece show up in the answer.
+func payload():
+    let b = new_buffer()
+    for i in 0 until 60: do extend(b, "line-", i, " ABCdef. ") end
+    return freeze(b)
+end
+
+func writer_source():
+    return concat("func preserve(seed):\n",
+        "    let b = new_buffer()\n    do append(b, 65)\n",
+        "    let xs = [seed]\n",
+        "    do fwriter(\"", payload(), "\")\n",
+        "    do append(b, 66)\n    do add(xs, seed + 1)\n",
+        "    let c = new_buffer()\n    do append(c, 67)\n",
+        "    return (freeze(b), get(xs, 0) + get(xs, 1), freeze(c))\nend\n",
+        "func main(): return preserve(20) end\n")
+end
+
+func save_source():
+    return concat("use file_io, files, linux\nfunc main():\n",
+        "    let s = \"", payload(), "\"\n",
+        "    if linux.argument(linux.arguments(), 1) == \"files\":\n",
+        "        do files.save(\"page\", s)\n        return\n    end\n",
+        "    let f = file_io.open(\"page\", 4096)\n",
+        "    let status = file_io.status(f)\n",
+        "    if status == 0: status = file_io.save(f, linux.cstring(s), count(s)) end\n",
+        "    if file_io.close(f) != 0 or status != 0: do process_exit(1) end\nend\n")
+end
+
+-- One small stand-in, four mistakes. A single write instead of a loop,
+-- stopping on EINTR, retrying a failed close, or leaving out the file sync.
+func broken_source():
+    return concat("use linux\nfunc main():\n",
+        "    let mistake = linux.argument(linux.arguments(), 1)\n",
+        "    let dir = linux_syscall6(257, -100, buffer_address(linux.cstring(\".\")), 589824, 0, 0, 0)\n",
+        "    let scratch = linux.bytes(8)\n",
+        "    let at = 0\n    while at < 8:\n",
+        "        let got = linux_syscall6(318, buffer_address(scratch) + at, 8 - at, 0, 0, 0, 0)\n",
+        "        if got <= 0: do process_exit(1) end\n        at = at + got\n    end\n",
+        "    let name = linux.cstring(\".herbert-save-broken.tmp\")\n",
+        "    let fd = linux_syscall6(257, dir, buffer_address(name), 655553, 420, 0, 0)\n",
+        "    let b = new_buffer()\n    do extend(b, \"", payload(), "\")\n",
+        "    let n = buffer_length(b)\n",
+        "    if mistake == \"short\" or mistake == \"interrupt\":\n",
+        "        let got = linux_syscall6(1, fd, buffer_address(b), n, 0, 0, 0)\n",
+        "        if got == -4: do process_exit(1) end\n",
+        "    else:\n        if linux.write_all(fd, b, 0, n) != 0: do process_exit(1) end\n    end\n",
+        "    if mistake != \"sync\": do linux_syscall6(74, fd, 0, 0, 0, 0, 0) end\n",
+        "    if linux.close(fd) == -4:\n",
+        "        do linux.close(fd)\n        do linux_syscall6(263, dir, buffer_address(name), 0, 0, 0, 0)\n",
+        "        do linux.close(dir)\n        do linux.die(\"compiler: output publication failed\\n\")\n    end\n",
+        "    let target = \"a.out\"\n    if mistake == \"sync\": target = \"page\" end\n",
+        "    do linux_syscall6(264, dir, buffer_address(name), dir, buffer_address(linux.cstring(target)), 0, 0)\n",
+        "    if mistake == \"sync\": do linux_syscall6(74, dir, 0, 0, 0, 0, 0) end\n",
+        "    do linux.close(dir)\n",
+        "    if mistake == \"stray\": do linux.close(dir) end\nend\n")
+end
+
+-- Read the log again independently of the choice of call to change. A
+-- descriptor number can be used again: files.save opens the old file to
+-- check its rights once more after closing the temporary. Every close
+-- consumes its descriptor, even when close itself returns an error.
+func publication(r, target, size, document):
+    let writer = target == "a.out"
+    let open_fds = [0: true, 1: true, 2: true]
+    let dir = -1
+    let temp = -1
+    let name = ""
+    let taken = ""
+    let random = 0
+    let next = 0
+    let partial_random = 0
+    let partial_writes = 0
+    let written = 0
+    let interrupted = false
+    let synced = false
+    let linked = false
+    let renamed = false
+    let directory_synced = false
+    let closes = 0
+    let directories = 0
+    let opens = 0
+    let failed_close = r.fault == "close"
+    if r.error != 0 and not r.fired: return concat("never gave ", r.error, " to ", r.fault) end
+    if r.fallback and not r.refused: return "never refused O_TMPFILE" end
+    for call in r.calls:
+        let n = call.number
+        let fd = call.a
+        let result = call.result
+        -- The compiler also gets random bytes for maps before opening ".".
+        if n == 318 and writer and dir >= 0 and result > 0:
+            if random > 0 and fd != next: return "getrandom did not continue where it stopped" end
+            next = fd + result
+            random = random + result
+            if call.limit == 2 and result <= 2 and result < call.b: partial_random = partial_random + 1 end
+        elif n == 2 or n == 257:
+            if n == 257: opens = opens + 1 end
+            if result >= 0: do set(open_fds, result, true) end
+            if result >= 0 and result == temp: temp = -1 end
+            let unnamed = n == 257 and (call.c & 4194304) != 0
+            if call.name == "." and not unnamed:
+                -- openat takes an int. Both a zero- and a sign-extended
+                -- AT_FDCWD (-100) give it the same low 32 bits.
+                if writer and (n != 257 or (fd & 4294967295) != ((-100) & 4294967295) or (call.c & 65536) == 0):
+                    return "did not open the current directory with openat"
+                end
+                if writer and call.error != 0 and opens != 1: return "missed the first openat" end
+                if result >= 0: dir = result end
+            elif n == 257 and (unnamed or temporary(call.name)):
+                if dir < 0 or fd != dir: return "did not open the temporary through the open directory" end
+                if unnamed:
+                    if writer or document or call.name != ".": return "unexpected O_TMPFILE" end
+                    if r.fallback and result == -95: continue end
+                    if result < 0: return concat("O_TMPFILE returned ", result) end
+                else:
+                    if (call.c & 192) != 192: return "opened the temporary without O_CREAT and O_EXCL" end
+                    if writer:
+                        if call.error != 0 and opens != 2: return "missed the second openat" end
+                        if call.d != 420: return "did not ask for mode 0644" end
+                        if random != 8: return "did not collect eight random bytes for the name" end
+                        if call.name == taken: return "used the name that was taken again" end
+                        if result == -17:
+                            taken = call.name
+                            random = 0
+                        end
+                    elif not text.begins(call.name, ".herbert-save-"):
+                        return "unexpected temporary name"
+                    elif not document and not r.fallback:
+                        return "did not use O_TMPFILE"
+                    end
+                    name = call.name
+                end
+                if result >= 0:
+                    if temp >= 0 or closes != 0: return "opened a second temporary" end
+                    temp = result
+                end
+            end
+        elif n == 1 and fd == temp and temp >= 0:
+            if closes != 0 or synced or linked or renamed: return "wrote after sync, close or publication" end
+            interrupted = result == -4
+            if result > 0:
+                written = written + result
+                if call.limit == 7 and result <= 7 and result < call.c: partial_writes = partial_writes + 1 end
+            end
+        elif n == 74 and fd == temp and temp >= 0:
+            if written != size: return "synced before writing all the bytes" end
+            if closes != 0 or linked or renamed: return "synced the temporary too late" end
+            if result == 0: synced = true end
+        elif n == 265:
+            if not synced or closes != 0: return "linked before sync or after close" end
+            if result != 0 or call.c != dir or call.name != concat("/proc/self/fd/", temp): return "did not link the open temporary" end
+            if not text.begins(call.other, ".herbert-save-") or not temporary(call.other): return "linked under the wrong name" end
+            name = call.other
+            linked = true
+        elif n == 3:
+            if not has(open_fds, fd):
+                if fd == temp: return "closed the temporary twice" end
+                return "closed a descriptor that was not open"
+            end
+            do remove(open_fds, fd)
+            if fd == temp and temp >= 0:
+                closes = closes + 1
+                if closes > 1: return "closed the temporary twice" end
+                if not synced: return "closed the temporary without syncing it" end
+                if result != 0 and not failed_close: return concat("close returned ", result) end
+            elif fd == dir and dir >= 0:
+                directories = directories + 1
+            end
+        elif n == 264 or n == 316:
+            if failed_close: return "tried to publish after a failed close" end
+            if not synced or closes != 1 or directories != 0 or renamed: return "rename out of order" end
+            if fd != dir or call.c != dir or call.name != name or call.other != target: return "renamed the wrong file" end
+            if result == 0: renamed = true end
+        elif n == 74 and fd == dir and dir >= 0:
+            if not renamed or directories != 0: return "synced the directory out of order" end
+            if result == 0: directory_synced = true end
+        end
+    end
+    if interrupted: return "did not retry the interrupted write" end
+    if writer:
+        let expected = 2
+        if r.fault == "directory" or r.fault == "temporary": expected = 3 end
+        if opens != expected: return concat("expected ", expected, " openat calls, saw ", opens) end
+        if r.short and partial_random < 2: return "fewer than two short getrandom calls" end
+    elif linked != (not document and not r.fallback):
+        return "wrong linkat path for this save"
+    end
+    if r.short and partial_writes < 4: return "fewer than four short writes" end
+    if closes != 1 or directories != 1: return concat("temporary closed ", closes, " times, directory ", directories) end
+    if not failed_close and not renamed: return "no successful rename" end
+    if document and not directory_synced: return "did not sync the directory after renaming" end
+    return ""
+end
+
+func check_file(r, target, bytes, document, output):
+    let why = publication(r, target, count(bytes), document)
+    if why != "": return why end
+    let status = 0
+    let error = ""
+    if r.fault == "close":
+        status = 1
+        output = ""
+        error = "compiler: output publication failed\n"
+        bytes = "old\n"
+    end
+    if r.ended != status: return concat("expected status ", status, ", got ", r.ended) end
+    if not holds(r, "out", output): return "wrong standard output" end
+    if not holds(r, "err", error): return "wrong standard error" end
+    if not holds(r, target, bytes): return concat("wrong bytes in ", target) end
+    for name in files.names(r.dir):
+        if temporary(name): return concat("left ", name) end
+    end
+    return ""
+end
+
+func writer_run(k, program, name, fault, error, short):
+    let r = new_run(k, name)
+    r.fault = fault
+    r.error = error
+    r.short = short
+    do put(k, concat(r.dir, "/a.out"), "old\n")
+    do watch(r, program, new_array(string), "/dev/null")
+    return check_file(r, "a.out", payload(), false, "(\"AB\", 41, \"C\")\n")
+end
+
+func writers(k, writer):
+    do tally(k, "fwriter with short writes and short random reads", writer_run(k, writer, "short", "", 0, true), "")
+    for fault in ["directory", "temporary", "getrandom", "write", "fsync", "rename"]:
+        do tally(k, concat("fwriter interrupted once at ", fault), writer_run(k, writer, fault, fault, -4, false), "")
+    end
+    do tally(k, "a temporary name taken once", writer_run(k, writer, "taken", "temporary", -17, false), "")
+    for error in [-4, -5]:
+        do tally(k, concat("fwriter close returns ", error), writer_run(k, writer, concat("close", error), "close", error, false), "")
+    end
+    -- The same source compiled twice, once with short transfers. Compare
+    -- the complete images as well as checking the marker and call order.
+    let r = new_run(k, "compiler")
+    r.short = true
+    do watch(r, concat(k.work, "/seed"), new_array(string), concat(k.work, "/writer/source.herb"))
+    do tally(k, "the compiler publishes the same ELF with short transfers", check_file(r, "a.out", read(k, writer), false, "0\n"), "")
+end
+
+func saves(k, program):
+    for how in ["unnamed", "named", "document"]:
+        for which in ["new", "old"]:
+            let name = concat(how, "-", which)
+            let r = new_run(k, name)
+            r.fallback = how == "named"
+            r.short = true
+            r.fault = "write"
+            r.error = -4
+            let unit = "files"
+            if how == "document": unit = "file_io" end
+            if which == "old": do put(k, concat(r.dir, "/page"), "old\n") end
+            do watch(r, program, [unit], "/dev/null")
+            do tally(k, concat(unit, ".save ", name, " with interrupted and short writes"), check_file(r, "page", payload(), how == "document", ""), "")
+        end
+    end
+end
+
+func planted_files(k, program):
+    let findings = ["synced before writing all the bytes", "did not retry the interrupted write", "closed the temporary twice", "closed the temporary without syncing it", "closed a descriptor that was not open"]
+    for i, mistake in ["short", "interrupt", "twice", "sync", "stray"]:
+        let r = new_run(k, concat("broken-", mistake))
+        let target = "a.out"
+        if mistake == "sync": target = "page" end
+        do put(k, concat(r.dir, "/", target), "old\n")
+        r.short = mistake == "short" or mistake == "sync"
+        if mistake == "interrupt" or mistake == "sync": r.fault = "write" end
+        if mistake == "twice": r.fault = "close" end
+        if r.fault != "": r.error = -4 end
+        do watch(r, program, [mistake], "/dev/null")
+        let why = check_file(r, target, payload(), mistake == "sync", "")
+        -- A failed stand-in must have reached its mistake. In particular
+        -- the unsynced save publishes all the bytes and looks successful.
+        let bytes = "old\n"
+        let status = 1
+        if mistake == "short":
+            bytes = slice(payload(), 0, 7)
+            status = 0
+        elif mistake == "sync" or mistake == "stray":
+            bytes = payload()
+            status = 0
+        end
+        if r.ended != status or not holds(r, target, bytes): why = "the stand-in did not produce the intended fault" end
+        do tally(k, concat("notice the planted fault: ", get(findings, i)), why, get(findings, i))
+    end
+end
+
+func refusal(k, name, args):
+    let r = new_run(k, name)
+    do watch(r, k.helper, args, "/dev/null")
+    for call in r.calls:
+        if call.number == 41: return "made a socket" end
+    end
+    let error = linux.read_file(concat(r.dir, "/err"), 4096)
+    if r.ended != 2 or not holds(r, "out", "") or error.0 != 0 or error.2 == 0:
+        return concat("expected a reason on standard error and status 2, got status ", r.ended)
+    end
+    return ""
+end
+
+func refusals(k):
+    do tally(k, "no allowed address", refusal(k, "few", [here, "47750"]), "")
+    do tally(k, "five allowed addresses", refusal(k, "many", [here, "47750", allowed, allowed, allowed, allowed, allowed]), "")
+    do tally(k, "bad IPv4 address", refusal(k, "address", [here, "47750", "127.77.0.256"]), "")
+    for port in ["0", "70000"]:
+        do tally(k, concat("bad port ", port), refusal(k, port, [here, port, allowed]), "")
+    end
+end
+
+-- A close with unread input can give ECONNRESET to the sender. No byte
+-- may be lost or added, and the next read must still reach EOF. The silent
+-- refused client must get plain EOF, without even that reset.
+func received(fd, expected, sent):
+    let b = linux.bytes(151)
+    let used = 0
+    let reset = false
+    while used < 151:
+        let n = linux.receive(fd, b, used, 151 - used, 64)
+        if n == -11 and linux.poll(fd, linux.bytes(8), 1, 1000) > 0: continue end
+        if n == 0: return text.of(b, 0, used) == expected end
+        if n == -104 and sent and not reset:
+            reset = true
+        elif n < 0 or reset:
+            return false
+        else:
+            used = used + n
+        end
+    end
+    return false
+end
+
+func socket_read(n): return n == 0 or n == 17 or n == 19 or n == 45 or n == 47 or n == 299 end
+
+-- Each open and accept starts a new use of a number. Scope's helper
+-- handles just one connection at a time. The next accept must find the
+-- previous one closed, even when both get the same number.
+func service(r):
+    let listener = -1
+    let peer = -1
+    let file = -1
+    let reuse = false
+    let bound = false
+    let listening = false
+    let interrupted = false
+    let paused = false
+    let served = 0
+    let sends = 0
+    for call in r.calls:
+        let n = call.number
+        let fd = call.a
+        let result = call.result
+        if n == 41:
+            if listener != -1 or result < 0: return "expected one listening socket" end
+            listener = result
+        elif n == 54 and fd == listener and call.b == 1 and call.c == 2:
+            reuse = result == 0 and call.value == 1
+        elif n == 49:
+            if fd != listener or not reuse: return "did not set SO_REUSEADDR before bind" end
+            if result != 0 or call.value != linux.u64(address(here, r.port), 0): return "did not bind to the given address and port" end
+            bound = true
+        elif n == 50:
+            listening = bound and fd == listener and result == 0
+        elif n == 35 and interrupted and served == 0 and call.value >= 100000000:
+            paused = true
+        elif n == 288:
+            if not listening or fd != listener or peer >= 0: return "accepted out of turn" end
+            if call.d != 526336: return "accept4 lacked SOCK_NONBLOCK or SOCK_CLOEXEC, or had extra flags" end
+            if not interrupted:
+                if result != -4 or call.error != -4: return "the first accept was not interrupted" end
+                interrupted = true
+            elif not paused:
+                return "no pause after the interrupted accept"
+            elif served < 8:
+                if result < 0: return concat("accept4 returned ", result) end
+                let source = allowed
+                if served >= 6: source = denied end
+                if (call.value & 65535) != 2 or ((call.value >> 32) & 4294967295) != linux.u32(address(source, 0), 4):
+                    return "accepted a different peer"
+                end
+                peer = result
+                sends = 0
+            elif result >= 0:
+                return "an extra connection was accepted"
+            end
+        elif n == 2 or n == 257:
+            if result >= 0 and (call.name == "STAT" or call.name == "MEMINFO" or (listener == -1 and call.name == "/proc/self/cmdline")): file = result end
+        elif socket_read(n):
+            if fd == listener or fd == peer: return "read from a socket" end
+            if fd != file or file < 0: return "read outside the argument and figures files" end
+        elif n == 44 or n == 1 or n == 20 or n == 46 or n == 307:
+            if peer < 0 or fd != peer or served >= 6: return "sent bytes to the wrong descriptor" end
+            if n != 44 or call.d != 16448: return "did not use sendto with MSG_DONTWAIT and MSG_NOSIGNAL" end
+            if call.c != count(reply) or result != count(reply): return "did not send one whole line" end
+            sends = sends + 1
+        elif n == 3:
+            if fd == file and file >= 0:
+                file = -1
+            elif fd == peer and peer >= 0:
+                if result != 0: return "failed to close a connection" end
+                if (served < 6 and sends != 1) or (served >= 6 and sends != 0): return concat("client ", served, " had ", sends, " sends") end
+                served = served + 1
+                peer = -1
+            else:
+                return "an extra close"
+            end
+        end
+    end
+    if not r.fired or served != 8 or peer >= 0: return concat("expected eight closed connections after EINTR, saw ", served) end
+    if r.ended != -15 or not holds(r, "out", "") or not holds(r, "err", ""): return "did not stop quietly by SIGTERM" end
+    return r.answers
+end
+
+-- Read the sixth reply while the helper is still up and the first five
+-- clients have read nothing. Only then read the first client's line.
+func client_answers(r):
+    if count(r.clients) != 8: return "did not connect eight clients" end
+    if not received(get(r.clients, 5), reply, true): return "the client after those that stalled did not get the whole reply" end
+    if not received(get(r.clients, 0), reply, true): return "the first client did not get its whole reply when it read later" end
+    for i in 6 until 8:
+        if not received(get(r.clients, i), "", i == 6): return "a refused client did not get an empty end of stream" end
+    end
+    return ""
+end
+
+-- Let the helper claim the port itself. Only EADDRINUSE at bind tries
+-- another, so a concurrent check cannot take a port between probe and use.
+func serve(k, program, name):
+    for port in 47750 until 47800:
+        let r = new_run(k, concat(name, "-", port))
+        r.port = port
+        r.fault = "accept"
+        r.error = -4
+        do put(k, concat(r.dir, "/STAT"), "cpu 10 2 3 20 5 4 1 5\n")
+        do put(k, concat(r.dir, "/MEMINFO"), "MemTotal: 4096 kB\nMemAvailable: 1024 kB\n")
+        do watch(r, program, ["--test", "STAT", "MEMINFO", here, concat(port), allowed], "/dev/null")
+        let busy = false
+        for call in r.calls:
+            if call.number == 49 and call.result == -98: busy = true end
+        end
+        for fd in r.clients: do linux.close(fd) end
+        if not busy: return service(r) end
+    end
+    do cannot(k.work, "no free port from 47750 through 47799")
+end
+
+-- Plant one read in a private copy, keeping the same listener, replies
+-- and flags. The check must find the read itself, even if all bytes agree.
+func reading_server(k):
+    let source = read(k, concat(k.root, "/examples/scope_helper.herb"))
+    let start = "func helper_answer(h, fd):"
+    let planted = text.replace(source, start, concat(start, "\n    do linux.read(fd, h.one, 0, 1)"))
+    if source == planted: do cannot(k.work, "cannot plant a read in the helper's answer") end
+    return build(k, "reader", ["linux", "text", "net", "figures"], planted)
+end
+
+func main():
+    let args = linux.arguments()
+    for i in 1 until 4:
+        let arg = linux.argument(args, i)
+        if linux.argument_count(args) != 4 or not text.begins(arg, "/") or has(arg, "\n"):
+            do cannot("", "give ROOT HELPER UNDER as absolute paths without line breaks")
+        end
+    end
+    let own = folder.own(linux.argument(args, 3), "herbert-syscalls")
+    if own.0 != 0: do cannot("", concat("cannot make a private folder, Linux returned ", own.0)) end
+    let k = Checks(linux.argument(args, 1), linux.argument(args, 2), own.1, 0, 0)
+    let seed = concat(k.work, "/seed")
+    do put(k, seed, read(k, concat(k.root, "/bootstrap/seed/gen1.seed")))
+    do executable(k, seed)
+    let writer = build(k, "writer", new_array(string), writer_source())
+    let saver = build(k, "saver", ["linux", "text", "sha256", "files", "file_io"], save_source())
+    let broken = build(k, "broken", ["linux"], broken_source())
+    let reader = reading_server(k)
+    do writers(k, writer)
+    do saves(k, saver)
+    do planted_files(k, broken)
+    do refusals(k)
+    do tally(k, "Scope's helper serves only allowed clients without reading", serve(k, k.helper, "helper"), "")
+    do tally(k, "notice a server that reads", serve(k, reader, "reading"), "read from a socket")
+    if k.failed != 0:
+        do print(k.total, " system-call checks, ", k.total - k.failed, " gave their answers, ", k.failed, " did not")
+        do stderr_write(concat("what the run left is in ", k.work, "\n"))
+        do process_exit(1)
+    end
+    if folder.delete(own.3, linux.cstring(own.2)) != 0: do cannot(k.work, "cannot remove the check's folder") end
+    do linux.close(own.3)
+    do print(k.total, " system-call checks, ", k.total, " gave their answers")
+end

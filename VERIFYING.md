@@ -17,6 +17,7 @@ none of them would notice.
 | `make hands` | Notes, Rundown, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
+| `make syscalls` | how `fwriter` handles short transfers, interruptions, a name taken once and a failed close, when both libraries sync a save, and which calls Scope's helper makes on each socket | `checks/syscalls.herb` |
 | `make player` | the everyday programs' command lines; snake, countdown and prompter used at a terminal, and the terminal left as it was, with nothing running behind; the sizes Scope shows, however large | `checks/player.herb` |
 | `make learn` | every named file, command, answer, refusal, conversation and drawn page in [docs/LEARN.md](docs/LEARN.md), in order, on a terminal and a hidden display of its own | `checks/learn.herb` |
 
@@ -88,6 +89,9 @@ passed or not.
 - A user who is not the administrator: some files must refuse. Umask 022, 002 or 077.
 - `$TMPDIR`, if set, absolute and without a line break, on a file system that keeps ACLs and allows a position past 8
   GiB. `/proc`, `/dev/full`, `/dev/ptmx`, inotify and seccomp filters.
+- `make syscalls` needs `ptrace` of a child that asks for it (`PTRACE_TRACEME`), and a file system under
+  `$TMPDIR` that lets it create and link an unnamed file (`O_TMPFILE`). It also makes Linux refuse that open once
+  to exercise the other way of saving. A container that blocks tracing cannot run this check.
 - The usual 8 MiB stack: the cases at the compiler's nesting limit hold its use of the stack only there.
 - No hard core limit of 0: every program is started with a core limit of one byte, so that a crash goes to no crash
   reporter (0 still sends it), and a plain `ulimit -c 0` makes that impossible.
@@ -100,12 +104,11 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
 
 ## What nothing here would notice
 
-- **`fwriter`, the code that writes `a.out`:** a write or a read of random bytes cut short, a call interrupted once
-  and not every time, a temporary name taken once, a temporary closed twice or opened without `O_EXCL`, its flags and
-  mode, the registers it must give back (rbx, r12, r13). Such slips have passed every check. An accidental one changes
-  the compiler's own bytes, and `make reseed` refuses it; one made on purpose comes in by a staged bootstrap, and then
-  nothing holds it. **Before `fwriter`'s code changes, write a check that cuts its writes short.**
-- **A fault in the language's own `==`:** `make check`, `cli`, `seeds` and `player` compare with it, so they see no
+- **`fwriter`, the code that writes `a.out`:** damage to the registers it must give back (rbx, r12, r13) that leaves
+  the caller's answer intact. `make syscalls` checks that answer, the bytes published, creation with `O_CREAT | O_EXCL`
+  and mode 0644, sync before close and rename, and one close each of the temporary and the folder. It does not
+  check every other flag or how hard a name is to guess.
+- **A fault in the language's own `==`:** `make check`, `cli`, `seeds`, `syscalls` and `player` compare with it, so they see no
   better than the seed that built them. The runner has a loop of its own, and its cases hold `==` on long strings.
 - **Anything drawn**, so look at it: where a click puts the cursor, Scope's rows, snake's colours and board, countdown's
   figures.
@@ -119,8 +122,9 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
 - **Notes' clipboard:** its request counting at the exact 16-bit edges, refusals read only after 65,536 requests, a
   paste whose question the display itself holds back.
 - **Scope:** its real helper, and malformed one-line replies (cases hold the verdicts).
-- **Scope's helper:** the flags of each accept and send, that a connection is never read, an accept interrupted by a
-  signal, the command lines it refuses.
+- **Scope's helper:** refusals beyond the counts, bad address and ports `make syscalls` tries. It watches the
+  flags of each accept and send in `--test` mode and checks that no socket is read, even when clients send
+  bytes first. It makes the first `accept4` return `EINTR`. It does not try every way a connection can break.
 - **Snake:** its speeds, WASD, a window made narrower, a full board.
 - **The terminal's window, in `lib/terminal.herb`:** a program started in the background, one asked to halt while it does
   not wait for a key, a terminal that goes away, or that takes more than 20 ms to read what gives the window back while
@@ -159,9 +163,11 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   suke programs nothing builds: the compiler refuses them (ERR 404).
 - **The runner:** a program wrong in its first byte, or the marker `1`, taken for good. A program starts with signals
   ignored or not as the runner was.
-- **`lib/fault.herb`** fails every call it names alike, never only the second, and cannot make an answer slow or
-  short: that an interrupted call or a short read or write then ends with the right bytes is not held, nor that the
-  filter stops a program that calls Linux the 32-bit way.
+- **`lib/fault.herb`** fails every call it names alike. Whether it stops the 32-bit way of calling Linux is not
+  checked. A call made slow, or one interruption or short transfer outside the paths watched by `make syscalls`,
+  can still go unseen. That check cuts short `fwriter`'s random reads and writes and the writes of `files.save`
+  and `file_io.save`. It sees the file sync before publication in both saves, and the folder sync afterwards in
+  `file_io.save`.
 - `folder.delete` stopping at a mount; the word counter's message for input it cannot read; what `make program` refuses
   ([docs/BUILDING.md](docs/BUILDING.md)); `make reseed` on the real checkout.
 - **The `herbert` command:** what it leaves when it is itself stopped half way; a disk that is really full, or knows no
