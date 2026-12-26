@@ -1,0 +1,508 @@
+use linux, sha256
+
+-- Checksums and what TLS builds on them: SHA-256, SHA-384 and SHA-512 (FIPS
+-- 180-4), HMAC (RFC 2104), HKDF (RFC 5869) with TLS 1.3's labels (RFC 8446
+-- 7.1), the PRF of TLS 1.2 (RFC 5246 5), and random bytes for keys. Requires
+-- lib/linux.herb and lib/sha256.herb; no main.
+--
+--   let h = hash.new(384)
+--   do hash.update(h, b, 0, 100)          take bytes in, as often as wanted
+--   do hash.peek(h, out, 0)            the checksum of all so far, 48 bytes
+--
+--   let m = hash.new_hmac(256)
+--   do hash.hkdf_extract(m, salt, 0, 32, secret, 0, 32, early, 0)
+--   do hash.hkdf_expand_label(m, early, 0, "derived", empty, 0, 32, next, 0, 32)
+--
+-- A span is a buffer, the place it starts and how many bytes it has. One that
+-- does not lie inside its buffer stops the program, and so does a label too
+-- long, more bytes asked than a standard allows, or a checksum kept in the Hash
+-- of an Hmac: nothing here can fail because of what came from outside, but for
+-- hash.secret_random, which says so. Kinds are 256, 384 and 512, and a checksum has
+-- an eighth as many bytes: 32, 48, 64.
+--
+-- Three slips in the calling code are not noticed:
+--   - a secret shorter than a checksum, given to hash.hkdf_expand or to
+--     hash.hkdf_expand_label. They take no length for it, so the bytes behind it are
+--     read as its end. In TLS, let one place choose the Hmac by the cipher
+--     suite, and make every secret with that Hmac.
+--   - a buffer of the Hmac itself (m.sum, m.a, m.text) given as an input.
+--   - hash.secret_random called with do, which throws its answer away.
+--
+-- What is worked out may be put over what it was worked out from: a key, a
+-- secret, a message, a context. One case cannot be, and stops the program:
+-- `out` over the info of hash.hkdf_expand or over the seed of prf12, which are read
+-- again for every part of the answer.
+--
+-- A Hash and an Hmac are made once (hash.new, hash.new_hmac) and used for ever:
+-- nothing else here takes memory. Every hmac_, hkdf_ and prf12 call works in
+-- the Hmac's own Hash and buffers and writes over what was there. So a checksum
+-- that runs on between such calls, as TLS's transcript does, needs a Hash of its
+-- own, made with hash.new.
+--
+-- Nothing is wiped. The last key, xored with a fixed byte, and the last checksum
+-- stay in the Hmac; so may the end of a key or a message that was longer than a
+-- checksum, and the end of what a Hash took in, until later calls write there.
+--
+-- The names of the standards are kept where they are short: W, H, K, a to h,
+-- T1, T2, Ch, Maj. Their words of 64 bits are Herbert's numbers as they are:
+-- + goes round at 2^64 as FIPS 180-4 2.2.2 wants, >> brings in zeros, and that
+-- a number from 2^63 up shows as one below zero changes none of its bits.
+
+-- kind: 256, 384 or 512. block: how many bytes a block has, 64 or 128. k, w and
+-- h: the standard's constants K, its schedule W and its hash value H, under the
+-- names lib/sha256.herb has for them, so that its sha256.block works on a Hash.
+-- first: H(0). kept: H put by while hash.peek works. rest: the bytes taken in
+-- that do not fill a block yet. total: how many were taken in, or -1 after an
+-- Hmac has worked in this Hash (hash.begun). last: the padded end of the
+-- message, a block or two.
+record Hash:
+    kind: int
+    block: int
+    k: array(int)
+    w: array(int)
+    h: array(int)
+    first: array(int)
+    kept: array(int)
+    rest: buffer
+    total: int
+    last: buffer
+end
+
+-- hash: the Hash all is worked out with. inner and outer: the key xored with
+-- ipad and with opad, a block each. sum: the last HMAC worked out. a: A(i) of
+-- the PRF. text: a label, or a whole HkdfLabel. one: a single byte. Every hmac_,
+-- hkdf_ and prf12 call writes over them, hash too: keep nothing in them.
+record Hmac:
+    kind: int
+    hash: Hash
+    inner: buffer
+    outer: buffer
+    sum: buffer
+    a: buffer
+    text: buffer
+    one: buffer
+end
+
+-- ---------------------------------------------------------------- FIPS 180-4
+
+-- Add the words of a line of the standard, hex digits with blanks between, to a.
+func words(a, line):
+    let word = 0
+    for c in line:
+        if c == ' ':
+            do add(a, word)
+            word = 0
+        elif c <= '9':
+            word = (word << 4) | (c - '0')
+        else:
+            word = (word << 4) | (c - 'a' + 10)
+        end
+    end
+    do add(a, word)
+end
+
+-- 4.2.3, the constants K of SHA-384 and SHA-512, line for line as printed there.
+func constants():
+    let k = new_array(int)
+    do words(k, "428a2f98d728ae22 7137449123ef65cd b5c0fbcfec4d3b2f e9b5dba58189dbbc")
+    do words(k, "3956c25bf348b538 59f111f1b605d019 923f82a4af194f9b ab1c5ed5da6d8118")
+    do words(k, "d807aa98a3030242 12835b0145706fbe 243185be4ee4b28c 550c7dc3d5ffb4e2")
+    do words(k, "72be5d74f27b896f 80deb1fe3b1696b1 9bdc06a725c71235 c19bf174cf692694")
+    do words(k, "e49b69c19ef14ad2 efbe4786384f25e3 0fc19dc68b8cd5b5 240ca1cc77ac9c65")
+    do words(k, "2de92c6f592b0275 4a7484aa6ea6e483 5cb0a9dcbd41fbd4 76f988da831153b5")
+    do words(k, "983e5152ee66dfab a831c66d2db43210 b00327c898fb213f bf597fc7beef0ee4")
+    do words(k, "c6e00bf33da88fc2 d5a79147930aa725 06ca6351e003826f 142929670a0e6e70")
+    do words(k, "27b70a8546d22ffc 2e1b21385c26c926 4d2c6dfc5ac42aed 53380d139d95b3df")
+    do words(k, "650a73548baf63de 766a0abb3c77b2a8 81c2c92e47edaee6 92722c851482353b")
+    do words(k, "a2bfe8a14cf10364 a81a664bbc423001 c24b8b70d0f89791 c76c51a30654be30")
+    do words(k, "d192e819d6ef5218 d69906245565a910 f40e35855771202a 106aa07032bbd1b8")
+    do words(k, "19a4c116b8d2d0c8 1e376c085141ab53 2748774cdf8eeb99 34b0bcb5e19b48a8")
+    do words(k, "391c0cb3c5c95a63 4ed8aa4ae3418acb 5b9cca4f7763e373 682e6ff3d6b2b8a3")
+    do words(k, "748f82ee5defb2fc 78a5636f43172f60 84c87814a1f0ab72 8cc702081a6439ec")
+    do words(k, "90befffa23631e28 a4506cebde82bde9 bef9a3f7b2c67915 c67178f2e372532b")
+    do words(k, "ca273eceea26619c d186b8c721c0c207 eada7dd6cde0eb1e f57d4f7fee6ed178")
+    do words(k, "06f067aa72176fba 0a637dc5a2c898a6 113f9804bef90dae 1b710b35131c471b")
+    do words(k, "28db77f523047d84 32caab7b40c72493 3c9ebe0a15c9bebc 431d67c49c100d4c")
+    do words(k, "4cc5d4becb3e42b6 597f299cfc657e2a 5fcb6fab3ad6faec 6c44198c4a475817")
+    return k
+end
+
+-- A Hash of kind 256, 384 or 512, begun and ready to take bytes in.
+func new(kind):
+    let first = new_array(int)
+    let last = linux.bytes(256)
+    if kind == 256:
+        let s = sha256.new()
+        do sha256.start(s)
+        return Hash(256, 64, s.k, s.w, s.h, slice(s.h, 0, 8), slice(s.h, 0, 8), linux.bytes(64), 0, last)
+    elif kind == 384:
+        -- 5.3.4
+        do words(first, "cbbb9d5dc1059ed8 629a292a367cd507 9159015a3070dd17 152fecd8f70e5939")
+        do words(first, "67332667ffc00b31 8eb44a8768581511 db0c2e0d64f98fa7 47b5481dbefa4fa4")
+    elif kind == 512:
+        -- 5.3.5
+        do words(first, "6a09e667f3bcc908 bb67ae8584caa73b 3c6ef372fe94f82b a54ff53a5f1d36f1")
+        do words(first, "510e527fade682d1 9b05688c2b3e6c1f 1f83d9abfb41bd6b 5be0cd19137e2179")
+    else:
+        do linux.die("hash.new: the kinds are 256, 384 and 512\n")
+    end
+    let k = constants()
+    return Hash(kind, 128, k, slice(k, 0, 80), slice(first, 0, 8), first, slice(first, 0, 8), linux.bytes(128), 0, last)
+end
+
+-- How many bytes a checksum of h has, a Hash or an Hmac: 32, 48 or 64.
+func size(h): return floor(h.kind / 8) end
+
+-- 3.2 (4), ROTR n(x): x turned right by n places, n from 1 to 63.
+func turn(x, n): return (x >> n) | (x << (64 - n)) end
+
+-- 4.1.3, the six functions (4.8) to (4.13).
+func ch(x, y, z): return (x & y) ^ ((~x) & z) end
+func maj(x, y, z): return (x & y) ^ (x & z) ^ (y & z) end
+func big0(x): return turn(x, 28) ^ turn(x, 34) ^ turn(x, 39) end
+func big1(x): return turn(x, 14) ^ turn(x, 18) ^ turn(x, 41) end
+func small0(x): return turn(x, 1) ^ turn(x, 8) ^ (x >> 7) end
+func small1(x): return turn(x, 19) ^ turn(x, 61) ^ (x >> 6) end
+
+-- 5.2.2: the 64-bit word at p of b, its first byte the highest.
+func word(b, p):
+    let word = 0
+    for i in p until p + 8: word = (word << 8) | buffer_get(b, i) end
+    return word
+end
+
+-- 6.4.2, for one block, the 128 bytes of data at at: H(i-1) in s.h becomes H(i).
+func block512(s, data, at):
+    let k = s.k
+    let w = s.w
+    let sum = s.h
+    -- 1. The message schedule W.
+    for t in 0 until 16: do set(w, t, word(data, at + 8 * t)) end
+    for t in 16 until 80:
+        do set(w, t, small1(get(w, t - 2)) + get(w, t - 7) + small0(get(w, t - 15)) + get(w, t - 16))
+    end
+    -- 2. The eight working variables.
+    let a = get(sum, 0)
+    let b = get(sum, 1)
+    let c = get(sum, 2)
+    let d = get(sum, 3)
+    let e = get(sum, 4)
+    let f = get(sum, 5)
+    let g = get(sum, 6)
+    let h = get(sum, 7)
+    -- 3. The eighty rounds.
+    for t in 0 until 80:
+        let t1 = h + big1(e) + ch(e, f, g) + get(k, t) + get(w, t)
+        let t2 = big0(a) + maj(a, b, c)
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    end
+    -- 4. H(i).
+    do set(sum, 0, a + get(sum, 0))
+    do set(sum, 1, b + get(sum, 1))
+    do set(sum, 2, c + get(sum, 2))
+    do set(sum, 3, d + get(sum, 3))
+    do set(sum, 4, e + get(sum, 4))
+    do set(sum, 5, f + get(sum, 5))
+    do set(sum, 6, g + get(sum, 6))
+    do set(sum, 7, h + get(sum, 7))
+end
+
+-- One block, by 6.2.2 for SHA-256 and by 6.4.2 for the other two: 6.5 has
+-- SHA-384 as SHA-512 with another H(0) and a shorter answer. 6.2.2 stands in
+-- lib/sha256.herb, its four steps in order: sha256.block, with the functions of
+-- 4.1.2 written out in it, the constants of 4.2.2 in sha256.new and the H(0) of
+-- 5.3.3 in sha256.start.
+func block(h, b, at):
+    if h.kind == 256: do sha256.block(h, b, at) else: do block512(h, b, at) end
+end
+
+-- Put the eight words of from into to.
+func copy(to, from):
+    for i in 0 until 8: do set(to, i, get(from, i)) end
+end
+
+-- Begin anew: H is H(0) (5.3) and nothing was taken in.
+func start(h):
+    do copy(h.h, h.first)
+    h.total = 0
+end
+
+-- Stop the program when h is an Hmac's own Hash and the Hmac has worked in it
+-- since hash.start: what was taken in before that is gone.
+func begun(h):
+    if h.total < 0: do linux.die("hash.herb: an Hmac has used its own Hash since hash.start; keep a running checksum in a Hash of its own (hash.new)\n") end
+end
+
+-- Take in the count bytes of b at at. Whole blocks are worked in at once (5.2),
+-- what is left over waits in h.rest.
+func update(h, b, at, count):
+    do linux.require_range(b, at, count)
+    do begun(h)
+    let waiting = h.total % h.block
+    h.total = h.total + count
+    if waiting > 0:
+        let part = h.block - waiting
+        if count < part: part = count end
+        do buffer_copy(h.rest, waiting, b, at, part)
+        if waiting + part < h.block: return end
+        do block(h, h.rest, 0)
+        at = at + part
+        count = count - part
+    end
+    while count >= h.block:
+        do block(h, b, at)
+        at = at + h.block
+        count = count - h.block
+    end
+    do buffer_copy(h.rest, 0, b, at, count)
+end
+
+-- Put the checksum of all the bytes taken in so far into out at oat. h goes on
+-- as if it had not been asked: more can be taken in, and it can be asked again.
+func peek(h, out, oat):
+    do linux.require_range(out, oat, size(h))
+    do begun(h)
+    -- 5.1, the padding: the bytes that wait, a byte 128 (the bit "1" and seven
+    -- zeros), zeros, and at the very end the message's length in bits, a number
+    -- of 8 bytes for SHA-256 and of 16 for the others, in as few blocks as hold
+    -- that. The first 8 of the 16 are always 0: it would take 2^61 bytes,
+    -- thousands of years of them, for one to be anything else.
+    let last = h.last
+    let waiting = h.total % h.block
+    let size = h.block
+    if waiting + 1 + floor(h.block / 8) > h.block: size = 2 * h.block end
+    do buffer_copy(last, 0, h.rest, 0, waiting)
+    do buffer_set(last, waiting, 128)
+    for i in waiting + 1 until size - 8: do buffer_set(last, i, 0) end
+    let bits = h.total * 8
+    for i in 0 until 8: do buffer_set(last, size - 1 - i, ((bits >> (8 * i)) & 255)) end
+    do copy(h.kept, h.h)
+    do block(h, last, 0)
+    if size > h.block: do block(h, last, h.block) end
+    -- 6.2.2 and 6.4.2, the end: the words of H one after another, each with its
+    -- highest byte first; of SHA-384 (6.5) the first six.
+    let wide = floor(h.block / 16)
+    for i in 0 until size(h):
+        do buffer_set(out, oat + i, ((get(h.h, floor(i / wide)) >> (8 * (wide - 1 - i % wide))) & 255))
+    end
+    do copy(h.h, h.kept)
+end
+
+-- Put the checksum of the count bytes of b at at into out at oat.
+func of(h, b, at, count, out, oat):
+    do start(h)
+    do update(h, b, at, count)
+    do peek(h, out, oat)
+end
+
+-- Whether two spans of count bytes are the same. Every byte is looked at
+-- whatever is found, so the time it takes does not tell where they differ. To
+-- compare no bytes at all proves nothing: for a count of 0 it is false.
+func same(a, aat, b, bat, count):
+    do linux.require_range(a, aat, count)
+    do linux.require_range(b, bat, count)
+    let differ = 0
+    for i in 0 until count: differ = differ | (buffer_get(a, aat + i) ^ buffer_get(b, bat + i)) end
+    return count > 0 and differ == 0
+end
+
+-- ------------------------------------------------------------ HMAC, RFC 2104
+
+-- An Hmac of kind 256, 384 or 512, for all the functions from here on.
+func new_hmac(kind):
+    let h = new(kind)
+    return Hmac(kind, h, linux.bytes(h.block), linux.bytes(h.block), linux.bytes(64), linux.bytes(64), linux.bytes(514), linux.bytes(1))
+end
+
+-- RFC 2104 2, steps (1), (2) and (5): the key filled up with zeros to a block, a
+-- key longer than a block being its checksum instead; and that xored with ipad,
+-- the byte 0x36, and with opad, the byte 0x5c. All that uses an Hmac comes by
+-- here first: from now on m.hash holds no checksum of the caller's.
+func hmac_key(m, key, kat, klen):
+    do linux.require_range(key, kat, klen)
+    if klen > m.hash.block:
+        do of(m.hash, key, kat, klen, m.sum, 0)
+        key = m.sum
+        kat = 0
+        klen = size(m)
+    end
+    for i in 0 until m.hash.block:
+        let byte = 0
+        if i < klen: byte = buffer_get(key, kat + i) end
+        do buffer_set(m.inner, i, byte ^ 54)
+        do buffer_set(m.outer, i, byte ^ 92)
+    end
+    m.hash.total = -1
+end
+
+-- Step (3): begin an HMAC under the key of hash.hmac_key. Its text is then taken in
+-- with hash.update(m.hash, ...).
+func hmac_start(m):
+    do start(m.hash)
+    do update(m.hash, m.inner, 0, m.hash.block)
+end
+
+-- Steps (4), (6) and (7): the HMAC of what was taken in, into m.sum.
+func hmac_end(m):
+    do peek(m.hash, m.sum, 0)
+    do start(m.hash)
+    do update(m.hash, m.outer, 0, m.hash.block)
+    do update(m.hash, m.sum, 0, size(m))
+    do peek(m.hash, m.sum, 0)
+    m.hash.total = -1
+end
+
+-- Put the HMAC of the count bytes of b at at, under the klen bytes of key at
+-- kat, into out at oat.
+func hmac_of(m, key, kat, klen, b, at, count, out, oat):
+    do linux.require_range(out, oat, size(m))
+    do hmac_key(m, key, kat, klen)
+    do hmac_start(m)
+    do update(m.hash, b, at, count)
+    do hmac_end(m)
+    do buffer_copy(out, oat, m.sum, 0, size(m))
+end
+
+-- Stop the program when out lies over a span that is read again after the first
+-- bytes of out are written. Two names may stand for one buffer, so it is the
+-- addresses that are compared.
+func hmac_apart(b, at, count, out, oat, olen):
+    let from = buffer_address(b) + at
+    let to = buffer_address(out) + oat
+    if count > 0 and olen > 0 and from < to + olen and to < from + count:
+        do linux.die("hash.herb: out lies over the info or the seed it is worked out from\n")
+    end
+end
+
+-- ------------------------------------------------------------ HKDF, RFC 5869
+
+-- 2.2, HKDF-Extract: PRK = HMAC-Hash(salt, IKM), into out at oat. No salt
+-- (slen 0) is the same as one of zeros: the key of an HMAC is filled up with
+-- them.
+func hkdf_extract(m, salt, sat, slen, ikm, iat, ilen, out, oat):
+    do hmac_of(m, salt, sat, slen, ikm, iat, ilen, out, oat)
+end
+
+-- 2.3, HKDF-Expand: olen bytes into out at oat. prk is one checksum of m long,
+-- hash.size(m) bytes, whatever kind it was made with: a shorter one is not
+-- noticed, and the bytes behind it are read as its end.
+func hkdf_expand(m, prk, pat, info, iat, ilen, out, oat, olen):
+    let size = size(m)
+    if olen > 255 * size: do linux.die("hkdf_expand: at most 255 checksums of bytes can be asked for (RFC 5869 2.3)\n") end
+    do linux.require_range(info, iat, ilen)
+    do linux.require_range(out, oat, olen)
+    do hmac_apart(info, iat, ilen, out, oat, olen)
+    do hmac_key(m, prk, pat, size)
+    -- T(i) = HMAC-Hash(PRK, T(i-1) | info | i), T(0) being empty. m.sum has T(i-1).
+    let done = 0
+    let i = 1
+    while done < olen:
+        do hmac_start(m)
+        if i > 1: do update(m.hash, m.sum, 0, size) end
+        do update(m.hash, info, iat, ilen)
+        do buffer_set(m.one, 0, i)
+        do update(m.hash, m.one, 0, 1)
+        do hmac_end(m)
+        let part = olen - done
+        if part > size: part = size end
+        do buffer_copy(out, oat + done, m.sum, 0, part)
+        done = done + part
+        i = i + 1
+    end
+end
+
+-- Write the text s into m.text at at, and give the place after it.
+func hkdf_text(m, at, s):
+    do linux.put_text(m.text, at, s)
+    return at + count(s)
+end
+
+-- RFC 8446 7.1, HKDF-Expand-Label: olen bytes into out at oat. label is without
+-- the "tls13 " that the standard puts in front, 1 to 249 bytes; the context has
+-- at most 255. Derive-Secret of the same section is this with the transcript's
+-- checksum as the context and olen one checksum. The secret is one checksum of m
+-- long, as for hash.hkdf_expand: a shorter one is not noticed.
+func hkdf_expand_label(m, secret, sat, label, context, cat, clen, out, oat, olen):
+    if count(label) < 1 or count(label) > 249: do linux.die("hkdf_expand_label: a label has 1 to 249 bytes\n") end
+    if clen > 255: do linux.die("hkdf_expand_label: a context has at most 255 bytes\n") end
+    if olen > 255 * size(m): do linux.die("hkdf_expand_label: at most 255 checksums of bytes can be asked for\n") end
+    do linux.require_range(context, cat, clen)
+    do linux.require_range(out, oat, olen)
+    -- struct HkdfLabel: the length asked for in two bytes, high byte first; the
+    -- label and the context, each behind a byte that says how long it is.
+    let info = m.text
+    do buffer_set(info, 0, floor(olen / 256))
+    do buffer_set(info, 1, olen % 256)
+    do buffer_set(info, 2, 6 + count(label))
+    let at = hkdf_text(m, 3, "tls13 ")
+    at = hkdf_text(m, at, label)
+    do buffer_set(info, at, clen)
+    do buffer_copy(info, at + 1, context, cat, clen)
+    do hkdf_expand(m, secret, sat, info, 0, at + 1 + clen, out, oat, olen)
+end
+
+-- ----------------------------------------------- the PRF of TLS 1.2, RFC 5246
+
+-- 5: PRF(secret, label, seed) = P_hash(secret, label + seed), olen bytes of it
+-- into out at oat. label is a text of at most 255 bytes.
+func prf12(m, secret, sat, slen, label, seed, dat, dlen, out, oat, olen):
+    let size = size(m)
+    if count(label) > 255: do linux.die("prf12: a label has at most 255 bytes\n") end
+    do linux.require_range(seed, dat, dlen)
+    do linux.require_range(out, oat, olen)
+    do hmac_apart(seed, dat, dlen, out, oat, olen)
+    do hmac_key(m, secret, sat, slen)
+    let named = hkdf_text(m, 0, label)
+    let done = 0
+    while done < olen:
+        -- A(i) = HMAC_hash(secret, A(i-1)), A(0) being label + seed.
+        do hmac_start(m)
+        if done == 0:
+            do update(m.hash, m.text, 0, named)
+            do update(m.hash, seed, dat, dlen)
+        else:
+            do update(m.hash, m.a, 0, size)
+        end
+        do hmac_end(m)
+        do buffer_copy(m.a, 0, m.sum, 0, size)
+        -- The next part of the answer: HMAC_hash(secret, A(i) + label + seed).
+        do hmac_start(m)
+        do update(m.hash, m.a, 0, size)
+        do update(m.hash, m.text, 0, named)
+        do update(m.hash, seed, dat, dlen)
+        do hmac_end(m)
+        let part = olen - done
+        if part > size: part = size end
+        do buffer_copy(out, oat + done, m.sum, 0, part)
+        done = done + part
+    end
+end
+
+-- --------------------------------------------------------------- random bytes
+
+-- Fill the count bytes of b at at with random bytes fit for keys, from Linux's
+-- getrandom (call 318; man 2 getrandom), which waits, once after the computer
+-- starts, until it has gathered enough chance. True when all of them are filled.
+-- False when Linux gives none: the span must then not be used, so never call it
+-- with do, which throws the answer away.
+func secret_random(b, at, count):
+    do linux.require_range(b, at, count)
+    while count > 0:
+        let got = linux_syscall6(318, buffer_address(b) + at, count, 0, 0, 0, 0)
+        if got > 0:
+            at = at + got
+            count = count - got
+        elif got != 0 - 4:
+            -- -4 is EINTR: a signal came before any byte did, so it asks again.
+            return false
+        end
+    end
+    return true
+end

@@ -1,0 +1,774 @@
+use linux
+
+-- aead.herb: sealing bytes under a key, and opening them again. What is sealed cannot be read without the key, and a
+-- change to any byte of it, or of the bytes that go beside it in the clear (the "aad"), is found before a byte is given
+-- out. Three ciphers, those of TLS 1.3 and of its strict 1.2:
+--   kind 20    ChaCha20-Poly1305   RFC 8439; key 32 bytes
+--   kind 128   AES-128-GCM         FIPS 197 with NIST SP 800-38D; key 16 bytes
+--   kind 256   AES-256-GCM         the same; key 32 bytes
+-- Requires linux.herb; no main. An Aead (aead.new(), once) holds all the room there will ever be: nothing below it
+-- takes heap.
+--
+--   let a = aead.new()
+--   do aead.key(a, 20, key, 0)
+--   do aead.seal(a, nonce, 0, head, 0, 5, b, 0, n)            b holds the n bytes and room for the 16 of the tag
+--   let good = aead.open(a, nonce, 0, head, 0, 5, b, 0, n + 16)
+--
+-- A NONCE (12 bytes) IS USED ONCE FOR A KEY, ever. Of two messages sealed under one key and one nonce, whoever knows
+-- one can read the other, and with AES-GCM forge more. This unit cannot see a nonce come back: who calls it counts them
+-- (RFC 8446 5.3).
+--
+-- WHERE NONCE AND AAD LIE is free, in b too: every call reads them before it changes a byte. But sealing changes what
+-- it covers: an aad among the n bytes is sealed with them, and the 16 behind them become the tag, whatever stood there.
+-- What is sealed so opens only with copies of nonce and aad as they were. In a TLS record both lie outside.
+--
+-- WHAT LEAKS. How long a call takes tells the kind, the two lengths, and whether the tag was right: none is a secret.
+-- It does not tell the key or the bytes: no secret number ever chooses a place in a table, or a way through an `if`, or
+-- is divided. AES is mostly done with tables, and those tell the key to another program on the same computer, by what
+-- they leave in the processor's cache. So there is no table here: AES is worked out in bits, four blocks side by side,
+-- and that costs AES-GCM about a third of its speed. All this rests on the processor taking the same time for every
+-- multiplication, shift and sum, whatever the numbers, as those of today do.
+--
+-- WHAT STAYS in an Aead until a later call writes over it, or until the program ends: the keys, some of the last
+-- stream, the end (63 bytes at most) of the last message opened, and after a refused one the tag that would have been
+-- right. No call gives any of it out, and nobody else is to read it out of the record: that tag is all a forger lacks.
+--
+-- An int has 64 bits, the standards' words 32. `>>` brings in zeros; `+` and `*` go round past 64 bits.
+
+-- kind: 0 until there is a key. rounds: Nr of FIPS 197, 10 or 14.
+-- start: the 16 words a ChaCha20 block starts from (RFC 8439 2.3); 13 to 15, the nonce, serve AES as well.
+-- keys: the round keys of AES, eight slices each. words: the same as FIPS 197 5.2 numbers them, w[0] to w[59].
+-- h: the hash key H of GCM in four words. r, s: the two halves of the one-time key of Poly1305, r in five parts.
+-- sum: the tag so far. state: the block, or four, in work. spare: 64 bytes for an end that fills no block.
+record Aead:
+    kind: int
+    rounds: int
+    start: array(int)
+    keys: array(int)
+    words: array(int)
+    h: array(int)
+    r: array(int)
+    s: array(int)
+    sum: array(int)
+    state: array(int)
+    spare: buffer
+    tag: buffer
+end
+
+func room(size):
+    let a = new_array(int)
+    for i in 0 until size: do add(a, 0) end
+    return a
+end
+
+func new():
+    let start = room(16)
+    let keys = room(120)
+    let words = room(60)
+    let state = room(16)
+    let spare = linux.bytes(64)
+    let tag = linux.bytes(16)
+    return Aead(0, 0, start, keys, words, room(4), room(5), room(4), room(5), state, spare, tag)
+end
+
+-- Takes the key at key[kat..]. The Aead keeps what it needs of it, so the caller may write over it.
+func key(a, kind, key, kat):
+    if kind != 20 and kind != 128 and kind != 256: do linux.die("aead.key: the kinds are 20, 128 and 256\n") end
+    if kind == 128:
+        do linux.require_range(key, kat, 16)
+        do aes_key(a, key, kat, 4)
+    else:
+        do linux.require_range(key, kat, 32)
+        if kind == 256: do aes_key(a, key, kat, 8) else: do chacha_key(a, key, kat) end
+    end
+    a.kind = kind
+end
+
+-- Seals the count bytes of b from at where they stand, and puts the tag in the 16 bytes behind them.
+-- RFC 8439 2.8, chacha20_aead_encrypt; SP 800-38D 7.1, Algorithm 4 (GCM-AE).
+func seal(a, nonce, nat, aad, aat, alen, b, at, count):
+    do fits(a, count, 0)
+    do linux.require_range(b, at, count)
+    do linux.require_range(b, at, count + 16)
+    do start(a, nonce, nat, aad, aat, alen)
+    do crypt(a, b, at, count)
+    do tag(a, alen, b, at, count)
+    do buffer_copy(b, at + count, a.tag, 0, 16)
+end
+
+-- Opens the count bytes of b from at, the last 16 of them the tag. True: the tag was right, and the count - 16 before
+-- it are plain. False: it was not (or count is too small to hold one), and nothing in b was touched.
+-- RFC 8439 2.8 (the end of it: decryption); SP 800-38D 7.2, Algorithm 5 (GCM-AD).
+func open(a, nonce, nat, aad, aat, alen, b, at, count):
+    do fits(a, count, 16)
+    do linux.require_range(b, at, count)
+    do start(a, nonce, nat, aad, aat, alen)
+    if count < 16: return false end
+    let size = count - 16
+    do tag(a, alen, b, at, size)
+    -- Every byte is looked at, wherever the first wrong one is.
+    let differ = 0
+    for i in 0 until 16: differ = differ | (buffer_get(a.tag, i) ^ buffer_get(b, at + size + i)) end
+    if differ != 0: return false end
+    do crypt(a, b, at, size)
+    return true
+end
+
+-- Stops when count, less the bytes of the tag in it, is more than one nonce may seal: past that the counter of the
+-- blocks, 32 bits, comes round to numbers used already, and the stream with it. RFC 8439 2.8, P_MAX: 2^38 - 64 bytes;
+-- SP 800-38D 5.2.1.1: 2^39 - 256 bits, which is 2^36 - 32 bytes.
+func fits(a, count, tag):
+    let most = 68719476704
+    if a.kind == 20: most = 274877906880 end
+    if count > most + tag: do linux.die("aead: more bytes than one nonce may seal: seal them in parts\n") end
+end
+
+-- What sealing and opening begin with: the nonce is kept, and the aad goes into the tag. It is all read before a byte
+-- of b changes, so both may lie in b too (see the top).
+func start(a, nonce, nat, aad, aat, alen):
+    if a.kind == 0: do linux.die("aead: there is no key yet: aead.key comes first\n") end
+    do linux.require_range(nonce, nat, 12)
+    do linux.require_range(aad, aat, alen)
+    for i in 0 until 3: do set(a.start, 13 + i, linux.u32(nonce, nat + 4 * i)) end
+    for i in 0 until 5: do set(a.sum, i, 0) end
+    if a.kind == 20: do poly_key(a) end
+    do take(a, aad, aat, alen)
+end
+
+-- Turns plain bytes into sealed ones, and sealed into plain: both are an exclusive or with the same stream of bytes,
+-- made 64 at a time from the key, the nonce and a counter. RFC 8439 2.4.1, counter from 1; SP 800-38D 6.5, Algorithm 3
+-- (GCTR), counter from inc32(J0) = 2. The counter does not come round: aead.fits has seen to that.
+func crypt(a, b, at, count):
+    let done = 0
+    while count - done >= 64:
+        do stream(a, floor(done / 64), b, at + done)
+        done = done + 64
+    end
+    if done == count: return end
+    do buffer_copy(a.spare, 0, b, at + done, count - done)
+    do stream(a, floor(done / 64), a.spare, 0)
+    do buffer_copy(b, at + done, a.spare, 0, count - done)
+end
+
+-- Stretch n (from 0) of the stream, 64 bytes, over the 64 bytes of b from at.
+func stream(a, n, b, at):
+    if a.kind == 20:
+        do chacha_block(a, 1 + n)
+        do chacha_xor(a.state, b, at)
+    else:
+        do aes_blocks(a, 2 + 4 * n)
+        do aes_xor(a.state, b, at)
+    end
+end
+
+-- Takes a span into the tag, filled up with zeros to whole blocks of 16 bytes: pad16 of RFC 8439 2.8, and the 0^u and
+-- 0^v of SP 800-38D 7.1, step 4.
+func take(a, b, at, count):
+    let whole = count - (count & 15)
+    do take_blocks(a, b, at, whole)
+    if whole == count: return end
+    for i in 0 until 16: do buffer_set(a.spare, i, 0) end
+    do buffer_copy(a.spare, 0, b, at + whole, count - whole)
+    do take_blocks(a, a.spare, 0, 16)
+end
+
+func take_blocks(a, b, at, count):
+    if a.kind == 20: do poly_blocks(a, b, at, count, 1) else: do ghash_blocks(a, b, at, count) end
+end
+
+-- Ends the tag, into a.tag: the sealed bytes, one block with the two lengths, and the last step. RFC 8439 2.8: lengths
+-- in bytes, low byte first. SP 800-38D 7.1, steps 5 and 6: in bits, high byte first.
+func tag(a, alen, b, at, count):
+    do take(a, b, at, count)
+    let l = a.spare
+    if a.kind == 20:
+        do linux.put64(l, 0, alen)
+        do linux.put64(l, 8, count)
+        do poly_blocks(a, l, 0, 16, 1)
+        do poly_end(a)
+    else:
+        do put_high(l, 0, ((alen * 8) >> 32))
+        do put_high(l, 4, alen * 8)
+        do put_high(l, 8, ((count * 8) >> 32))
+        do put_high(l, 12, count * 8)
+        do ghash_blocks(a, l, 0, 16)
+        do gcm_end(a)
+    end
+end
+
+-- The low 32 bits of v in 4 bytes, and 4 bytes as a word, high byte first. (linux.put32 and linux.u32: low byte first.)
+func put_high(b, at, v):
+    for i in 0 until 4: do buffer_set(b, at + i, (v >> (24 - 8 * i)) & 255) end
+end
+
+func high(b, at):
+    let half = (buffer_get(b, at) << 8) | buffer_get(b, at + 1)
+    return (half << 16) | (buffer_get(b, at + 2) << 8) | buffer_get(b, at + 3)
+end
+
+-- ---- ChaCha20: RFC 8439 2.1 to 2.4 ----
+
+-- RFC 8439 2.3: words 0 to 3 are "expand 32-byte k", 4 to 11 the key, 12 the counter, 13 to 15 the nonce.
+func chacha_key(a, key, kat):
+    do set(a.start, 0, 1634760805)
+    do set(a.start, 1, 857760878)
+    do set(a.start, 2, 2036477234)
+    do set(a.start, 3, 1797285236)
+    for i in 0 until 8: do set(a.start, 4 + i, linux.u32(key, kat + 4 * i)) end
+end
+
+-- RFC 8439 2.3.1, chacha20_block, into a.state as 16 words of 32 bits. One line below is one line of the quarter round
+-- (2.1): a += b; d ^= a; d <<<= 16. The high half of an int is left to fill with rubbish and cut away (& low) before a
+-- turn. The turn: a word times 2^32 + 1 is that word twice, side by side, so its turn left by 16 is the low half of
+-- that shifted right by 32 - 16. Hence 16, 20, 24 and 25 for the standard's 16, 12, 8 and 7.
+func chacha_block(a, counter):
+    let start = a.start
+    do set(start, 12, counter & 4294967295)
+    let low = 4294967295
+    let twice = 4294967297
+    let x0 = get(start, 0)
+    let x1 = get(start, 1)
+    let x2 = get(start, 2)
+    let x3 = get(start, 3)
+    let x4 = get(start, 4)
+    let x5 = get(start, 5)
+    let x6 = get(start, 6)
+    let x7 = get(start, 7)
+    let x8 = get(start, 8)
+    let x9 = get(start, 9)
+    let x10 = get(start, 10)
+    let x11 = get(start, 11)
+    let x12 = get(start, 12)
+    let x13 = get(start, 13)
+    let x14 = get(start, 14)
+    let x15 = get(start, 15)
+    for round in 0 until 10:
+        -- down the columns of the 4 by 4 words
+        -- Qround(state, 0, 4, 8, 12)
+        x0 = x0 + x4        x12 = (((x12 ^ x0) & low) * twice) >> 16
+        x8 = x8 + x12       x4 = (((x4 ^ x8) & low) * twice) >> 20
+        x0 = x0 + x4        x12 = (((x12 ^ x0) & low) * twice) >> 24
+        x8 = x8 + x12       x4 = (((x4 ^ x8) & low) * twice) >> 25
+        -- Qround(state, 1, 5, 9, 13)
+        x1 = x1 + x5        x13 = (((x13 ^ x1) & low) * twice) >> 16
+        x9 = x9 + x13       x5 = (((x5 ^ x9) & low) * twice) >> 20
+        x1 = x1 + x5        x13 = (((x13 ^ x1) & low) * twice) >> 24
+        x9 = x9 + x13       x5 = (((x5 ^ x9) & low) * twice) >> 25
+        -- Qround(state, 2, 6, 10, 14)
+        x2 = x2 + x6        x14 = (((x14 ^ x2) & low) * twice) >> 16
+        x10 = x10 + x14     x6 = (((x6 ^ x10) & low) * twice) >> 20
+        x2 = x2 + x6        x14 = (((x14 ^ x2) & low) * twice) >> 24
+        x10 = x10 + x14     x6 = (((x6 ^ x10) & low) * twice) >> 25
+        -- Qround(state, 3, 7, 11, 15)
+        x3 = x3 + x7        x15 = (((x15 ^ x3) & low) * twice) >> 16
+        x11 = x11 + x15     x7 = (((x7 ^ x11) & low) * twice) >> 20
+        x3 = x3 + x7        x15 = (((x15 ^ x3) & low) * twice) >> 24
+        x11 = x11 + x15     x7 = (((x7 ^ x11) & low) * twice) >> 25
+        -- and down its diagonals
+        -- Qround(state, 0, 5, 10, 15)
+        x0 = x0 + x5        x15 = (((x15 ^ x0) & low) * twice) >> 16
+        x10 = x10 + x15     x5 = (((x5 ^ x10) & low) * twice) >> 20
+        x0 = x0 + x5        x15 = (((x15 ^ x0) & low) * twice) >> 24
+        x10 = x10 + x15     x5 = (((x5 ^ x10) & low) * twice) >> 25
+        -- Qround(state, 1, 6, 11, 12)
+        x1 = x1 + x6        x12 = (((x12 ^ x1) & low) * twice) >> 16
+        x11 = x11 + x12     x6 = (((x6 ^ x11) & low) * twice) >> 20
+        x1 = x1 + x6        x12 = (((x12 ^ x1) & low) * twice) >> 24
+        x11 = x11 + x12     x6 = (((x6 ^ x11) & low) * twice) >> 25
+        -- Qround(state, 2, 7, 8, 13)
+        x2 = x2 + x7        x13 = (((x13 ^ x2) & low) * twice) >> 16
+        x8 = x8 + x13       x7 = (((x7 ^ x8) & low) * twice) >> 20
+        x2 = x2 + x7        x13 = (((x13 ^ x2) & low) * twice) >> 24
+        x8 = x8 + x13       x7 = (((x7 ^ x8) & low) * twice) >> 25
+        -- Qround(state, 3, 4, 9, 14)
+        x3 = x3 + x4        x14 = (((x14 ^ x3) & low) * twice) >> 16
+        x9 = x9 + x14       x4 = (((x4 ^ x9) & low) * twice) >> 20
+        x3 = x3 + x4        x14 = (((x14 ^ x3) & low) * twice) >> 24
+        x9 = x9 + x14       x4 = (((x4 ^ x9) & low) * twice) >> 25
+    end
+    let state = a.state
+    do set(state, 0, (x0 + get(start, 0)) & low)
+    do set(state, 1, (x1 + get(start, 1)) & low)
+    do set(state, 2, (x2 + get(start, 2)) & low)
+    do set(state, 3, (x3 + get(start, 3)) & low)
+    do set(state, 4, (x4 + get(start, 4)) & low)
+    do set(state, 5, (x5 + get(start, 5)) & low)
+    do set(state, 6, (x6 + get(start, 6)) & low)
+    do set(state, 7, (x7 + get(start, 7)) & low)
+    do set(state, 8, (x8 + get(start, 8)) & low)
+    do set(state, 9, (x9 + get(start, 9)) & low)
+    do set(state, 10, (x10 + get(start, 10)) & low)
+    do set(state, 11, (x11 + get(start, 11)) & low)
+    do set(state, 12, (x12 + get(start, 12)) & low)
+    do set(state, 13, (x13 + get(start, 13)) & low)
+    do set(state, 14, (x14 + get(start, 14)) & low)
+    do set(state, 15, (x15 + get(start, 15)) & low)
+end
+
+-- RFC 8439 2.4.1: the block, its words low byte first, over 64 bytes.
+func chacha_xor(state, b, at):
+    for i in 0 until 16:
+        let word = get(state, i)
+        let p = at + 4 * i
+        do buffer_set(b, p, buffer_get(b, p) ^ (word & 255))
+        do buffer_set(b, p + 1, buffer_get(b, p + 1) ^ ((word >> 8) & 255))
+        do buffer_set(b, p + 2, buffer_get(b, p + 2) ^ ((word >> 16) & 255))
+        do buffer_set(b, p + 3, buffer_get(b, p + 3) ^ (word >> 24))
+    end
+end
+
+-- ---- Poly1305: RFC 8439 2.5 and 2.6 ----
+
+-- RFC 8439 2.6, poly1305_key_gen: the first 32 bytes of the block with counter 0, r and then s.
+func poly_key(a):
+    do chacha_block(a, 0)
+    let k = a.state
+    do poly_set(a, get(k, 0) | (get(k, 1) << 32), get(k, 2) | (get(k, 3) << 32))
+    for i in 0 until 4: do set(a.s, i, get(k, 4 + i)) end
+end
+
+-- r, given as two words of 64 bits, clamped (2.5: 22 of its bits are made 0) and cut into five parts of 26 bits, the
+-- lowest first: r = r0 + r1 2^26 + r2 2^52 + r3 2^78 + r4 2^104. A product of two parts then has 52 bits, and there is
+-- room in an int to add up all that belong together.
+func poly_set(a, r0, r1):
+    let part = 67108863
+    let lo = r0 & 1152921487695413247
+    let hi = r1 & 1152921487695413244
+    do set(a.r, 0, lo & part)
+    do set(a.r, 1, (lo >> 26) & part)
+    do set(a.r, 2, ((lo >> 52) | (hi << 12)) & part)
+    do set(a.r, 3, (hi >> 14) & part)
+    do set(a.r, 4, (hi >> 40))
+end
+
+-- The loop of poly1305_mac (RFC 8439 2.5.1) for the whole blocks of 16 bytes in count: a = (a + n) * r mod 2^130 - 5,
+-- where n is the block as a number, low byte first, with top (1) put above it as its bit 2^128.
+-- What passes 2^130 comes back at the bottom times 5, for 2^130 is 5 mod 2^130 - 5: hence t1 to t4, 5 times r1 to r4.
+-- Sizes: a part of `a` is below 2^26 + 2^6 before n is added and below 2^27 + 2^6 after; r's are below 2^26, the t's
+-- below 5 * 2^26; so a d, five products, is below 21 * (2^27 + 2^6) * 2^26 and with its carry below 2^58.
+func poly_blocks(a, b, at, count, top):
+    let part = 67108863
+    let r0 = get(a.r, 0)
+    let r1 = get(a.r, 1)
+    let r2 = get(a.r, 2)
+    let r3 = get(a.r, 3)
+    let r4 = get(a.r, 4)
+    let t1 = r1 * 5
+    let t2 = r2 * 5
+    let t3 = r3 * 5
+    let t4 = r4 * 5
+    let a0 = get(a.sum, 0)
+    let a1 = get(a.sum, 1)
+    let a2 = get(a.sum, 2)
+    let a3 = get(a.sum, 3)
+    let a4 = get(a.sum, 4)
+    let end_at = at + count
+    while at < end_at:
+        -- a += n
+        let lo = low8(b, at)
+        let hi = low8(b, at + 8)
+        a0 = a0 + (lo & part)
+        a1 = a1 + ((lo >> 26) & part)
+        a2 = a2 + (((lo >> 52) | (hi << 12)) & part)
+        a3 = a3 + ((hi >> 14) & part)
+        a4 = a4 + ((hi >> 40) | (top << 24))
+        -- a = a * r: the sums of all products of one weight
+        let d0 = a0 * r0 + a1 * t4 + a2 * t3 + a3 * t2 + a4 * t1
+        let d1 = a0 * r1 + a1 * r0 + a2 * t4 + a3 * t3 + a4 * t2
+        let d2 = a0 * r2 + a1 * r1 + a2 * r0 + a3 * t4 + a4 * t3
+        let d3 = a0 * r3 + a1 * r2 + a2 * r1 + a3 * r0 + a4 * t4
+        let d4 = a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1 + a4 * r0
+        -- what is above 26 bits goes on to the next part, and from the last to the first, times 5
+        d1 = d1 + (d0 >> 26)
+        d2 = d2 + (d1 >> 26)
+        d3 = d3 + (d2 >> 26)
+        d4 = d4 + (d3 >> 26)
+        a0 = (d0 & part) + (d4 >> 26) * 5
+        a1 = (d1 & part) + (a0 >> 26)
+        a0 = a0 & part
+        a2 = d2 & part
+        a3 = d3 & part
+        a4 = d4 & part
+        at = at + 16
+    end
+    do set(a.sum, 0, a0)
+    do set(a.sum, 1, a1)
+    do set(a.sum, 2, a2)
+    do set(a.sum, 3, a3)
+    do set(a.sum, 4, a4)
+end
+
+-- 8 bytes as a number, low byte first; and 4.
+func low8(b, at): return low4(b, at) | (low4(b, at + 4) << 32) end
+
+func low4(b, at):
+    let half = buffer_get(b, at) | (buffer_get(b, at + 1) << 8)
+    return half | (buffer_get(b, at + 2) << 16) | (buffer_get(b, at + 3) << 24)
+end
+
+-- The end of poly1305_mac (RFC 8439 2.5.1): a mod 2^130 - 5, plus s, and the low 16 bytes of that into a.tag.
+func poly_end(a):
+    let part = 67108863
+    let sum = a.sum
+    -- Carry until every part has 26 bits: twice round, for the first can leave one more to carry in a0.
+    for pass in 0 until 2:
+        for i in 0 until 4:
+            do set(sum, i + 1, get(sum, i + 1) + (get(sum, i) >> 26))
+            do set(sum, i, get(sum, i) & part)
+        end
+        do set(sum, 0, get(sum, 0) + (get(sum, 4) >> 26) * 5)
+        do set(sum, 4, get(sum, 4) & part)
+    end
+    -- Now a is below 2^130. It is 2^130 - 5 or more just when a + 5 reaches 2^130, and then a mod 2^130 - 5 is a + 5
+    -- less that 2^130. `reached` is 1 or 0, `take` all ones or none: both are worked out and one taken, with no `if`.
+    let g0 = get(sum, 0) + 5
+    let g1 = get(sum, 1) + (g0 >> 26)
+    let g2 = get(sum, 2) + (g1 >> 26)
+    let g3 = get(sum, 3) + (g2 >> 26)
+    let g4 = get(sum, 4) + (g3 >> 26)
+    let reached = (g4 >> 26)
+    let take = 0 - reached
+    let a0 = (get(sum, 0) & (~take)) | (g0 & part & take)
+    let a1 = (get(sum, 1) & (~take)) | (g1 & part & take)
+    let a2 = (get(sum, 2) & (~take)) | (g2 & part & take)
+    let a3 = (get(sum, 3) & (~take)) | (g3 & part & take)
+    let a4 = (get(sum, 4) & (~take)) | (g4 & part & take)
+    -- The low 128 bits as four words of 32, and s added to them, word by word with the carry.
+    let low = 4294967295
+    let w0 = ((a0 | (a1 << 26)) & low) + get(a.s, 0)
+    let w1 = (((a1 >> 6) | (a2 << 20)) & low) + get(a.s, 1) + (w0 >> 32)
+    let w2 = (((a2 >> 12) | (a3 << 14)) & low) + get(a.s, 2) + (w1 >> 32)
+    let w3 = (((a3 >> 18) | (a4 << 8)) & low) + get(a.s, 3) + (w2 >> 32)
+    do linux.put32(a.tag, 0, w0)
+    do linux.put32(a.tag, 4, w1)
+    do linux.put32(a.tag, 8, w2)
+    do linux.put32(a.tag, 12, w3)
+end
+
+-- ---- AES: FIPS 197, the cipher (5.1) and its key expansion (5.2) ----
+--
+-- Four blocks go through together, cut into slices: slice k, one int, holds bit k (1 << k) of all 64 bytes. The byte in
+-- row r and column c of block m (FIPS 197 3.4: byte r + 4c of the block) has its bits at place 16r + 4m + c. So an int
+-- has four rows of 16 bits, a row four blocks of 4 bits, a block its four columns; one `^` or `&` works on 64 bytes.
+
+-- The eight slices of what stands in state 0 to 7 as bytes, and back again: bit k of byte j in word i changes places
+-- with bit i of byte j in word k. The words before it: word c + 4 (m & 1) holds column c of blocks m and m + 2, byte 2r
+-- that of the first and byte 2r + 1 that of the second.
+func aes_turn(state):
+    for i in 0 until 4: do aes_swap(state, 2 * i, 2 * i + 1, 1, 6148914691236517205) end  -- 0x5555555555555555
+    for i in 0 until 2:
+        do aes_swap(state, 4 * i, 4 * i + 2, 2, 3689348814741910323)  -- 0x3333333333333333
+        do aes_swap(state, 4 * i + 1, 4 * i + 3, 2, 3689348814741910323)
+    end
+    for i in 0 until 4: do aes_swap(state, i, i + 4, 4, 1085102592571150095) end  -- 0x0f0f0f0f0f0f0f0f
+end
+
+-- The bits of word i under mask << n change places with those of word j under mask.
+func aes_swap(state, i, j, n, mask):
+    let x = get(state, i)
+    let y = get(state, j)
+    let differ = ((x >> n) ^ y) & mask
+    do set(state, i, x ^ (differ << n))
+    do set(state, j, y ^ differ)
+end
+
+-- The four bytes of a word (the lowest is row 0) with an empty byte above each: 0x33221100 gives 0x0033002200110000.
+func aes_spread(word):
+    let half = (word | (word << 16)) & 281470681808895  -- 0x0000ffff0000ffff
+    return (half | (half << 8)) & 71777214294589695  -- 0x00ff00ff00ff00ff
+end
+
+-- FIPS 197 5.1, Cipher: the four blocks in state 0 to 7, in slices.
+func aes_cipher(a):
+    let state = a.state
+    do aes_add_round_key(state, a.keys, 0)
+    for round in 1 until a.rounds:
+        do aes_sub_bytes(state)
+        do aes_shift_rows(state)
+        do aes_mix_columns(state)
+        do aes_add_round_key(state, a.keys, round)
+    end
+    do aes_sub_bytes(state)
+    do aes_shift_rows(state)
+    do aes_add_round_key(state, a.keys, a.rounds)
+end
+
+-- FIPS 197 5.1.4.
+func aes_add_round_key(state, keys, round):
+    for k in 0 until 8: do set(state, k, get(state, k) ^ get(keys, 8 * round + k)) end
+end
+
+-- FIPS 197 5.1.2: row r goes r columns to the left, so column c gets what stood in column c + r, and what falls off
+-- comes in again on the right. Rows 2 and 3 go two (their pairs of columns change places), then rows 1 and 3 go one.
+func aes_shift_rows(state):
+    for k in 0 until 8:
+        let x = get(state, k)
+        let differ = (x ^ (x >> 2)) & 3689348813882916864  -- 0x3333333300000000
+        x = x ^ differ ^ (differ << 2)
+        let left = (x >> 1) & 8608349214746279936  -- 0x7777000077770000
+        let fallen = (x << 3) & -8608630685428088832  -- 0x8888000088880000
+        do set(state, k, (x & 281470681808895) | left | fallen)  -- 0x0000ffff0000ffff
+    end
+end
+
+-- FIPS 197 5.1.3: new s[r] = 2 s[r] + 3 s[r+1] + s[r+2] + s[r+3], sums being `^` and 3x being 2x + x. That is 2 (s[r] +
+-- s[r+1]) + s[r+1] + (s[r+2] + s[r+3]). Below, next is s[r+1] and pair is s[r] + s[r+1]; one row on is 16 bits on, two
+-- rows 32. Twice a byte (4.2, XTIMES) is each bit one slice up; the top one, which falls off, comes back as {1b}, 27,
+-- that is in the slices k where 27 has a bit.
+func aes_mix_columns(state):
+    let x7 = get(state, 7)
+    let above = x7 ^ ((x7 >> 16) | (x7 << 48))
+    let below = 0
+    for k in 0 until 8:
+        let x = get(state, k)
+        let next = (x >> 16) | (x << 48)
+        let pair = x ^ next
+        let double = below ^ (above & (0 - ((27 >> k) & 1)))
+        do set(state, k, double ^ next ^ ((pair >> 32) | (pair << 32)))
+        below = pair
+    end
+end
+
+-- FIPS 197 5.1.1, SubBytes: each byte's inverse in the field, then the affine change. This is a circuit of J. Boyar and
+-- R. Peralta (eprint.iacr.org/2009/191), 115 gates of which 32 are `&`, the same gate for gate as in the C library
+-- BearSSL (src/symcipher/aes_ct.c), which names that paper. x0 is the high bit, x7 the low. First sums of the bits (y),
+-- then the inverse, worked out in the field of 16 (t2 to t45), then the products with it (z), then the sums that are
+-- the affine change. Nobody can see by reading that it is right: the test asks it for all 256 bytes and compares each
+-- with 5.1.1 worked out as it is written there.
+func aes_sub_bytes(state):
+    let x0 = get(state, 7)
+    let x1 = get(state, 6)
+    let x2 = get(state, 5)
+    let x3 = get(state, 4)
+    let x4 = get(state, 3)
+    let x5 = get(state, 2)
+    let x6 = get(state, 1)
+    let x7 = get(state, 0)
+    -- sums of the bits
+    let y14 = x3 ^ x5          let y13 = x0 ^ x6          let y9 = x0 ^ x3           let y8 = x0 ^ x5
+    let t0 = x1 ^ x2           let y1 = t0 ^ x7           let y4 = y1 ^ x3           let y12 = y13 ^ y14
+    let y2 = y1 ^ x0           let y5 = y1 ^ x6           let y3 = y5 ^ y8           let t1 = x4 ^ y12
+    let y15 = t1 ^ x5          let y20 = t1 ^ x1          let y6 = y15 ^ x7          let y10 = y15 ^ t0
+    let y11 = y20 ^ y9         let y7 = x7 ^ y11          let y17 = y10 ^ y11        let y19 = y10 ^ y8
+    let y16 = t0 ^ y11         let y21 = y13 ^ y16        let y18 = x0 ^ y16
+    -- the inverse, in the field of 16
+    let t2 = y12 & y15         let t3 = y3 & y6           let t4 = t3 ^ t2           let t5 = y4 & x7
+    let t6 = t5 ^ t2           let t7 = y13 & y16         let t8 = y5 & y1           let t9 = t8 ^ t7
+    let t10 = y2 & y7          let t11 = t10 ^ t7         let t12 = y9 & y11         let t13 = y14 & y17
+    let t14 = t13 ^ t12        let t15 = y8 & y10         let t16 = t15 ^ t12        let t17 = t4 ^ t14
+    let t18 = t6 ^ t16         let t19 = t9 ^ t14         let t20 = t11 ^ t16        let t21 = t17 ^ y20
+    let t22 = t18 ^ y19        let t23 = t19 ^ y21        let t24 = t20 ^ y18        let t25 = t21 ^ t22
+    let t26 = t21 & t23        let t27 = t24 ^ t26        let t28 = t25 & t27        let t29 = t28 ^ t22
+    let t30 = t23 ^ t24        let t31 = t22 ^ t26        let t32 = t31 & t30        let t33 = t32 ^ t24
+    let t34 = t23 ^ t33        let t35 = t27 ^ t33        let t36 = t24 & t35        let t37 = t36 ^ t34
+    let t38 = t27 ^ t36        let t39 = t29 & t38        let t40 = t25 ^ t39        let t41 = t40 ^ t37
+    let t42 = t29 ^ t33        let t43 = t29 ^ t40        let t44 = t33 ^ t37        let t45 = t42 ^ t41
+    -- its products
+    let z0 = t44 & y15         let z1 = t37 & y6          let z2 = t33 & x7          let z3 = t43 & y16
+    let z4 = t40 & y1          let z5 = t29 & y7          let z6 = t42 & y11         let z7 = t45 & y17
+    let z8 = t41 & y10         let z9 = t44 & y12         let z10 = t37 & y3         let z11 = t33 & y4
+    let z12 = t43 & y13        let z13 = t40 & y5         let z14 = t29 & y2         let z15 = t42 & y9
+    let z16 = t45 & y14        let z17 = t41 & y8
+    -- the affine change
+    let t46 = z15 ^ z16        let t47 = z10 ^ z11        let t48 = z5 ^ z13         let t49 = z9 ^ z10
+    let t50 = z2 ^ z12         let t51 = z2 ^ z5          let t52 = z7 ^ z8          let t53 = z0 ^ z3
+    let t54 = z6 ^ z7          let t55 = z16 ^ z17        let t56 = z12 ^ t48        let t57 = t50 ^ t53
+    let t58 = z4 ^ t46         let t59 = z3 ^ t54         let t60 = t46 ^ t57        let t61 = z14 ^ t57
+    let t62 = t52 ^ t58        let t63 = t49 ^ t58        let t64 = z4 ^ t59         let t65 = t61 ^ t62
+    let t66 = z1 ^ t63         let t67 = t64 ^ t65
+    let s3 = t53 ^ t66         let s0 = t59 ^ t63         let s1 = t64 ^ (~s3)       let s2 = t55 ^ (~t67)
+    let s4 = t51 ^ t66         let s5 = t47 ^ t65         let s6 = t56 ^ (~t62)      let s7 = t48 ^ (~t60)
+    do set(state, 7, s0)
+    do set(state, 6, s1)
+    do set(state, 5, s2)
+    do set(state, 4, s3)
+    do set(state, 3, s4)
+    do set(state, 2, s5)
+    do set(state, 1, s6)
+    do set(state, 0, s7)
+end
+
+-- FIPS 197 5.2, KeyExpansion, for a key of nk words (4 or 8). A word has its first byte lowest here.
+func aes_key(a, key, kat, nk):
+    let w = a.words
+    a.rounds = nk + 6
+    let size = 4 * (a.rounds + 1)
+    for i in 0 until nk: do set(w, i, linux.u32(key, kat + 4 * i)) end
+    let rcon = 1
+    for i in nk until size:
+        let temp = get(w, i - 1)
+        if i % nk == 0:
+            -- SubWord(RotWord(temp)) xor Rcon[i / Nk]; Rcon doubles in the field each time
+            temp = aes_sub_word(a.state, (temp >> 8) | ((temp & 255) << 24)) ^ rcon
+            rcon = rcon * 2
+            if rcon > 255: rcon = rcon ^ 283 end
+        elif nk > 6 and i % nk == 4:
+            temp = aes_sub_word(a.state, temp)
+        end
+        do set(w, i, get(w, i - nk) ^ temp)
+    end
+    -- Each round key in slices, the same for all four blocks.
+    let state = a.state
+    for round in 0 until a.rounds + 1:
+        for c in 0 until 4:
+            let column = aes_spread(get(w, 4 * round + c))
+            do set(state, c, column | (column << 8))
+            do set(state, c + 4, column | (column << 8))
+        end
+        do aes_turn(state)
+        for k in 0 until 8: do set(a.keys, 8 * round + k, get(state, k)) end
+    end
+    -- SP 800-38D 7.1, step 1: H is the block of 128 zeros, enciphered.
+    for k in 0 until 8: do set(state, k, 0) end
+    do aes_cipher(a)
+    do aes_turn(state)
+    for i in 0 until 4: do set(a.h, i, aes_word(state, i)) end
+end
+
+-- FIPS 197 5.2, SubWord: SubBytes on the four bytes of one word.
+func aes_sub_word(state, word):
+    do set(state, 0, word)
+    for k in 1 until 8: do set(state, k, 0) end
+    do aes_turn(state)
+    do aes_sub_bytes(state)
+    do aes_turn(state)
+    return get(state, 0) & 4294967295
+end
+
+-- Four blocks enciphered, into state 0 to 7 as words (see aead.aes_turn): the nonce and the counter n, n + 1, n + 2 and
+-- n + 3, high byte first, one in each. SP 800-38D 6.5, steps 5 and 6, with the inc32 of 6.2.
+func aes_blocks(a, n):
+    let state = a.state
+    for c in 0 until 3:
+        let column = aes_spread(get(a.start, 13 + c))
+        do set(state, c, column | (column << 8))
+        do set(state, c + 4, column | (column << 8))
+    end
+    for m in 0 until 2:
+        do set(state, 3 + 4 * m, aes_spread(flip(n + m)) | (aes_spread(flip(n + m + 2)) << 8))
+    end
+    do aes_turn(state)
+    do aes_cipher(a)
+    do aes_turn(state)
+end
+
+-- The low 32 bits of a number, their four bytes in the other order.
+func flip(n):
+    return ((n >> 24) & 255) | ((n >> 8) & 65280) | ((n & 65280) << 8) | ((n & 255) << 24)
+end
+
+-- Four enciphered blocks over 64 bytes. Row r of column c of block m is byte 16m + 4c + r.
+func aes_xor(state, b, at):
+    for i in 0 until 8:
+        let word = get(state, i)
+        let p = at + 4 * i
+        do buffer_set(b, p, buffer_get(b, p) ^ (word & 255))
+        do buffer_set(b, p + 1, buffer_get(b, p + 1) ^ ((word >> 16) & 255))
+        do buffer_set(b, p + 2, buffer_get(b, p + 2) ^ ((word >> 32) & 255))
+        do buffer_set(b, p + 3, buffer_get(b, p + 3) ^ ((word >> 48) & 255))
+        do buffer_set(b, p + 32, buffer_get(b, p + 32) ^ ((word >> 8) & 255))
+        do buffer_set(b, p + 33, buffer_get(b, p + 33) ^ ((word >> 24) & 255))
+        do buffer_set(b, p + 34, buffer_get(b, p + 34) ^ ((word >> 40) & 255))
+        do buffer_set(b, p + 35, buffer_get(b, p + 35) ^ (word >> 56))
+    end
+end
+
+-- Word i (0 to 3) of the first of the four blocks, high byte first.
+func aes_word(state, i):
+    let word = get(state, i)
+    return ((word & 255) << 24) | (((word >> 16) & 255) << 16) | (((word >> 32) & 255) << 8) | ((word >> 48) & 255)
+end
+
+-- ---- GCM: NIST SP 800-38D ----
+
+-- 6.4, GHASH, Algorithm 2: Y = (Y xor X) * H for each block X of 16 bytes in count. A block is four words, high byte
+-- first, so it stands as the standard writes it: its leftmost bit is the coefficient of x^0, its rightmost that of
+-- x^127.
+--
+-- 6.3 multiplies bit by bit. Here the whole product is made first and then brought back to 128 bits; the test holds it
+-- against 6.3 as written. The product of two polynomials is that of two numbers without carries (aead.carryless). Of
+-- 128 bits by 128 it takes nine of 32 by 32: (p + q)(r + s) - pr - qs is ps + qr, one product in place of two, and that
+-- twice over.
+func ghash_blocks(a, b, at, count):
+    let h0 = get(a.h, 0)
+    let h1 = get(a.h, 1)
+    let h2 = get(a.h, 2)
+    let h3 = get(a.h, 3)
+    let y0 = get(a.sum, 0)
+    let y1 = get(a.sum, 1)
+    let y2 = get(a.sum, 2)
+    let y3 = get(a.sum, 3)
+    let end_at = at + count
+    while at < end_at:
+        y0 = y0 ^ high(b, at)
+        y1 = y1 ^ high(b, at + 4)
+        y2 = y2 ^ high(b, at + 8)
+        y3 = y3 ^ high(b, at + 12)
+        -- left halves (words 0 1), right halves (2 3), and the two halves added: 128 bits each, in two ints
+        let l0 = carryless(y0, h0)
+        let l1 = carryless(y1, h1)
+        let lm = carryless(y0 ^ y1, h0 ^ h1) ^ l0 ^ l1
+        let r0 = carryless(y2, h2)
+        let r1 = carryless(y3, h3)
+        let rm = carryless(y2 ^ y3, h2 ^ h3) ^ r0 ^ r1
+        let m0 = carryless(y0 ^ y2, h0 ^ h2)
+        let m1 = carryless(y1 ^ y3, h1 ^ h3)
+        let mm = carryless(y0 ^ y1 ^ y2 ^ y3, h0 ^ h1 ^ h2 ^ h3) ^ m0 ^ m1
+        let left0 = l0 ^ (lm >> 32)
+        let left1 = l1 ^ (lm << 32)
+        let right0 = r0 ^ (rm >> 32)
+        let right1 = r1 ^ (rm << 32)
+        let mid0 = m0 ^ (mm >> 32) ^ left0 ^ right0
+        let mid1 = m1 ^ (mm << 32) ^ left1 ^ right1
+        -- the product, 256 bits in p0 to p3. It has 255, so it is moved one to the left: then the leftmost bit is x^0
+        -- again.
+        let q1 = left1 ^ mid0
+        let q2 = right0 ^ mid1
+        let p0 = (left0 << 1) | (q1 >> 63)
+        let p1 = (q1 << 1) | (q2 >> 63)
+        let p2 = (q2 << 1) | (right1 >> 63)
+        let p3 = (right1 << 1)
+        -- 6.3: x^128 is 1 + x + x^2 + x^7 (R = 11100001 and 120 zeros). So each of the 128 bits in p2 and p3 is added
+        -- 128 places to the left, and 1, 2 and 7 to the right of there. First p3, a part of which falls into p2 again;
+        -- then p2.
+        p1 = p1 ^ p3 ^ (p3 >> 1) ^ (p3 >> 2) ^ (p3 >> 7)
+        p2 = p2 ^ (p3 << 63) ^ (p3 << 62) ^ (p3 << 57)
+        p0 = p0 ^ p2 ^ (p2 >> 1) ^ (p2 >> 2) ^ (p2 >> 7)
+        p1 = p1 ^ (p2 << 63) ^ (p2 << 62) ^ (p2 << 57)
+        y0 = (p0 >> 32)
+        y1 = p0 & 4294967295
+        y2 = (p1 >> 32)
+        y3 = p1 & 4294967295
+        at = at + 16
+    end
+    do set(a.sum, 0, y0)
+    do set(a.sum, 1, y1)
+    do set(a.sum, 2, y2)
+    do set(a.sum, 3, y3)
+end
+
+-- x times y, words of 32 bits, without carries: bit n of the result is the sum of all x[i] y[n - i], and 1 + 1 is 0. An
+-- ordinary `*` adds the same products, but carries. So each word is cut into four, each with every fourth bit only: at
+-- most 8 products then fall on one place, their sum takes 4 bits, and has them, for the three places above are empty.
+-- The lowest of the four is the answer for that place; what the carries left above it is cut away.
+func carryless(x, y):
+    let x0 = x & 286331153  -- 0x11111111
+    let x1 = x & 572662306  -- 0x22222222
+    let x2 = x & 1145324612  -- 0x44444444
+    let x3 = x & 2290649224  -- 0x88888888
+    let y0 = y & 286331153
+    let y1 = y & 572662306
+    let y2 = y & 1145324612
+    let y3 = y & 2290649224
+    let z0 = ((x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1)) & 1229782938247303441  -- 0x1111111111111111
+    let z1 = ((x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2)) & 2459565876494606882  -- 0x2222222222222222
+    let z2 = ((x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3)) & 4919131752989213764  -- 0x4444444444444444
+    let z3 = ((x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0)) & -8608480567731124088  -- 0x8888888888888888
+    return z0 | z1 | z2 | z3
+end
+
+-- 7.1, step 6: T is S (the hash, in a.sum) xor the enciphered J0, the block of the nonce and the counter 1.
+func gcm_end(a):
+    do aes_blocks(a, 1)
+    for i in 0 until 4: do put_high(a.tag, 4 * i, get(a.sum, i) ^ aes_word(a.state, i)) end
+end

@@ -1,0 +1,920 @@
+use linux
+
+-- curves.herb: agreeing on a key with a site, and checking a site's signature,
+-- by the arithmetic of elliptic curves. X25519 (RFC 7748), key agreement on
+-- P-256, and ECDSA signatures checked on P-256 and P-384 (FIPS 186-4; the steps
+-- are named here by SEC 1 version 2, which prints them one by one, and the
+-- curves' numbers are those of SEC 2, 2.4.2 and 2.5.1). Requires lib/linux.herb;
+-- no main. A Curves (curves.new(), once) holds all the room: no call after it
+-- takes heap. Points, keys and digests are bytes, the most significant first;
+-- those of X25519 are as RFC 7748 has them, the least significant first.
+--
+--   let c = curves.new()
+--   if not curves.ecdsa_verify(c, 256, key, 0, digest, 0, 32, signature, 0, size):
+--       ... the signature is false
+--   end
+--
+-- Every answer is true only at the end of all the checks. A key agreement that
+-- is refused leaves zeros in out, never half a key. Go by the true or false and
+-- never by the bytes: P-256 has a point whose x is 0, so curves.p256_shared can rightly
+-- be true with 32 zeros in out.
+-- A point comes without its length: a call reads 65 bytes for one on P-256, 97 on
+-- P-384 and 32 for X25519, whatever stands there. Whoever takes a point out of a
+-- message must first ask that it is exactly that long.
+-- What a secret leaves behind in a Curves is cleared before the call ends
+-- (curves.forget). The buffers of k and out are the caller's to clear, and what
+-- the machine's stack still holds of a call is not cleared by anyone.
+-- The time a call takes: the loops over a secret's bits do the same steps for
+-- every secret, and none is left out for a zero in it. But a table is read at a
+-- place that the secret chooses, the last step that brings a result below the
+-- prime is taken only when it is needed, and the machine's own division may take
+-- longer for one number than for another. So someone who times this computer
+-- closely might learn from it: that is not hidden here.
+
+-- HOW A NUMBER IS KEPT. A number of 256 bits is a row of 10 pieces of 28 bits,
+-- one of 384 bits a row of 14, the least significant first: its value is the
+-- sum of piece i times 2^(28 i). 28 bits are 7 hex digits, so no hex digit and
+-- no byte's half ever lies across two pieces. Every piece is from 0 to 2^28 - 1
+-- but the last, which takes whatever is left; so a number below zero has its
+-- last piece below zero, and the others as always.
+-- Between two steps a number need not be the smallest of its kind: it stands
+-- for the same thing as itself with the prime added or taken off. How far it may
+-- run is worked out at curves.times.
+
+-- The whole numbers modulo one odd prime.
+--   prime  the prime itself, and less2 the prime less 2
+--   minus  the number below 2^28 with prime * minus = -1, modulo 2^28
+--   one    the number 1;  unit  the number 1 in the turned form (curves.times)
+--   turn   what brings a number into the turned form
+--   spare  room for curves.is_zero
+record CurvesField:
+    prime: array(int)
+    less2: array(int)
+    minus: int
+    one: array(int)
+    unit: array(int)
+    turn: array(int)
+    spare: array(int)
+end
+
+-- A point as three numbers: the point (x / z, y / z) of the curve, or, when z is
+-- 0, the point at infinity O, which is (0 : 1 : 0).
+record CurvesPoint:
+    x: array(int)
+    y: array(int)
+    z: array(int)
+end
+
+-- One curve y^2 = x^3 - 3x + b of prime order, with room to work on it.
+--   bytes  how many bytes a coordinate has: 32 or 48
+--   p      the numbers modulo the curve's prime;  n  those modulo its order
+--   table  the points i G + j Q at place i + 4 j, for i and j from 0 to 3
+--   b      the b of the equation, in the turned form
+--   sum    where curves.sum leaves its point
+--   work   room for middle results: places 0 to 11 are curves.point_add's, and others
+--          use them between two sums; 12 is the r of curves.ecdsa_verify, kept to its end
+--   u v    two plain numbers below the order, for curves.sum
+record CurvesGroup:
+    bytes: int
+    p: CurvesField
+    n: CurvesField
+    b: array(int)
+    table: array(CurvesPoint)
+    sum: CurvesPoint
+    work: array(array(int))
+    u: array(int)
+    v: array(int)
+end
+
+--   field  the numbers modulo 2^255 - 19, and work and room to do X25519 in
+--   nine   the 32 bytes of the u-coordinate 9 (RFC 7748 4.1)
+record Curves:
+    field: CurvesField
+    work: array(array(int))
+    room: buffer
+    nine: buffer
+    p256: CurvesGroup
+    p384: CurvesGroup
+end
+
+-- ---------------------------------------------------------------- whole numbers
+
+-- A new number 0 of so many pieces.
+func number(size):
+    let a = new_array(int)
+    for i in 0 until size: do add(a, 0) end
+    return a
+end
+
+func numbers(many, size):
+    let all = new_array(array(int))
+    for i in 0 until many: do add(all, number(size)) end
+    return all
+end
+
+-- A new number of so many pieces, from its hex digits (small letters).
+func hex(digits, size):
+    let a = number(size)
+    for i, c in digits:
+        let digit = c - '0'
+        if c >= 'a': digit = c - 'a' + 10 end
+        let place = count(digits) - 1 - i
+        do set(a, floor(place / 7), get(a, floor(place / 7)) + (digit << (4 * (place % 7))))
+    end
+    return a
+end
+
+func clear(a):
+    for i in 0 until count(a): do set(a, i, 0) end
+end
+
+func copy(out, a):
+    for i, x in a: do set(out, i, x) end
+end
+
+-- The number in the so many bytes of b from at, the most significant first
+-- (SEC 1 2.3.8), into a: its hex digits one by one, as in curves.hex.
+func read(a, b, at, bytes):
+    do clear(a)
+    for i in 0 until bytes:
+        let byte = buffer_get(b, at + bytes - 1 - i)
+        let low = 2 * i
+        let high = low + 1
+        do set(a, floor(low / 7), get(a, floor(low / 7)) + ((byte & 15) << (4 * (low % 7))))
+        do set(a, floor(high / 7), get(a, floor(high / 7)) + ((byte >> 4) << (4 * (high % 7))))
+    end
+end
+
+-- The other way (SEC 1 2.3.7). a is from 0 up and fits into so many bytes.
+func put_limbs(b, at, bytes, a):
+    for i in 0 until bytes:
+        let low = 2 * i
+        let high = low + 1
+        let ones = ((get(a, floor(low / 7)) >> (4 * (low % 7))) & 15)
+        let sixteens = ((get(a, floor(high / 7)) >> (4 * (high % 7))) & 15)
+        do buffer_set(b, at + bytes - 1 - i, 16 * sixteens + ones)
+    end
+end
+
+-- Bit t of a, which is from 0 up.
+func bit(a, t): return (get(a, floor(t / 28)) >> (t % 28)) & 1 end
+
+-- Whether a is below b; both are from 0 up.
+func below(a, b):
+    let i = count(a) - 1
+    while i > 0 and get(a, i) == get(b, i): i = i - 1 end
+    return get(a, i) < get(b, i)
+end
+
+-- Whether every piece of a is 0. It looks at all of them.
+func is_nothing(a):
+    let all = 0
+    for x in a: all = (all | x) end
+    return all == 0
+end
+
+-- out = x a + y b, for small whole numbers x and y, which may be below zero.
+-- out may be a or b. In every pass a piece of the sum is cut to its low 28 bits
+-- and the rest goes on to the next piece; / rounds down, so this holds for a sum
+-- below zero too. What goes on after the last piece is put back on top of it.
+-- With x and y below 2^17 no sum passes 2^47.
+func two(out, x, a, y, b):
+    let carry = 0
+    let last = 0
+    for i, piece in a:
+        let sum = x * piece + y * get(b, i) + carry
+        do set(out, i, sum & 268435455)
+        carry = floor(sum / 268435456)
+        last = i
+    end
+    do set(out, last, get(out, last) + carry * 268435456)
+end
+
+-- out = x a + y b + z d, in the same way.
+func three(out, x, a, y, b, z, d):
+    let carry = 0
+    let last = 0
+    for i, piece in a:
+        let sum = x * piece + y * get(b, i) + z * get(d, i) + carry
+        do set(out, i, sum & 268435455)
+        carry = floor(sum / 268435456)
+        last = i
+    end
+    do set(out, last, get(out, last) + carry * 268435456)
+end
+
+-- ----------------------------------------------------- numbers modulo one prime
+
+-- a, which is from 0 up and below twice the prime, brought below the prime.
+func least(f, a):
+    if not below(a, f.prime): do two(a, 1, a, -1, f.prime) end
+end
+
+-- out = a b / R modulo the prime, where R is 2^280 for 10 pieces and 2^392 for
+-- 14: Montgomery's way to multiply (P. Montgomery, Modular Multiplication
+-- Without Trial Division, 1985). It needs no division by the prime. A number is
+-- in the TURNED form when it is kept as itself times R: the product of two
+-- turned numbers comes out turned, for (a R)(b R) / R is (a b) R, and sums do too.
+--
+-- One pass for each piece x of a, the least significant first:
+--   t = t + x b
+--   t = t + m prime, with m chosen so that the lowest piece of t becomes a
+--       multiple of 2^28: m = (lowest piece) * minus, modulo 2^28
+--   t = t / 2^28, exactly: every piece moves down by one place.
+-- The pieces of t are not cut back until the end. Why nothing runs over:
+--   * No piece of a, b, m or the prime is over 2^28, in size, so a pass adds at
+--     most 2^57 to a piece of t, and a piece of t lives for at most 14 passes
+--     and one carry below 2^35: it stays under 2^61, and an int holds 2^63.
+--   * The result is (a b + m prime) / R with the whole m from 0 to R - 1: so it
+--     is above a b / R and below a b / R + prime. R is 2^25 times 2^255 - 19,
+--     2^24 times the numbers of P-256 and 2^8 times those of P-384. The sums in
+--     curves.point_add and x25519 are such that no number that is multiplied passes
+--     13 primes in size (once 122,000, in x25519), and no result passes 2.
+--     These bounds were worked out by a program, step by step.
+-- out may be a or b.
+func times(f, out, a, b):
+    if count(a) == 10:
+        do times10(f, out, a, b)
+    else:
+        do times14(f, out, a, b)
+    end
+end
+
+func times10(f, out, a, b):
+    let p = f.prime
+    let minus = f.minus
+    let b0 = get(b, 0)
+    let b1 = get(b, 1)
+    let b2 = get(b, 2)
+    let b3 = get(b, 3)
+    let b4 = get(b, 4)
+    let b5 = get(b, 5)
+    let b6 = get(b, 6)
+    let b7 = get(b, 7)
+    let b8 = get(b, 8)
+    let b9 = get(b, 9)
+    let p0 = get(p, 0)
+    let p1 = get(p, 1)
+    let p2 = get(p, 2)
+    let p3 = get(p, 3)
+    let p4 = get(p, 4)
+    let p5 = get(p, 5)
+    let p6 = get(p, 6)
+    let p7 = get(p, 7)
+    let p8 = get(p, 8)
+    let p9 = get(p, 9)
+    let t0 = 0
+    let t1 = 0
+    let t2 = 0
+    let t3 = 0
+    let t4 = 0
+    let t5 = 0
+    let t6 = 0
+    let t7 = 0
+    let t8 = 0
+    let t9 = 0
+    for x in a:
+        t0 = t0 + x * b0
+        let m = ((t0 * minus) & 268435455)
+        t0 = floor((t0 + m * p0) / 268435456) + t1 + x * b1 + m * p1
+        t1 = t2 + x * b2 + m * p2
+        t2 = t3 + x * b3 + m * p3
+        t3 = t4 + x * b4 + m * p4
+        t4 = t5 + x * b5 + m * p5
+        t5 = t6 + x * b6 + m * p6
+        t6 = t7 + x * b7 + m * p7
+        t7 = t8 + x * b8 + m * p8
+        t8 = t9 + x * b9 + m * p9
+        t9 = 0
+    end
+    -- Cut every piece back to 28 bits; what is over goes on to the next.
+    t1 = t1 + floor(t0 / 268435456)
+    t2 = t2 + floor(t1 / 268435456)
+    t3 = t3 + floor(t2 / 268435456)
+    t4 = t4 + floor(t3 / 268435456)
+    t5 = t5 + floor(t4 / 268435456)
+    t6 = t6 + floor(t5 / 268435456)
+    t7 = t7 + floor(t6 / 268435456)
+    t8 = t8 + floor(t7 / 268435456)
+    t9 = t9 + floor(t8 / 268435456)
+    do set(out, 0, t0 & 268435455)
+    do set(out, 1, t1 & 268435455)
+    do set(out, 2, t2 & 268435455)
+    do set(out, 3, t3 & 268435455)
+    do set(out, 4, t4 & 268435455)
+    do set(out, 5, t5 & 268435455)
+    do set(out, 6, t6 & 268435455)
+    do set(out, 7, t7 & 268435455)
+    do set(out, 8, t8 & 268435455)
+    do set(out, 9, t9)
+end
+
+-- The same with 14 pieces.
+func times14(f, out, a, b):
+    let p = f.prime
+    let minus = f.minus
+    let b0 = get(b, 0)
+    let b1 = get(b, 1)
+    let b2 = get(b, 2)
+    let b3 = get(b, 3)
+    let b4 = get(b, 4)
+    let b5 = get(b, 5)
+    let b6 = get(b, 6)
+    let b7 = get(b, 7)
+    let b8 = get(b, 8)
+    let b9 = get(b, 9)
+    let b10 = get(b, 10)
+    let b11 = get(b, 11)
+    let b12 = get(b, 12)
+    let b13 = get(b, 13)
+    let p0 = get(p, 0)
+    let p1 = get(p, 1)
+    let p2 = get(p, 2)
+    let p3 = get(p, 3)
+    let p4 = get(p, 4)
+    let p5 = get(p, 5)
+    let p6 = get(p, 6)
+    let p7 = get(p, 7)
+    let p8 = get(p, 8)
+    let p9 = get(p, 9)
+    let p10 = get(p, 10)
+    let p11 = get(p, 11)
+    let p12 = get(p, 12)
+    let p13 = get(p, 13)
+    let t0 = 0
+    let t1 = 0
+    let t2 = 0
+    let t3 = 0
+    let t4 = 0
+    let t5 = 0
+    let t6 = 0
+    let t7 = 0
+    let t8 = 0
+    let t9 = 0
+    let t10 = 0
+    let t11 = 0
+    let t12 = 0
+    let t13 = 0
+    for x in a:
+        t0 = t0 + x * b0
+        let m = ((t0 * minus) & 268435455)
+        t0 = floor((t0 + m * p0) / 268435456) + t1 + x * b1 + m * p1
+        t1 = t2 + x * b2 + m * p2
+        t2 = t3 + x * b3 + m * p3
+        t3 = t4 + x * b4 + m * p4
+        t4 = t5 + x * b5 + m * p5
+        t5 = t6 + x * b6 + m * p6
+        t6 = t7 + x * b7 + m * p7
+        t7 = t8 + x * b8 + m * p8
+        t8 = t9 + x * b9 + m * p9
+        t9 = t10 + x * b10 + m * p10
+        t10 = t11 + x * b11 + m * p11
+        t11 = t12 + x * b12 + m * p12
+        t12 = t13 + x * b13 + m * p13
+        t13 = 0
+    end
+    t1 = t1 + floor(t0 / 268435456)
+    t2 = t2 + floor(t1 / 268435456)
+    t3 = t3 + floor(t2 / 268435456)
+    t4 = t4 + floor(t3 / 268435456)
+    t5 = t5 + floor(t4 / 268435456)
+    t6 = t6 + floor(t5 / 268435456)
+    t7 = t7 + floor(t6 / 268435456)
+    t8 = t8 + floor(t7 / 268435456)
+    t9 = t9 + floor(t8 / 268435456)
+    t10 = t10 + floor(t9 / 268435456)
+    t11 = t11 + floor(t10 / 268435456)
+    t12 = t12 + floor(t11 / 268435456)
+    t13 = t13 + floor(t12 / 268435456)
+    do set(out, 0, t0 & 268435455)
+    do set(out, 1, t1 & 268435455)
+    do set(out, 2, t2 & 268435455)
+    do set(out, 3, t3 & 268435455)
+    do set(out, 4, t4 & 268435455)
+    do set(out, 5, t5 & 268435455)
+    do set(out, 6, t6 & 268435455)
+    do set(out, 7, t7 & 268435455)
+    do set(out, 8, t8 & 268435455)
+    do set(out, 9, t9 & 268435455)
+    do set(out, 10, t10 & 268435455)
+    do set(out, 11, t11 & 268435455)
+    do set(out, 12, t12 & 268435455)
+    do set(out, 13, t13)
+end
+
+-- A plain number into the turned form: a times R^2, divided by R.
+func load_limbs(f, out, a): do times(f, out, a, f.turn) end
+
+-- A turned number out of it, and brought below the prime: the one plain number
+-- from 0 up to the prime that it stands for. A number a that is smaller than R
+-- in size, below zero or not, divided so gives one from 0 to the prime itself.
+func out(f, out, a):
+    do times(f, out, a, f.one)
+    do least(f, out)
+end
+
+-- Whether a turned number stands for 0.
+func is_zero(f, a):
+    do out(f, f.spare, a)
+    return is_nothing(f.spare)
+end
+
+-- out = 1 / a, both turned: a to the power prime - 2 (Fermat; RFC 7748 5, the
+-- last line of the procedure), bit by bit from the top. For a that stands for 0
+-- it is 0. out may not be a.
+func inverse(f, out, a):
+    do copy(out, f.unit)
+    let t = 28 * count(a) - 1
+    while t >= 0:
+        do times(f, out, out, out)
+        if bit(f.less2, t) == 1: do times(f, out, out, a) end
+        t = t - 1
+    end
+end
+
+-- a doubled so many times, modulo the prime; a is below the prime and stays so.
+func double(f, a, times):
+    for i in 0 until times:
+        do two(a, 1, a, 1, a)
+        do least(f, a)
+    end
+end
+
+func field(digits, size):
+    let prime = hex(digits, size)
+    let low = get(prime, 0)
+    -- 1 / low modulo 2^28: when low * x is 1 in its last k bits, then
+    -- low * x (2 - low x) is 1 in its last 2 k; 1 is right in one bit, for the
+    -- prime is odd, and after five rounds 32 bits are right.
+    let x = 1
+    for i in 0 until 5: x = ((x * (2 - low * x)) & 268435455) end
+    let less2 = hex(digits, size)
+    do set(less2, 0, low - 2)
+    let one = number(size)
+    do set(one, 0, 1)
+    let f = CurvesField(prime, less2, 268435456 - x, one, number(size), number(size), number(size))
+    -- unit is R, 1 doubled 28 times for each piece, and turn R^2, as often again.
+    do copy(f.unit, one)
+    do double(f, f.unit, 28 * size)
+    do copy(f.turn, f.unit)
+    do double(f, f.turn, 28 * size)
+    return f
+end
+
+-- --------------------------------------------------------- points of P-256, P-384
+
+func point(size): return CurvesPoint(number(size), number(size), number(size)) end
+
+func infinity(g, out):
+    do clear(out.x)
+    do copy(out.y, g.p.unit)
+    do clear(out.z)
+end
+
+-- r = a + b, for any two points of the curve: the rules 1 to 5 of SEC 1 2.2.1 in
+-- one formula, which is right for a = b, for b = -a and with O as well (J. Renes,
+-- C. Costello, L. Batina, Complete addition formulas for prime order elliptic
+-- curves, 2016; here for y^2 = x^3 - 3x + b). So nothing has to be asked first,
+-- and nothing can be forgotten. It is complete because neither curve has a point
+-- of order 2. With the sums
+--   XY = X1 Y2 + X2 Y1    YZ = Y1 Z2 + Y2 Z1    XZ = X1 Z2 + X2 Z1
+--   U = Y1 Y2 + 3 XZ - 3b Z1 Z2                 V = Y1 Y2 - 3 XZ + 3b Z1 Z2
+--   W = 3b XZ - 3 X1 X2 - 9 Z1 Z2               S = 3 X1 X2 - 3 Z1 Z2
+-- the point is
+--   X3 = XY U - YZ W      Y3 = V U + S W        Z3 = YZ V + XY S
+-- r may be a or b: it is written last.
+func point_add(g, r, a, b):
+    let f = g.p
+    let xx = get(g.work, 0)
+    let yy = get(g.work, 1)
+    let zz = get(g.work, 2)
+    let xy = get(g.work, 3)
+    let yz = get(g.work, 4)
+    let xz = get(g.work, 5)
+    let u = get(g.work, 6)
+    let v = get(g.work, 7)
+    let w = get(g.work, 8)
+    let s = get(g.work, 9)
+    let h = get(g.work, 10)
+    let k = get(g.work, 11)
+    do times(f, xx, a.x, b.x)
+    do times(f, yy, a.y, b.y)
+    do times(f, zz, a.z, b.z)
+    -- X1 Y2 + X2 Y1 = (X1 + Y1)(X2 + Y2) - X1 X2 - Y1 Y2, and so the other two.
+    do two(h, 1, a.x, 1, a.y)
+    do two(k, 1, b.x, 1, b.y)
+    do times(f, xy, h, k)
+    do three(xy, 1, xy, -1, xx, -1, yy)
+    do two(h, 1, a.y, 1, a.z)
+    do two(k, 1, b.y, 1, b.z)
+    do times(f, yz, h, k)
+    do three(yz, 1, yz, -1, yy, -1, zz)
+    do two(h, 1, a.x, 1, a.z)
+    do two(k, 1, b.x, 1, b.z)
+    do times(f, xz, h, k)
+    do three(xz, 1, xz, -1, xx, -1, zz)
+    -- h = b Z1 Z2 and k = b XZ
+    do times(f, h, g.b, zz)
+    do times(f, k, g.b, xz)
+    do three(u, 1, yy, 3, xz, -3, h)
+    do three(v, 1, yy, -3, xz, 3, h)
+    do three(w, 3, k, -3, xx, -9, zz)
+    do two(s, 3, xx, -3, zz)
+    do times(f, h, xy, u)
+    do times(f, k, yz, w)
+    do two(r.x, 1, h, -1, k)
+    do times(f, h, v, u)
+    do times(f, k, s, w)
+    do two(r.y, 1, h, 1, k)
+    do times(f, h, yz, v)
+    do times(f, k, xy, s)
+    do two(r.z, 1, h, 1, k)
+end
+
+-- g.sum = u G + v Q, for the plain numbers u and v in g.u and g.v and the point
+-- Q that the caller has put at place 4 of the table. First the table is filled:
+-- place i + 4 j is i G + j Q. Then, from the top, two bits of u and two of v at a
+-- time: the sum so far four times over, and the table's point for these bits on
+-- top. O is added like any other point.
+func sum(g):
+    let table = g.table
+    for k in 5 until 16:
+        if k % 4 == 0:
+            do point_add(g, get(table, k), get(table, k - 4), get(table, 4))
+        else:
+            do point_add(g, get(table, k), get(table, k - 1), get(table, 1))
+        end
+    end
+    let r = g.sum
+    do infinity(g, r)
+    let t = 8 * g.bytes - 2
+    while t >= 0:
+        do point_add(g, r, r, r)
+        do point_add(g, r, r, r)
+        let i = 2 * bit(g.u, t + 1) + bit(g.u, t)
+        let j = 2 * bit(g.v, t + 1) + bit(g.v, t)
+        do point_add(g, r, r, get(table, i + 4 * j))
+        t = t - 2
+    end
+end
+
+-- The point g.sum as the curve's equation has it: true with x in x and y in y,
+-- plain and below the prime; false when it is O, which has none.
+func plain(g, x, y):
+    let f = g.p
+    let over = get(g.work, 0)
+    if is_zero(f, g.sum.z): return false end
+    do inverse(f, over, g.sum.z)
+    do times(f, x, g.sum.x, over)
+    do out(f, x, x)
+    do times(f, y, g.sum.y, over)
+    do out(f, y, y)
+    return true
+end
+
+-- The point in the bytes of q from qat, for the table's place 4. true when it is
+-- one that may be used (SEC 1 2.3.4 step 3, and 3.2.2.1: its order is right
+-- too, since every point of these curves but O has the order n).
+func take_point(g, q, qat):
+    let f = g.p
+    let point = get(g.table, 4)
+    let x = point.x
+    let y = point.y
+    let left = get(g.work, 0)
+    let right = get(g.work, 1)
+    -- 3.2: the first byte says that both coordinates follow. O (one byte 0) and
+    -- the short forms (2 and 3) are not taken.
+    if buffer_get(q, qat) != 4: return false end
+    -- 3.3 and 3.4: each is a number below the prime.
+    do read(x, q, qat + 1, g.bytes)
+    do read(y, q, qat + 1 + g.bytes, g.bytes)
+    if not below(x, f.prime) or not below(y, f.prime): return false end
+    -- 3.5: y^2 = x^3 - 3x + b.
+    do load_limbs(f, x, x)
+    do load_limbs(f, y, y)
+    do copy(point.z, f.unit)
+    do times(f, left, y, y)
+    do times(f, right, x, x)
+    do times(f, right, right, x)
+    do three(right, 1, right, -3, x, 1, g.b)
+    do two(left, 1, left, -1, right)
+    return is_zero(f, left)
+end
+
+-- Whether the plain number a is from 1 to n - 1.
+func in_order(g, a): return not is_nothing(a) and below(a, g.n.prime) end
+
+-- p, b, n: the curve's numbers; x and y: its point G.
+func group(bytes, p, b, n, x, y):
+    let size = floor((8 * bytes + 27) / 28)
+    let f = field(p, size)
+    let table = new_array(CurvesPoint)
+    for i in 0 until 16: do add(table, point(size)) end
+    let turned = hex(b, size)
+    do load_limbs(f, turned, turned)
+    let g = CurvesGroup(bytes, f, field(n, size), turned, table, point(size),
+        numbers(13, size), number(size), number(size))
+    let base = get(table, 1)
+    do load_limbs(f, base.x, hex(x, size))
+    do load_limbs(f, base.y, hex(y, size))
+    do copy(base.z, f.unit)
+    do infinity(g, get(table, 0))
+    do point_add(g, get(table, 2), base, base)
+    do point_add(g, get(table, 3), get(table, 2), base)
+    return g
+end
+
+func new():
+    let field = field("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed", 10)
+    let nine = linux.bytes(32)
+    do buffer_set(nine, 0, 9)
+    let p256 = group(32,
+        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+    let p384 = group(48,
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+        "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+        "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+        "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    return Curves(field, numbers(15, 10), linux.bytes(32), nine, p256, p384)
+end
+
+-- ------------------------------------------------------------------ X25519
+
+-- RFC 7748 5, cswap: a and b change places when swap is 1 and stay when it is 0,
+-- by the same steps either way: 0 - swap is all bits set, or none.
+func swap(swap, a, b):
+    let mask = 0 - swap
+    for i, x in a:
+        let y = get(b, i)
+        let dummy = (mask & (x ^ y))
+        do set(a, i, x ^ dummy)
+        do set(b, i, y ^ dummy)
+    end
+end
+
+func wipe(out, oat, bytes):
+    for i in 0 until bytes: do buffer_set(out, oat + i, 0) end
+end
+
+-- The room of many numbers cleared, once a secret has been worked with in it.
+-- The calls that take a secret do their work in a function of their own
+-- (curves.compute_x25519 and so on) and clear up behind it, however it came back.
+func forget(all):
+    for i in 0 until count(all): do clear(get(all, i)) end
+end
+
+-- 32 bytes with the least significant first (RFC 7748 5, decodeLittleEndian)
+-- turned round in c.room, where curves.read wants them.
+func turn_round(c, b, at):
+    for i in 0 until 32: do buffer_set(c.room, 31 - i, buffer_get(b, at + i)) end
+end
+
+-- X25519(k, u) of RFC 7748 5: 32 bytes into out. false when they are all zeros,
+-- as RFC 7748 6.1 and RFC 8446 7.4.2 want it asked: then u was one of the few
+-- points that give every key the same answer. The names are the RFC's.
+func x25519(c, out, oat, k, kat, u, uat):
+    let good = compute_x25519(c, out, oat, k, kat, u, uat)
+    do forget(c.work)
+    do wipe(c.room, 0, 32)
+    return good
+end
+
+func compute_x25519(c, out, oat, k, kat, u, uat):
+    do linux.require_range(out, oat, 32)
+    do linux.require_range(k, kat, 32)
+    do linux.require_range(u, uat, 32)
+    let f = c.field
+    let w = c.work
+    let scalar = get(w, 0)
+    let x_1 = get(w, 1)
+    let x_2 = get(w, 2)
+    let z_2 = get(w, 3)
+    let x_3 = get(w, 4)
+    let z_3 = get(w, 5)
+    let A = get(w, 6)
+    let AA = get(w, 7)
+    let B = get(w, 8)
+    let BB = get(w, 9)
+    let E = get(w, 10)
+    let C = get(w, 11)
+    let D = get(w, 12)
+    let DA = get(w, 13)
+    let CB = get(w, 14)
+    -- decodeScalar25519: the three lowest bits 0, the highest 0, the next 1.
+    do turn_round(c, k, kat)
+    do buffer_set(c.room, 31, buffer_get(c.room, 31) & 248)
+    do buffer_set(c.room, 0, (buffer_get(c.room, 0) & 127) | 64)
+    do read(scalar, c.room, 0, 32)
+    -- decodeUCoordinate: the highest bit is not looked at. A u from the prime up
+    -- is taken as what it leaves over, which curves.load_limbs does by itself.
+    do turn_round(c, u, uat)
+    do buffer_set(c.room, 0, buffer_get(c.room, 0) & 127)
+    do read(x_1, c.room, 0, 32)
+    do load_limbs(f, x_1, x_1)
+    -- The procedure.
+    do copy(x_2, f.unit)
+    do clear(z_2)
+    do copy(x_3, x_1)
+    do copy(z_3, f.unit)
+    let swap = 0
+    let t = 254
+    while t >= 0:
+        let k_t = bit(scalar, t)
+        swap = (swap ^ k_t)
+        do swap(swap, x_2, x_3)
+        do swap(swap, z_2, z_3)
+        swap = k_t
+        do two(A, 1, x_2, 1, z_2)
+        do times(f, AA, A, A)
+        do two(B, 1, x_2, -1, z_2)
+        do times(f, BB, B, B)
+        do two(E, 1, AA, -1, BB)
+        do two(C, 1, x_3, 1, z_3)
+        do two(D, 1, x_3, -1, z_3)
+        do times(f, DA, D, A)
+        do times(f, CB, C, B)
+        do two(x_3, 1, DA, 1, CB)
+        do times(f, x_3, x_3, x_3)
+        do two(z_3, 1, DA, -1, CB)
+        do times(f, z_3, z_3, z_3)
+        do times(f, z_3, x_1, z_3)
+        do times(f, x_2, AA, BB)
+        -- a24 = 121665
+        do two(z_2, 1, AA, 121665, E)
+        do times(f, z_2, E, z_2)
+        t = t - 1
+    end
+    do swap(swap, x_2, x_3)
+    do swap(swap, z_2, z_3)
+    -- Return x_2 * (z_2^(p - 2)), the least significant byte first.
+    do inverse(f, A, z_2)
+    do times(f, x_2, x_2, A)
+    do out(f, x_2, x_2)
+    do put_limbs(c.room, 0, 32, x_2)
+    for i in 0 until 32: do buffer_set(out, oat + i, buffer_get(c.room, 31 - i)) end
+    return not is_nothing(x_2)
+end
+
+-- X25519(k, 9): the key to send for the secret k (RFC 7748 6.1). It is never
+-- all zeros.
+func x25519_public(c, out, oat, k, kat):
+    do x25519(c, out, oat, k, kat, c.nine, 0)
+end
+
+-- --------------------------------------------------------- key agreement on P-256
+
+-- The secret in the 32 bytes of k from kat, into g.u or g.v: true when it is
+-- from 1 to n - 1 (SEC 1 3.2.1).
+func take_secret(g, a, k, kat):
+    do read(a, k, kat, g.bytes)
+    return in_order(g, a)
+end
+
+-- All of a group that a secret has been in: not the table, which holds sums of G
+-- and of the other side's point, and those everybody may know. The Z of a sum
+-- (g.sum, and spare after curves.is_zero) tells of the secret too.
+func forget_group(g):
+    do forget(g.work)
+    do clear(g.u)
+    do clear(g.v)
+    do clear(g.sum.x)
+    do clear(g.sum.y)
+    do clear(g.sum.z)
+    do clear(g.p.spare)
+end
+
+-- The key to send for the secret k: the point k G, 65 bytes 04 X Y (SEC 1 3.2.1,
+-- 2.3.3). false, and zeros, when k is 0 or not below the order: draw another.
+func p256_public(c, out, oat, k, kat):
+    let good = compute_p256_public(c, out, oat, k, kat)
+    do forget_group(c.p256)
+    return good
+end
+
+func compute_p256_public(c, out, oat, k, kat):
+    do linux.require_range(out, oat, 65)
+    do linux.require_range(k, kat, 32)
+    let g = c.p256
+    let good = take_secret(g, g.u, k, kat)
+    do wipe(out, oat, 65)
+    if not good: return false end
+    -- k G + 0 O
+    do clear(g.v)
+    do infinity(g, get(g.table, 4))
+    do sum(g)
+    if not plain(g, g.u, g.v): return false end
+    do buffer_set(out, oat, 4)
+    do put_limbs(out, oat + 1, 32, g.u)
+    do put_limbs(out, oat + 33, 32, g.v)
+    return true
+end
+
+-- The secret both sides share: the 32 bytes X of the point k Q (SEC 1 3.3.1).
+-- false, and zeros, when Q, 65 bytes 04 X Y, is no point of the curve, or k is 0
+-- or not below the order.
+func p256_shared(c, out, oat, k, kat, q, qat):
+    let good = compute_p256_shared(c, out, oat, k, kat, q, qat)
+    do forget_group(c.p256)
+    return good
+end
+
+func compute_p256_shared(c, out, oat, k, kat, q, qat):
+    do linux.require_range(out, oat, 32)
+    do linux.require_range(k, kat, 32)
+    do linux.require_range(q, qat, 65)
+    let g = c.p256
+    let good = take_secret(g, g.v, k, kat) and take_point(g, q, qat)
+    do wipe(out, oat, 32)
+    if not good: return false end
+    -- 0 G + k Q
+    do clear(g.u)
+    do sum(g)
+    -- Step 2: O is refused.
+    if not plain(g, g.u, g.v): return false end
+    do put_limbs(out, oat, 32, g.u)
+    return true
+end
+
+-- ------------------------------------------------------------------- ECDSA
+
+-- One INTEGER of a signature, from at and before stop, into a: the place after
+-- it, or -1 when it is not written the one way DER has for a number from 0 up
+-- (X.690 8.3 and 10.1), or is longer than so many bytes.
+func ecdsa_integer(a, sig, at, stop, bytes):
+    if stop - at < 3: return -1 end
+    if buffer_get(sig, at) != 2: return -1 end
+    let size = buffer_get(sig, at + 1)
+    let from = at + 2
+    -- The length is one byte: a signature's numbers are far shorter than 128, and
+    -- a byte from 128 up, the start of a longer length, is more than is left.
+    if size < 1 or size > stop - from: return -1 end
+    let first = buffer_get(sig, from)
+    -- From 128 up the number is below zero.
+    if first >= 128: return -1 end
+    -- A zero in front is there only to keep the next byte from saying so.
+    if first == 0 and size > 1:
+        if buffer_get(sig, from + 1) < 128: return -1 end
+        from = from + 1
+        size = size - 1
+    end
+    if size > bytes: return -1 end
+    do read(a, sig, from, size)
+    return from + size
+end
+
+-- Whether sig, the DER bytes SEQUENCE { r INTEGER, s INTEGER } (RFC 3279 2.2.3),
+-- is the signature of the digest by the key q, a point 04 X Y, on curve 256 or
+-- 384: SEC 1 4.1.4, which is FIPS 186-4 6.4. A digest has 20 bytes or more, as
+-- every checksum of FIPS 180-4 does: for an empty one anybody can make a
+-- signature.
+func ecdsa_verify(c, curve, q, qat, digest, dat, dlen, sig, gat, glen):
+    if curve != 256 and curve != 384: do linux.die("ecdsa_verify: the curves are 256 and 384\n") end
+    let g = c.p256
+    if curve == 384: g = c.p384 end
+    do linux.require_range(q, qat, 2 * g.bytes + 1)
+    do linux.require_range(digest, dat, dlen)
+    do linux.require_range(sig, gat, glen)
+    if dlen < 20: do linux.die("ecdsa_verify: a digest has at least 20 bytes\n") end
+    let f = g.n
+    let r = get(g.work, 12)
+    let s = get(g.work, 0)
+    let e = get(g.work, 1)
+    let over = get(g.work, 2)
+    -- The two numbers, and not a byte before, between or after them. The length
+    -- is one byte here too: two numbers of 49 bytes at most make 102.
+    if glen < 8 or glen > 129: return false end
+    if buffer_get(sig, gat) != 48 or buffer_get(sig, gat + 1) != glen - 2: return false end
+    let stop = gat + glen
+    let next = ecdsa_integer(r, sig, gat + 2, stop, g.bytes)
+    if next < 0: return false end
+    next = ecdsa_integer(s, sig, next, stop, g.bytes)
+    if next != stop: return false end
+    -- Step 1: both are from 1 to n - 1.
+    if not in_order(g, r) or not in_order(g, s): return false end
+    -- Step 3: e is the digest, or its first 256 or 384 bits when it is longer.
+    let used = dlen
+    if used > g.bytes: used = g.bytes end
+    do read(e, digest, dat, used)
+    -- Step 4: u1 = e / s and u2 = r / s, modulo n.
+    do load_limbs(f, s, s)
+    do inverse(f, over, s)
+    do load_limbs(f, e, e)
+    do times(f, e, e, over)
+    do out(f, g.u, e)
+    do load_limbs(f, e, r)
+    do times(f, e, e, over)
+    do out(f, g.v, e)
+    -- The key, checked (SEC 1 3.2.2.1), and step 5: R = u1 G + u2 Q, not O.
+    if not take_point(g, q, qat): return false end
+    do sum(g)
+    let x = g.u
+    if not plain(g, x, g.v): return false end
+    -- Steps 6 to 8: x modulo n is r. The prime is below 2 n on both curves.
+    do least(f, x)
+    return not below(x, r) and not below(r, x)
+end
