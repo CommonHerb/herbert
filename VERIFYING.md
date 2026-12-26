@@ -105,8 +105,8 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   mode, the registers it must give back (rbx, r12, r13). Such slips have passed every check. An accidental one changes
   the compiler's own bytes, and `make reseed` refuses it; one made on purpose comes in by a staged bootstrap, and then
   nothing holds it. **Before `fwriter`'s code changes, write a check that cuts its writes short.**
-- **A fault in the language's own `equal`:** `make check`, `cli`, `seeds` and `player` compare with it, so they see no
-  better than the seed that built them. The runner has a loop of its own, and its cases hold `equal` on long strings.
+- **A fault in the language's own `==`:** `make check`, `cli`, `seeds` and `player` compare with it, so they see no
+  better than the seed that built them. The runner has a loop of its own, and its cases hold `==` on long strings.
 - **Anything drawn**, so look at it: where a click puts the cursor, Scope's rows, snake's colours and board, countdown's
   figures.
 - **How wide a terminal draws a letter:** the cases hold `text.width` to Unicode's own tables, and no terminal.

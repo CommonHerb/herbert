@@ -426,7 +426,7 @@ asked for go from 0 to 18: any other number of them stops the program.
 shows below it where the library uses it. For some functions it is the other way round, as when `"|"` is given
 to `text.how_many` for the byte `'|'`: a line of `lib/text.herb` first, and under it your call, `'text.how_many' was called
 here with (string, string)`. ERR 430 is a value of another kind than the one wanted: a number for a string, a string for
-a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 or 435 a buffer where a string is wanted.
+a buffer. ERR 437 is something else where a buffer is wanted, and ERR 430, 470 or 435 a buffer where a string is wanted.
 ERR 490 and 494 are a decimal where an int belongs, 490 also the other way round. What the function takes out of an
 array that you gave it is marked in the library first, and your call comes last: a line of `text.table` there says that
 a cell is no text, or a row no array.
