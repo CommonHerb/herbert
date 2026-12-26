@@ -344,7 +344,8 @@ instead, with `use files` as well:
   value, or took what it gives back for another kind. The call is marked too, [above those lines or below
   them](#function-tables). Most often a number went in where a text is wanted (`text_commas(n)` or `show(n)` makes one),
   or a mark is written the other way: a text, `","`, for `text_split`, `text_replace`, `text_before` and `text_after`;
-  one byte, `','`, for `text_count`, `text_piece` and `text_nth`.
+  one byte, `','`, for `text_count`, `text_piece` and `text_nth`. Or a place, a count or a width was worked out with `/`,
+  which gives a decimal: `floor(wide / 2)`.
 - **When the compiler asks `did you mean`,** the name it gives may be an internal step of the library. The functions to
   call are the ones in the tables below.
 - **When it stops at a line,** `herbert: raffle.herb line 6: division by zero`, the file is named: it is yours, or one of the
@@ -363,8 +364,8 @@ instead, with `use files` as well:
   for line in lines: do extend(page, line, "\n") end
   do files_save("todo.txt", freeze(page))
   ```
-- **Money and shares.** There are no numbers with a point yet, so money is counted in cents and a share in tenths of a
-  percent. `text_rounded("$1,249.50", 2)` is 124950, with or without the `$` and the comma; `text_dollars(124950)` is
+- **Money and shares.** This library does not read numbers with a point yet, so money is counted in cents and a share in
+  tenths of a percent. `text_rounded("$1,249.50", 2)` is 124950, with or without the `$` and the comma; `text_dollars(124950)` is
   `$1,249.50` and `text_with_point(124950, 2)` is `1249.50`. Cents parted by hand, with `floor(n / 100)` and `n % 100`, go
   wrong below zero, where `floor` rounds down.
   `csv_rounded` and `json_rounded` read a cell and a value so.
@@ -391,7 +392,7 @@ instead, with `use files` as well:
   `linux_input(stdin_read(), "cannot read the input\n")` in its `main`. One that only goes through its input, however
   large, reads it in steps, as [the program that reads for ever](#textherb) does. For a file that one opens it first,
   `let file = linux_open(linux_cstring(path), linux_o_cloexec(), 0)`, and reads from `file` instead of 0.
-- **Not here yet,** and coming to the language or to this library: numbers with a point.
+- **Not here yet,** and coming to this library: reading a number with a point.
 
 Programs written on it, to read or to start from: [election](../examples/election.md), [overdue](../examples/overdue.md)
 (a spreadsheet and dates), [feedsheet](../examples/feedsheet.md) and [weather](../examples/weather.md) (JSON),
@@ -426,8 +427,9 @@ shows below it where the library uses it. For some functions it is the other way
 to `text_count` for the byte `'|'`: a line of `lib/text.herb` first, and under it your call, `'text_count' was called
 here with (string, string)`. ERR 430 is a value of another kind than the one wanted: a number for a string, a string for
 a buffer. ERR 437 is something else where a buffer is wanted, and ERR 438, 470 or 435 a buffer where a string is wanted.
-What the function takes out of an array that you gave it is marked in the library first, and your call comes last: a line
-of `text_table` there says that a cell is no text, or a row no array.
+ERR 490 and 494 are a decimal where an int belongs, 490 also the other way round. What the function takes out of an
+array that you gave it is marked in the library first, and your call comes last: a line of `text_table` there says that
+a cell is no text, or a row no array.
 
 ### linux.herb
 

@@ -16,6 +16,7 @@ source composition; the compiler's own source has no part lines and no `use`.
 | `heap_text.herb` | The collector, as text; made by the same tool of `stack/heap.herb` and `stack/heap_pace.herb`, never edited |
 | `metadata.herb` | Bytecode validation, typed stack analysis and per-instruction metadata |
 | `hosted_emitter.herb` | Hosted instruction layout, native runtime and ELF emission |
+| `decimals.herb` | Numbers with a point: how one is read, what an operator on numbers works in, the `DECIMAL_` instructions, and the block of machine code that does their sums |
 | `routes.herb` | Top-level dispatch (`nc_drive`): the `ast-dump` route, the refusal of any other `-- emit:` route by name (ERR 443), and the hosted compile |
 | `explain.herb` | What the compiler says when it refuses a program: the table of words, the file, the line and its mark, blocks and their ends, near names |
 | `driver.herb` | `main`: reads stdin and calls `nc_drive` |
@@ -111,8 +112,11 @@ To add a message:
    with `err_refuse(cx, code, at)`, `at` being the token it cannot go on with. Elsewhere, call
    `refuse_word(pool, code, place, word)`. For a value of a wrong type call `nc_misfit(cx, code, node, kid, got, want)`,
    which blames the caller, or the function when it is certain that this uses the parameter as it was given
-   (`say_uses`); what to do about it is a row numbered 6, held against the value's type (or what `say_what` calls the
-   value), the word and the type that belongs there.
+   (`say_uses`), and shows the call that brought a decimal which goes wrong only in a sum of it (`say_brought`, which
+   follows the value itself up through the calls, by `say_point_maker`, and of a tuple the part that is read; a name is
+   followed to its `let` only where it can hold no other value, which is `say_replaced`); what to do about it is a row
+   numbered 6, held against the value's type (or what `say_what` calls the value), the word and the type that belongs
+   there.
 3. Take out or mend every row your change makes false: search the table for the words you replace. What the library does
    under a name of its own, `text_middle` for `center`, is a row of `say_library_rows`: 419 for a call, and 1484 for a
    name asked of a file of the library, `random.choice`. A new builtin
@@ -145,7 +149,8 @@ gives every name in it its meaning. After that no stage knows of files:
   constant's name behind the number for the refusals. The nodes of an expression stand behind what they are made of, so one
   pass over them gives each its value (`const_work_out`); and a constant waits for those it needs in an array
   (`const_settle`). So neither a long row of constants nor a deep one takes the compiler's stack. The compiler's own
-  numbers are the language's: `floor(a / b)` in `const_operator` is the one it stands for.
+  numbers are the language's: `a + b` in `const_operator` is the one it stands for, and so is it in `decimal_work`, where
+  the decimals of a constant are worked out, as text.
 - What a name must not be is refused here for every function, also one that nothing calls.
 
 **In the running program** a line is one number of 31 bits (`run_line`), which a fault's site loads and the core is given:
@@ -184,9 +189,10 @@ to come (`nc_type_reached`, `nc_roots_add`, `nc_heap_items`). Whether a record w
 is asked of the declarations alone (`nc_record_whole`), so the answer does not turn on the order of the fields.
 
 **A type comes only from what makes a value**: a literal, `new_array`, a record, a builtin, a parameter, or what a
-function gives back. A use only checks: `x + 1` wants an int, and says nothing about `x`. One thing alone can be
+function gives back. A use only checks: `x % 2` wants an int, and says nothing about `x`. One thing alone can be
 missing, what a function gives back, until a `return` of it has been typed. Until then a call of it is **unknown** (type
-0), and so are a part taken from it and a tuple that holds it. An unknown type passes every check and decides nothing.
+0), and so are a part taken from it, a tuple that holds it, and a sum of it and an int, which may be a decimal
+(`nc_infer_numbers`). An unknown type passes every check and decides nothing.
 
 ```herbert
 func pick(n):
@@ -217,8 +223,8 @@ makes a copy live has it visited again.
 What is still unknown at the end waits for a call that never comes back (or reads an array that is always empty,
 `nc_func_traps`): the value is never made, and `drop_dead_code` takes out the code that would use it. It runs only for
 a copy marked `cut`, with such a call or a `process_exit` on one of its paths, and for one in which a last `do` was
-made a tail call. Which instruction `==` is, and that `get` and `count` of a text are `index` and `length`, the
-metadata scan decides from the types on its own stack, which the code itself makes.
+made a tail call. Which instruction `==` is, that `get` and `count` of a text are `index` and `length`, and which
+operators work on decimals, the metadata scan decides from the types on its own stack, which the code itself makes.
 
 **The words of the core.** `print`, `find`, `keys` and most of the everyday words are not reserved, so a call of one is
 renamed `.find` before inference, when no function of its file has the name (`names_call`): no source can spell a
@@ -245,10 +251,22 @@ Which calls never come back is known only at the end, so there one is refused th
 answer (477, `nc_core_never_answers`).
 
 The pieces of `print` and `concat` are typed one by one, and what each is in this copy, a text, a number or something
-that the core writes, is noted in two masks (`nc_infer_pieces`). Text and numbers are one instruction, so
-`print("n = ", n)` opens no core, and `print("hello")` takes no heap.
+that the core writes, is noted in two masks (`nc_infer_pieces`; a decimal is in both). Text and numbers are one
+instruction, so `print("n = ", n)` opens no core, and `print("hello")` takes no heap.
 
-**A byte of text** is an int, but for one use: as a piece it is refused (473). Only a name can be known to hold one
+**Decimals.** A decimal is one word, its digits and a power of ten; `decimals.herb` says how, at its top. Lowering gives
+`a + b` and `a < b` the instruction they have for ints, and the metadata scan makes `DECIMAL_SUM` of it when a side is a
+decimal, with which sides are ints. `/` is always one but in `floor(a / b)`, whose division carries a mark, and the line
+of the `floor` when that is not its own (`run_lines` makes it one of the running program, like all others): of two ints
+that is the division of ints. To the collector a decimal is a number, whatever its word looks like (`nc_type_refs`), and
+none of these instructions takes heap. The sums are one block of machine code in the fault block (`has_faultable` 6 and
+7), and only in a program that has one. In `nc_emit_decimal_code` each run of bytes stands under the instructions it is,
+by their names in Intel's notation; whoever changes one writes both, and then `nc_decimal_at`, which says where each
+routine starts, and `nc_decimal_block_len`. The compiler's own source works on decimals in one place alone, for those of
+constants (`decimal_work`), so `make reseed` says next to nothing of the block: `checks/decimals.cases` does.
+
+**A byte of text** is an int, but for one use: as a piece it is refused (473). `decimal(n)` as a
+piece has words of its own for one (492), so it is refused once the type of `n` is known (`nc_infer_needless`). Only a name can be known to hold one
 (`nc_type_byte`, which no value has), and a call that a copy gives one (`Copy.byte`). A name that comes to hold a byte in
 a loop's body holds one in the next pass, so the body is typed again, and a `while`'s condition, the one case where that is
 needed. Which names those are is kept (`Infer.letters`): a loop inside another is typed again with it, and to find

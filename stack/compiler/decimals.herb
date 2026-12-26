@@ -1,0 +1,755 @@
+-- ====================================================================
+-- DECIMALS: NUMBERS WITH A POINT
+-- ====================================================================
+-- A decimal is one word: its digits, at most 16 of them and with their sign, in the high
+-- 56 bits, and its power of ten, with its sign, in the low 8. 2.5 is 25 and -1. Zero is
+-- the word 0; there is no minus zero, no infinity and nothing that is no number.
+--
+--   * One number may be two words: 2.5 is also 250 and -2. So two decimals are never
+--     compared by their words (cmp in the block below does it).
+--   * A result keeps 16 digits, a half behind them going to the even one, so that sums of
+--     many round neither up nor down; what a person sees, round and places, takes a half
+--     away from zero.
+--   * An int beside a decimal is taken as one, rounded to 16 digits when it has more.
+--
+-- The operators keep the instructions they have for ints. Which of them work on decimals
+-- the scan of the typed code decides (nc_meta_of_decimals), as it does what == compares:
+-- it makes DECIMAL_SUM of them. The sums themselves are one block of machine code, in a
+-- program that has any (nc_prog_has_faultable), in the fault block.
+
+-- --------------------------------------------------------------------
+-- Written out in a program
+-- --------------------------------------------------------------------
+
+-- Whether the digits that start at i go on with a point and a digit. After a '.' they are
+-- a place in a tuple: t.0.1 is a part of a part.
+func lex_has_point(source, i, tokens):
+    if count(tokens) > 0 and tok_is_punct_text(tokens, count(tokens) - 1, "."): return false end
+    while i < length(source) and is_digit(index(source, i)): i = i + 1 end
+    return i + 1 < length(source) and index(source, i) == '.' and is_digit(index(source, i + 1))
+end
+
+-- For each token, whether it touches the one before it with no blank or comment between
+-- them, however far along its line it stands (place_column stops at 65,535).
+func lex_touching(source, at, tokens):
+    let out = new_array(bool)
+    for token in tokens:
+        let prev = at
+        while at < length(source):
+            let c = index(source, at)
+            if is_ws(c):
+                at = at + 1
+            elif c == '-' and at + 1 < length(source) and index(source, at + 1) == '-':
+                while at < length(source) and index(source, at) != '\n': at = at + 1 end
+            else:
+                break
+            end
+        end
+        do add(out, count(out) > 0 and at == prev)
+        at = at + length(token.1)
+    end
+    return out
+end
+
+-- A number in thousands, as in 1,250 or 1,050.25, would be two values between brackets. Nobody
+-- means that when the second starts with a 0, nor when another ',' of the same brackets has a
+-- blank behind it, as in print("up by ", 1,250): refused (ERR 112). [100,200,300] is an array of
+-- three, 2026,01,05 a date, and the 1 of t.1,050 a place in a tuple. Outside of brackets no value
+-- has a ',' behind it, which the parser says.
+func lex_commas(source, from, tokens):
+    -- By open bracket: the first ',' in it that such a number may have, or 0, and whether some
+    -- ',' in it has a blank behind it.
+    let touching = lex_touching(source, from, tokens)
+    let open = [(0, false)]
+    for i, token in tokens:
+        if token.0 == 4 and (token.1 == "(" or token.1 == "["):
+            do add(open, (0, false))
+        elif token.0 == 4 and (token.1 == ")" or token.1 == "]") and count(open) > 1:
+            do shorten(open, count(open) - 1)
+        elif token.0 == 4 and token.1 == "," and count(open) > 1:
+            let first, parted = get(open, count(open) - 1)
+            if lex_thousands(tokens, touching, i):
+                if first == 0: first = i end
+                if index(get(tokens, i + 1).1, 0) == '0': do lex_no_commas(source, tokens, touching, i) end
+            end
+            parted = parted or i + 1 >= count(tokens) or not get(touching, i + 1)
+            do set(open, count(open) - 1, (first, parted))
+            if first != 0 and parted: do lex_no_commas(source, tokens, touching, first) end
+        end
+    end
+end
+
+-- Whether token i is a ',' that touches three digits behind it, no more and no fewer in
+-- front of a point, and stands behind a number.
+func lex_thousands(tokens, touching, i):
+    if i == 0 or i + 1 >= count(tokens) or not tok_is_punct_text(tokens, i, ",") or not get(touching, i + 1) or (i > 1 and tok_is_punct_text(tokens, i - 2, ".")): return false end
+    let front = get(tokens, i - 1).0
+    let behind = get(tokens, i + 1)
+    return (front == 1 or front == 6) and (behind.0 == 1 or behind.0 == 6) and say_upto(behind.1, 0, '.') == 3
+end
+
+-- Refuses the number that the ',' at token i stands in, and shows it with its commas and
+-- without.
+func lex_no_commas(source, tokens, touching, i):
+    let place = say_place(tokens, i + 1)
+    while i > 2 and lex_thousands(tokens, touching, i - 2): i = i - 2 end
+    let digits = get(tokens, i - 1).1
+    let parted = digits
+    while lex_thousands(tokens, touching, i):
+        digits = concat(digits, get(tokens, i + 1).1)
+        parted = concat(parted, ",", get(tokens, i + 1).1)
+        i = i + 2
+        if not tok_is_punct_text(tokens, i, ","): i = 0 end
+    end
+    if say_upto(digits, say_upto(digits, 0, '.') + 1, '.') < length(digits):
+        return refuse(source, 2112, place, atoms0())
+    end
+    return refuse(source, 1112, place, say_three(parted, digits, ""))
+end
+
+-- Just past the decimal that starts at i, one that can be held.
+func lex_decimal_end(source, i, place):
+    let stop = i
+    while stop < length(source) and is_digit(index(source, stop)): stop = stop + 1 end
+    stop = stop + 1
+    while stop < length(source) and is_digit(index(source, stop)): stop = stop + 1 end
+    let parts = decimal_parts(slice(source, i, stop))
+    if parts.2 > 16 or parts.1 < -128 or parts.1 > 127: do refuse(source, 112, place, atoms0()) end
+    return stop
+end
+
+-- What a decimal written out holds: (its digits as an int, its power of ten, how many
+-- digits). Zeros in front do not count, nor do those at the end of its places; and in
+-- front of the point no more of them do than 16 digits have room for.
+func decimal_parts(text):
+    let point = 0
+    while index(text, point) != '.': point = point + 1 end
+    let stop = length(text)
+    while index(text, stop - 1) == '0': stop = stop - 1 end
+    let power = point + 1 - stop
+    if power == 0: stop = point end
+    let from = 0
+    while from < stop and (index(text, from) == '0' or from == point): from = from + 1 end
+    let digits = stop - from
+    if from < point and point < stop: digits = digits - 1 end
+    while power >= 0 and digits > 16 and index(text, stop - 1) == '0':
+        stop = stop - 1
+        digits = digits - 1
+        power = power + 1
+    end
+    let n = 0
+    for i in from until stop:
+        if i != point: n = times10(n) + index(text, i) - '0' end
+    end
+    return (n, power, digits)
+end
+
+-- The word of a decimal written out, with a minus sign in front of it or none. A constant's
+-- value may have one of its own (const_work_out).
+func decimal_word(text, below):
+    if index(text, 0) == '-': return decimal_word(slice(text, 1, length(text)), not below) end
+    let parts = decimal_parts(text)
+    if below: return (parts.1 & 255) - parts.0 * 256 end
+    return (parts.1 & 255) + parts.0 * 256
+end
+
+-- --------------------------------------------------------------------
+-- The decimals of a constant
+-- --------------------------------------------------------------------
+-- They are worked out by the language's own, for the compiler is a program in it too. So they
+-- are what the running program would have, and make reseed goes through the block. No other
+-- line of the compiler works on a decimal, and nothing below gives one back but as text: a
+-- seed that knows none builds the compiler once these functions are put aside.
+
+-- What the running program makes of the numbers a and b, each written out, a decimal or an int:
+-- by what, the tag of a sign, "floor", "round", "places", or "as it is" for a as a decimal.
+-- "" for what is too large, where that program stops; b is no 0 for "div".
+func decimal_work(what, a, b):
+    let l = decimal_read(a)
+    let r = decimal_read(b)
+    if what == "as it is": return concat(l) end
+    if what == "places": return places(l, round(r)) end
+    if what == "lt": return show(l < r) end
+    if what == "le": return show(l <= r) end
+    if what == "gt": return show(l > r) end
+    if what == "ge": return show(l >= r) end
+    if decimal_ends(what, l, r): return "" end
+    if what == "floor": return concat(floor(l)) end
+    if what == "round": return concat(round(l)) end
+    if what == "add": return concat(l + r) end
+    if what == "sub": return concat(l - r) end
+    if what == "mul": return concat(l * r) end
+    return concat(l / r)
+end
+
+func decimal_read(text):
+    if not has(text, "."): return decimal(parse_decimal(text)) end
+    if index(text, 0) == '-': return -decimal_read(slice(text, 1, length(text))) end
+    let parts = decimal_parts(text)
+    return decimal_moved(decimal(parts.0), parts.1)
+end
+
+-- x with its point moved, which changes no digit of it.
+func decimal_moved(x, places):
+    for i in 0 until places: x = x * 10 end
+    for i in places until 0: x = x / 10 end
+    return x
+end
+
+-- Whether the running program would stop: an int has 19 digits, and is less than 2^63, and a
+-- decimal is less than 10^143. That is asked of a number with the same digits, whose point is
+-- moved so far that it is never too large itself.
+func decimal_ends(what, l, r):
+    if what == "floor" or what == "round": return decimal_size(l) >= 9223372036854776000.0 end
+    let x = 0.0
+    let most = 142
+    if what == "add":
+        x = decimal_moved(l, -1) + decimal_moved(r, -1)
+    elif what == "sub":
+        x = decimal_moved(l, -1) - decimal_moved(r, -1)
+    elif what == "mul":
+        x = decimal_moved(l, -72) * decimal_moved(r, -72)
+        most = -1
+    elif decimal_size(r) < 1:
+        x = l / decimal_moved(r, 128)
+        most = 15
+    end
+    return decimal_size(x) >= decimal_moved(1.0, most)
+end
+
+func decimal_size(x):
+    if x < 0: return -x end
+    return x
+end
+
+-- --------------------------------------------------------------------
+-- Types
+-- --------------------------------------------------------------------
+
+func nc_is_number(t):
+    return t == nc_type_int() or t == nc_type_decimal()
+end
+
+-- Side k of an operator on numbers: its type, unknown when that is not known yet.
+func nc_infer_number(cx, env, idx, k):
+    let t = nc_infer_expr(cx, env, nc_infer_kid(cx, idx, k))
+    if t != nc_type_unknown() and not nc_is_number(t):
+        do nc_misfit(cx, 430, idx, k, t, nc_want_number())
+    end
+    return t
+end
+
+-- + - * / and the comparisons: what the two sides are worked out in. A decimal on either
+-- side makes it decimals. While one side is not known and the other is no decimal, that is
+-- not known either.
+func nc_infer_numbers(cx, env, idx):
+    let l = nc_infer_number(cx, env, idx, 0)
+    let r = nc_infer_number(cx, env, idx, 1)
+    if l == nc_type_decimal() or r == l: return l end
+    if r == nc_type_decimal(): return r end
+    return nc_type_unknown()
+end
+
+-- The number of a refusal where got stands and want belongs: 490 for a decimal in the
+-- place of an int, and for an int in that of a decimal; else code.
+func nc_point_code(code, got, want):
+    if nc_is_number(got) and nc_is_number(want): return 490 end
+    return code
+end
+
+-- Whether an operator takes ints alone (ERR 494): % and those for bits.
+func nc_takes_ints(tag):
+    let ints = "mod|band|bor|bxor|shl|shr|bnot"
+    return say_fits(ints, 0, length(ints), tag)
+end
+
+-- places(x, n) with n written as a number from 0 to 16 is one instruction, as a piece
+-- too: that n, or -1 for any other call, which the core answers.
+func nc_places_given(nodes, node):
+    if not (equal(node.0, "call") and equal(get(node.1, 0), ".places") and count(node.2) == 2): return -1 end
+    let n = get(nodes, get(node.2, 1))
+    if equal(n.0, "int") and index(get(n.1, 0), 0) != '-' and parse_decimal(get(n.1, 0)) <= 16: return parse_decimal(get(n.1, 0)) end
+    return -1
+end
+
+-- How many pieces of text a piece of type t, at node kid, is written with.
+func nc_piece_size(cx, kid, t):
+    if t == nc_type_decimal(): return decimal_piece_count(255) end
+    return decimal_piece_count(nc_places_given(cx.nodes, get(cx.nodes, kid)))
+end
+
+-- --------------------------------------------------------------------
+-- Bytecode
+-- --------------------------------------------------------------------
+-- DECIMAL w: a decimal written out, its word. DECIMAL_SUM op sides: op is the instruction
+-- it was (op_add and so on; for a floor(a / b) 0, or the line of the floor with a minus sign
+-- when its / stands on another), sides 1 when the left one is an int, 2 the right, 3 both.
+-- DECIMAL_TURN how: 0 an int as a decimal, 1 a decimal as the nearest int, 2 as the one
+-- below. DECIMAL_PIECES n: the pieces that write a decimal with n places, 255 for all it has
+-- (nc_emit_decimal_pieces).
+
+func op_decimal():
+    return 80
+end
+
+func op_decimal_sum():
+    return 81
+end
+
+func op_decimal_turn():
+    return 82
+end
+
+func op_decimal_pieces():
+    return 83
+end
+
+-- Whether the op of a DECIMAL_SUM is a floor(a / b).
+func is_floor_div(op):
+    return op <= 0
+end
+
+-- How many pieces of text a decimal is written with, and which of them, from the first bit
+-- on, are numbers: its sign, what stands before the point, the zeros behind that and the
+-- point, and its places. With no places there are three. A piece that is no decimal,
+-- places being -1, is one.
+func decimal_piece_count(places):
+    if places < 0: return 1 end
+    if places == 0: return 3 end
+    return 4
+end
+
+func decimal_piece_mask(places):
+    if places == 0: return 2 end
+    return 10
+end
+
+-- + - < <= > >= == != * and /, which take ints and decimals.
+func nc_works_on_numbers(op):
+    return (op >= op_add() and op <= op_ne()) or op == op_mul() or op == op_div()
+end
+
+-- What such an operator is, the types on the stack being these: DECIMAL_SUM when a decimal
+-- is one of its two sides, and for / of two ints. floor(a / b) of two ints is the division
+-- of ints, which carries 1 for it, and the line of the floor when that is not the /'s.
+func nc_meta_of_decimals(stack, instr):
+    let op = instr.0
+    let n = count(stack)
+    if n < 2: return instr end
+    let l = get(stack, n - 2)
+    let r = get(stack, n - 1)
+    if l != nc_type_decimal() and r != nc_type_decimal() and (op != op_div() or instr.1 == 1): return instr end
+    let sides = 0
+    if l == nc_type_int(): sides = 1 end
+    if r == nc_type_int(): sides = sides + 2 end
+    if op == op_div() and instr.1 == 1: op = -instr.2 end
+    return (op_decimal_sum(), op, sides)
+end
+
+-- The stack behind a DECIMAL_ instruction.
+func nc_meta_decimal(stack, instr, line):
+    if instr.0 == op_decimal():
+        return nc_stack_push(stack, nc_type_decimal())
+    elif instr.0 == op_decimal_sum():
+        let gives = nc_type_decimal()
+        if is_floor_div(instr.1): gives = nc_type_int() end
+        if instr.1 >= op_lt() and instr.1 <= op_ne(): gives = nc_type_bool() end
+        let r = nc_meta_pop_expect(stack, decimal_side((instr.2 & 2)), line)
+        return nc_stack_push(nc_meta_pop_expect(r.1, decimal_side((instr.2 & 1)), line).1, gives)
+    elif instr.0 == op_decimal_turn():
+        if instr.1 == 0: return nc_stack_push(nc_meta_pop_expect(stack, nc_type_int(), line).1, nc_type_decimal()) end
+        return nc_stack_push(nc_meta_pop_expect(stack, nc_type_decimal(), line).1, nc_type_int())
+    end
+    -- A pop gives a new array, so what is added here is on no other stack.
+    stack = nc_meta_pop_expect(stack, nc_type_decimal(), line).1
+    for i in 0 until decimal_piece_count(instr.1):
+        if (decimal_piece_mask(instr.1) >> i) % 2 == 1:
+            -- A number, and its width.
+            do add(stack, nc_type_int())
+            do add(stack, nc_type_int())
+        else:
+            do add(stack, nc_type_string())
+        end
+    end
+    return stack
+end
+
+func decimal_side(is_int):
+    if is_int != 0: return nc_type_int() end
+    return nc_type_decimal()
+end
+
+-- --------------------------------------------------------------------
+-- Machine code: the instructions
+-- --------------------------------------------------------------------
+-- Every one calls the block, whose routines take a in rax, b in rcx and the operator's line
+-- in r10 for a fault, give their answer in rax and use rcx rdx rsi rdi r8 r9 r11 and no
+-- memory but the stack.
+
+func nc_decimal_len(instr):
+    if instr.0 == op_decimal():
+        return 11
+    elif instr.0 == op_decimal_turn():
+        return 13
+    elif instr.0 == op_decimal_pieces():
+        return 1 + nc_decimal_pieces_len(instr.1)
+    end
+    let len = 14
+    if instr.1 >= op_lt() and instr.1 <= op_ne(): len = 24 end
+    if is_floor_div(instr.1): len = 19 end
+    if instr.1 < 0: len = 25 end
+    if instr.2 != 0: len = len + 5 end
+    return len
+end
+
+func nc_emit_decimal(buf, instr, line, block):
+    if instr.0 == op_decimal():
+        return nc_emit_push_int(buf, instr.1)
+    elif instr.0 == op_decimal_sum():
+        return nc_emit_decimal_sum(buf, instr.1, instr.2, line, block)
+    end
+    if instr.0 == op_decimal_pieces():
+        -- pop rax
+        do append_str(buf, "\x58")
+        return nc_emit_decimal_pieces(buf, instr.1, block)
+    end
+    -- mov r10d, line; pop rax; call; push rax. 13 bytes.
+    do append_str(buf, "\x41\xba")
+    buf = nc_append_le32(buf, line)
+    do append_str(buf, "\x58")
+    let turn = "of"
+    if instr.1 == 1: turn = "round" end
+    if instr.1 == 2: turn = "floor" end
+    buf = nc_emit_call_abs(buf, block + nc_decimal_at(turn))
+    do append_str(buf, "\x50")
+    return buf
+end
+
+-- mov r10d, line; pop rcx; pop rax; an int side made a decimal; the operator; push rax:
+-- 14 bytes, and 5 more for a call that turns a side. A floor(a / b) has its floor behind
+-- the division, 5 more, and 6 for its line when that is another; and a comparison tests the
+-- answer, which is below 0, 0 or above it, as an int is (test rax, rax; setcc dl; movzx rax,
+-- dl), 10 more.
+func nc_emit_decimal_sum(buf, op, sides, line, block):
+    do append_str(buf, "\x41\xba")
+    buf = nc_append_le32(buf, line)
+    do append_str(buf, "\x59\x58")
+    if sides == 1: buf = nc_emit_call_abs(buf, block + nc_decimal_at("left")) end
+    if sides == 2: buf = nc_emit_call_abs(buf, block + nc_decimal_at("right")) end
+    if sides == 3: buf = nc_emit_call_abs(buf, block + nc_decimal_at("both")) end
+    if op >= op_lt() and op <= op_ne():
+        buf = nc_emit_call_abs(buf, block + nc_decimal_at("compare"))
+        do append_str(buf, "\x48\x85\xc0\x0f")
+        -- < <= > >= == !=
+        do append(buf, index("\x9c\x9e\x9f\x9d\x94\x95", op - op_lt()))
+        do append_str(buf, "\xc2\x48\x0f\xb6\xc2")
+    elif op == op_add():
+        buf = nc_emit_call_abs(buf, block + nc_decimal_at("add"))
+    elif op == op_sub():
+        buf = nc_emit_call_abs(buf, block + nc_decimal_at("sub"))
+    elif op == op_mul():
+        buf = nc_emit_call_abs(buf, block + nc_decimal_at("mul"))
+    else:
+        buf = nc_emit_call_abs(buf, block + nc_decimal_at("div"))
+        if op < 0:
+            do append_str(buf, "\x41\xba")
+            buf = nc_append_le32(buf, -op)
+        end
+        if is_floor_div(op): buf = nc_emit_call_abs(buf, block + nc_decimal_at("floor")) end
+    end
+    do append_str(buf, "\x50")
+    return buf
+end
+
+-- The pieces of the decimal in rax, pushed for the code that writes text (each two words):
+-- mov edi, places, or -1 for 255; call; then the sign, push rsi and rdi; what stands before
+-- the point, push rax and 0; the zeros and the point, push r8 and r9; and the places, push
+-- rdx and rcx. 21 bytes. With no places the point is left out, dec r9, and there is no
+-- fourth: 22.
+func nc_decimal_pieces_len(places):
+    if places == 0: return 22 end
+    return 21
+end
+
+func nc_emit_decimal_pieces(buf, places, block):
+    do append_str(buf, "\xbf")
+    if places == 255: places = -1 end
+    buf = nc_append_le32(buf, places)
+    buf = nc_emit_call_abs(buf, block + nc_decimal_at("pieces"))
+    do append_str(buf, "\x56\x57\x50\x6a\x00")
+    if places == 0: do append_str(buf, "\x49\xff\xc9") end
+    do append_str(buf, "\x41\x50\x41\x51")
+    if places != 0: do append_str(buf, "\x52\x51") end
+    return buf
+end
+
+-- What main gives back, the decimal in rax, written to fd 1: its pieces go through the text
+-- code into 160 bytes of the stack (146 is the longest that a decimal can be), with a
+-- newline behind them when it is all that main gives.
+func nc_render_decimal_len(newline):
+    return 234 + 6 * newline
+end
+
+func nc_emit_render_decimal(buf, newline, block, write_off):
+    -- sub rsp, 160
+    do append_str(buf, "\x48\x81\xec\xa0\x00\x00\x00")
+    buf = nc_emit_decimal_pieces(buf, 255, block)
+    buf = nc_emit_pieces_measure(buf, 4, decimal_piece_mask(255))
+    -- lea rdi, [rsp + 64]
+    do append_str(buf, "\x48\x8d\x7c\x24\x40")
+    buf = nc_emit_pieces_write(buf, 4)
+    if newline == 1:
+        -- mov byte [rdi], 10; inc r9
+        do append_str(buf, "\xc6\x07\x0a\x49\xff\xc1")
+    end
+    -- lea rsi, [rsp + 64]; mov rdx, r9; call write; add rsp, 224; ret
+    do append_str(buf, "\x48\x8d\x74\x24\x40\x4c\x89\xca")
+    buf = nc_emit_call_abs(buf, write_off)
+    do append_str(buf, "\x48\x81\xc4\xe0\x00\x00\x00\xc3")
+    return buf
+end
+
+-- --------------------------------------------------------------------
+-- Machine code: the block
+-- --------------------------------------------------------------------
+-- The routines (1124 bytes), a jump to the division fault (5), the range fault (50),
+-- the powers of ten up to 10^19 (160), "-", 142 zeros and "." in one row (144), and the
+-- words of the range fault (19).
+func nc_decimal_block_len():
+    return 1502
+end
+
+-- Where its routines start.
+func nc_decimal_at(routine):
+    if routine == "sub": return 0 end
+    if routine == "add": return 12 end
+    if routine == "mul": return 350 end
+    if routine == "div": return 208 end
+    if routine == "compare": return 710 end
+    if routine == "left": return 743 end
+    if routine == "both": return 751 end
+    if routine == "right": return 756 end
+    if routine == "of": return 770 end
+    if routine == "round": return 798 end
+    if routine == "floor": return 805 end
+    return 931
+end
+
+func nc_emit_decimal_block(buf, ro_base, helper_start, place_off):
+    let start = buffer_length(buf)
+    buf = nc_emit_decimal_code(buf)
+    buf = nc_emit_jmp_abs(buf, helper_start + nc_fault_diag_div_rel())
+    -- "herbert: line N: number too large", the line in r10: diag_div's shape.
+    let write_off = helper_start + nc_fault_write_fd2_rel()
+    do append_str(buf, "\x4d\x89\xd6")
+    buf = nc_emit_fault_place(buf, ro_base, write_off, helper_start + nc_fault_dec_fd2_rel(), place_off)
+    buf = nc_emit_fault_fragment(buf, start, nc_decimal_block_len() - 19, 19, write_off)
+    buf = nc_emit_jmp_abs(buf, helper_start + nc_fault_exit1_rel())
+    let power = 1
+    for i in 0 until 20:
+        buf = nc_append_le64(buf, power)
+        power = power * 10
+    end
+    do append(buf, '-')
+    do buffer_fill(buf, 142, '0')
+    do append_str(buf, ".: number too large\n")
+    return buf
+end
+
+func nc_emit_decimal_code(buf):
+    -- 0 sub: a - b: b with its sign turned, then a sum.
+    --   movzx edx, cl; sub rcx, rdx; neg rcx; or rcx, rdx
+    do append_str(buf, "\x0f\xb6\xd1\x48\x29\xd1\x48\xf7\xd9\x48\x09\xd1")
+    -- 12 add: a + b: r8d and r9d take the powers, rax and rcx the digits. The same power: one sum of
+    -- ints, which has at most 17 digits.
+    --   movsx r8d, al; movsx r9d, cl; sar rax, 8; sar rcx, 8; cmp r8d, r9d; jne 71; add rax, rcx
+    do append_str(buf, "\x44\x0f\xbe\xc0\x44\x0f\xbe\xc9\x48\xc1\xf8\x08\x48\xc1\xf9\x08\x45\x39\xc8\x75\x26\x48\x01\xc8")
+    --   mov r11, rax; test rax, rax; jns 47; neg rax; mov rdi, 10000000000000000; cmp rax, rdi
+    do append_str(buf, "\x49\x89\xc3\x48\x85\xc0\x79\x03\x48\xf7\xd8\x48\xbf\x00\x00\xc1\x6f\xf2\x86\x23\x00\x48\x39\xf8")
+    --   jb 516; jmp 506
+    do append_str(buf, "\x0f\x82\xc2\x01\x00\x00\xe9\xb3\x01\x00\x00")
+    -- 71 apart: The powers differ: the number with the larger one goes to rax. When that is zero the
+    -- answer is the other, as it is.
+    --   jg 78; xchg rcx, rax; xchg r8d, r9d; test rax, rax; jne 94; mov rax, rcx; shl rax, 8
+    do append_str(buf, "\x7f\x05\x48\x91\x45\x87\xc8\x48\x85\xc0\x75\x0b\x48\x89\xc8\x48\xc1\xe0\x08")
+    --   mov al, r9b; ret
+    do append_str(buf, "\x44\x88\xc8\xc3")
+    -- 94: Its sign goes to r11, and rcx is taken as seen from there. edi is how far apart the powers
+    -- are.
+    --   mov r11, rax; test rax, rax; jns 108; neg rax; neg rcx; lea rsi, [powers]; mov edi, r8d
+    do append_str(buf, "\x49\x89\xc3\x48\x85\xc0\x79\x06\x48\xf7\xd8\x48\xf7\xd9\x48\x8d\x35\x28\x04\x00\x00\x44\x89\xc7")
+    --   sub edi, r9d; cmp edi, 19; ja 170; mov r8d, r9d
+    do append_str(buf, "\x44\x29\xcf\x83\xff\x13\x77\x2c\x45\x89\xc8")
+    -- 129: Brought to the smaller power in 128 bits, rdx:rax, and rcx added there. Below zero, the
+    -- size and the other sign.
+    --   mul [rsi+rdi*8]; mov rdi, rcx; sar rdi, 63; add rax, rcx; adc rdx, rdi; jns 395
+    do append_str(buf, "\x48\xf7\x24\xfe\x48\x89\xcf\x48\xc1\xff\x3f\x48\x01\xc8\x48\x11\xfa\x0f\x89\xf3\x00\x00\x00")
+    --   not r11; neg rax; adc rdx, 0; neg rdx; jmp 395
+    do append_str(buf, "\x49\xf7\xd3\x48\xf7\xd8\x48\x83\xd2\x00\x48\xf7\xda\xe9\xe1\x00\x00\x00")
+    -- 170 wide: More than 19 powers apart: the smaller number is cut to 19 below the larger. With 36
+    -- or more nothing is left that 16 digits could show.
+    --   sub r8d, 19; sub edi, 19; xchg rcx, rax; cmp edi, 16; ja 197; cqo; idiv [rsi+rdi*8]
+    do append_str(buf, "\x41\x83\xe8\x13\x83\xef\x13\x48\x91\x83\xff\x10\x77\x0d\x48\x99\x48\xf7\x3c\xfe")
+    --   call 312; jmp 199; xor eax, eax; xchg rcx, rax; mov edi, 19; jmp 129
+    do append_str(buf, "\xe8\x75\x00\x00\x00\xeb\x02\x31\xc0\x48\x91\xbf\x13\x00\x00\x00\xeb\xb1")
+    -- 208 div: a / b: the power is the difference, r11 has the sign of both together. By zero, the
+    -- fault; zero by anything is zero.
+    --   movsx r8d, al; movsx r9d, cl; sub r8d, r9d; mov r11, rax; xor r11, rcx; sar rcx, 8
+    do append_str(buf, "\x44\x0f\xbe\xc0\x44\x0f\xbe\xc9\x45\x29\xc8\x49\x89\xc3\x49\x31\xcb\x48\xc1\xf9\x08")
+    --   je the division fault; jns 240; neg rcx; sar rax, 8; je 311; jns 251; neg rax
+    do append_str(buf, "\x0f\x84\x79\x03\x00\x00\x79\x03\x48\xf7\xd9\x48\xc1\xf8\x08\x74\x41\x79\x03\x48\xf7\xd8")
+    -- 251: Both are lengthened to 16 digits, a by 17 more in 128 bits: one division then gives 17 or
+    -- 18 digits.
+    --   lea rsi, [powers]; call 653; sub r8d, edi; imul rax, [rsi+rdi*8]; xchg rcx, rax
+    do append_str(buf, "\x48\x8d\x35\x99\x03\x00\x00\xe8\x86\x01\x00\x00\x41\x29\xf8\x48\x0f\xaf\x04\xfe\x48\x91")
+    --   call 653; add r8d, edi; imul rax, [rsi+rdi*8]; xchg rcx, rax; mul [rsi+136]
+    do append_str(buf, "\xe8\x77\x01\x00\x00\x41\x01\xf8\x48\x0f\xaf\x04\xfe\x48\x91\x48\xf7\xa6\x88\x00\x00\x00")
+    --   sub r8d, 17; div rcx; call 312; xor edx, edx; jmp 395; ret
+    do append_str(buf, "\x41\x83\xe8\x11\x48\xf7\xf1\xe8\x05\x00\x00\x00\x31\xd2\xeb\x54\xc3")
+    -- 312 sticky: rdx is what a division left of rax. When that is not 0 and rax ends in 0 or 5, rax
+    -- goes one further from 0: else a rounding to come would take it for an exact half, or for nothing
+    -- left.
+    --   test rdx, rdx; je 349; push rdx; push rax; mov r9d, 5; cqo; idiv r9; pop rax; pop r9
+    do append_str(buf, "\x48\x85\xd2\x74\x20\x52\x50\x41\xb9\x05\x00\x00\x00\x48\x99\x49\xf7\xf9\x58\x41\x59")
+    --   test rdx, rdx; jne 349; sar r9, 63; or r9, 1; add rax, r9; ret
+    do append_str(buf, "\x48\x85\xd2\x75\x0b\x49\xc1\xf9\x3f\x49\x83\xc9\x01\x4c\x01\xc8\xc3")
+    -- 350 mul: a * b: the powers added, the sizes multiplied in 128 bits, the sign of both together in
+    -- r11.
+    --   movsx r8d, al; movsx r9d, cl; add r8d, r9d; mov r11, rax; xor r11, rcx; sar rax, 8; jns 376
+    do append_str(buf, "\x44\x0f\xbe\xc0\x44\x0f\xbe\xc9\x45\x01\xc8\x49\x89\xc3\x49\x31\xcb\x48\xc1\xf8\x08\x79\x03")
+    --   neg rax; sar rcx, 8; jns 385; neg rcx; mul rcx; lea rsi, [powers]
+    do append_str(buf, "\x48\xf7\xd8\x48\xc1\xf9\x08\x79\x03\x48\xf7\xd9\x48\xf7\xe1\x48\x8d\x35\x10\x03\x00\x00")
+    -- 395 reduce: The size rdx:rax with the power r8 and the sign r11, to at most 16 digits. Its bits
+    -- say how many digits it has, to one: 1233 / 4096 is the logarithm of 2.
+    --   mov rdi, 10000000000000000; test rdx, rdx; jne 421; cmp rax, rdi; jb 516; bsr rcx, rax
+    do append_str(buf, "\x48\xbf\x00\x00\xc1\x6f\xf2\x86\x23\x00\x48\x85\xd2\x75\x0b\x48\x39\xf8\x72\x65\x48\x0f\xbd\xc8")
+    --   jmp 428; bsr rcx, rdx; add ecx, 64; imul ecx, ecx, 1233; shr ecx, 12; sub ecx, 15; add r8d, ecx
+    do append_str(buf, "\xeb\x07\x48\x0f\xbd\xca\x83\xc1\x40\x69\xc9\xd1\x04\x00\x00\xc1\xe9\x0c\x83\xe9\x0f\x41\x01\xc8")
+    --   mov rcx, [rsi+rcx*8]; div rcx; cmp rax, rdi; jae 483; cmp r8d, -128; jl 483
+    do append_str(buf, "\x48\x8b\x0c\xce\x48\xf7\xf1\x48\x39\xf8\x73\x1c\x41\x83\xf8\x80\x7c\x16")
+    -- 461: 16 digits: one up when what is left is over half, or half and the last digit odd.
+    --   sub rcx, rdx; cmp rdx, rcx; jb 516; ja 475; test al, 1; je 516; inc rax; cmp rax, rdi; jb 516
+    do append_str(buf, "\x48\x29\xd1\x48\x39\xca\x72\x2f\x77\x04\xa8\x01\x74\x29\x48\xff\xc0\x48\x39\xf8\x72\x21")
+    -- 483: 17 digits, or a power that is too small for 16: there is a rounding to come, the only one,
+    -- for which it counts whether anything was left.
+    --   neg rdx; sbb rdx, rdx; neg rdx; call 312; cmp r8d, -129; jl 516
+    do append_str(buf, "\x48\xf7\xda\x48\x19\xd2\x48\xf7\xda\xe8\x47\xff\xff\xff\x41\x81\xf8\x7f\xff\xff\xff\x7c\x0a")
+    -- 506 seventeen: One digit less, and again when that carries to 17.
+    --   call 625; cmp rax, rdi; jae 506
+    do append_str(buf, "\xe8\x72\x00\x00\x00\x48\x39\xf8\x73\xf6")
+    -- 516 pack: The size rax, the power r8 and the sign r11 as one word. Zero is 0.
+    --   test rax, rax; je 545; movsx ecx, r8b; cmp ecx, r8d; jne 546; test r11, r11; jns 538; neg rax
+    do append_str(buf, "\x48\x85\xc0\x74\x18\x41\x0f\xbe\xc8\x44\x39\xc1\x75\x10\x4d\x85\xdb\x79\x03\x48\xf7\xd8")
+    --   shl rax, 8; mov al, r8b; ret
+    do append_str(buf, "\x48\xc1\xe0\x08\x44\x88\xc0\xc3")
+    -- 546 range: A power past 127: the digits are lengthened instead, up to 16 of them, and then it is
+    -- too large.
+    --   mov ecx, 10; mov rdi, 10000000000000000; test r8d, r8d; js 590; imul rax, rcx
+    do append_str(buf, "\xb9\x0a\x00\x00\x00\x48\xbf\x00\x00\xc1\x6f\xf2\x86\x23\x00\x45\x85\xc0\x78\x18\x48\x0f\xaf\xc1")
+    --   dec r8d; cmp rax, rdi; jae the range fault; cmp r8d, 127; jg 566; jmp 530
+    do append_str(buf, "\x41\xff\xc8\x48\x39\xf8\x0f\x83\x23\x02\x00\x00\x41\x83\xf8\x7f\x7f\xea\xeb\xc4")
+    -- 590: A power under -128: digits are left out, and rounded at the last of them, until it fits or
+    -- nothing is left.
+    --   cmp r8d, -129; jge 614; xor edx, edx; div rcx; inc r8d; call 312; jmp 590
+    do append_str(buf, "\x41\x81\xf8\x7f\xff\xff\xff\x7d\x0f\x31\xd2\x48\xf7\xf1\x41\xff\xc0\xe8\xd4\xfe\xff\xff\xeb\xe8")
+    --   call 625; test rax, rax; jne 530; ret
+    do append_str(buf, "\xe8\x06\x00\x00\x00\x48\x85\xc0\x75\xa2\xc3")
+    -- 625 ten: rax without its last digit, a half going to the even one; r8 one up.
+    --   xor edx, edx; mov ecx, 10; div rcx; inc r8d; cmp edx, 5; jb 652; ja 649; test al, 1; je 652
+    do append_str(buf, "\x31\xd2\xb9\x0a\x00\x00\x00\x48\xf7\xf1\x41\xff\xc0\x83\xfa\x05\x72\x09\x77\x04\xa8\x01\x74\x03")
+    --   inc rax; ret
+    do append_str(buf, "\x48\xff\xc0\xc3")
+    -- 653 digits: edi = how many digits rax, 1 or more, is short of 16.
+    --   bsr rdi, rax; imul edi, edi, 1233; shr edi, 12; inc edi; cmp rax, [rsi+rdi*8]; sbb edi, 15
+    do append_str(buf, "\x48\x0f\xbd\xf8\x69\xff\xd1\x04\x00\x00\xc1\xef\x0c\xff\xc7\x48\x3b\x04\xfe\x83\xdf\x0f")
+    --   neg edi; ret
+    do append_str(buf, "\xf7\xdf\xc3")
+    -- 678 strip: rax, 1 or more, without the zeros at its end, which r8 counts: by eight, four, two
+    -- and one.
+    --   mov edi, 8; mov rcx, rax; xor edx, edx; div [rsi+rdi*8]; test rdx, rdx; jne 702; add r8d, edi
+    do append_str(buf, "\xbf\x08\x00\x00\x00\x48\x89\xc1\x31\xd2\x48\xf7\x34\xfe\x48\x85\xd2\x75\x05\x41\x01\xf8")
+    --   jmp 683; mov rax, rcx; shr edi, 1; jne 683; ret
+    do append_str(buf, "\xeb\xed\x48\x89\xc8\xd1\xef\x75\xe6\xc3")
+    -- 710 cmp: rax is below, equal to or above 0 as a is to b. One below 0 and the other not: a's sign
+    -- says it. Else the difference does, which is never too large.
+    --   mov rdx, rax; xor rdx, rcx; jns 723; or rax, 1; ret; cmp al, cl; jne 0
+    do append_str(buf, "\x48\x89\xc2\x48\x31\xca\x79\x05\x48\x83\xc8\x01\xc3\x38\xc8\x0f\x85\x25\xfd\xff\xff")
+    --   sar rax, 8; sar rcx, 8; sub rax, rcx; ret
+    do append_str(buf, "\x48\xc1\xf8\x08\x48\xc1\xf9\x08\x48\x29\xc8\xc3")
+    -- 743 left: The int in rax, the left side, as a decimal; rcx stays.
+    --   push rcx; call 770; pop rcx; ret
+    do append_str(buf, "\x51\xe8\x15\x00\x00\x00\x59\xc3")
+    -- 751 both: Two ints as decimals; and the right side alone, the int in rcx, while rax stays.
+    --   call 743
+    do append_str(buf, "\xe8\xf3\xff\xff\xff")
+    -- 756 right
+    --   push rax; mov rax, rcx; call 770; mov rcx, rax; pop rax; ret
+    do append_str(buf, "\x50\x48\x89\xc8\xe8\x05\x00\x00\x00\x48\x89\xc1\x58\xc3")
+    -- 770 of: The int in rax as a decimal: one of 17 digits or more is rounded to 16.
+    --   xor r8d, r8d; mov r11, rax; test rax, rax; jns 784; neg rax; xor edx, edx; lea rsi, [powers]
+    do append_str(buf, "\x45\x31\xc0\x49\x89\xc3\x48\x85\xc0\x79\x03\x48\xf7\xd8\x31\xd2\x48\x8d\x35\x82\x01\x00\x00")
+    --   jmp 395
+    do append_str(buf, "\xe9\x6d\xfe\xff\xff")
+    -- 798 round: The decimal in rax as an int: edi is 1 for the nearest one, a half going away from 0,
+    -- and 0 for the one below.
+    --   mov edi, 1; jmp 807
+    do append_str(buf, "\xbf\x01\x00\x00\x00\xeb\x02")
+    -- 805 floor
+    --   xor edi, edi; movsx ecx, al; mov r11, rax; sar rax, 8; jns 822; neg rax; lea rsi, [powers]
+    do append_str(buf, "\x31\xff\x0f\xbe\xc8\x49\x89\xc3\x48\xc1\xf8\x08\x79\x03\x48\xf7\xd8\x48\x8d\x35\x5e\x01\x00\x00")
+    --   test ecx, ecx; js 866
+    do append_str(buf, "\x85\xc9\x78\x21")
+    -- 833: It has no places: more than an int holds is too large.
+    --   cmp ecx, 18; ja the range fault; mul [rsi+rcx*8]; test rdx, rdx; jne the range fault
+    do append_str(buf, "\x83\xf9\x12\x0f\x87\x1f\x01\x00\x00\x48\xf7\x24\xce\x48\x85\xd2\x0f\x85\x12\x01\x00\x00")
+    --   test rax, rax; js the range fault; jmp 922
+    do append_str(buf, "\x48\x85\xc0\x0f\x88\x09\x01\x00\x00\xeb\x38")
+    -- 866: The places are divided off: rdx is what is left, of r9. With 17 or more nothing stands
+    -- before the point, and less than a half behind it.
+    --   neg ecx; mov r9, [rsi+8]; cmp ecx, 17; jb 886; xor eax, eax; mov edx, 1; jmp 895; xor edx, edx
+    do append_str(buf, "\xf7\xd9\x4c\x8b\x4e\x08\x83\xf9\x11\x72\x09\x31\xc0\xba\x01\x00\x00\x00\xeb\x09\x31\xd2")
+    --   mov r9, [rsi+rcx*8]; div r9
+    do append_str(buf, "\x4c\x8b\x0c\xce\x49\xf7\xf1")
+    -- 895: One up in size: for the nearest when twice that reaches r9, for the one below when a number
+    -- below 0 leaves anything.
+    --   add rdx, rdx; test edi, edi; jne 915; mov r9d, 1; test r11, r11; js 915; xor edx, edx
+    do append_str(buf, "\x48\x01\xd2\x85\xff\x75\x0d\x41\xb9\x01\x00\x00\x00\x4d\x85\xdb\x78\x02\x31\xd2")
+    --   cmp rdx, r9; sbb rax, -1; test r11, r11; jns 930; neg rax; ret
+    do append_str(buf, "\x4c\x39\xca\x48\x83\xd8\xff\x4d\x85\xdb\x79\x03\x48\xf7\xd8\xc3")
+    -- 931 pieces: The four pieces that write the decimal in rax, with edi places (0 to 16), or with
+    -- all it has and at least one (-1). rsi and rdi are its sign's address and length, rax what stands
+    -- before the point, r8 and r9 the address and length of the zeros behind that and the point, rdx
+    -- the digits behind the point and rcx how many they are.
+    --   mov r11, rax; movsx r8d, al; sar rax, 8; jns 947; neg rax; lea rsi, [powers]
+    do append_str(buf, "\x49\x89\xc3\x44\x0f\xbe\xc0\x48\xc1\xf8\x08\x79\x03\x48\xf7\xd8\x48\x8d\x35\xe1\x00\x00\x00")
+    --   test edi, edi; jns 1007
+    do append_str(buf, "\x85\xff\x79\x31")
+    -- 958: All it has: the zeros at its end go first. With no places left it is written with .0 behind
+    -- it.
+    --   test rax, rax; je 968; call 678; mov ecx, 1; test r8d, r8d; jns 1003; mov ecx, r8d
+    do append_str(buf, "\x48\x85\xc0\x74\x05\xe8\xde\xfe\xff\xff\xb9\x01\x00\x00\x00\x45\x85\xc0\x79\x19\x44\x89\xc1")
+    --   neg ecx; xor r8d, r8d; xor edx, edx; cmp ecx, 16; jb 997; xchg rdx, rax; jmp 1092
+    do append_str(buf, "\xf7\xd9\x45\x31\xc0\x31\xd2\x83\xf9\x10\x72\x04\x48\x92\xeb\x5f")
+    --   div [rsi+rcx*8]; jmp 1092; xor edx, edx; jmp 1092
+    do append_str(buf, "\x48\xf7\x34\xce\xeb\x59\x31\xd2\xeb\x55")
+    -- 1007: A given number of places: r8 is how many more it has, and those are rounded away, a half
+    -- away from 0. All of 17 or more are nothing. What comes to zero has no sign.
+    --   mov ecx, edi; test r8d, r8d; jns 1003; neg r8d; sub r8d, ecx; jbe 1069; cmp r8d, 17; jb 1039
+    do append_str(buf, "\x89\xf9\x45\x85\xc0\x79\xf5\x41\xf7\xd8\x41\x29\xc8\x76\x2f\x41\x83\xf8\x11\x72\x0b")
+    --   xor eax, eax; xor r11d, r11d; mov r8d, 1; mov r9, [rsi+r8*8]; xor edx, edx; div r9; add rdx, rdx
+    do append_str(buf, "\x31\xc0\x45\x31\xdb\x41\xb8\x01\x00\x00\x00\x4e\x8b\x0c\xc6\x31\xd2\x49\xf7\xf1\x48\x01\xd2")
+    --   cmp rdx, r9; sbb rax, -1; test rax, rax; jne 1066; xor r11d, r11d; xor r8d, r8d
+    do append_str(buf, "\x4c\x39\xca\x48\x83\xd8\xff\x48\x85\xc0\x75\x03\x45\x31\xdb\x45\x31\xc0")
+    -- 1069: r8 is 0 or, below 0, how many places it lacks: divided at the point, and the digits
+    -- lengthened by those.
+    --   mov r9d, r8d; neg r9d; add r8d, ecx; xor edx, edx; div [rsi+r8*8]; imul rdx, [rsi+r9*8]
+    do append_str(buf, "\x45\x89\xc1\x41\xf7\xd9\x41\x01\xc8\x31\xd2\x4a\xf7\x34\xc6\x4a\x0f\xaf\x14\xce")
+    --   xor r8d, r8d
+    do append_str(buf, "\x45\x31\xc0")
+    -- 1092: The sign and the zeros out of the table: "-", 142 zeros and "." stand there in one row.
+    --   shr r11, 63; mov edi, r11d; lea r9d, [r8+1]; lea rsi, [the sign]
+    do append_str(buf, "\x49\xc1\xeb\x3f\x44\x89\xdf\x45\x8d\x48\x01\x48\x8d\x35\xe5\x00\x00\x00")
+    --   lea r11, [rsi+143]; sub r11, r8; mov r8, r11; ret
+    do append_str(buf, "\x4c\x8d\x9e\x8f\x00\x00\x00\x4d\x29\xc3\x4d\x89\xd8\xc3")
+    return buf
+end

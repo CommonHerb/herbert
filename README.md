@@ -79,7 +79,7 @@ foreign runtime is linked in. Linux and the desktop's display server and drivers
 
 ## What it cannot do yet
 
-- Whole numbers only (64-bit, and past the largest comes the smallest): no decimals.
+- Numbers have an end: a whole one takes 64 bits, and past the largest comes the smallest; a decimal keeps 16 digits.
 - `==` compares numbers, true/false values, text, and tuples and records of them, but not arrays or maps.
 
 Every rule and limit, with its error number, is in [the language guide](docs/LANGUAGE.md); its G items are the ones

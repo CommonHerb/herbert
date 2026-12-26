@@ -763,6 +763,9 @@ func parse_atom(tokens, pos, pool):
     if k == 1:
         return (add_node(pool, "int", atoms1(s), kids0(), ln), pos + 1)
     end
+    if k == 6:
+        return (add_node(pool, "decimal", atoms1(s), kids0(), ln), pos + 1)
+    end
     if k == 3:
         return (add_node(pool, "char", atoms1(int_to_str(decode_char(s))), kids0(), ln), pos + 1)
     end
@@ -1632,10 +1635,12 @@ end
 
 -- Multiplicative opcodes. Appended at 42-44 after the current max (op_bnot=41);
 -- NEVER renumber an existing opcode (the VM range-checks binops and pass-1 sizes
--- by op number). mul/div/mod are int x int -> int binops, and div carries 1 when it
--- is a floor(a / b). div/mod also fault on a zero divisor: a located runtime fault
--- ("herbert: line N: division by zero", exit 1) through the fault block every hosted
--- program carries; mul never faults.
+-- by op number). mul/div/mod are int x int -> int binops, where div is a floor(a / b),
+-- for which it carries 1, and the line of the floor when that is another (emit_floor_div):
+-- a / of its own is one of decimals, and so are + - * and the comparisons with a decimal
+-- beside them (decimals.herb). div/mod also fault on a zero
+-- divisor: a located runtime fault ("herbert: line N: division by zero", exit 1)
+-- through the fault block every hosted program carries; mul never faults.
 func op_mul():
     return 42
 end
@@ -2102,26 +2107,39 @@ end
 
 -- Lowers the pieces of the call idx, its kids from i on, left to right, and then the
 -- text tail, each to two words: text as it is (address, length), a number as n and its
--- width (0 when it has none). What each piece is in this copy inference has noted
--- (nc_infer_pieces). Gives back how many there are and the mask, bit k for piece k, which
--- says which are numbers. It has 64 bits, so where the tail would be one too many the
--- pieces so far are made one.
+-- width (0 when it has none), a decimal as pieces of its own (nc_emit_decimal_pieces).
+-- What each piece is in this copy inference has noted (nc_infer_pieces). Gives back how
+-- many there are and the mask, bit k for piece k, which says which are numbers. It has 64
+-- bits, so where the tail would be one too many the pieces so far are made one.
 func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let call_line = get(nodes, idx).3
     let kids = get(nodes, idx).2
     let kinds = emit_piece_kinds(idx, nodes, caller_inst_idx, poly)
     let k = 0
     let mask = 0
+    let most = 64
+    if length(tail) > 0:
+        most = 63
+    end
     while i < count(kids):
         let piece = get(nodes, get(kids, i))
         let line = piece.3
-        if k == 63 and length(tail) > 0:
+        let places = emit_piece_places(kinds, i, nodes, piece)
+        if k + decimal_piece_count(places) > most:
             ir = emit_instr_line(ir, op_concat(), k, mask, call_line)
             k = 1
             mask = 0
         end
         let width = nc_zeros_width(nodes, piece)
-        if width > 0 or ((kinds.0 >> i) & 1) == 1:
+        if places >= 0:
+            let decimal = get(kids, i)
+            if places < 255:
+                decimal = get(piece.2, 0)
+            end
+            ir = emit_expr(decimal, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+            ir = emit_instr_line(ir, op_decimal_pieces(), places, 0, line)
+            mask = (mask | (decimal_piece_mask(places) << k))
+        elif width > 0 or ((kinds.0 >> i) & 1) == 1:
             let number = get(kids, i)
             if width > 0:
                 number = get(piece.2, 0)
@@ -2138,7 +2156,7 @@ func emit_pieces(idx, i, tail, env, ir, strings, nodes, prog_idx, type_pool, cal
                 ir = emit_user_call(nc_piece_key(get(kids, i)), 1, call_line, ir, type_pool, get(poly, caller_inst_idx), poly)
             end
         end
-        k = k + 1
+        k = k + decimal_piece_count(places)
         i = i + 1
     end
     if length(tail) > 0:
@@ -2152,6 +2170,15 @@ end
 func emit_text_op(op, idx, i, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let made = emit_pieces(idx, i, "", env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     return emit_instr_line(ir, op, made.0, made.1, get(nodes, idx).3)
+end
+
+-- The places that piece i of a call is written with when it is a decimal, 255 for all it
+-- has, or -1 when it is none: places(x, 2), or one that inference noted in both masks.
+func emit_piece_places(kinds, i, nodes, piece):
+    if ((kinds.0 & kinds.1) >> i) % 2 == 1:
+        return 255
+    end
+    return nc_places_given(nodes, piece)
 end
 
 -- The two masks that inference noted for the call idx: none when all its pieces are text.
@@ -2200,9 +2227,18 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
         ir = emit_instr_line(ir, op_push_int(), width, 0, node.3)
         return emit_instr_line(ir, op_concat(), 1, 1, node.3)
     end
+    let places = nc_places_given(nodes, node)
+    if places >= 0:
+        ir = emit_expr(get(node.2, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+        ir = emit_instr_line(ir, op_decimal_pieces(), places, 0, node.3)
+        return emit_instr_line(ir, op_concat(), decimal_piece_count(places), decimal_piece_mask(places), node.3)
+    end
     ir = emit_exprs(node.2, 0, count(node.2), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if equal(name, ".place"):
         return emit_instr_line(ir, op_place(), 0, 0, node.3)
+    end
+    if equal(name, ".round"):
+        return emit_instr_line(ir, op_decimal_turn(), 1, 0, node.3)
     end
     return emit_user_call(idx, count(node.2), node.3, ir, type_pool, get(poly, caller_inst_idx), poly)
 end
@@ -2312,6 +2348,15 @@ func number_held_addresses(code, slot):
     return slot
 end
 
+-- floor(a / b), by being the node of its /: one instruction, at the line of that /, and
+-- exact for two ints. A floor on another line is noted with it, for what no int holds.
+func emit_floor_div(by, floor_line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
+    let own = place_line(floor_line)
+    if own == place_line(by.3): own = 0 end
+    ir = emit_exprs(by.2, 0, 2, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
+    return emit_instr_line(ir, op_div(), 1, own, by.3)
+end
+
 func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly):
     let call_line = get(nodes, call_node_idx).3
     if equal(name, "new_array"):
@@ -2331,10 +2376,8 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
     if nc_core_is_word(name):
         return emit_word(name, call_node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
-    if equal(name, "floor"):
-        -- floor(a / b) is one instruction, at the line of its /.
-        ir = emit_exprs(get(nodes, get(kids, 0)).2, 0, 2, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
-        return emit_instr_line(ir, op_div(), 1, 0, get(nodes, get(kids, 0)).3)
+    if equal(name, "floor") and equal(get(nodes, get(kids, 0)).0, "div"):
+        return emit_floor_div(get(nodes, get(kids, 0)), call_line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     end
     if equal(name, "linux_syscall6"):
         return emit_syscall(kids, call_line, env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -2342,6 +2385,12 @@ func emit_call_expr(name, kids, call_node_idx, env, ir, strings, nodes, prog_idx
     ir = emit_exprs(kids, 0, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
     if emits_core_call(call_node_idx, nodes, get(poly, caller_inst_idx)):
         return emit_user_call(call_node_idx, count(kids), call_line, ir, type_pool, get(poly, caller_inst_idx), poly)
+    end
+    if equal(name, "decimal"):
+        return emit_instr_line(ir, op_decimal_turn(), 0, 0, call_line)
+    end
+    if equal(name, "floor"):
+        return emit_instr_line(ir, op_decimal_turn(), 2, 0, call_line)
     end
     if equal(name, "buffer_address"):
         return emit_instr_line(ir, op_buffer_address(), 0, 0, call_line)
@@ -2441,6 +2490,9 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
     if equal(tag, "int"):
         return emit_instr_line(ir, op_push_int(), parse_decimal(get(atoms, 0)), 0, line)
     end
+    if equal(tag, "decimal"):
+        return emit_instr_line(ir, op_decimal(), decimal_word(get(atoms, 0), false), 0, line)
+    end
     if equal(tag, "nothing"):
         return emit_instr_line(ir, op_push_int(), 0, 0, line)
     end
@@ -2488,6 +2540,9 @@ func emit_expr(node_idx, env, ir, strings, nodes, prog_idx, type_pool, caller_in
         let operand = get(nodes, get(kids, 0))
         if equal(operand.0, "int"):
             return emit_instr_line(ir, op_push_int(), 0 - parse_decimal(get(operand.1, 0)), 0, line)
+        end
+        if equal(operand.0, "decimal"):
+            return emit_instr_line(ir, op_decimal(), decimal_word(get(operand.1, 0), true), 0, line)
         end
         ir = emit_instr_line(ir, op_push_int(), 0, 0, line)
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -3079,7 +3134,8 @@ end
 -- LEXER
 -- ====================================================================
 -- A token is (kind, text, place): kind 0 a name or a word of the language, 1 a
--- number, 2 a string, 3 a char, 4 punctuation, 5 an operator. Its place is its
+-- number, 2 a string, 3 a char, 4 punctuation, 5 an operator, 6 a number with a point
+-- (decimals.herb). Its place is its
 -- line times 65,536 plus its column, both from 1 (a column past 65,535 is held
 -- there). In a source made of several files (names.herb) the file's number, from 1,
 -- stands above the line, times 2^32 in a line and 2^48 in a place: so lines of two
@@ -3329,6 +3385,9 @@ func lex_file(source, i, n, line):
             if is_ident_start(c):
                 kind = 0
                 j = end_of_ident(source, j, n)
+            elif is_digit(c) and lex_has_point(source, i, out):
+                kind = 6
+                j = lex_decimal_end(source, i, place)
             elif is_digit(c):
                 kind = 1
                 j = lex_number_end(source, i, place, lex_last_digit(out))
@@ -3407,7 +3466,7 @@ func err_parse_type(cx, pos):
     end
     let t = get(cx.tokens, pos)
     if t.0 == 0:
-        if equal(t.1, "int") or equal(t.1, "bool") or equal(t.1, "string") or equal(t.1, "buffer"):
+        if equal(t.1, "int") or equal(t.1, "decimal") or equal(t.1, "bool") or equal(t.1, "string") or equal(t.1, "buffer"):
             return pos + 1
         end
         -- A record that some file calls map has no bracket behind it in a type.
@@ -3493,11 +3552,10 @@ func err_parse_not(cx, pos):
     pos = r.0
     while tok_is_punct_text(cx.tokens, pos, "."):
         pos = pos + 1
-        if pos >= count(cx.tokens):
-            do err_refuse(cx, 206, pos)
-        end
-        if get(cx.tokens, pos).0 != 1 and not (err_has_records(cx) and err_is_valid_name_token(cx.tokens, pos)):
-            do err_refuse(cx, 206, pos)
+        if pos >= count(cx.tokens) or (get(cx.tokens, pos).0 != 1 and not (err_has_records(cx) and err_is_valid_name_token(cx.tokens, pos))):
+            -- 5. lacks its digit.
+            if pos == r.0 + 1 and get(cx.tokens, r.0 - 1).0 == 1: return err_refuse(cx, 2206, pos) end
+            return err_refuse(cx, 206, pos)
         end
         pos = pos + 1
     end
@@ -3526,7 +3584,7 @@ func err_parse_atom(cx, pos):
             return err_parse_call(cx, pos + 2, get(cx.tokens, pos + 2).1)
         end
     end
-    if t.0 < 4:
+    if t.0 < 4 or t.0 == 6:
         return (pos + 1, false)
     end
     if equal(t.1, "("):
@@ -4043,7 +4101,7 @@ func err_value_builtin_arity(name):
     if equal(name, "new_map"):
         return 2
     end
-    if equal(name, "count") or equal(name, "floor"):
+    if equal(name, "count") or equal(name, "floor") or equal(name, "decimal"):
         return 1
     end
     return 0

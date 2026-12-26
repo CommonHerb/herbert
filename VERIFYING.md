@@ -51,11 +51,11 @@ first's program, which lies in the same folder, passes: this finds mistakes, not
 - Write it before the code it holds, its answer from [the language guide](docs/LANGUAGE.md) or the library's
   documented contract, **never from what the compiler gives**.
 - The format is at the top of `checks/run.herb`. Basics and example programs go in `first`, the language in `language`,
-  `loops`, `types`, `numbers`, `nothing`, `words` (arrays, maps, order, `print`), `parts` (constants, and programs made
-  of several files), and `memory` (what the collector keeps and hands out again; a case that takes more than some 5
-  seconds under `make stress` in `memory_long`), what a refusal says in `messages`, `lib/` in `libraries`, the older
-  interpreters in `stack/` and the compiler's lexer in `fragments`, failures the runner must find in `planted`. Each file
-  ends with its count of cases, without which the runner stops.
+  `loops`, `types`, `numbers`, `decimals`, `nothing`, `words` (arrays, maps, order, `print`), `parts` (constants, and
+  programs made of several files), and `memory` (what the collector keeps and hands out again; a case that takes more
+  than some 5 seconds under `make stress` in `memory_long`), what a refusal says in `messages`, `lib/` in `libraries`,
+  the older interpreters in `stack/` and the compiler's lexer in `fragments`, failures the runner must find in `planted`.
+  Each file ends with its count of cases, without which the runner stops.
 - The words of a refusal may be copied from the compiler; then read them as the person who made that mistake would. The
   runner holds the line shown under them to the source, so a case has the words alone, or the whole refusal where the
   place of the mark matters. Words that name no line start `program: `, or the runner fails them.
@@ -136,9 +136,9 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
 - **The compiler:** where on its line the mark under a refusal stands, but for the cases that hold the mark; its ERR
   439 guards but for a missing array type (`metadata.herb`); that a refusal which says the compiler broke a rule of its
   own names a line, and which of them name its file too (`nc_fail_at` does, `nc_fail` does not); the line a fault names in
-  a call written over several lines; on the `ast-dump` route, line numbers and the middle of a large tree. The older
-  lexer's probe has no shift, the older emitter's no slice, unconditional jump or string escape. That a `concat` past 4
-  GiB with a number in it is out of memory, and not a crash.
+  a call written over several lines, but for `floor(a / b)` of decimals; on the `ast-dump` route, line numbers and the
+  middle of a large tree. The older lexer's probe has no shift, the older emitter's no slice, unconditional jump or
+  string escape. That a `concat` past 4 GiB with a number in it is out of memory, and not a crash.
 - **The collector:** how long one pause lasts, or any other time or size that the guide gives (Memory), and a program
   that runs for days. `make stress` holds what is kept; cases hold that what is dropped stays below 256 MiB, and six of
   `make answers` that many cuts of long texts, one text of gigabytes, many blocks in one large hole, and an address taken
@@ -148,6 +148,11 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   for one map that keeps its size and one that lost nearly all its keys, the heap they use. How long `find` and `has`
   take in a text. That a `print` of many pieces goes out in one write. What `stop` calls a program that lies in the root
   folder.
+- **Decimals:** how long a sum takes, and a wrong answer that only numbers of a kind no case has would show. 598 slips
+  of one instruction or one number were planted in the block of machine code, and the cases see 549. Of the other 49, 48
+  changed no answer in 60,000 random sums, quotients, roundings and texts each, and one reads past a table, where it
+  hangs on what lies there. When the block was made, 26 million sums and the rest were held to another language's
+  decimals; no check here does that again.
 - **Numbers below zero in the older interpreters** (`stack/`) but for klondike, whose case holds how it compares and prints
   them: the evaluator and the bytecode machine print them the same way, but only ever run the probe inside them. The two
   suke programs nothing builds: the compiler refuses them (ERR 404).

@@ -12,11 +12,42 @@
 -- then also carries diag_set after exit1, and the rodata ": set: position "
 -- after the write prefix, so no earlier offset moves and every program
 -- without set keeps its image.
-func nc_prog_has_faultable(prog):
-    if nc_funcs_have_op_loop(prog.0, 68, 0, count(prog.0)):
-        return 2
+-- It is 3 when the program is made of files: the block has those two then, whether it
+-- stores with set or not, and last the helper that names a file (nc_emit_place_helper).
+-- It is 4 more, 6 or 7, when the program works on decimals: then those two are there as
+-- well, and their own block stands behind diag_set (nc_emit_decimal_block).
+func nc_prog_has_faultable(prog, files, main_ret, rplan):
+    let has = 1
+    if files:
+        has = 3
+    elif nc_funcs_have_op_loop(prog.0, 68, 0, count(prog.0)):
+        has = 2
     end
-    return 1
+    if not nc_prog_has_decimals(prog.0, main_ret, rplan):
+        return has
+    elif has == 1:
+        return 6
+    end
+    return has + 4
+end
+
+func nc_faults_name_files(has_faultable):
+    return (has_faultable & 3) == 3
+end
+
+func nc_faults_have_decimals(has_faultable):
+    return has_faultable >= 4
+end
+
+-- Whether the program works on decimals, or main gives one back (rplan and main_ret say so).
+func nc_prog_has_decimals(funcs, main_ret, rplan):
+    for token in rplan:
+        if token.0 == 5: return true end
+    end
+    for op in op_decimal_sum() until op_decimal_pieces() + 1:
+        if nc_funcs_have_op_loop(funcs, op, 0, count(funcs)): return true end
+    end
+    return main_ret == nc_type_decimal()
 end
 
 func nc_code_has_op_loop(code, op, i, n):
@@ -308,7 +339,7 @@ end
 
 -- A program that stores with set (has_faultable 2) also has ": set: position "
 -- (16 bytes) after those 318 (nc_append_set_fault_rodata), and so has every program made
--- of files (3).
+-- of files (3), and every one that works on decimals (6 and 7).
 func nc_set_fault_rodata_len(has_faultable):
     if has_faultable >= 2:
         return 16
@@ -321,8 +352,9 @@ end
 -- (50), diag_oom 357 (22), diag_reserve 379 (22), diag_write 401 (60), write_fd2
 -- 461 (46), dec_fd2 507 (75), exit1 582 (12), diag_slice 594 (122). 716 bytes.
 -- A program that stores with set (has_faultable 2) also carries diag_set at
--- 716 (106), after everything else: 822 bytes. One made of files (3) carries it
--- always, and at 822 the place helper (94), which says the file of a line: 916 bytes.
+-- 716 (106), after everything else: 822 bytes. One that works on decimals (6 and 7)
+-- and one made of files (3 and 7) carry it always, the first with the decimals' block at
+-- 822, and the other with the place helper (94) last of all, which says the file of a line.
 func nc_fault_helper_len():
     return 716
 end
@@ -348,6 +380,9 @@ func nc_render_bool_body_len():
 end
 
 func nc_render_body_len(main_ret):
+    if main_ret == nc_type_decimal():
+        return nc_render_decimal_len(1)
+    end
     if main_ret == nc_type_bool():
         return nc_render_bool_body_len()
     end
@@ -379,6 +414,9 @@ func nc_entry_layout(has_heap, has_faultable, main_ret, rplan):
         let s = nc_tuple_sret_size(nc_rplan_words(rplan))
         head_len = nc_render_agg_head_len(s, rplan)
         render_len = nc_render_helpers_len()
+        if nc_faults_have_decimals(has_faultable):
+            render_len = render_len + nc_render_decimal_len(0)
+        end
     end
     let fault_len = 0
     if has_faultable != 0:
@@ -387,7 +425,10 @@ func nc_entry_layout(has_heap, has_faultable, main_ret, rplan):
     if has_faultable >= 2:
         fault_len = fault_len + nc_fault_diag_set_len()
     end
-    if has_faultable == 3:
+    if nc_faults_have_decimals(has_faultable):
+        fault_len = fault_len + nc_decimal_block_len()
+    end
+    if nc_faults_name_files(has_faultable):
         fault_len = fault_len + nc_fault_place_len()
     end
     let fault_start = heap_len + head_len
@@ -437,8 +478,15 @@ func nc_fault_diag_set_rel():
     return nc_fault_helper_len()
 end
 
-func nc_fault_place_rel():
+func nc_fault_decimals_rel():
     return nc_fault_helper_len() + nc_fault_diag_set_len()
+end
+
+func nc_fault_place_rel(has_faultable):
+    if nc_faults_have_decimals(has_faultable):
+        return nc_fault_decimals_rel() + nc_decimal_block_len()
+    end
+    return nc_fault_decimals_rel()
 end
 
 func nc_fault_write_fd2_rel():
@@ -965,6 +1013,9 @@ func nc_group(code, i, n, fn, funcs, meta, metas):
     end
     if op == 21:
         return (nc_ret_len(meta), i + 1)
+    end
+    if op >= op_decimal() and op <= op_decimal_pieces():
+        return (nc_decimal_len(instr), i + 1)
     end
     return (nc_group_single_len(op), i + 1)
 end
@@ -1846,9 +1897,11 @@ func nc_emit_render_bool_fd1(buf, write_off):
     return buf
 end
 
-func nc_emit_render_main(buf, main_ret, render_start, write_fail_off):
+func nc_emit_render_main(buf, main_ret, render_start, write_fail_off, decimals):
     let write_off = render_start + nc_render_body_len(main_ret)
-    if main_ret == nc_type_bool():
+    if main_ret == nc_type_decimal():
+        buf = nc_emit_render_decimal(buf, 1, decimals, write_off)
+    elif main_ret == nc_type_bool():
         buf = nc_emit_render_bool_fd1(buf, write_off)
     else:
         buf = nc_emit_render_int_fd1(buf, write_off)
@@ -1964,7 +2017,7 @@ end
 -- Total result-word width W referenced by a plan (max word + the referenced
 -- element's width). Drives the sret scratch size + the staging-slot offset 8W.
 func nc_rtok_words(tok):
-    if tok.0 == 2 or tok.0 == 3:
+    if tok.0 == 2 or tok.0 == 3 or tok.0 == 5:
         return tok.1 + 1
     end
     if tok.0 == 4:
@@ -2135,6 +2188,10 @@ func nc_emit_rplan(buf, rplan, i, n, stage, int_off, bool_off, str_off, write_of
         if tok.0 == 4:
             buf = nc_emit_render_str_elem(buf, tok.1, str_off)
         end
+        if tok.0 == 5:
+            -- The decimals' renderer stands behind the write helper.
+            buf = nc_emit_render_word_elem(buf, tok.1, write_off + nc_write_helper_len())
+        end
         i = i + 1
     end
     return buf
@@ -2147,8 +2204,8 @@ end
 
 -- Where the place helper is, 0 in a program that is one text.
 func nc_fault_place_off(helper_start, has_faultable):
-    if has_faultable == 3:
-        return helper_start + nc_fault_place_rel()
+    if nc_faults_name_files(has_faultable):
+        return helper_start + nc_fault_place_rel(has_faultable)
     end
     return 0
 end
@@ -2172,8 +2229,9 @@ func nc_emit_fault_helpers(buf, ro_base, helper_start, has_faultable):
 end
 
 -- diag_set, right after the block above, only in a program that stores with
--- set (has_faultable 2) or is made of files (3), and then the place helper; they use the
--- block's write, decimal and exit helpers. The files' names are the program's first text.
+-- set or needs what follows it: the decimals' block, and the place helper of a program made
+-- of files (nc_prog_has_faultable). They use the block's write, decimal and exit helpers.
+-- The files' names are the program's first text.
 func nc_emit_more_fault_helpers(buf, ro_base, helper_start, has_faultable, names_off):
     if has_faultable < 2:
         return buf
@@ -2181,7 +2239,10 @@ func nc_emit_more_fault_helpers(buf, ro_base, helper_start, has_faultable, names
     let write_off = helper_start + nc_fault_write_fd2_rel()
     let dec_off = helper_start + nc_fault_dec_fd2_rel()
     buf = nc_emit_diag_set(buf, ro_base, write_off, dec_off, helper_start + nc_fault_exit1_rel(), nc_fault_place_off(helper_start, has_faultable))
-    if has_faultable == 3:
+    if nc_faults_have_decimals(has_faultable):
+        buf = nc_emit_decimal_block(buf, ro_base, helper_start, nc_fault_place_off(helper_start, has_faultable))
+    end
+    if nc_faults_name_files(has_faultable):
         buf = nc_emit_place_helper(buf, ro_base, names_off, write_off, dec_off)
     end
     return buf
@@ -2373,8 +2434,8 @@ end
 -- keeps what was written before. r8 and r10 are scratch at an op boundary. Then
 -- cqo; idiv rcx gives the quotient cut off toward zero in rax and what is left in
 -- rdx. When something is left and its sign is not the divisor's, the quotient goes
--- one down and the divisor is added to what is left: so `/` rounds down, and `%`
--- is from 0 up to a divisor above zero. push rax (0x50) for `/`, push rdx (0x52)
+-- one down and the divisor is added to what is left: so `floor(a / b)` rounds down, and
+-- `%` is from 0 up to a divisor above zero. push rax (0x50) for the one, push rdx (0x52)
 -- for `%`. A divisor of -1 is taken first, as 0 - n and 0: idiv would stop the
 -- program on the smallest number. 50 bytes; must equal nc_group_single_len(43/44). The
 -- jz rel32 base is instr_off + 17 (the byte after the rel32 field: 6 mov + 1+1+3
@@ -3347,6 +3408,9 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
         buf = nc_emit_render_bool_noln(buf, write_off)
         buf = nc_emit_render_str_noln(buf, write_off)
         buf = nc_emit_write_fd1(buf, write_fail_off)
+        if nc_faults_have_decimals(has_faultable):
+            buf = nc_emit_render_decimal(buf, 0, layout.4 + nc_fault_decimals_rel(), write_off)
+        end
         ck = nc_emit_entry_check(start_len, buf, layout.6, "entry-render")
         if ck != 0:
             return (ck, buf)
@@ -3375,7 +3439,7 @@ func nc_emit_entry_stub(buf, main_entry, has_clogger, has_heap, has_faultable, m
     if ck != 0:
         return (ck, buf)
     end
-    buf = nc_emit_render_main(buf, main_ret, layout.5, write_fail_off)
+    buf = nc_emit_render_main(buf, main_ret, layout.5, write_fail_off, layout.4 + nc_fault_decimals_rel())
     ck = nc_emit_entry_check(start_len, buf, layout.6, "entry-render")
     if ck != 0:
         return (ck, buf)
@@ -3536,6 +3600,8 @@ func nc_lower_loop(fn, funcs, meta, metas, layout, layouts, strings, code_len, d
             buf = nc_emit_shorten(buf, get(fn.6, i), diag_base + nc_fault_diag_get_rel(), instr_off)
         elif op == 73:
             buf = nc_emit_blank(buf, instr.2)
+        elif op >= op_decimal() and op <= op_decimal_pieces():
+            buf = nc_emit_decimal(buf, instr, get(fn.6, i), diag_base + nc_fault_decimals_rel())
         end
         do nc_heap_places(heap, meta, i)
         if buffer_length(buf) != instr_off + g.0:
@@ -3613,7 +3679,7 @@ func nc_append_fault_rodata(strings):
 end
 
 -- set's separator, after the fault rodata, for a program that stores with set
--- (nc_drive appends it when has_faultable is 2 or 3): nc_fault_sep_set_off.
+-- (nc_drive appends it when has_faultable is 2 or more): nc_fault_sep_set_off.
 func nc_append_set_fault_rodata(strings):
     do add(strings, ": set: position ")
     return strings

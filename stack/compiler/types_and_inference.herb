@@ -56,8 +56,13 @@ func nc_type_as_value(t):
     return t
 end
 
-func nc_type_struct_base():
+-- A number with a point (decimals.herb).
+func nc_type_decimal():
     return 5
+end
+
+func nc_type_struct_base():
+    return 6
 end
 
 -- The source is here for the refusals: every stage that types or checks has the
@@ -159,7 +164,7 @@ func nc_renderable_kids_loop(pool, kids, i, n):
 end
 
 func nc_type_renderable_rec(pool, t):
-    if t == nc_type_int() or t == nc_type_bool() or t == nc_type_string():
+    if nc_is_number(t) or t == nc_type_bool() or t == nc_type_string():
         return true
     end
     if nc_type_is_tuple(pool, t):
@@ -177,7 +182,7 @@ end
 -- 2..15 result words. The 15-word cap keeps every render disp/imm at the byte
 -- encoding the layout-length math assumes (the staging slot at [rsp+8W] needs a
 -- disp8, and the per-element [rsp+8w] loads too). A bare string is width 2; a
--- scalar int/bool is width 1 (the kringle single-word path, not this one).
+-- scalar int/bool/decimal is width 1 (the kringle single-word path, not this one).
 func nc_type_is_renderable_aggregate(pool, t):
     if not nc_type_renderable_rec(pool, t):
         return false
@@ -201,6 +206,7 @@ end
 --   2 RINT  arg=word  : render int  at result word arg (10 bytes)
 --   3 RBOOL arg=word  : render bool at result word arg (10 bytes)
 --   4 RSTR  arg=word  : render str  at words arg,arg+1 (15 bytes)
+--   5 RDEC  arg=word  : render decimal at result word arg (10 bytes)
 -- Result words are the flattened sret buffer; a string is 2 words (ptr at w,
 -- length at w+1: nc_emit_push_str pushes ptr then length, nc_emit_ret stores them
 -- low->high). A nested tuple flattens contiguously, so the word offset accumulates
@@ -230,6 +236,10 @@ func nc_build_plan_rec(pool, t, word, out):
     if t == nc_type_string():
         do add(out, (4, word))
         return (out, word + 2)
+    end
+    if t == nc_type_decimal():
+        do add(out, (5, word))
+        return (out, word + 1)
     end
     do add(out, (0, 40))
     let kids = nc_type_tuple_children(pool, t)
@@ -332,7 +342,7 @@ func nc_type_width(pool, t):
     if t == nc_type_unknown():
         return 0
     end
-    if t == nc_type_int() or t == nc_type_bool():
+    if nc_is_number(t) or t == nc_type_bool():
         return 1
     end
     if t == nc_type_string():
@@ -409,7 +419,7 @@ end
 -- all that are new begin with what is true of them alone, and lose what a part of theirs
 -- lacks until nothing changes.
 func nc_type_can(pool, t):
-    if t == nc_type_int() or t == nc_type_bool() or t == nc_type_string():
+    if nc_is_number(t) or t == nc_type_bool() or t == nc_type_string():
         return 7
     end
     if t < nc_type_struct_base():
@@ -541,6 +551,8 @@ func nc_type_name_on(out, pool, nodes, t):
         name = "string"
     elif t == nc_type_buffer():
         name = "buffer"
+    elif t == nc_type_decimal():
+        name = "decimal"
     elif t == nc_type_unknown():
         -- What a parameter is given that hangs on Infer.asks.
         name = "unknown"
@@ -722,6 +734,9 @@ end
 func nc_type_plain(name):
     if equal(name, "int"):
         return nc_type_int()
+    end
+    if equal(name, "decimal"):
+        return nc_type_decimal()
     end
     if equal(name, "bool"):
         return nc_type_bool()
@@ -1263,9 +1278,9 @@ end
 --   * A type comes only from what makes a value: a literal, new_array, a record,
 --     a builtin, a parameter, or what a function gives back. A use only checks.
 --   * What a function gives back is unknown (0) until a return of it has been
---     typed, and so are a part or an item taken from it and a tuple that holds
---     it. An unknown type passes every check and decides nothing: x + 1 is an int
---     whatever x is.
+--     typed, and so are a part or an item taken from it, a tuple that holds
+--     it and a sum of it and an int, which may be a decimal. An unknown type passes
+--     every check and decides nothing: x % 2 is an int whatever x is.
 --   * Once known a type never changes. So two known types that disagree are a
 --     mistake in the program and are refused where they meet; and the work ends,
 --     since a copy is visited again only when a result it waited for is known.
@@ -1381,7 +1396,7 @@ func nc_infer_tuple(cx, env, idx, first_pair):
     if first_pair:
         let key = nc_core_arg(cx, 0)
         if key != nc_type_unknown() and not nc_core_is_key(key):
-            do nc_bad_key(cx, get(kids, 0), key)
+            do nc_no_key(cx, get(kids, 0), key)
         end
     end
     if not known:
@@ -1406,7 +1421,7 @@ func nc_infer_dot(cx, env, idx):
     if nc_type_is_record(cx.pool, t) and not nc_core_is_map(cx.pool, t):
         do refuse_word(cx.pool, 445, node.3, "")
     end
-    if get(cx.nodes, get(node.2, 0)).0 == "int" and not say_is_constant(get(cx.nodes, get(node.2, 0))):
+    if (get(cx.nodes, get(node.2, 0)).0 == "int" or get(cx.nodes, get(node.2, 0)).0 == "decimal") and not say_is_constant(get(cx.nodes, get(node.2, 0))):
         do nc_no_part(cx, 1431, idx, "", t)
     end
     if not nc_type_is_tuple(cx.pool, t):
@@ -1464,18 +1479,21 @@ func nc_infer_map_new(cx, env, idx):
     return made
 end
 
--- == and != take two ints, two bools or two strings. Which instruction that is
+-- == and != take two numbers, two bools or two strings. Which instruction that is
 -- the scan of the typed code decides (metadata.herb), when every type is known. Two
 -- tuples or two records of one type are compared by their parts, which the core does.
 func nc_infer_equality(cx, env, idx):
     let node = get(cx.nodes, idx)
     let l = nc_infer_expr(cx, env, get(node.2, 0))
     let r = nc_infer_expr(cx, env, get(node.2, 1))
+    if nc_is_number(l) and nc_is_number(r):
+        return nc_type_bool()
+    end
     let either = l
     if l == nc_type_unknown():
         either = r
     end
-    let plain = nc_type_is_int_bool(either) or either == nc_type_string() or either == nc_type_unknown()
+    let plain = nc_is_number(either) or either == nc_type_bool() or either == nc_type_string() or either == nc_type_unknown()
     let compared = plain or (nc_type_can(cx.pool, either) & nc_can_compare()) != 0
     if not compared or (r != either and r != nc_type_unknown()):
         do nc_unequal(cx, idx, l, r)
@@ -1521,6 +1539,9 @@ func nc_infer_expr(cx, env, idx):
     if equal(tag, "str"):
         return nc_type_string()
     end
+    if equal(tag, "decimal"):
+        return nc_type_decimal()
+    end
     if equal(tag, "bool"):
         return nc_type_bool()
     end
@@ -1531,19 +1552,30 @@ func nc_infer_expr(cx, env, idx):
         return nc_infer_equality(cx, env, idx)
     end
     if equal(tag, "lt") or equal(tag, "le") or equal(tag, "gt") or equal(tag, "ge"):
-        return nc_infer_two(cx, env, idx, nc_type_bool())
+        do nc_infer_numbers(cx, env, idx)
+        return nc_type_bool()
     end
     if equal(tag, "and") or equal(tag, "or"):
         return nc_infer_and_or(cx, env, idx)
     end
-    if equal(tag, "add") or equal(tag, "sub") or equal(tag, "mul") or equal(tag, "div") or equal(tag, "mod") or equal(tag, "band") or equal(tag, "bor") or equal(tag, "bxor") or equal(tag, "shl") or equal(tag, "shr"):
+    if equal(tag, "add") or equal(tag, "sub") or equal(tag, "mul"):
+        return nc_infer_numbers(cx, env, idx)
+    end
+    if equal(tag, "div"):
+        do nc_infer_numbers(cx, env, idx)
+        return nc_type_decimal()
+    end
+    if equal(tag, "mod") or equal(tag, "band") or equal(tag, "bor") or equal(tag, "bxor") or equal(tag, "shl") or equal(tag, "shr"):
         return nc_infer_two(cx, env, idx, nc_type_int())
     end
     if equal(tag, "not"):
         do nc_infer_want(cx, env, idx, 0, nc_type_bool())
         return nc_type_bool()
     end
-    if equal(tag, "bnot") or equal(tag, "neg"):
+    if equal(tag, "neg"):
+        return nc_infer_number(cx, env, idx, 0)
+    end
+    if equal(tag, "bnot"):
         do nc_infer_want(cx, env, idx, 0, nc_type_int())
         return nc_type_int()
     end
@@ -1564,7 +1596,8 @@ end
 
 -- What a builtin of fixed types takes, a letter for each argument, and what it
 -- gives back. The letters differ in the number a wrong argument is refused with:
---   i  an int, m  a buffer, and w  a string to be written: 430
+--   i  an int, d  a decimal (490 for one where the other belongs), m  a buffer,
+--      and w  a string to be written: 430
 --   s  a string: 438 for a buffer, 430 for anything else
 --   b  a buffer: 437
 -- A builtin whose types depend on its arguments, or that takes any number of
@@ -1606,6 +1639,12 @@ func nc_builtin_types(pool, name):
     if equal(name, "linux_syscall6"):
         return ("iiiiiii", nc_type_int())
     end
+    if equal(name, "decimal"):
+        return ("i", nc_type_decimal())
+    end
+    if equal(name, "floor"):
+        return ("d", nc_type_int())
+    end
     if equal(name, "new_buffer"):
         return ("", nc_type_buffer())
     end
@@ -1626,6 +1665,8 @@ func nc_infer_args(cx, env, idx, letters):
         let t = nc_infer_expr(cx, env, nc_infer_kid(cx, idx, i))
         if letter == 'i':
             do nc_infer_fit(cx, idx, i, t, nc_type_int())
+        elif letter == 'd':
+            do nc_infer_fit(cx, idx, i, t, nc_type_decimal())
         elif letter == 'm':
             do nc_infer_fit(cx, idx, i, t, nc_type_buffer())
         elif letter == 'b':
@@ -1676,9 +1717,6 @@ func nc_infer_builtin(cx, env, idx):
     let node = get(cx.nodes, idx)
     let name = get(node.1, 0)
     let kids = node.2
-    if equal(name, "decimal"):
-        do refuse_word(cx.pool, 449, node.3, "")
-    end
     if equal(name, "new_array"):
         if count(kids) != 1:
             do nc_fail(434, place_line(node.3), "")
@@ -1691,12 +1729,6 @@ func nc_infer_builtin(cx, env, idx):
     end
     if equal(name, "get") or equal(name, "count") or equal(name, "slice") or equal(name, "shorten") or equal(name, "new_map"):
         return nc_infer_items(cx, env, idx)
-    end
-    if equal(name, "floor"):
-        if not equal(get(cx.nodes, get(kids, 0)).0, "div"):
-            do refuse_word(cx.pool, 490, nc_infer_place(cx, get(kids, 0)), "")
-        end
-        return nc_infer_expr(cx, env, get(kids, 0))
     end
     if equal(name, "concat"):
         do nc_infer_pieces(cx, env, idx, 0)
@@ -2582,7 +2614,7 @@ func nc_infer_finish(cx):
     elif cx.says != 0 and main.returns != nc_type_nothing():
         do nc_stray_value(cx, main.gives)
     end
-    if main.returns != nc_type_nothing() and not nc_type_is_int_bool(main.returns) and not nc_type_is_renderable_aggregate(cx.pool, main.returns):
+    if main.returns != nc_type_nothing() and not nc_is_number(main.returns) and main.returns != nc_type_bool() and not nc_type_is_renderable_aggregate(cx.pool, main.returns):
         let code = 432
         if (nc_type_can(cx.pool, main.returns) & nc_can_write()) == 0:
             code = 1432
@@ -2842,7 +2874,7 @@ func nc_depth_node_cost(tag):
     if equal(tag, "if") or is_loop_tag(tag):
         return 1
     end
-    if equal(tag, "name") or equal(tag, "int") or equal(tag, "str") or equal(tag, "char") or equal(tag, "bool"):
+    if equal(tag, "name") or equal(tag, "int") or equal(tag, "decimal") or equal(tag, "str") or equal(tag, "char") or equal(tag, "bool"):
         return 1
     end
     return 0

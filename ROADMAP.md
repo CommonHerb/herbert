@@ -8,7 +8,6 @@ and nothing here has a date. The plan has four stages, in order.
 The compiler is solid: it is written in Herbert and rebuilds itself byte for byte. The language around it is still
 thin, and an everyday job takes many times the lines it would elsewhere. This stage closes the basics on purpose:
 
-- decimals;
 - real text: joining, cutting, comparing and formatting without building it a byte at a time;
 - function values, so one function can be handed to another;
 - errors that point at the right line.

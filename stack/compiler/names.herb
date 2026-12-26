@@ -20,6 +20,7 @@
 record File:
     path: string                         -- as its part line says it; "" for a source that is one text
     name: string                         -- what other files call it
+    from: int                            -- where its bytes start in source
     tokens: array((int, string, int))
     uses: array(int)                     -- the files that its use lines name
     taken: array((string, int))          -- a name that a use line gives it, and the thing
@@ -130,22 +131,22 @@ func file_line_limit():
     return 2097151
 end
 
-func file_new(path, tokens):
-    return File(path, file_called(path), tokens, new_array(int), new_array((string, int)), 0, 0, 0)
+func file_new(path, from, tokens):
+    return File(path, file_called(path), from, tokens, new_array(int), new_array((string, int)), 0, 0, 0)
 end
 
 -- The files of the source with their tokens.
 func files_lexed(source):
     let files = new_array(File)
     if not file_starts(source, 0):
-        do add(files, file_new("", lex_source(source)))
+        do add(files, file_new("", 0, lex_source(source)))
     end
     let at = 0
     while file_starts(source, at):
         let from = file_line_behind(source, at)
         let next = file_next(source, from)
         let line = ((count(files) + 1) << 32) | 1
-        do add(files, file_new(file_path(source, at), new_array((int, string, int))))
+        do add(files, file_new(file_path(source, at), from, new_array((int, string, int))))
         do file_name_check(source, files, next == length(source))
         let file = get(files, count(files) - 1)
         file.tokens = lex_file(source, from, next, line)
@@ -159,6 +160,7 @@ end
 -- lacks it.
 func files_read(source):
     let files = files_lexed(source)
+    for file in files: do lex_commas(source, file.from, file.tokens) end
     let records = new_array(string)
     for file in files: do err_record_names(file.tokens, records) end
     for file in files: do err_parse_program(source, file.tokens, records) end
@@ -753,8 +755,9 @@ end
 -- --------------------------------------------------------------------
 -- Constants
 -- --------------------------------------------------------------------
--- A value is (its type: int, char for a letter in single quotes, bool or string; its
--- number, 1 for true; its text), and ("", 0, "") for what has none yet, or never will.
+-- A value is (its type: int, char for a letter in single quotes, decimal, bool or string; its
+-- number, 1 for true; its text, which a decimal has too, as concat writes it), and ("", 0, "")
+-- for what has none yet, or never will.
 
 -- Works out the constant first, and before it each one that it needs, in the order they
 -- need each other. waiting holds those begun and not done, each needed by the one before it:
@@ -829,7 +832,7 @@ func const_work_out(pool, nodes, thing):
     end
     let value = const_known(pool, nodes, made.0, made.4, values, made.3 - 1)
     do set(names.values, thing, value)
-    let atoms = atoms1(concat(value.1))
+    let atoms = atoms1(const_digits(value, false))
     if value.0 == "string":
         atoms = text_atoms(value.2)
     elif value.0 == "bool":
@@ -861,6 +864,8 @@ func const_node(pool, nodes, p, first, values, i):
     let tag = node.0
     if tag == "int" or tag == "char":
         return (tag, parse_decimal(get(node.1, 0)), "")
+    elif tag == "decimal":
+        return ("decimal", 0, decimal_work("as it is", get(node.1, 0), "0"))
     elif tag == "bool":
         return const_bool(get(node.1, 0) == "true")
     elif tag == "str":
@@ -871,29 +876,31 @@ func const_node(pool, nodes, p, first, values, i):
             return get(pool.names.values, thing)
         end
     elif tag == "not":
-        return const_bool(const_kid(pool, nodes, p, first, values, i, 0, "bool") == 0)
-    elif tag == "neg" or tag == "bnot":
-        let n = const_kid(pool, nodes, p, first, values, i, 0, "int")
-        if tag == "neg":
-            return ("int", 0 - n, "")
-        end
-        return ("int", ~n, "")
+        return const_bool(const_kid(pool, nodes, p, first, values, i, 0, "bool").1 == 0)
+    elif tag == "neg":
+        return const_sum(pool, node, "sub", ("int", 0, ""), const_kid(pool, nodes, p, first, values, i, 0, "number"))
+    elif tag == "bnot":
+        return ("int", ~const_kid(pool, nodes, p, first, values, i, 0, "int").1, "")
     elif tag == "and" or tag == "or":
-        let a = const_kid(pool, nodes, p, first, values, i, 0, "bool")
-        let b = const_kid(pool, nodes, p, first, values, i, 1, "bool")
+        let a = const_kid(pool, nodes, p, first, values, i, 0, "bool").1
+        let b = const_kid(pool, nodes, p, first, values, i, 1, "bool").1
         if tag == "and":
             return const_bool(a + b == 2)
         end
         return const_bool(a + b > 0)
     elif tag == "eq" or tag == "ne":
         return const_equality(pool, nodes, p, first, values, i)
-    elif tag == "call" and get(node.1, 0) == "concat":
-        return const_concat(pool, nodes, p, first, values, i)
-    elif tag == "call" and get(node.1, 0) == "floor":
-        return const_floor(pool, nodes, p, first, values, i)
-    elif count(node.2) == 2 and nc_depth_node_cost(tag) == 1 and tag != "tuple" and tag != "array" and tag != "call":
-        let a = const_kid(pool, nodes, p, first, values, i, 0, "int")
-        return const_operator(pool, node, a, const_kid(pool, nodes, p, first, values, i, 1, "int"))
+    elif tag == "call":
+        if const_may_call(get(node.1, 0)) and names_thing(pool.names, p, get(node.1, 0)) == 0 - 1:
+            return const_call(pool, nodes, p, first, values, i)
+        end
+    elif count(node.2) == 2 and nc_depth_node_cost(tag) == 1 and tag != "tuple" and tag != "array":
+        let want = "number"
+        if nc_takes_ints(tag):
+            want = "int"
+        end
+        let a = const_kid(pool, nodes, p, first, values, i, 0, want)
+        return const_sum(pool, node, tag, a, const_kid(pool, nodes, p, first, values, i, 1, want))
     end
     return ("", 0, "")
 end
@@ -914,8 +921,6 @@ func const_known(pool, nodes, p, first, values, i):
     let node = get(nodes, i)
     if node.0 == "call" and get(node.1, 0) == ".written":
         return refuse_word(pool, 482, node.3, "array")
-    elif node.0 == "call" and get(node.1, 0) == "decimal":
-        return refuse_word(pool, 449, node.3, "")
     elif node.0 == "dot":
         return const_no_part(pool, nodes, p, node)
     elif node.0 != "name":
@@ -937,7 +942,7 @@ end
 -- that no use line names, or a part of something else.
 func const_no_part(pool, nodes, p, node):
     let front = get(nodes, get(node.2, 0))
-    if front.0 == "int":
+    if front.0 == "int" or front.0 == "decimal":
         return refuse_word(pool, 1431, node.3, "")
     elif front.0 == "name" and not is_digit(index(get(node.1, 0), 0)) and names_thing(pool.names, p, get(front.1, 0)) == 0 - 1:
         return say_no_front(pool.source, 4206, new_array(string), names_of_used(pool.names, p), get(front.1, 0), get(node.1, 0), names_thing(pool.names, p, get(node.1, 0)) != 0 - 1, front.3)
@@ -945,20 +950,42 @@ func const_no_part(pool, nodes, p, node):
     return refuse_word(pool, 482, node.3, "dot")
 end
 
--- The number of kid k of node i, of type want: an int, or a bool.
+-- The value of kid k of node i, of type want: an int, a bool, a decimal, or a number of either
+-- kind.
 func const_kid(pool, nodes, p, first, values, i, k, want):
     let node = get(nodes, i)
     let kid = get(node.2, k)
     let value = const_known(pool, nodes, p, first, values, kid)
     let got = const_type(value)
-    if got != want:
+    if got != want and not (want == "number" and const_is_number(value)):
+        let code = 430
+        if const_is_number(value) and want != "bool":
+            code = 490
+            if nc_takes_ints(node.0): code = 494 end
+        end
         let word = say_word_at(pool.source, node.3)
-        let texts = say_three(say_with_article(got), word, say_with_article(want))
+        let what = got
+        if got == "decimal" and get(nodes, kid).0 == "div": what = "division" end
+        let wanted = say_with_article(want)
+        if want == "number": want = wanted end
+        let texts = say_three(say_with_article(got), word, wanted)
         do say_add(texts, "")
-        do say_add(texts, say_find(6, say_three(got, word, want), 0).1)
-        do refuse(pool.source, 430, get(nodes, kid).3, texts)
+        let advice = say_find(6, say_three(what, word, want), 0).1
+        if what == "string":
+            if node.0 == "add":
+                advice = "; concat(a, b) joins texts, and a number in a constant is written without quotes"
+            elif (node.0 == "call" and get(node.1, 0) == "decimal") or want == "decimal":
+                advice = "; a number with a point in a constant is written without quotes, as in 2.5"
+            elif node.0 == "lt" or node.0 == "gt" or node.0 == "le" or node.0 == "ge":
+                advice = "; only numbers are compared so, and a number in a constant is written without quotes"
+            elif want == "int" or want == "a number":
+                advice = "; a number in a constant is written without quotes"
+            end
+        end
+        do say_add(texts, advice)
+        do refuse(pool.source, code, get(nodes, kid).3, texts)
     end
-    return value.1
+    return value
 end
 
 func const_type(value):
@@ -968,38 +995,54 @@ func const_type(value):
     return value.0
 end
 
+func const_is_number(value):
+    return const_type(value) == "int" or value.0 == "decimal"
+end
+
 func const_equality(pool, nodes, p, first, values, i):
     let node = get(nodes, i)
     let a = const_known(pool, nodes, p, first, values, get(node.2, 0))
     let b = const_known(pool, nodes, p, first, values, get(node.2, 1))
+    let same = a.1 == b.1 and a.2 == b.2
     if const_type(a) != const_type(b):
-        do refuse(pool.source, 1430, node.3, say_three(const_type(a), const_type(b), ""))
+        if not (const_is_number(a) and const_is_number(b)):
+            do refuse(pool.source, 1430, node.3, say_three(const_type(a), const_type(b), ""))
+        end
+        same = const_digits(a, true) == const_digits(b, true)
     end
-    return const_bool((a.1 == b.1 and a.2 == b.2) == (node.0 == "eq"))
+    return const_bool(same == (node.0 == "eq"))
 end
 
--- The words that a constant may call.
+-- The words that a constant may call, two of which a file may have for a function of its own.
 func const_may_call(word):
-    return word == "concat" or word == "floor"
+    return word == "concat" or word == "floor" or word == "round" or word == "places" or word == "decimal"
 end
 
--- The call in a constant gives its word as many values as that takes.
-func const_count(pool, node):
-    let word = get(node.1, 0)
-    if not err_value_builtin_arity_ok(word, count(node.2)):
-        do refuse(pool.source, 420, node.3, say_three(int_to_str(count(node.2)), say_builtin(word), ""))
-    end
-end
-
--- floor(a / b): what its division gives.
-func const_floor(pool, nodes, p, first, values, i):
+func const_call(pool, nodes, p, first, values, i):
     let node = get(nodes, i)
-    do const_count(pool, node)
-    let kid = get(node.2, 0)
-    if get(nodes, kid).0 != "div":
-        do refuse_word(pool, 490, get(nodes, kid).3, "")
+    let word = get(node.1, 0)
+    let given = count(node.2)
+    let takes = nc_core_takes(word)
+    if takes.1 < 0 and err_value_builtin_arity_ok(word, given): takes = (given, given) end
+    if given < takes.0 or given > takes.1:
+        do refuse(pool.source, 420, node.3, say_three(int_to_str(given), say_builtin(word), ""))
     end
-    return const_known(pool, nodes, p, first, values, kid)
+    if word == "concat": return const_concat(pool, nodes, p, first, values, i) end
+    if word == "decimal": return ("decimal", 0, const_digits(const_kid(pool, nodes, p, first, values, i, 0, "int"), true)) end
+    let by = get(nodes, get(node.2, 0))
+    if word == "floor" and by.0 == "div":
+        -- Of two ints it is exact, as in the running program.
+        let a = get(values, get(by.2, 0) - first)
+        let b = get(values, get(by.2, 1) - first)
+        if const_type(a) == "int" and const_type(b) == "int": return ("int", floor(a.1 / b.1), "") end
+    end
+    let x = const_kid(pool, nodes, p, first, values, i, 0, "decimal")
+    if word == "places":
+        let n = const_kid(pool, nodes, p, first, values, i, 1, "int").1
+        if n < 0 or n > 16: do refuse_word(pool, 7482, get(nodes, get(node.2, 1)).3, int_to_str(n)) end
+        return ("string", 0, decimal_work(word, x.2, int_to_str(n)))
+    end
+    return ("int", parse_decimal(const_fits(pool, node, decimal_work(word, x.2, "0"))), "")
 end
 
 -- The most bytes that a concat may make for a constant: the compiler takes 30 to 50 of memory for each.
@@ -1007,17 +1050,48 @@ func const_text_limit():
     return 1000000
 end
 
+func const_byte_texts(pool, nodes, p, idx):
+    let node = get(nodes, idx)
+    if node.0 == "name" or node.0 == "dot":
+        let thing = names_constant(pool, nodes, p, new_array((string, int)), idx)
+        if thing != 0 - 1:
+            return atoms1(get(pool.names.things, thing).5)
+        end
+    end
+    return say_three("", "char", "")
+end
+
 -- The pieces of a concat as print writes them.
 func const_concat(pool, nodes, p, first, values, i):
     let node = get(nodes, i)
-    do const_count(pool, node)
     let out = new_buffer()
+    let pieces = 0
     for kid in node.2:
         let value = const_known(pool, nodes, p, first, values, kid)
+        pieces = pieces + 1
         if value.0 == "string":
+            let call = get(nodes, kid)
+            if call.0 == "call" and get(call.1, 0) == "places" and count(call.2) == 2 and names_thing(pool.names, p, "places") == 0 - 1:
+                let arg1 = get(nodes, get(call.2, 1)).0
+                if arg1 == "int" or arg1 == "name" or arg1 == "dot":
+                    let given = const_known(pool, nodes, p, first, values, get(call.2, 1))
+                    if given.0 == "int": pieces = pieces + decimal_piece_count(given.1) - 1 end
+                end
+            end
             do extend(out, value.2)
         elif value.0 == "int":
             do extend(out, value.1)
+        elif value.0 == "decimal":
+            let call = get(nodes, kid)
+            if call.0 == "call" and get(call.1, 0) == "decimal" and count(call.2) == 1:
+                let arg = get(call.2, 0)
+                if const_known(pool, nodes, p, first, values, arg).0 == "char":
+                    do refuse(pool.source, 1492, call.3, const_byte_texts(pool, nodes, p, arg))
+                end
+                do refuse_word(pool, 492, call.3, "")
+            end
+            pieces = pieces + decimal_piece_count(255) - 1
+            do extend(out, value.2)
         elif value.0 == "char":
             do refuse(pool.source, 473, get(nodes, kid).3, say_three("", "char", ""))
         elif value.1 == 1:
@@ -1026,16 +1100,48 @@ func const_concat(pool, nodes, p, first, values, i):
             do extend(out, "false")
         end
     end
+    if pieces > 64:
+        do refuse_word(pool, 495, node.3, "concat")
+    end
     if buffer_length(out) > const_text_limit():
         do refuse_word(pool, 5482, node.3, int_to_str(const_text_limit()))
     end
     return ("string", 0, freeze(out))
 end
 
--- What the running program would work out: the compiler's own int is the language's.
-func const_operator(pool, node, a, b):
-    let tag = node.0
-    let n = 0
+-- What the running program would work out: the compiler's own numbers are the language's. A
+-- decimal is worked out as text (decimal_work), which is all that a constant holds of one.
+func const_sum(pool, node, tag, a, b):
+    let divides = tag == "div" or tag == "mod"
+    if divides and const_digits(b, true) == "0.0":
+        do refuse_word(pool, 4482, node.3, "")
+    end
+    if tag != "div" and a.0 != "decimal" and b.0 != "decimal":
+        return const_operator(tag, a.1, b.1)
+    end
+    let made = const_fits(pool, node, decimal_work(tag, const_digits(a, false), const_digits(b, false)))
+    if made == "true" or made == "false":
+        return const_bool(made == "true")
+    end
+    return ("decimal", 0, made)
+end
+
+-- What decimal_work gives, which is nothing when that is too large.
+func const_fits(pool, node, made):
+    if length(made) == 0:
+        do refuse_word(pool, 6482, node.3, "")
+    end
+    return made
+end
+
+-- A number as text, and an int as a decimal when it is asked for so.
+func const_digits(value, as_decimal):
+    if value.0 == "decimal": return value.2 end
+    if as_decimal: return decimal_work("as it is", concat(value.1), "0") end
+    return concat(value.1)
+end
+
+func const_operator(tag, a, b):
     if tag == "lt":
         return const_bool(a < b)
     elif tag == "le":
@@ -1044,7 +1150,9 @@ func const_operator(pool, node, a, b):
         return const_bool(a > b)
     elif tag == "ge":
         return const_bool(a >= b)
-    elif tag == "add":
+    end
+    let n = 0
+    if tag == "add":
         n = a + b
     elif tag == "sub":
         n = a - b
@@ -1060,10 +1168,6 @@ func const_operator(pool, node, a, b):
         n = (a << b)
     elif tag == "shr":
         n = (a >> b)
-    elif b == 0:
-        do refuse_word(pool, 4482, node.3, "")
-    elif tag == "div":
-        n = floor(a / b)
     else:
         n = a % b
     end
@@ -1125,5 +1229,9 @@ end
 func run_lines(pool, funcs):
     for fn in funcs:
         for i, line in fn.6: do set(fn.6, i, run_line(pool, line)) end
+        for i, instr in fn.4:
+            -- A floor(a / b) of decimals has two lines, and carries that of the floor.
+            if instr.0 == op_decimal_sum() and instr.1 < 0: do set(fn.4, i, (instr.0, -run_line(pool, -instr.1), instr.2)) end
+        end
     end
 end
