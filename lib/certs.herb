@@ -1,0 +1,1667 @@
+use curves, hash, linux
+
+-- Certificates: whether the ones that a site showed prove that it is the site
+-- asked for, by the authorities that this computer trusts. Requires linux, hash
+-- and curves; no main. It opens one file, the list of authorities, and no
+-- connection.
+--
+--   let c = certs.new(curves)                  once: all the room it will need
+--   let code = certs.load(c, "/etc/ssl/certs/ca-certificates.crt")
+--   do certs.start(c)                          for each connection
+--   code = certs.push(c, b, at, count)          each certificate, the site's own first
+--   code = certs.check(c, "example.com", now)  now: seconds since 1970
+--   code = certs.verify(c, 13, scheme, b, at, count, sig, gat, glen)
+--
+-- A code is 0 when it holds, and certs.why(c, code) says in words what did not.
+-- Everything here fails closed. What is not understood proves nothing, a refusal
+-- stays until the next certs.start, and no setting turns a check off.
+--
+-- Checking waits for nothing, but a site can send certificates that lead so many
+-- ways that trying them costs a second or two. So c.until is the moment, as
+-- linux.clock_ms counts, when certs.check gives up with code 1; 0, as certs.new
+-- leaves it, is no such moment. It stays as it was set.
+--
+-- Read it beside the standards; the section is named at each step:
+--   RFC 5280  certificates and the path from one to the next
+--   X.690     how their bytes are laid out (DER: one way only to write a value)
+--   RFC 8017  RSA signatures
+--   RFC 9525  a site's name against the names in a certificate
+--   RFC 8446  the kinds of signature a site may make in a conversation
+--
+-- A signer whose list of purposes does not name web sites is refused, even if it
+-- names any purpose, as OpenSSL does. The site's own certificate, when it has such a
+-- list, must also have web sites in it.
+--
+-- Not looked at: whether an authority took a certificate back, the public logs,
+-- the key identifiers (they only help to find the next certificate, and here all
+-- are tried), the order inside a SET, which letters stand in the parts of a name,
+-- and what is inside an extension that is neither used here nor marked critical.
+
+-- One certificate, as certs.read_certificate found it. The bytes stay where they
+-- are, in b; the fields say where each part starts and stops.
+-- number: its place in what the site sent, 0 its own; -1 for an authority.
+-- signed..: the part that the signature covers. by: the kind of signature, 1 RSA,
+-- 2 ECDSA, 0 any other, with the checksum's size in hash.
+-- key: 1 RSA (its number n at key_at, bits long, and its exponent), 256 or 384 the
+-- curve (its point at key_at), 0 any other.
+-- issuer, subject: whole names. from, until: seconds since 1970.
+-- ca, below: may sign certificates, and how many signers may stand under it (-1:
+-- any number). usage: what the key may do, a bit each, -1 when nothing is said.
+-- web, any, purposes: whether its purposes name web sites, name any purpose, and
+-- whether it names purposes at all. names..: the names it is for.
+-- strange: something marked critical is not known here. limits: it limits what may
+-- be signed below it, in ways that are not worked out here.
+record CertsOne:
+    b: buffer
+    number: int
+    at: int
+    stop: int
+    signed_at: int
+    signed_stop: int
+    by: int
+    hash: int
+    sig_at: int
+    sig_stop: int
+    key: int
+    key_at: int
+    key_stop: int
+    bits: int
+    exponent: int
+    issuer_at: int
+    issuer_stop: int
+    subject_at: int
+    subject_stop: int
+    from: int
+    until: int
+    ca: bool
+    below: int
+    usage: int
+    purposes: bool
+    web: bool
+    any: bool
+    names_at: int
+    names_stop: int
+    names_critical: bool
+    strange: bool
+    limits: bool
+    used: bool
+end
+
+-- A place in some bytes, and where the part being read stops. Once something is
+-- not as the standard has it, bad is true, where says at which byte, and every
+-- later reading gives nothing: so a part is read straight through and bad is
+-- looked at once, at the end.
+record CertsReader:
+    b: buffer
+    at: int
+    stop: int
+    bad: bool
+    where: int
+end
+
+-- The room for RSA: numbers as limbs of 27 bits, the least first, all of them
+-- limbs long. turn is -1/n in the lowest limb.
+record CertsRsa:
+    limbs: int
+    turn: int
+    n: array(int)
+    square: array(int)
+    base: array(int)
+    power: array(int)
+    sum: array(int)
+end
+
+-- authorities: the ones kept. passed: those in the list that can vouch for nobody
+-- here, only to be named. sent: room for the certificates of one site, count of
+-- them used, their bytes in room up to filled. broken: the code of the first
+-- certificate that could not be taken. shown: how many came, doubles too. unread:
+-- which of sent is the first spare that could not be read, 0 for none. place: the byte
+-- where that reading stopped. tries: signatures checked for this path.
+-- reason, who: what stopped the best way tried, and at which certificate. name,
+-- now: what certs.check was asked. error: what Linux said about path. until: see the
+-- top. late: whether it came. clock: room for Linux to write the time in.
+record Certs:
+    curves: curves.Curves
+    hash256: hash.Hash
+    hash384: hash.Hash
+    hash512: hash.Hash
+    rsa: CertsRsa
+    reader: CertsReader
+    authorities: array(CertsOne)
+    passed: array(CertsOne)
+    sent: array(CertsOne)
+    count: int
+    room: buffer
+    filled: int
+    broken: int
+    shown: int
+    unread: int
+    place: int
+    tries: int
+    reason: int
+    who: CertsOne
+    name: string
+    now: int
+    path: string
+    error: int
+    digest: buffer
+    opened: buffer
+    wanted: buffer
+    until: int
+    late: bool
+    clock: buffer
+end
+
+-- The limits, by name.
+func most_sent(): return 8 end
+func most_room(): return 65536 end
+func most_list(): return 1048576 end
+func most_tries(): return 64 end
+func most_extensions(): return 64 end
+
+func new(math):
+    let room = linux.bytes(most_room())
+    let sent = new_array(CertsOne)
+    for i in 0 until most_sent(): do add(sent, blank(room, i)) end
+    let rsa = CertsRsa(0, 0, zero_bytes(), zero_bytes(), zero_bytes(), zero_bytes(), zero_bytes())
+    let reader = CertsReader(room, 0, 0, true, 0)
+    let hash256 = hash.new(256)
+    let hash384 = hash.new(384)
+    let hash512 = hash.new(512)
+    let digest = linux.bytes(64)
+    let opened = linux.bytes(512)
+    let wanted = linux.bytes(512)
+    let none = new_array(CertsOne)
+    let who = get(sent, 0)
+    return Certs(math, hash256, hash384, hash512, rsa, reader, none, none, sent, 0, room, 0, 0, 0, 0, 0, 0, 0, who, "", 0, "", 0, digest, opened, wanted, 0, false, linux.bytes(16))
+end
+
+func zero_bytes():
+    let a = new_array(int)
+    for i in 0 until 152: do add(a, 0) end
+    return a
+end
+
+func blank(b, number):
+    let no = false
+    return CertsOne(b, number, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, no, -1, -1, no, no, no, 0, 0, no, no, no, no)
+end
+
+func loaded(c): return count(c.authorities) end
+
+-- Reading bytes: X.690, the rules of DER ---------------------------------------
+
+func begin(r, b, at, stop):
+    r.b = b
+    r.at = at
+    r.stop = stop
+    r.bad = false
+    r.where = 0
+end
+
+func refuse(r):
+    if not r.bad: r.where = r.at end
+    r.bad = true
+end
+
+-- Whether something is left to read in this part.
+func more(r): return not r.bad and r.at < r.stop end
+
+-- The element at r.at: its tag, where its contents start and where they stop; the
+-- tag is -1 when no element that DER allows stands there. X.690 8.1.2: a tag is one
+-- byte (a number of 31 and up would take more, and a certificate has none). 10.2: of
+-- the tags below 64, which mean the same everywhere, SEQUENCE (48) and SET (49) are
+-- built of parts, so 32 is set in them, and nothing else that a certificate has is.
+-- 8.1.3 and 10.1: the length is one byte below 128; else 128 + n and then n bytes, no
+-- more of them than are needed.
+func element(r):
+    let b = r.b
+    let at = r.at
+    if r.bad or r.stop - at < 2: return (-1, at, at) end
+    let tag = buffer_get(b, at)
+    if (tag & 31) == 31: return (-1, at, at) end
+    if tag == 16 or tag == 17 or (tag >= 32 and tag < 64 and tag != 48 and tag != 49): return (-1, at, at) end
+    let size = buffer_get(b, at + 1)
+    at = at + 2
+    if size >= 128:
+        let bytes = size - 128
+        if bytes < 1 or bytes > 3 or r.stop - at < bytes: return (-1, at, at) end
+        if buffer_get(b, at) == 0: return (-1, at, at) end
+        size = 0
+        for i in 0 until bytes: size = size * 256 + buffer_get(b, at + i) end
+        if size < 128: return (-1, at, at) end
+        at = at + bytes
+    end
+    if size > r.stop - at: return (-1, at, at) end
+    return (tag, at, at + size)
+end
+
+-- The tag of the next element, -1 when there is none.
+func tag(r): return element(r).0 end
+
+-- Read over the next element, which must have this tag: where its contents start
+-- and stop.
+func take(r, tag):
+    let found, at, stop = element(r)
+    if found != tag or tag < 0:
+        do refuse(r)
+        return (r.at, r.at)
+    end
+    r.at = stop
+    return (at, stop)
+end
+
+-- Go into the next element, which must have this tag; what comes back is for
+-- certs.leave, which wants every byte of it read and goes on behind it.
+func enter(r, tag):
+    let outer = r.stop
+    let at, stop = take(r, tag)
+    r.at = at
+    r.stop = stop
+    return outer
+end
+
+func leave(r, outer):
+    if r.at != r.stop: do refuse(r) end
+    r.stop = outer
+end
+
+-- INTEGER (X.690 8.3), from 0 up: the bytes of the number, without the zero that
+-- stands in front of a first byte from 128 up. One below zero has no place in a
+-- certificate.
+func integer(r):
+    let at, stop = take(r, 2)
+    if r.bad: return (at, at) end
+    if stop == at or buffer_get(r.b, at) >= 128:
+        do refuse(r)
+    elif buffer_get(r.b, at) == 0 and stop - at > 1:
+        at = at + 1
+        if buffer_get(r.b, at) < 128: do refuse(r) end
+    end
+    return (at, stop)
+end
+
+-- The number in the bytes from at to stop, 7 of them at most.
+func number(b, at, stop):
+    let n = 0
+    for i in at until stop: n = n * 256 + buffer_get(b, i) end
+    return n
+end
+
+-- A small INTEGER: a version, a length of path.
+func small(r):
+    let at, stop = integer(r)
+    if stop - at > 4: do refuse(r) end
+    if r.bad: return 0 end
+    return number(r.b, at, stop)
+end
+
+-- BOOLEAN DEFAULT FALSE. X.690 11.1: true is the byte 255. 11.5: a value that is
+-- the default is left out, so one that is written is true.
+func flag(r):
+    if tag(r) != 1: return false end
+    let at, stop = take(r, 1)
+    if stop - at != 1 or buffer_get(r.b, at) != 255:
+        do refuse(r)
+        return false
+    end
+    return true
+end
+
+-- BIT STRING (X.690 8.6, 11.2), under this tag: where its bytes start and stop,
+-- and how many bits of the last one are not used; those must be 0.
+func bits(r, tag):
+    let at, stop = take(r, tag)
+    if r.bad: return (at, at, 0) end
+    let spare = 8
+    if stop > at: spare = buffer_get(r.b, at) end
+    if spare > 7 or (spare > 0 and stop - at < 2):
+        do refuse(r)
+        return (at, at, 0)
+    end
+    if spare > 0 and (buffer_get(r.b, stop - 1) & ((1 << spare) - 1)) != 0: do refuse(r) end
+    return (at + 1, stop, spare)
+end
+
+-- A BIT STRING of whole bytes, as keys and signatures are.
+func whole_bits(r):
+    let at, stop, spare = bits(r, 3)
+    if spare != 0: do refuse(r) end
+    return (at, stop)
+end
+
+-- OBJECT IDENTIFIER (X.690 8.19): each part in the fewest bytes, 128 and up in
+-- all but its last. Nobody has one of 128 bytes, and certs.seen counts on that.
+func kind(r):
+    let at, stop = take(r, 6)
+    let first = true
+    for i in at until stop:
+        let byte = buffer_get(r.b, i)
+        if first and byte == 128: do refuse(r) end
+        first = byte < 128
+    end
+    if at == stop or stop - at > 127 or not first: do refuse(r) end
+    return (at, stop)
+end
+
+-- Whether the bytes of b from at to stop are exactly those of s.
+func is(b, at, stop, s):
+    if stop - at != count(s): return false end
+    for i in 0 until count(s):
+        if buffer_get(b, at + i) != get(s, i): return false end
+    end
+    return true
+end
+
+-- Whether two spans hold the same bytes.
+func bytes_same(a, aat, astop, b, bat, bstop):
+    if astop - aat != bstop - bat: return false end
+    for i in 0 until astop - aat:
+        if buffer_get(a, aat + i) != buffer_get(b, bat + i): return false end
+    end
+    return true
+end
+
+-- One certificate: RFC 5280 4.1 ------------------------------------------------
+
+-- Read the certificate that is b from at to stop into one. r.bad says whether it
+-- is put together as the standard has it. What it may be used for is judged later,
+-- and only when it is wanted: a spare certificate of a kind not known here harms
+-- nobody.
+func read_certificate(r, one, b, at, stop):
+    do begin(r, b, at, stop)
+    do clear(one, b, at, stop)
+    -- Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let end0 = enter(r, 48)
+    -- 4.1.1.1 tbsCertificate: what is signed, its first bytes and its length too
+    one.signed_at = r.at
+    let end1 = enter(r, 48)
+    -- 4.1.2.1 version [0]: v3, written 2. Older ones cannot say who may sign.
+    let end2 = enter(r, 160)
+    if small(r) != 2: do refuse(r) end
+    do leave(r, end2)
+    -- 4.1.2.2 serialNumber: 20 bytes at most, a zero in front counted. 0 is taken,
+    -- as the standard asks of readers: six authorities have it
+    let serial_at = r.at + 2
+    let serial, serial_stop = integer(r)
+    if serial_stop - serial_at > 20: do refuse(r) end
+    -- 4.1.2.3 signature: compared below with the one outside
+    let inner_at, inner_stop = algorithm(r)
+    -- 4.1.2.4 issuer: never empty
+    one.issuer_at = r.at
+    if name(r) == 0: do refuse(r) end
+    one.issuer_stop = r.at
+    -- 4.1.2.5 validity
+    let end3 = enter(r, 48)
+    one.from = time(r)
+    one.until = time(r)
+    do leave(r, end3)
+    -- 4.1.2.6 subject
+    one.subject_at = r.at
+    let parts = name(r)
+    one.subject_stop = r.at
+    -- 4.1.2.7 subjectPublicKeyInfo
+    do key(r, one)
+    -- 4.1.2.8 issuerUniqueID [1], subjectUniqueID [2]: read over
+    if tag(r) == 129: do bits(r, 129) end
+    if tag(r) == 130: do bits(r, 130) end
+    -- 4.1.2.9 extensions [3]
+    if more(r):
+        let end4 = enter(r, 163)
+        do extensions(r, one)
+        do leave(r, end4)
+    end
+    do leave(r, end1)
+    one.signed_stop = r.at
+    -- 4.1.1.2 signatureAlgorithm: byte for byte the one inside
+    let outer_at, outer_stop = algorithm(r)
+    if not bytes_same(b, inner_at, inner_stop, b, outer_at, outer_stop): do refuse(r) end
+    do signed_how(one, b, outer_at, outer_stop)
+    -- 4.1.1.3 signatureValue
+    let sig_at, sig_stop = whole_bits(r)
+    one.sig_at = sig_at
+    one.sig_stop = sig_stop
+    do leave(r, end0)
+    if r.at != stop: do refuse(r) end
+    -- 4.2.1.6: with no subject, the names must be there and be critical
+    if parts == 0 and not one.names_critical: do refuse(r) end
+end
+
+func clear(one, b, at, stop):
+    one.b = b
+    one.at = at
+    one.stop = stop
+    one.signed_at = 0
+    one.signed_stop = 0
+    one.by = 0
+    one.hash = 0
+    one.sig_at = 0
+    one.sig_stop = 0
+    one.key = 0
+    one.key_at = 0
+    one.key_stop = 0
+    one.bits = 0
+    one.exponent = 0
+    one.issuer_at = 0
+    one.issuer_stop = 0
+    one.subject_at = 0
+    one.subject_stop = 0
+    one.from = 0
+    one.until = 0
+    one.ca = false
+    one.below = -1
+    one.usage = -1
+    one.purposes = false
+    one.web = false
+    one.any = false
+    one.names_at = 0
+    one.names_stop = 0
+    one.names_critical = false
+    one.strange = false
+    one.limits = false
+    one.used = false
+end
+
+-- AlgorithmIdentifier ::= SEQUENCE { algorithm, parameters OPTIONAL } (4.1.1.2):
+-- where all of it starts and stops. What it says is told by its bytes, whole.
+func algorithm(r):
+    let at = r.at
+    let outer = enter(r, 48)
+    do kind(r)
+    if more(r): do take(r, tag(r)) end
+    do leave(r, outer)
+    return (at, r.at)
+end
+
+-- The kinds of signature that are taken: sha256, sha384 and sha512 with RSA
+-- encryption, the parameters NULL (RFC 4055 5), and ECDSA with the same three,
+-- without parameters (RFC 5758 3.2). Any other, MD5 and SHA-1 among them, leaves
+-- one.by at 0, and nothing signed so is believed.
+func signed_how(one, b, at, stop):
+    if is(b, at, stop, "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00"):
+        one.by = 1
+        one.hash = 256
+    elif is(b, at, stop, "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c\x05\x00"):
+        one.by = 1
+        one.hash = 384
+    elif is(b, at, stop, "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d\x05\x00"):
+        one.by = 1
+        one.hash = 512
+    elif is(b, at, stop, "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"):
+        one.by = 2
+        one.hash = 256
+    elif is(b, at, stop, "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03"):
+        one.by = 2
+        one.hash = 384
+    elif is(b, at, stop, "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x04"):
+        one.by = 2
+        one.hash = 512
+    end
+end
+
+-- Name ::= SEQUENCE OF SET OF SEQUENCE { type, value } (4.1.2.4): how many sets it
+-- has. A value is one element that holds text, or bits, itself.
+func name(r):
+    let sets = 0
+    let outer = enter(r, 48)
+    while more(r):
+        sets = sets + 1
+        let end1 = enter(r, 49)
+        if r.at == r.stop: do refuse(r) end
+        while more(r):
+            let end2 = enter(r, 48)
+            do kind(r)
+            let tag = tag(r)
+            if tag >= 32: do refuse(r) end
+            do take(r, tag)
+            do leave(r, end2)
+        end
+        do leave(r, end1)
+    end
+    do leave(r, outer)
+    return sets
+end
+
+-- Time ::= CHOICE { UTCTime, GeneralizedTime } (4.1.2.5), as seconds since 1970.
+-- It is YYMMDDHHMMSSZ or YYYYMMDDHHMMSSZ and nothing else. The second is for 2050 and
+-- later, but it is taken for any year, as the standard asks of readers: one authority
+-- has it for 2011.
+func time(r):
+    let tag = tag(r)
+    let wide = 0
+    if tag == 24: wide = 2 end
+    if tag != 23 and tag != 24: do refuse(r) end
+    let at, stop = take(r, tag)
+    if r.bad: return 0 end
+    let b = r.b
+    if stop - at != 13 + wide or buffer_get(b, stop - 1) != 'Z':
+        do refuse(r)
+        return 0
+    end
+    for i in at until stop - 1:
+        if buffer_get(b, i) < '0' or buffer_get(b, i) > '9': do refuse(r) end
+    end
+    let year = two(b, at)
+    if wide == 2:
+        year = year * 100 + two(b, at + 2)
+    elif year >= 50:
+        year = year + 1900
+    else:
+        year = year + 2000
+    end
+    at = at + wide
+    let month = two(b, at + 2)
+    let day = two(b, at + 4)
+    let hour = two(b, at + 6)
+    let minute = two(b, at + 8)
+    let second = two(b, at + 10)
+    if month < 1 or month > 12 or day < 1 or hour > 23 or minute > 59 or second > 59:
+        do refuse(r)
+        return 0
+    end
+    let days = days(year, month, day)
+    -- the 31st of a month that has 30 is a day of the next month
+    if date(days).1 != month: do refuse(r) end
+    return days * 86400 + hour * 3600 + minute * 60 + second
+end
+
+func two(b, at): return (buffer_get(b, at) - '0') * 10 + buffer_get(b, at + 1) - '0' end
+
+-- Days from 1970-01-01 to a date, and back to (year, month, day). A year is taken
+-- from March to February, so that the leap day is its last: 719468 days lie between
+-- the 1st of March of the year 0 and 1970.
+func days(year, month, day):
+    if month <= 2: year = year - 1 end
+    return year * 365 + floor(year / 4) - floor(year / 100) + floor(year / 400) + floor(((month + 9) % 12 * 306 + 5) / 10) + day - 719469
+end
+
+func date(days):
+    let left = days + 719468
+    let year = floor((left * 400 + 799) / 146097)
+    let rest = left - (year * 365 + floor(year / 4) - floor(year / 100) + floor(year / 400))
+    if rest < 0:
+        year = year - 1
+        rest = left - (year * 365 + floor(year / 4) - floor(year / 100) + floor(year / 400))
+    end
+    let month = floor((rest * 10 + 5) / 306)
+    let day = rest - floor((month * 306 + 5) / 10) + 1
+    if month >= 10: return (year + 1, month - 9, day) end
+    return (year, month + 3, day)
+end
+
+-- SubjectPublicKeyInfo ::= SEQUENCE { algorithm, subjectPublicKey BIT STRING }
+-- (4.1.2.7). An RSA key (RFC 3279 2.3.1) is SEQUENCE { n, e }; a key on a curve (RFC
+-- 5480 2) names P-256 or P-384 and is the point 04 X Y. Whether that point lies on
+-- the curve is for curves.ecdsa_verify to say.
+func key(r, one):
+    let b = r.b
+    let outer = enter(r, 48)
+    let at, stop = algorithm(r)
+    let bits_at, bits_stop = whole_bits(r)
+    do leave(r, outer)
+    if r.bad: return end
+    one.key_at = bits_at
+    one.key_stop = bits_stop
+    if is(b, at, stop, "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00"):
+        do rsa_key(r, one)
+    elif is(b, at, stop, "\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"):
+        if bits_stop - bits_at == 65 and buffer_get(b, bits_at) == 4: one.key = 256 end
+    elif is(b, at, stop, "\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22"):
+        if bits_stop - bits_at == 97 and buffer_get(b, bits_at) == 4: one.key = 384 end
+    end
+end
+
+-- RSAPublicKey ::= SEQUENCE { modulus, publicExponent } (RFC 8017 A.1.1), the bytes
+-- from one.key_at to one.key_stop. A key that is used has 2,048 to 4,096 bits, in
+-- whole bytes, both numbers odd, and an exponent from 3 to 2^32 - 1.
+func rsa_key(r, one):
+    let b = r.b
+    let back = r.at
+    let outer = r.stop
+    r.at = one.key_at
+    r.stop = one.key_stop
+    let end1 = enter(r, 48)
+    let n_at, n_stop = integer(r)
+    let e_at, e_stop = integer(r)
+    do leave(r, end1)
+    if r.at != one.key_stop: do refuse(r) end
+    if r.bad: return end
+    r.at = back
+    r.stop = outer
+    one.key_at = n_at
+    one.key_stop = n_stop
+    one.bits = (n_stop - n_at) * 8
+    let top = buffer_get(b, n_at)
+    while top < 128 and one.bits > 0:
+        top = top * 2 + 1
+        one.bits = one.bits - 1
+    end
+    if not rsa_size(one.bits): return end
+    if (buffer_get(b, n_stop - 1) & 1) == 0 or e_stop - e_at > 4: return end
+    one.exponent = number(b, e_at, e_stop)
+    if one.exponent >= 3 and (one.exponent & 1) == 1: one.key = 1 end
+end
+
+func rsa_size(bits): return bits >= 2048 and bits <= 4096 and bits % 8 == 0 end
+
+-- Extensions: RFC 5280 4.2 -----------------------------------------------------
+
+-- The bits of a key's use (4.2.1.3) as they lie in its first byte.
+func signs_messages(): return 128 end
+func signs(): return 4 end
+
+-- Extensions ::= SEQUENCE OF Extension, one at least; Extension ::= SEQUENCE {
+-- extnID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }. None may stand
+-- there twice.
+func extensions(r, one):
+    let b = r.b
+    let outer = enter(r, 48)
+    let first = r.at
+    let seen = 0
+    if r.at == r.stop: do refuse(r) end
+    while more(r):
+        let here = r.at
+        let end1 = enter(r, 48)
+        let at, stop = kind(r)
+        let critical = flag(r)
+        let end2 = enter(r, 4)
+        do extension(r, one, b, at, stop, critical)
+        do leave(r, end2)
+        do leave(r, end1)
+        seen = seen + 1
+        if seen > most_extensions() or seen(b, first, here, at, stop): do refuse(r) end
+    end
+    do leave(r, outer)
+end
+
+-- Whether one of the extensions from first up to here has the kind that is b from
+-- at to stop. They have been read and are sound: each is 48, its length, 6, the
+-- length of its kind (below 128), its kind.
+func seen(b, first, here, at, stop):
+    while first < here:
+        let size, start = der_length(b, first + 1)
+        if bytes_same(b, start, start + 2 + buffer_get(b, start + 1), b, at - 2, stop): return true end
+        first = start + size
+    end
+    return false
+end
+
+-- A length that has been read before: it, and the place after it.
+func der_length(b, at):
+    let size = buffer_get(b, at)
+    if size < 128: return (size, at + 1) end
+    return (number(b, at + 1, at + 1 + size - 128), at + 1 + size - 128)
+end
+
+-- One extension: its kind is b from at to stop, and r stands inside its value,
+-- all of which must be read.
+func extension(r, one, b, at, stop, critical):
+    if is(b, at, stop, "\x55\x1d\x13"):
+        do basic_constraints(r, one)
+    elif is(b, at, stop, "\x55\x1d\x0f"):
+        do key_usage(r, one)
+    elif is(b, at, stop, "\x55\x1d\x25"):
+        do purposes(r, one)
+    elif is(b, at, stop, "\x55\x1d\x11"):
+        one.names_at = r.at
+        one.names_stop = r.stop
+        one.names_critical = critical
+        do alternative_names(r)
+    elif is(b, at, stop, "\x55\x1d\x20"):
+        if policies(r) and critical: one.strange = true end
+    else:
+        -- 4.2.1.10 name constraints, 4.2.1.11 policy constraints, 4.2.1.14 inhibit
+        -- anyPolicy: an authority's limits on what is signed below. They are not
+        -- worked out here, so a path with one of them is refused.
+        let limits = is(b, at, stop, "\x55\x1d\x1e") or is(b, at, stop, "\x55\x1d\x24")
+        if limits or is(b, at, stop, "\x55\x1d\x36"):
+            one.limits = true
+        elif critical:
+            one.strange = true
+        end
+        r.at = r.stop
+    end
+end
+
+-- 4.2.1.9 BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE,
+-- pathLenConstraint INTEGER OPTIONAL }: a length only for one that may sign.
+func basic_constraints(r, one):
+    let outer = enter(r, 48)
+    one.ca = flag(r)
+    if more(r):
+        one.below = small(r)
+        if not one.ca: do refuse(r) end
+    end
+    do leave(r, outer)
+end
+
+-- 4.2.1.3 KeyUsage ::= BIT STRING of 9 named bits, one at least set. X.690 11.2.2:
+-- no zeros after the last that is set.
+func key_usage(r, one):
+    let at, stop, spare = bits(r, 3)
+    if stop - at < 1 or stop - at > 2:
+        do refuse(r)
+        return
+    end
+    if (buffer_get(r.b, stop - 1) & (1 << spare)) == 0: do refuse(r) end
+    one.usage = buffer_get(r.b, at)
+end
+
+-- 4.2.1.12 ExtKeyUsageSyntax ::= SEQUENCE OF KeyPurposeId, one at least.
+func purposes(r, one):
+    one.purposes = true
+    let outer = enter(r, 48)
+    if r.at == r.stop: do refuse(r) end
+    while more(r):
+        let at, stop = kind(r)
+        if is(r.b, at, stop, "\x2b\x06\x01\x05\x05\x07\x03\x01"): one.web = true end
+        if is(r.b, at, stop, "\x55\x1d\x25\x00"): one.any = true end
+    end
+    do leave(r, outer)
+end
+
+-- 4.2.1.6 GeneralNames ::= SEQUENCE OF GeneralName, one at least. Of its nine forms
+-- the texts (1 mail, 2 name of a site, 6 address of a page) are letters below 128,
+-- and an address of a computer (7) has 4 or 16 bytes.
+func alternative_names(r):
+    let outer = enter(r, 48)
+    if r.at == r.stop: do refuse(r) end
+    while more(r):
+        let tag = tag(r)
+        let at, stop = take(r, tag)
+        if tag == 129 or tag == 130 or tag == 134:
+            for i in at until stop:
+                if buffer_get(r.b, i) >= 128: do refuse(r) end
+            end
+        elif tag == 135:
+            if stop - at != 4 and stop - at != 16: do refuse(r) end
+        elif tag != 160 and tag != 163 and tag != 164 and tag != 165 and tag != 136:
+            do refuse(r)
+        end
+    end
+    do leave(r, outer)
+end
+
+-- 4.2.1.4 CertificatePolicies ::= SEQUENCE OF SEQUENCE { policyIdentifier,
+-- policyQualifiers OPTIONAL }, one at least. No policy is asked for here (6.1.1: any
+-- will do), so what they are settles nothing. Whether one has qualifiers: those are not
+-- read here, and then the extension may not be critical.
+func policies(r):
+    let qualified = false
+    let outer = enter(r, 48)
+    if r.at == r.stop: do refuse(r) end
+    while more(r):
+        let end1 = enter(r, 48)
+        do kind(r)
+        if more(r):
+            qualified = true
+            do take(r, 48)
+        end
+        do leave(r, end1)
+    end
+    do leave(r, outer)
+    return qualified
+end
+
+-- The authorities: RFC 7468 ----------------------------------------------------
+
+-- Read the list of authorities at path: each certificate stands between a line
+-- BEGIN and a line END, written in base 64. One that could never vouch for a site by
+-- the rules of certs.signer_fault is not kept, but remembered for certs.why, which may
+-- have to name it. One that cannot be read is left out.
+-- The bytes take the place of their text in the one buffer, being fewer.
+func load(c, path):
+    let kept = new_array(CertsOne)
+    let passed = new_array(CertsOne)
+    c.authorities = kept
+    c.passed = passed
+    c.path = path
+    let error, b = file(path)
+    c.error = error
+    if error != 0: return 500 end
+    let at = 0
+    while true:
+        let from = marked(b, at, "-----BEGIN CERTIFICATE-----")
+        if from < 0: break end
+        let stop = marked(b, from, "-----END CERTIFICATE-----")
+        if stop < 0: break end
+        let bytes = unpack(b, from, stop - 25)
+        if bytes > 0:
+            let one = blank(b, -1)
+            do read_certificate(c.reader, one, b, from, from + bytes)
+            if not c.reader.bad:
+                if signer_fault(one) == 0:
+                    do add(kept, one)
+                else:
+                    do add(passed, one)
+                end
+            end
+        end
+        at = stop
+    end
+    if count(kept) == 0: return 501 end
+    return 0
+end
+
+-- The whole file at path: 0 and its bytes, or an error of Linux. 27 is a file too
+-- large, 22 something that is no file.
+func file(path):
+    let none = new_buffer()
+    let fd = linux.open(linux.cstring(path), linux.o_cloexec() | linux.o_nonblock(), 0)
+    if linux.is_error(fd): return (0 - fd, none) end
+    let facts = linux.bytes(144)
+    let error = linux.fstat(fd, facts)
+    let size = linux.u64(facts, 48)
+    if error == 0 and (linux.u32(facts, 24) & linux.s_ifmt()) != linux.s_ifreg(): error = -22 end
+    if error == 0 and size > most_list(): error = -27 end
+    if error != 0:
+        do linux.close(fd)
+        return (0 - error, none)
+    end
+    let b = linux.bytes(size)
+    let got = 0
+    while got < size:
+        let n = linux.read(fd, b, got, size - got)
+        if n == 0: break end
+        if n > 0:
+            got = got + n
+        elif n != -4:
+            do linux.close(fd)
+            return (0 - n, none)
+        end
+    end
+    do linux.close(fd)
+    do shorten(b, got)
+    return (0, b)
+end
+
+-- The place after the first mark in b from at, a mark that starts a line; -1 when
+-- there is none.
+func marked(b, at, mark):
+    let last = buffer_length(b) - count(mark)
+    while at <= last:
+        let starts = at == 0 or buffer_get(b, at - 1) == '\n'
+        if starts and is(b, at, at + count(mark), mark): return at + count(mark) end
+        at = at + 1
+    end
+    return -1
+end
+
+-- Base 64 (RFC 4648 4) from at to stop, blanks and ends of lines aside, unpacked in
+-- its own place: how many bytes it was, or -1 when it is not sound. Four letters are
+-- three bytes; = fills the last four up, and the bits it leaves over are 0.
+func unpack(b, at, stop):
+    let to = at
+    let start = at
+    let bits = 0
+    let letters = 0
+    let fill = 0
+    for i in at until stop:
+        let letter = buffer_get(b, i)
+        let value = base64(letter)
+        if value >= 0 and fill == 0:
+            bits = (bits << 6) | value
+            letters = letters + 1
+            if letters % 4 == 0:
+                do buffer_set(b, to, (bits >> 16) & 255)
+                do buffer_set(b, to + 1, (bits >> 8) & 255)
+                do buffer_set(b, to + 2, bits & 255)
+                to = to + 3
+                bits = 0
+            end
+        elif letter == '=':
+            fill = fill + 1
+        elif letter != '\n' and letter != '\r' and letter != ' ' and letter != '\t':
+            return -1
+        end
+    end
+    let over = letters % 4
+    if over == 0 and fill == 0: return to - start end
+    if over < 2 or over + fill != 4: return -1 end
+    if over == 2:
+        if (bits & 15) != 0: return -1 end
+        do buffer_set(b, to, bits >> 4)
+        return to + 1 - start
+    end
+    if (bits & 3) != 0: return -1 end
+    do buffer_set(b, to, bits >> 10)
+    do buffer_set(b, to + 1, (bits >> 2) & 255)
+    return to + 2 - start
+end
+
+func base64(c):
+    if c >= 'A' and c <= 'Z': return c - 'A' end
+    if c >= 'a' and c <= 'z': return c - 'a' + 26 end
+    if c >= '0' and c <= '9': return c - '0' + 52 end
+    if c == '+': return 62 end
+    if c == '/': return 63 end
+    return -1
+end
+
+-- RSA: RFC 8017 ----------------------------------------------------------------
+
+-- A limb has 27 bits: 134217727 is all of them set. A key of 4,096 bits takes 152,
+-- and there is always a bit to spare above n, so R, 2^(27 limbs), is above 2n.
+
+-- The number in the bytes of b from at to stop, the most significant first.
+func rsa_put(k, to, b, at, stop):
+    let have = 0
+    let bits = 0
+    let limb = 0
+    while stop > at:
+        stop = stop - 1
+        have = have | (buffer_get(b, stop) << bits)
+        bits = bits + 8
+        if bits >= 27:
+            do set(to, limb, (have & 134217727))
+            limb = limb + 1
+            have = (have >> 27)
+            bits = bits - 27
+        end
+    end
+    while limb < k.limbs:
+        do set(to, limb, have)
+        have = 0
+        limb = limb + 1
+    end
+end
+
+-- The number x into the bytes of b from at to stop, the most significant first.
+func rsa_give(k, x, b, at, stop):
+    let have = 0
+    let bits = 0
+    let limb = 0
+    while stop > at:
+        stop = stop - 1
+        if bits < 8 and limb < k.limbs:
+            have = have | (get(x, limb) << bits)
+            bits = bits + 27
+            limb = limb + 1
+        end
+        do buffer_set(b, stop, have & 255)
+        have = (have >> 8)
+        bits = bits - 8
+    end
+end
+
+-- Whether x is below n.
+func rsa_below(k, x):
+    let i = k.limbs - 1
+    while i > 0 and get(x, i) == get(k.n, i): i = i - 1 end
+    return get(x, i) < get(k.n, i)
+end
+
+-- x less n, when x is not below n.
+func rsa_reduce(k, x):
+    if rsa_below(k, x): return end
+    let borrow = 0
+    for i in 0 until k.limbs:
+        let d = get(x, i) - get(k.n, i) - borrow
+        borrow = 0
+        if d < 0:
+            d = d + 134217728
+            borrow = 1
+        end
+        do set(x, i, d)
+    end
+end
+
+-- x = 2x mod n, for x below n.
+func rsa_double(k, x):
+    let carry = 0
+    for i in 0 until k.limbs:
+        let d = get(x, i) * 2 + carry
+        do set(x, i, (d & 134217727))
+        carry = (d >> 27)
+    end
+    do rsa_reduce(k, x)
+end
+
+-- to = x y / R mod n, for x and y below n: Montgomery's multiplication. Row by row
+-- x's limb times y is added, and as many times n as makes the lowest limb 0, and all
+-- moves down a limb. Carries wait until the end: a limb of the sum lives for 152 rows
+-- at most and takes in two products below 2^54 in each, 304 of them, and with the
+-- carry of the lowest that is below 2^63. What comes out is below 2n.
+func rsa_times(k, to, x, y):
+    let limbs = k.limbs
+    let turn = k.turn
+    let n = k.n
+    let sum = k.sum
+    let n0 = get(n, 0)
+    let y0 = get(y, 0)
+    for i in 0 until limbs: do set(sum, i, 0) end
+    for i in 0 until limbs:
+        let a = get(x, i)
+        let low = get(sum, 0) + a * y0
+        let m = ((low & 134217727) * turn) & 134217727
+        let carry = ((low + m * n0) >> 27)
+        for j in 1 until limbs: do set(sum, j - 1, get(sum, j) + a * get(y, j) + m * get(n, j)) end
+        do set(sum, limbs - 1, 0)
+        do set(sum, 0, get(sum, 0) + carry)
+    end
+    let over = 0
+    for i in 0 until limbs:
+        over = over + get(sum, i)
+        do set(to, i, (over & 134217727))
+        over = (over >> 27)
+    end
+    do rsa_reduce(k, to)
+end
+
+-- RSAVP1 (5.2.2): the signature's bytes, sig from gat, raised to the key's exponent
+-- mod n, into c.opened: as many bytes as n has. False when the signature is not
+-- below n.
+func rsa_open(c, one, sig, gat):
+    let k = c.rsa
+    let size = one.key_stop - one.key_at
+    k.limbs = floor(one.bits / 27) + 1
+    do rsa_put(k, k.n, one.b, one.key_at, one.key_stop)
+    do rsa_put(k, k.base, sig, gat, gat + size)
+    if not rsa_below(k, k.base): return false end
+    -- turn = -1/n mod 2^27: each step doubles the bits that are right, from 3
+    let n0 = get(k.n, 0)
+    let inverse = n0
+    for i in 0 until 4: inverse = ((inverse * (2 - n0 * inverse)) & 134217727) end
+    k.turn = 134217728 - inverse
+    -- A number x stands as xR while it is worked with. R 2^h for a small h comes from
+    -- 2^(bits - 1), which is below n, by doubling; then each square doubles the power
+    -- of 2, up to R R = R 2^(27 limbs), which turns x into xR.
+    let all = 27 * k.limbs
+    let squares = 0
+    while (all >> squares) > 64: squares = squares + 1 end
+    for i in 0 until k.limbs: do set(k.square, i, 0) end
+    do set(k.square, floor((one.bits - 1) / 27), (1 << ((one.bits - 1) % 27)))
+    for i in 0 until all - one.bits + 1 + (all >> squares): do rsa_double(k, k.square) end
+    while squares > 0:
+        squares = squares - 1
+        do rsa_times(k, k.square, k.square, k.square)
+        if ((all >> squares) & 1) == 1: do rsa_double(k, k.square) end
+    end
+    do rsa_times(k, k.base, k.base, k.square)
+    -- the exponent bit by bit from its highest, which is the base itself
+    let bit = 31
+    while ((one.exponent >> bit) & 1) == 0: bit = bit - 1 end
+    for i in 0 until k.limbs: do set(k.power, i, get(k.base, i)) end
+    while bit > 0:
+        bit = bit - 1
+        do rsa_times(k, k.power, k.power, k.power)
+        if ((one.exponent >> bit) & 1) == 1: do rsa_times(k, k.power, k.power, k.base) end
+    end
+    -- out of that form: times 1, divided by R
+    for i in 0 until k.limbs: do set(k.base, i, 0) end
+    do set(k.base, 0, 1)
+    do rsa_times(k, k.power, k.power, k.base)
+    do rsa_give(k, k.power, c.opened, 0, size)
+    return true
+end
+
+func digest_kind(c, kind):
+    if kind == 256: return c.hash256 end
+    if kind == 384: return c.hash384 end
+    return c.hash512
+end
+
+-- RSASSA-PKCS1-v1_5 (8.2.2): whether sig is the signature of the checksum of this
+-- kind in c.digest by one's key. The whole block that a sound signature opens to is
+-- made (9.2: 00 01 FF ... FF 00, then the kind of checksum and the checksum as DER)
+-- and all of it compared, so nothing can hide in it.
+func rsa_pkcs1(c, one, kind, sig, gat, glen):
+    let size = one.key_stop - one.key_at
+    if one.key != 1 or glen != size: return false end
+    if not rsa_open(c, one, sig, gat): return false end
+    let head = "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+    if kind == 384: head = "\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30" end
+    if kind == 512: head = "\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40" end
+    let wanted = c.wanted
+    let from = size - floor(kind / 8) - count(head)
+    for i in 0 until from: do buffer_set(wanted, i, 255) end
+    do buffer_set(wanted, 0, 0)
+    do buffer_set(wanted, 1, 1)
+    do buffer_set(wanted, from - 1, 0)
+    do linux.put_text(wanted, from, head)
+    do buffer_copy(wanted, from + count(head), c.digest, 0, floor(kind / 8))
+    return hash.same(c.opened, 0, wanted, 0, size)
+end
+
+-- RSASSA-PSS (8.1.2, 9.1.2): whether sig is the signature of the checksum of this
+-- kind in c.digest by one's key, with a salt of salted bytes and MGF1 over the same
+-- kind. The steps are numbered as in 9.1.2. The key's bits fill whole bytes, so emBits
+-- is one less, emLen is the key's bytes, and one bit on the left is over.
+func rsa_pss(c, one, kind, salted, sig, gat, glen):
+    let size = one.key_stop - one.key_at
+    if one.key != 1 or glen != size: return false end
+    if not rsa_open(c, one, sig, gat): return false end
+    let em = c.opened
+    let h = digest_kind(c, kind)
+    let hlen = floor(kind / 8)
+    -- 3, 4
+    if size < hlen + salted + 2 or buffer_get(em, size - 1) != 188: return false end
+    -- 5: maskedDB is em from 0 to masked, H the hlen bytes after it
+    let masked = size - hlen - 1
+    -- 6
+    if buffer_get(em, 0) >= 128: return false end
+    -- 7, 8: DB = maskedDB xor MGF1(H) (B.2.1: checksums of H and a counter)
+    let word = c.wanted
+    let at = 0
+    let counter = 0
+    while at < masked:
+        do buffer_set(word, 0, 0)
+        do buffer_set(word, 1, 0)
+        do buffer_set(word, 2, 0)
+        do buffer_set(word, 3, counter)
+        do hash.start(h)
+        do hash.update(h, em, masked, hlen)
+        do hash.update(h, word, 0, 4)
+        do hash.peek(h, word, 4)
+        for i in 0 until hlen:
+            if at < masked: do buffer_set(em, at, buffer_get(em, at) ^ buffer_get(word, 4 + i)) end
+            at = at + 1
+        end
+        counter = counter + 1
+    end
+    -- 9
+    do buffer_set(em, 0, buffer_get(em, 0) & 127)
+    -- 10: zeros, then 01
+    let salt = masked - salted
+    for i in 0 until salt - 1:
+        if buffer_get(em, i) != 0: return false end
+    end
+    if buffer_get(em, salt - 1) != 1: return false end
+    -- 11, 12, 13: H' is the checksum of eight zeros, the message's checksum and the salt
+    for i in 0 until 8: do buffer_set(word, i, 0) end
+    do hash.start(h)
+    do hash.update(h, word, 0, 8)
+    do hash.update(h, c.digest, 0, hlen)
+    do hash.update(h, em, salt, salted)
+    do hash.peek(h, word, 8)
+    -- 14
+    return hash.same(em, masked, word, 8, hlen)
+end
+
+-- The certificates of one site --------------------------------------------------
+
+func start(c):
+    c.count = 0
+    c.filled = 0
+    c.broken = 0
+    c.shown = 0
+    c.unread = 0
+    c.place = 0
+    c.reason = 0
+    c.who = get(c.sent, 0)
+end
+
+-- Take in one certificate as it was sent, the site's own first. One that came
+-- before, byte for byte, is passed over. After a refusal the whole row is refused,
+-- by certs.check and certs.verify too, until certs.start. Only the site's own must be
+-- one that can be read. Of the others some are spares, and of an old make now and
+-- then: one that cannot be read keeps its place, emptied. So it names nobody, has no
+-- key and signs for nobody, as if it had never been sent, and certs.check tells of it
+-- when there is no way up without it.
+func push(c, b, at, count):
+    do linux.require_range(b, at, count)
+    if c.broken != 0: return c.broken end
+    c.shown = c.shown + 1
+    for i in 0 until c.count:
+        let before = get(c.sent, i)
+        if bytes_same(before.b, before.at, before.stop, b, at, at + count): return 0 end
+    end
+    if c.count == most_sent() or count > most_room() - c.filled:
+        c.broken = 502
+        return 502
+    end
+    let one = get(c.sent, c.count)
+    one.number = c.shown - 1
+    do buffer_copy(c.room, c.filled, b, at, count)
+    do read_certificate(c.reader, one, c.room, c.filled, c.filled + count)
+    if c.reader.bad:
+        if c.unread == 0: c.place = c.reader.where - c.filled + 1 end
+        if c.count == 0:
+            c.broken = 503
+            c.who = one
+            return 503
+        end
+        if c.unread == 0: c.unread = c.count end
+        do clear(one, c.room, c.filled, c.filled + count)
+    end
+    c.filled = c.filled + count
+    c.count = c.count + 1
+    return 0
+end
+
+-- Whether the certificates sent prove, at the moment now, that the site is name:
+-- RFC 5280 6.1, from the site's own certificate up. Its first faults to be told are
+-- its own; then a way up to an authority is looked for. A site that sends 8 large
+-- certificates of one name can make it try 64 signatures, one to two seconds of work:
+-- before each the clock is asked, and 1 is the code when c.until has come.
+func check(c, name, now):
+    c.name = name
+    c.now = now
+    c.tries = 0
+    c.reason = 0
+    c.late = false
+    if c.broken != 0: return c.broken end
+    if c.count == 0: return 504 end
+    let site = get(c.sent, 0)
+    c.who = site
+    if not name_fits(name): return 505 end
+    if count(c.authorities) == 0: return 501 end
+    let fault = site_fault(site, now)
+    if fault != 0: return fault end
+    if not is_for(c.reader, site, name): return 510 end
+    return way_up(c, site)
+end
+
+-- 0 when there is a way from site up to an authority, or the code of what stopped it.
+func way_up(c, site):
+    for i in 0 until c.count:
+        let one = get(c.sent, i)
+        one.used = false
+    end
+    if climb(c, site, 0): return 0 end
+    if c.late: return 1 end
+    -- the missing signer may be the one that could not be read
+    if c.unread > 0: do note(c, 503, get(c.sent, c.unread)) end
+    -- whatever was found out on the way, no way up is a refusal
+    if c.reason == 0: return 522 end
+    return c.reason
+end
+
+-- What keeps one from use at the moment now: 0 when it is in date, both ends
+-- included (4.1.2.5).
+func date_fault(one, now):
+    if now > one.until: return 511 end
+    if now < one.from: return 512 end
+    return 0
+end
+
+-- What no certificate of a path may have: something critical that is not known here
+-- (4.2), limits that are not worked out here, a key that is not used here.
+func any_fault(one):
+    if one.strange: return 513 end
+    if one.limits: return 514 end
+    if one.key == 0: return 515 end
+    return 0
+end
+
+-- What keeps one from being a site's own: its key signs messages (4.2.1.3), its
+-- purposes name web sites (4.2.1.12), each if it says so at all; and it is no
+-- certificate of a signer, nor one that is no CA but has the use of a signer's key,
+-- which 4.2.1.9 forbids.
+func site_fault(one, now):
+    let fault = date_fault(one, now)
+    if fault == 0: fault = any_fault(one) end
+    if fault != 0: return fault end
+    if one.ca or (one.usage >= 0 and (one.usage & signs()) != 0): return 517 end
+    if one.usage >= 0 and (one.usage & signs_messages()) == 0: return 516 end
+    if one.purposes and not one.web: return 516 end
+    return 0
+end
+
+-- What keeps one from ever signing another for a web site: 6.1.4 (k) it is a CA, (n)
+-- its key may sign certificates; its purposes, if any, name web sites (as OpenSSL requires).
+func signer_fault(one):
+    let fault = any_fault(one)
+    if fault != 0: return fault end
+    if not one.ca: return 518 end
+    if one.usage >= 0 and (one.usage & signs()) == 0: return 518 end
+    if one.purposes and not one.web: return 518 end
+    return 0
+end
+
+-- Whether child, and so the site, is vouched for: by an authority, or by another
+-- certificate sent for which the same holds. under is how many signers that are not
+-- self-issued stand below the next one (6.1.4 l, m). An issuer is found by its name,
+-- byte for byte (6.1.3 a 4), the authorities first. One way up holds each certificate
+-- once, so it has 8 links at most.
+func climb(c, child, under):
+    let met = false
+    child.used = true
+    for one in c.authorities:
+        if issued(one, child):
+            met = true
+            if vouches(c, one, child, under): return true end
+        end
+    end
+    for i in 1 until c.count:
+        let one = get(c.sent, i)
+        if not one.used and issued(one, child):
+            met = true
+            if vouches(c, one, child, under):
+                let more = under + 1
+                if issued(one, one): more = under end
+                if climb(c, one, more): return true end
+            end
+        end
+    end
+    if not met: do note(c, 522, child) end
+    child.used = false
+    return false
+end
+
+-- Whether child names one as its issuer.
+func issued(one, child):
+    return bytes_same(child.b, child.issuer_at, child.issuer_stop, one.b, one.subject_at, one.subject_stop)
+end
+
+-- Keep what stopped this way up, for the sentence. Of several ways the one that says
+-- most counts: that nobody of that name is there says least, then that one could not
+-- be read, and a false signature may only mean another signer of the same name; and of
+-- two that say as much, the first.
+func note(c, code, one):
+    if tells(code) <= tells(c.reason): return end
+    c.reason = code
+    c.who = one
+end
+
+func tells(code):
+    if code == 0: return 0 end
+    if code == 522: return 1 end
+    if code == 503: return 2 end
+    if code == 521: return 3 end
+    if code == 523: return 5 end
+    return 4
+end
+
+-- Whether one may sign child here and now, and did.
+func vouches(c, one, child, under):
+    if c.late: return false end
+    let fault = signer_fault(one)
+    if fault == 0: fault = date_fault(one, c.now) end
+    if fault == 0 and one.below >= 0 and under > one.below: fault = 519 end
+    if fault != 0:
+        do note(c, fault, one)
+        return false
+    end
+    if child.by == 0:
+        do note(c, 520, child)
+        return false
+    end
+    if c.tries == most_tries():
+        do note(c, 523, child)
+        return false
+    end
+    -- a clock that cannot be read is an error of Linux below zero, and counts as late
+    let clock = 0
+    if c.until != 0: clock = linux.clock_ms(c.clock) end
+    if c.until != 0 and (linux.is_error(clock) or clock >= c.until):
+        c.late = true
+        return false
+    end
+    c.tries = c.tries + 1
+    if signed(c, one, child): return true end
+    do note(c, 521, child)
+    return false
+end
+
+-- 6.1.3 (a) (1): whether the signature on child is one's.
+func signed(c, one, child):
+    let size = child.sig_stop - child.sig_at
+    do hash.of(digest_kind(c, child.hash), child.b, child.signed_at, child.signed_stop - child.signed_at, c.digest, 0)
+    if child.by == 1: return rsa_pkcs1(c, one, child.hash, child.b, child.sig_at, size) end
+    if child.by != 2 or one.key < 256: return false end
+    return curves.ecdsa_verify(c.curves, one.key, one.b, one.key_at, c.digest, 0, floor(child.hash / 8), child.b, child.sig_at, size)
+end
+
+-- The name: RFC 9525 -----------------------------------------------------------
+
+-- Whether name is one that a certificate can be asked for: labels of letters, digits
+-- and hyphens (RFC 1034 3.5, RFC 1123 2.1), 63 bytes each and 253 in all at most. The
+-- last begins with a letter, so an address such as 127.0.0.1 is none.
+func name_fits(name):
+    if count(name) == 0 or count(name) > 253: return false end
+    let from = 0
+    for i in 0 until count(name) + 1:
+        if i == count(name) or get(name, i) == '.':
+            if i == from or i - from > 63: return false end
+            if get(name, from) == '-' or get(name, i - 1) == '-': return false end
+            if i < count(name): from = i + 1 end
+        else:
+            let c = small_letter(get(name, i))
+            if (c < 'a' or c > 'z') and (c < '0' or c > '9') and c != '-': return false end
+        end
+    end
+    return small_letter(get(name, from)) >= 'a'
+end
+
+func small_letter(c):
+    if c >= 'A' and c <= 'Z': return c + 32 end
+    return c + 0
+end
+
+-- Whether one of the names in the certificate is this name (6.3). Only the names of
+-- sites count (tag 130), never the one in the subject (6.2, 6.4.4 of RFC 6125).
+func is_for(r, one, name):
+    if one.names_stop == one.names_at: return false end
+    do begin(r, one.b, one.names_at, one.names_stop)
+    do enter(r, 48)
+    while more(r):
+        let tag = tag(r)
+        let at, stop = take(r, tag)
+        if tag == 130 and matches(r.b, at, stop, name): return true end
+    end
+    return false
+end
+
+-- Whether the name in b from at to stop covers name, capitals and small letters
+-- being one. A * is the whole first label or nothing, stands for exactly one label,
+-- and has two more behind it at least (6.3 and 7.2: never *.com).
+func matches(b, at, stop, name):
+    let from = 0
+    if stop - at > 2 and buffer_get(b, at) == '*' and buffer_get(b, at + 1) == '.':
+        while from < count(name) and get(name, from) != '.': from = from + 1 end
+        at = at + 1
+        let dots = 0
+        for i in at until stop:
+            if buffer_get(b, i) == '.': dots = dots + 1 end
+        end
+        if dots < 2: return false end
+    end
+    if stop - at != count(name) - from: return false end
+    for i in 0 until stop - at:
+        if small_letter(buffer_get(b, at + i)) != small_letter(get(name, from + i)): return false end
+    end
+    return true
+end
+
+-- The site's signature: RFC 8446 4.4.3, RFC 5246 7.4.3 -------------------------
+
+-- Whether sig is the signature of count bytes of b from at by the key of the site's
+-- own certificate. Whose certificate that is, certs.check says, not this. scheme is
+-- the number of the kind of signature (RFC 8446 4.2.3), and it must be one for that
+-- key: with version 13 the curve goes with the checksum, and RSA signs by PSS with a
+-- salt as long as the checksum; version 12 (RFC 5246 7.4.1.4.1, RFC 8422 5.10) also has
+-- the older RSA kind, and either curve with either checksum.
+func verify(c, version, scheme, b, at, count, sig, gat, glen):
+    if version != 12 and version != 13: do linux.die("certs.verify: the versions are 12 and 13\n") end
+    do linux.require_range(b, at, count)
+    do linux.require_range(sig, gat, glen)
+    if c.broken != 0: return c.broken end
+    if c.count == 0: return 504 end
+    let one = get(c.sent, 0)
+    c.who = one
+    let kind = 0
+    if scheme == 1027 or scheme == 2052 or scheme == 1025: kind = 256 end
+    if scheme == 1283 or scheme == 2053 or scheme == 1281: kind = 384 end
+    if scheme == 2054 or scheme == 1537: kind = 512 end
+    if kind == 0: return 530 end
+    do hash.of(digest_kind(c, kind), b, at, count, c.digest, 0)
+    let holds = false
+    if scheme == 1027 or scheme == 1283:
+        if one.key < 256 or (version == 13 and one.key != kind): return 530 end
+        holds = curves.ecdsa_verify(c.curves, one.key, one.b, one.key_at, c.digest, 0, floor(kind / 8), sig, gat, glen)
+    elif scheme >= 2052:
+        if one.key != 1: return 530 end
+        holds = rsa_pss(c, one, kind, floor(kind / 8), sig, gat, glen)
+    else:
+        if one.key != 1 or version == 13: return 530 end
+        holds = rsa_pkcs1(c, one, kind, sig, gat, glen)
+    end
+    if holds: return 0 end
+    return 531
+end
+
+-- In words ----------------------------------------------------------------------
+
+-- What a code of 500 to 599 says, to stand behind "cannot get ADDRESS: ". Allocates.
+func why(c, code):
+    if code == 1: return "the time limit came while the site's certificates were being checked" end
+    if code < 510: return why_none(c, code) end
+    let who = c.who
+    if code == 510: return concat("the site's certificate is ", names_told(c, who), ", not for ", quoted(c.name)) end
+    if code == 516: return "the site's certificate is not made for a web site" end
+    if code == 517: return "the site showed a certificate for signing others, and none of its own" end
+    if code == 522: return why_unknown(c, who) end
+    if code == 523: return "the site's certificates lead too many ways to try them all" end
+    if code == 530: return "the site signed in a way that does not go with its certificate" end
+    if code == 531: return "the site did not prove that the certificate it showed is its own" end
+    if code > 521: return concat("the site's certificate cannot be trusted (", code, ")") end
+    -- the rest is about one certificate, the site's own or that of a signer
+    let it = "the site's certificate"
+    if who.number != 0: it = concat("the certificate of ", known_as(c, who.b, who.subject_at, who.subject_stop)) end
+    if code == 511: return concat(it, " ran out on ", day_against(who.until, c.now)) end
+    if code == 512: return concat(it, " is not good before ", day_against(who.from, c.now)) end
+    if code == 513: return concat(it, " demands something that is not known here") end
+    if code == 514: return concat(it, " has limits that are not worked out here") end
+    if code == 515 and who.bits > 0 and rsa_size(who.bits): return concat(it, " has an RSA key made of numbers that are not safe or not used here") end
+    if code == 515 and who.bits > 0: return concat(it, " has an RSA key of ", who.bits, " bits, not safe or not used here") end
+    if code == 515: return concat(it, " has a key of a kind that is not used here") end
+    if code == 518: return concat(it, " may not sign others, and it signed") end
+    if code == 519: return concat(it, " allows fewer signers below it than there are") end
+    if code == 520: return concat(it, " is signed in a way that is not safe or not known here") end
+    return concat("the signature on ", it, " is false")
+end
+
+-- The codes that come before any certificate was looked at.
+func why_none(c, code):
+    if code == 500: return concat("the list of trusted authorities ", c.path, " cannot be read: ", error(c.error)) end
+    if code == 501 and c.path == "": return "no list of trusted authorities has been read" end
+    if code == 501: return concat("there is no authority to trust in ", c.path) end
+    if code == 502:
+        let room = floor(most_room() / 1024)
+        return concat("the site sent more certificates than are read here (", most_sent(), ", and ", room, " KB of them)")
+    end
+    if code == 503: return concat("certificate ", c.who.number + 1, " of those the site sent is not put together as the standard has it, at its byte ", c.place) end
+    if code == 504: return "the site sent no certificate" end
+    if code == 505: return concat(quoted(c.name), " is not a name that a certificate can be checked for") end
+    return concat("the site's certificate cannot be trusted (", code, ")")
+end
+
+func why_unknown(c, who):
+    if who.number == 0 and issued(who, who): return "the site signed its own certificate, so nobody vouches for it" end
+    let top = known_as(c, who.b, who.issuer_at, who.issuer_stop)
+    for one in c.passed:
+        if issued(one, who): return concat("the site's certificate leads up to ", top, ", and the authority of that name in this computer's list is of a kind that is not used here") end
+    end
+    return concat("the site's certificate leads up to ", top, ", which is not among the authorities that this computer trusts")
+end
+
+func error(error):
+    if error == 1: return "Linux does not allow it" end
+    if error == 2: return "there is no such file" end
+    if error == 12: return "this computer has no memory left" end
+    if error == 23 or error == 24: return "too many files are open" end
+    if error == 13: return "you may not read it" end
+    if error == 22: return "it is not a file" end
+    if error == 27: return concat("it is larger than ", most_list(), " bytes") end
+    return concat("error ", error, " of Linux")
+end
+
+func day_told(moment):
+    let year, month, day = date(floor(moment / 86400))
+    return concat(zeros(year, 4), "-", zeros(month, 2), "-", zeros(day, 2))
+end
+
+-- A moment beside what the clock here says: the days, and when these are the same the
+-- time of day too, by Greenwich, as certificates have it.
+func day_against(moment, now):
+    if floor(moment / 86400) != floor(now / 86400): return concat(day_told(moment), " (this computer's clock says ", day_told(now), ")") end
+    return concat(day_told(moment), " at ", time_told(moment), " (this computer's clock says ", time_told(now), ", both in UTC)")
+end
+
+func time_told(moment):
+    let time = moment % 86400
+    return concat(zeros(floor(time / 3600), 2), ":", zeros(floor(time / 60) % 60, 2), ":", zeros(time % 60, 2))
+end
+
+-- Text from outside, fit to be shown: its first 60 bytes, a ? for each that is not a
+-- plain letter, digit or sign, and for each sign that could end the quotes it stands
+-- in or be read as part of a web page (" & < > \).
+func plain(s):
+    let out = new_buffer()
+    for i, letter in s:
+        if i == 60:
+            do extend(out, "...")
+            break
+        end
+        let sly = letter == '"' or letter == '&' or letter == '<' or letter == '>' or letter == '\\'
+        if letter < 32 or letter > 126 or sly:
+            do extend(out, "?")
+        else:
+            do append(out, letter)
+        end
+    end
+    return freeze(out)
+end
+
+func quoted(s): return concat("\"", plain(s), "\"") end
+
+-- The bytes of a name for certs.plain, which shows 60: one more of them, for it to see
+-- that there are more. A name may be as long as a certificate.
+func cut(b, at, stop):
+    if stop > at + 61: stop = at + 61 end
+    let out = new_buffer()
+    for i in at until stop: do append(out, buffer_get(b, i)) end
+    return freeze(out)
+end
+
+-- What somebody is called by a Name that has been read: the common name (2.5.4.3),
+-- or else the organization (2.5.4.10).
+func known_as(c, b, at, stop):
+    let r = c.reader
+    let best = (0, 0)
+    do begin(r, b, at, stop)
+    do enter(r, 48)
+    let sets = r.stop
+    while more(r):
+        do enter(r, 49)
+        let parts = r.stop
+        while more(r):
+            let end2 = enter(r, 48)
+            let kind_at, kind_stop = kind(r)
+            let from, to = take(r, tag(r))
+            if is(b, kind_at, kind_stop, "\x55\x04\x03"): return quoted(cut(b, from, to)) end
+            if is(b, kind_at, kind_stop, "\x55\x04\x0a"): best = (from, to) end
+            do leave(r, end2)
+            r.stop = parts
+        end
+        r.stop = sets
+    end
+    if best.0 == best.1: return "somebody without a name" end
+    return quoted(cut(b, best.0, best.1))
+end
+
+-- The first name in the certificate, and how many more it has.
+func names_told(c, one):
+    let r = c.reader
+    let first = (0, 0)
+    let more = 0
+    if one.names_stop > one.names_at:
+        do begin(r, one.b, one.names_at, one.names_stop)
+        do enter(r, 48)
+        while more(r):
+            let tag = tag(r)
+            let at, stop = take(r, tag)
+            if tag == 130 and first.0 == first.1:
+                first = (at, stop)
+            elif tag == 130:
+                more = more + 1
+            end
+        end
+    end
+    if first.0 == first.1: return "for no site by name" end
+    let called = quoted(cut(one.b, first.0, first.1))
+    if more == 0: return concat("for ", called) end
+    if more == 1: return concat("for ", called, " and one more") end
+    return concat("for ", called, " and ", more, " more")
+end

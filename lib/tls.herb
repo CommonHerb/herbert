@@ -1,0 +1,1516 @@
+use aead, certs, curves, hash, linux, wire
+
+-- tls.herb: the encryption of https, the client's side, under wire.herb. TLS 1.3 (RFC 8446), and TLS 1.2 (RFC
+-- 5246) in one strict form: keys agreed on a curve (RFC 8422), sealed with ChaCha20-Poly1305 (RFC 7905) or AES-GCM
+-- (RFC 5288, 5289), with the extended master secret (RFC 7627) and the renegotiation mark (RFC 5746). Requires
+-- linux, hash, aead, curves, certs and wire; no main. Nobody calls it but wire.herb:
+--
+--   wire.secure(w, name, until)   tls.start: the greeting, to its end
+--   wire.read, wire.send         tls.read, tls.send: the page's bytes, opened and sealed
+--   wire.close                    tls.close: the word that this side is done
+--   wire.why                      tls.why: the sentence for a code
+--
+-- THE GREETING, in the order that is kept; a number in brackets is the message's own in the standards.
+--   This side says hello [1], once: versions 1.3 and 1.2; nine ways of sealing, ChaCha20 first; the curves x25519
+--   and secp256r1 with a share for each; eight kinds of signature; the site's name; "http/1.1"; and for 1.2 the
+--   extended master secret, an empty renegotiation mark and the plain form of a point. A new random number, a new
+--   random session id and two new secret numbers every time.
+--   1.3: hello [2], settings [8], certificates [11], signature [15], closing check [20]. One "change of keys"
+--        record in the clear is dropped where 8446 5 allows it. Then this side's closing check.
+--   1.2: hello [2], certificates [11], key [12] (signed), end of hello [14]; this side's key [16], change of keys
+--        and closing check; the site's change of keys and closing check [20].
+--   Whatever else comes, comes twice, comes out of this order, was not offered, or is not written exactly as the
+--   standard has it, ends the conversation: there is one way through and every other way is a refusal.
+-- WHAT HOLDS BEFORE A BYTE OF A REQUEST GOES OUT, and before a byte of a page is given: certs.check for the name
+--   (the certificates lead to an authority of this computer, are in date by its clock, and are for this name);
+--   certs.verify (the site signed this very conversation with that certificate's key); and the site's closing
+--   check (it saw every byte of the greeting as it was sent). No field of a Tls turns one of them off.
+-- A REFUSAL IS TOLD to the site by the standard's number for it, sealed as soon as there are keys, so that nobody on
+--   the way reads which check it was.
+-- AFTERWARDS every piece is opened with its number in the row, so none can be left out, doubled or moved; one that
+--   does not open ends the conversation (309). The end is the site's sealed word that it is done: wire.read gives
+--   0 then. A connection that only stops is code 2, never the end of a page. A ticket for a later visit is read
+--   and dropped (1.3); a call for new keys or for a new greeting is refused (316).
+-- NOT DONE, and refused when a site wants it: older versions, other ways of sealing, RSA or plain Diffie-Hellman
+--   key agreement, a second hello (HelloRetryRequest), taking a visit up again, new keys in the middle, a
+--   certificate of ours, packed certificates.
+--
+-- Codes, besides those of the connection (1 to 5) and of certs (500 to 599):
+--   300 what answers does not speak this encryption    312 the site's part of the key agreement is no good
+--   301 a piece longer than is allowed                 313 no random numbers from Linux
+--   302 only a version that is not safe                314 the site demands a certificate of ours
+--   303 a way of sealing that was not offered          315 the site wants a second hello
+--   304 a way of agreeing keys that was not offered    316 new keys or a new greeting in the middle
+--   305 a setting that was not asked for, or twice     317 more pieces under one key than is safe
+--   306 a message out of its order                     318 this computer's clock cannot be read
+--   307 a message not written as the standard has it   319 the older version without its two protections
+--   308 a message of more than 65,536 bytes            320 a warning that is not written as it should be
+--   309 a piece that does not open: changed on the way 322 the name is none that a certificate is checked for
+--   310 the site's closing check is false              323 a kind of signature that was not offered
+--   311 the mark of a forced older version             1000 + N: the site's own warning N ended it
+--
+-- An int has 64 bits. The numbers of the standards are written in decimal here, with the standard's hex beside them.
+
+-- A place in some bytes, and where the part being read stops (as certs.herb reads). Once something is not as it
+-- must be, bad is true and every later reading gives 0 and moves nothing: a message is read straight through and
+-- bad is looked at afterwards.
+record TlsReader:
+    b: buffer
+    at: int
+    stop: int
+    bad: bool
+end
+
+-- hash, hmac: the two in use, chosen by the way of sealing in tls.their_hello and nowhere else: those of 256 or
+--   those of 384. hash is the running checksum of all messages of the greeting.
+-- sealer, opener: what goes out and what comes in. keys: every secret and scratch number, at the places below.
+-- hello: this side's hello as it was sent. came: one piece as it came, its plain bytes then from `from` to `stop`
+--   and of the kind `kind`. sent: one piece to go out. shake: the messages of the greeting, put together from the
+--   pieces: what is not read yet lies from part to part_stop; the message in hand is msg, at msg_at, msg_size long
+--   with its four bytes of head. signed: what the site signs, and small messages of ours.
+-- version: 0 until the site has said hello, then 13 or 12. suite, cipher (20, 128, 256), size (of a checksum),
+--   group (29 x25519, 23 secp256r1), scheme (the kind of signature the site made), rsa (1.2: whether the way of
+--   sealing wants an RSA signature).
+-- stage: 0 nothing yet, 1 in the greeting, 2 open, 3 the site has said that it is done.
+-- failed: the code that ended the conversation; every later reading and writing gives it again.
+-- in_on, out_on: whether what comes in and goes out is sealed; in_seq, out_seq: the number of the next piece.
+-- spared: the one change-of-keys record of 1.3 was dropped. changed: this side has sent its own. said: this side has
+--   said that it is done.
+-- due, got: for the sentence of 306: a message by its number, a kind of piece by 1000 and its own (1000, 1030 and 1031
+--   are none of the standard's: tls.called and tls.why say what they stand for). error: what Linux said to the clock.
+record Tls:
+    curves: curves.Curves
+    certs: certs.Certs
+    hash256: hash.Hash
+    hash384: hash.Hash
+    hmac256: hash.Hmac
+    hmac384: hash.Hmac
+    hash: hash.Hash
+    hmac: hash.Hmac
+    sealer: aead.Aead
+    opener: aead.Aead
+    reader: TlsReader
+    keys: buffer
+    hello: buffer
+    came: buffer
+    sent: buffer
+    shake: buffer
+    signed: buffer
+    clock: buffer
+    name: string
+    version: int
+    suite: int
+    cipher: int
+    size: int
+    group: int
+    scheme: int
+    rsa: bool
+    stage: int
+    failed: int
+    kind: int
+    from: int
+    stop: int
+    part: int
+    part_stop: int
+    msg: int
+    msg_at: int
+    msg_size: int
+    in_on: bool
+    out_on: bool
+    in_seq: int
+    out_seq: int
+    spared: bool
+    changed: bool
+    said: bool
+    due: int
+    got: int
+    error: int
+end
+
+-- Where each number lies in t.keys. The first four are filled by one call for random bytes.
+func at_ours(): return 0 end           -- this side's random, 32
+func at_session(): return 32 end       -- the session id, 32
+func at_secret_x(): return 64 end      -- the secret number for x25519, 32
+func at_secret_p(): return 96 end      -- the one for secp256r1, 32
+func at_theirs(): return 128 end       -- the site's random, 32
+func at_public_x(): return 160 end     -- this side's share on x25519, 32
+func at_public_p(): return 192 end     -- and its point on secp256r1, 65
+func at_shared(): return 264 end       -- what the key agreement gave, 32
+func at_zeros(): return 304 end        -- 64 zeros, never written
+func at_early(): return 368 end        -- a secret on the way to the next, 64
+func at_first(): return 432 end        -- 1.3: the Handshake Secret, 64
+func at_out_secret(): return 496 end   -- 1.3: this side's traffic secret, 64
+func at_in_secret(): return 560 end    -- 1.3: the site's traffic secret, 64
+func at_master(): return 624 end       -- the Master Secret, 64 (1.2: 48)
+func at_sum(): return 688 end          -- the checksum of the messages so far, 64
+func at_check(): return 752 end        -- 1.3: the key of a closing check, 64
+func at_proof(): return 816 end        -- the closing check that is due, 64 (1.2: 12)
+func at_out_key(): return 880 end      -- 32
+func at_out_iv(): return 912 end       -- 12
+func at_in_key(): return 924 end       -- 32
+func at_in_iv(): return 956 end        -- 12
+func at_nonce(): return 968 end        -- the nonce of the piece in hand, 12
+func at_aad(): return 980 end          -- 1.2: what is sealed beside a piece, 13
+func at_word(): return 994 end         -- a warning of ours, 2
+func at_one(): return 996 end          -- what a change-of-keys record carries, 1
+func at_block(): return 1000 end       -- 1.2: the key block, 88
+func at_empty(): return 1088 end       -- the checksum of no bytes at all, 64
+
+-- The most plain bytes in one piece (8446 5.1, 5246 6.2.1), and the longest message of a greeting read here.
+func most_plain(): return 16384 end
+func most_message(): return 65536 end
+
+func new():
+    let math = curves.new()
+    let digest = hash.new(256)
+    let hmac = hash.new_hmac(256)
+    let hello = linux.bytes(1024)
+    do shorten(hello, 0)
+    let reader = TlsReader(hello, 0, 0, true)
+    let no = false
+    return Tls(math, certs.new(math), digest, hash.new(384), hmac, hash.new_hmac(384), digest, hmac, aead.new(), aead.new(), reader, linux.bytes(1152), hello, linux.bytes(16645), linux.bytes(16645), linux.bytes(83968), linux.bytes(256), linux.bytes(16), "", 0, 0, 0, 0, 0, 0, no, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, no, no, 0, 0, no, no, no, 0, 0, 0)
+end
+
+-- Before a new connection: nothing is left of the last.
+func reset(t):
+    t.version = 0
+    t.suite = 0
+    t.group = 0
+    t.scheme = 0
+    t.stage = 0
+    t.failed = 0
+    t.kind = 0
+    t.from = 0
+    t.stop = 0
+    t.part = 0
+    t.part_stop = 0
+    t.in_on = false
+    t.out_on = false
+    t.in_seq = 0
+    t.out_seq = 0
+    t.spared = false
+    t.changed = false
+    t.said = false
+    t.due = 0
+    t.got = 0
+    t.error = 0
+    t.certs.late = false
+end
+
+-- Whether a greeting was begun and did not come to its end.
+func busy(t): return t.stage == 1 end
+
+-- Bytes. ---------------------------------------------------------------------------------------------------------
+
+func u16(b, at): return (buffer_get(b, at) << 8) | buffer_get(b, at + 1) end
+func u24(b, at): return (buffer_get(b, at) << 16) | (buffer_get(b, at + 1) << 8) | buffer_get(b, at + 2) end
+
+func put16(b, at, v):
+    do buffer_set(b, at, (v >> 8) & 255)
+    do buffer_set(b, at + 1, v & 255)
+end
+
+func put24(b, at, v):
+    do buffer_set(b, at, (v >> 16) & 255)
+    do put16(b, at + 1, v)
+end
+
+func add8(b, v): do append(b, v) end
+
+func add16(b, v):
+    do append(b, (v >> 8) & 255)
+    do append(b, v & 255)
+end
+
+-- The n bytes of from at at, added to the end of b.
+func add_span(b, from, at, n):
+    let end1 = buffer_length(b)
+    do buffer_fill(b, n, 0)
+    do buffer_copy(b, end1, from, at, n)
+end
+
+-- Whether the bytes of b at at are the text s.
+func is(b, at, s):
+    for i, c in s:
+        if buffer_get(b, at + i) != c: return false end
+    end
+    return true
+end
+
+func wipe(b, at, n):
+    for i in at until at + n: do buffer_set(b, i, 0) end
+end
+
+-- Reading a message. ---------------------------------------------------------------------------------------------
+
+func begin(r, b, at, stop):
+    r.b = b
+    r.at = at
+    r.stop = stop
+    r.bad = false
+end
+
+func more(r): return not r.bad and r.at < r.stop end
+
+-- Whether all of it was read, and all of it was as it must be.
+func whole(r): return not r.bad and r.at == r.stop end
+
+-- The next `bytes` bytes (1 to 3) as one number, the most significant first.
+func number(r, bytes):
+    if r.bad or r.stop - r.at < bytes:
+        r.bad = true
+        return 0
+    end
+    let n = 0
+    for i in 0 until bytes: n = (n << 8) | buffer_get(r.b, r.at + i) end
+    r.at = r.at + bytes
+    return n
+end
+
+-- Passes over n bytes and gives the place of the first.
+func span(r, n):
+    let at = r.at
+    if r.bad or n < 0 or r.stop - r.at < n:
+        r.bad = true
+        return at
+    end
+    r.at = at + n
+    return at
+end
+
+-- A part that begins with its own length, written in `bytes` bytes: from here on only that part is read. Gives
+-- where the part around it stops, for tls.leave.
+func enter(r, bytes):
+    let outer = r.stop
+    let n = number(r, bytes)
+    if r.bad or r.stop - r.at < n:
+        r.bad = true
+        return outer
+    end
+    r.stop = r.at + n
+    return outer
+end
+
+-- The part must have been read to its end.
+func leave(r, outer):
+    if r.at != r.stop: r.bad = true end
+    r.stop = outer
+end
+
+-- The rest of the part in hand, passed over: where it starts and how many bytes it has.
+func rest(r):
+    let at = r.at
+    let n = r.stop - r.at
+    if r.bad: return (at, 0) end
+    r.at = r.stop
+    return (at, n)
+end
+
+-- Pieces (records). ----------------------------------------------------------------------------------------------
+
+-- The nonce of piece number seq: the 12 bytes at iv, the number xored into the last 8 (8446 5.3, 7905 2).
+func nonce(t, iv, seq):
+    let k = t.keys
+    let at = at_nonce()
+    do buffer_copy(k, at, k, iv, 4)
+    for i in 0 until 8: do buffer_set(k, at + 4 + i, buffer_get(k, iv + 4 + i) ^ ((seq >> (56 - 8 * i)) & 255)) end
+end
+
+-- 1.2, what is sealed beside a piece (5246 6.2.3.3): its number in 8 bytes, its kind, the version 3.3, and how
+-- many plain bytes it has.
+func beside(t, seq, kind, n):
+    let k = t.keys
+    let at = at_aad()
+    for i in 0 until 8: do buffer_set(k, at + i, (seq >> (56 - 8 * i)) & 255) end
+    do buffer_set(k, at + 8, kind)
+    do buffer_set(k, at + 9, 3)
+    do buffer_set(k, at + 10, 3)
+    do put16(k, at + 11, n)
+end
+
+-- 1.2 with AES-GCM (5288 3): the nonce is 4 bytes from the key block and the 8 at `from` in b, which travel
+-- with the piece.
+func nonce_gcm(t, iv, b, from):
+    let k = t.keys
+    do buffer_copy(k, at_nonce(), k, iv, 4)
+    do buffer_copy(k, at_nonce() + 4, b, from, 8)
+end
+
+-- Sends one piece of the kind `kind` (20 change of keys, 21 warning, 22 greeting, 23 page) with the n bytes of b
+-- at at, n at most 16,384; sealed once the keys for sending are on, but for a change of keys, which never is (8446 5).
+-- 0, or the connection's code.
+func send_record(t, w, kind, b, at, n, until):
+    let out = t.sent
+    let k = t.keys
+    let size = n
+    do buffer_set(out, 0, kind)
+    do buffer_set(out, 1, 3)
+    do buffer_set(out, 2, 3)
+    -- 8446 5.1: the piece that carries the first hello may say 3.1, for sites that are old
+    if t.version == 0: do buffer_set(out, 2, 1) end
+    if not t.out_on or kind == 20:
+        do buffer_copy(out, 5, b, at, n)
+    elif t.version == 13:
+        -- 8446 5.2: the bytes and their true kind behind them are sealed; the piece itself says 23
+        do buffer_set(out, 0, 23)
+        do buffer_copy(out, 5, b, at, n)
+        do buffer_set(out, 5 + n, kind)
+        size = n + 17
+        do put16(out, 3, size)
+        do nonce(t, at_out_iv(), t.out_seq)
+        do aead.seal(t.sealer, k, at_nonce(), out, 0, 5, out, 5, n + 1)
+        t.out_seq = t.out_seq + 1
+    elif t.cipher == 20:
+        -- 7905 2: nothing travels with the piece but the seal
+        do buffer_copy(out, 5, b, at, n)
+        do beside(t, t.out_seq, kind, n)
+        do nonce(t, at_out_iv(), t.out_seq)
+        do aead.seal(t.sealer, k, at_nonce(), k, at_aad(), 13, out, 5, n)
+        size = n + 16
+        t.out_seq = t.out_seq + 1
+    else:
+        -- 5288 3: the piece's number is the part of the nonce that travels, so no nonce is ever used twice
+        for i in 0 until 8: do buffer_set(out, 5 + i, (t.out_seq >> (56 - 8 * i)) & 255) end
+        do buffer_copy(out, 13, b, at, n)
+        do beside(t, t.out_seq, kind, n)
+        do nonce_gcm(t, at_out_iv(), out, 5)
+        do aead.seal(t.sealer, k, at_nonce(), k, at_aad(), 13, out, 13, n)
+        size = n + 24
+        t.out_seq = t.out_seq + 1
+    end
+    do put16(out, 3, size)
+    return wire.plain_write(w, out, 0, 5 + size, until)
+end
+
+-- Exactly n bytes into t.came at at: 0, the connection's code, or 2 when it ends before they are here.
+func fill(t, w, at, n, until):
+    while n > 0:
+        let got = wire.plain_read(w, t.came, at, n, until)
+        if got < 0: return 0 - got end
+        if got == 0: return 2 end
+        at = at + got
+        n = n - got
+    end
+    return 0
+end
+
+-- 306, and what it was that came out of order.
+func order(t, got):
+    t.got = got
+    return 306
+end
+
+-- The next piece: 0, and t.kind says what it carries, in t.came from t.from to t.stop, opened if the keys for
+-- reading are on; or a code.
+func piece(t, w, until):
+    while true:
+        let b = t.came
+        -- a site that sends pieces without end and without a pause must not hold the program past its time
+        let now = linux.clock_ms(t.clock)
+        if linux.is_error(now) or now >= until: return 1 end
+        let code = fill(t, w, 0, 5, until)
+        if code != 0: return code end
+        let kind = buffer_get(b, 0)
+        let size = u16(b, 3)
+        -- 8446 5.1, 5246 6.2.1: one of four kinds, and version 3.3. Before the site's hello a warning may come
+        -- from a site so old that it writes 3.0 to 3.2 there: it is read, to say what the site said.
+        let old = t.version == 0 and kind == 21 and buffer_get(b, 1) == 3 and buffer_get(b, 2) < 3
+        if kind < 20 or kind > 23 or (u16(b, 1) != 771 and not old):
+            -- its hello in such an old piece: the site speaks the encryption, but only a version that is not safe
+            if t.version == 0 and kind == 22 and buffer_get(b, 1) == 3 and buffer_get(b, 2) < 3: return 302 end
+            if t.version == 0: return 300 end
+            return 307
+        end
+        if not t.in_on:
+            -- in the clear: nothing sealed and no page can come yet
+            if kind == 23: return order(t, 1023) end
+            if size > most_plain(): return 301 end
+            if size == 0: return 307 end
+            code = fill(t, w, 5, size, until)
+            if code != 0: return code end
+            t.kind = kind
+            t.from = 5
+            t.stop = 5 + size
+            return 0
+        end
+        -- 8446 5.2, 5246 6.2.3: what a sealed piece may be longer than its plain bytes
+        if size > most_plain() + 256: return 301 end
+        if kind == 20:
+            -- 8446 5: in 1.3 one such piece in the clear, the single byte 1, is dropped while the greeting runs.
+            -- In 1.2 it is the change of keys, due once and in the clear, so never here.
+            if t.version != 13 or t.spared or t.stage != 1: return order(t, 1020) end
+            if size != 1: return 307 end
+            code = fill(t, w, 5, 1, until)
+            if code != 0: return code end
+            if buffer_get(b, 5) != 1: return 307 end
+            t.spared = true
+            continue
+        end
+        -- 8446 5.2: every sealed piece of 1.3 says 23 outside
+        if t.version == 13 and kind != 23: return order(t, 1000 + kind) end
+        -- 8446 5.5: no key seals more than so many pieces; nobody is given new keys here (316)
+        if t.in_seq >= 16777216: return 317 end
+        code = fill(t, w, 5, size, until)
+        if code != 0: return code end
+        return unseal(t, kind, size)
+    end
+end
+
+-- Opens the piece of `size` bytes that lies in t.came behind its head of 5.
+func unseal(t, kind, size):
+    let b = t.came
+    let k = t.keys
+    if t.version == 13:
+        -- 8446 5.2: at least the kind and the seal; at most 2^14 + 1 and the seal
+        if size < 17: return 309 end
+        if size > most_plain() + 17: return 301 end
+        do nonce(t, at_in_iv(), t.in_seq)
+        if not aead.open(t.opener, k, at_nonce(), b, 0, 5, b, 5, size): return 309 end
+        t.in_seq = t.in_seq + 1
+        -- 5.4: zeros at the end are padding; the last byte that is not zero is the true kind
+        let last = 5 + size - 17
+        while last >= 5 and buffer_get(b, last) == 0: last = last - 1 end
+        if last < 5: return order(t, 1000) end
+        t.kind = buffer_get(b, last)
+        t.from = 5
+        t.stop = last
+        if t.kind < 21 or t.kind > 23: return order(t, 1000 + t.kind) end
+    else:
+        let from = 5
+        let plain = size - 16
+        if t.cipher != 20:
+            from = 13
+            plain = size - 24
+        end
+        if plain < 0: return 309 end
+        if plain > most_plain(): return 301 end
+        do beside(t, t.in_seq, kind, plain)
+        if t.cipher == 20:
+            do nonce(t, at_in_iv(), t.in_seq)
+        else:
+            do nonce_gcm(t, at_in_iv(), b, 5)
+        end
+        if not aead.open(t.opener, k, at_nonce(), k, at_aad(), 13, b, from, plain + 16): return 309 end
+        t.in_seq = t.in_seq + 1
+        t.kind = kind
+        t.from = from
+        t.stop = from + plain
+    end
+    -- 8446 5.1, 5246 6.2.1: a piece with nothing in it may be a piece of a page, never anything else
+    if t.stop == t.from and t.kind != 23: return 307 end
+    return 0
+end
+
+-- The site's warning, as a code (8446 6, 5246 7.2): two bytes, how grave and what. 1000 is its word that it is done.
+func warned(t):
+    if t.stop - t.from != 2: return 320 end
+    let grave = buffer_get(t.came, t.from)
+    if grave != 1 and grave != 2: return 320 end
+    return 1000 + buffer_get(t.came, t.from + 1)
+end
+
+-- D.4 of 8446: the change-of-keys record that boxes on the way expect in front of the first sealed piece of 1.3. It means
+-- nothing, and goes once.
+func tls13_change(t, w, until):
+    if t.changed: return 0 end
+    t.changed = true
+    do buffer_set(t.keys, at_one(), 1)
+    return send_record(t, w, 20, t.keys, at_one(), 1, until)
+end
+
+-- A warning of ours, sealed if the keys are on, sent only if it can go without waiting.
+func warn(t, w, grave, what):
+    if t.version == 13 and t.out_on: do tls13_change(t, w, 0) end
+    do buffer_set(t.keys, at_word(), grave)
+    do buffer_set(t.keys, at_word() + 1, what)
+    do send_record(t, w, 21, t.keys, at_word(), 2, 0)
+end
+
+-- Tells the site why this side ends the conversation (8446 6.2), by the nearest of the standard's numbers.
+func tell(t, w, code):
+    -- nothing is told of the connection's own faults, of the site's warning, or before a word was said
+    if code < 300 or code >= 1000 or code == 313 or code == 322: return end
+    let what = 40
+    -- all that is wrong with a certificate, and then the numbers that say more
+    if code >= 500 and code < 600: what = 42 end
+    if code == 511 or code == 512: what = 45 end
+    if code == 501 or code == 522: what = 48 end
+    if code == 504: what = 50 end
+    if code == 317 or code == 318: what = 80 end
+    if code == 309: what = 20 end
+    if code == 301: what = 22 end
+    if code == 306 or code == 316: what = 10 end
+    if code == 307 or code == 308 or code == 320: what = 50 end
+    if code == 310 or code == 531: what = 51 end
+    if code == 302: what = 70 end
+    if code == 303 or code == 304 or code == 311 or code == 312 or code == 323 or code == 530: what = 47 end
+    if code == 305: what = 110 end
+    do warn(t, w, 2, what)
+end
+
+-- Messages of the greeting. --------------------------------------------------------------------------------------
+
+-- Whether a whole message waits in t.shake: 1, and t.msg, t.msg_at and t.msg_size say which and where; 0 when not
+-- yet; 308 when it says that it is longer than is read here.
+func waiting(t):
+    let have = t.part_stop - t.part
+    if have < 4: return 0 end
+    let size = u24(t.shake, t.part + 1)
+    if size > most_message(): return 308 end
+    if have < 4 + size: return 0 end
+    t.msg = buffer_get(t.shake, t.part)
+    t.msg_at = t.part
+    t.msg_size = 4 + size
+    t.part = t.part + 4 + size
+    return 1
+end
+
+-- The plain bytes of the piece that came, put behind what waits in t.shake (a message may lie in several pieces,
+-- and several messages in one: 8446 5.1).
+func gather(t):
+    let n = t.stop - t.from
+    if t.part == t.part_stop:
+        t.part = 0
+        t.part_stop = 0
+    elif t.part > 0:
+        do buffer_copy(t.shake, 0, t.shake, t.part, t.part_stop - t.part)
+        t.part_stop = t.part_stop - t.part
+        t.part = 0
+    end
+    if n > buffer_length(t.shake) - t.part_stop: return 308 end
+    do buffer_copy(t.shake, t.part_stop, t.came, t.from, n)
+    t.part_stop = t.part_stop + n
+    t.from = t.stop
+    return 0
+end
+
+-- The next message of the greeting, whole: 0, or a code. A warning from the site ends it (1000 + N).
+func message(t, w, until):
+    while true:
+        let ready = waiting(t)
+        if ready == 1: return 0 end
+        if ready != 0: return ready end
+        let code = piece(t, w, until)
+        if code != 0: return code end
+        if t.kind == 21: return warned(t) end
+        if t.kind != 22: return order(t, 1000 + t.kind) end
+        code = gather(t)
+        if code != 0: return code end
+    end
+end
+
+-- The next message, which must be the one that is due.
+func expect(t, w, due, until):
+    t.due = due
+    let code = message(t, w, until)
+    if code != 0: return code end
+    -- 8446 4.3.2, 5246 7.4.4: a demand for a certificate of ours has a sentence of its own
+    if t.msg == 13 and due != 13: return 314 end
+    if t.msg != due: return order(t, t.msg) end
+    return 0
+end
+
+-- The message in hand goes into the running checksum, head and all (8446 4.4.1, 5246 7.4.9).
+func note(t): do hash.update(t.hash, t.shake, t.msg_at, t.msg_size) end
+
+-- The checksum of all messages so far, into its place in t.keys.
+func sum(t): do hash.peek(t.hash, t.keys, at_sum()) end
+
+-- No message may lie across a change of keys (8446 5.1): nothing waits now.
+func clean(t):
+    if t.part != t.part_stop: return order(t, 1030) end
+    return 0
+end
+
+-- This side's hello. ---------------------------------------------------------------------------------------------
+
+-- Whether name can be asked of a site and checked in a certificate: letters, digits and hyphens in parts of 1 to
+-- 63 with dots between, 253 bytes at most, the last part beginning with a letter (so no address in numbers).
+func name_fits(name):
+    if count(name) < 1 or count(name) > 253: return false end
+    let part = 0
+    let first = 0
+    for c in name:
+        if c == '.':
+            if part == 0: return false end
+            part = 0
+        else:
+            let small = c >= 'a' and c <= 'z'
+            if not small and not (c >= '0' and c <= '9') and c != '-': return false end
+            if part == 63: return false end
+            if part == 0: first = c end
+            part = part + 1
+        end
+    end
+    return part > 0 and first >= 'a' and first <= 'z'
+end
+
+-- One setting (extension) of the hello begins: its number, and room for its length. Gives where that room is.
+func setting(b, number):
+    do add16(b, number)
+    do add16(b, 0)
+    return buffer_length(b)
+end
+
+-- The setting that began at `from` is whole: its length goes in front of it.
+func put_key(b, from): do put16(b, from - 2, buffer_length(b) - from) end
+
+-- Writes the hello into t.hello (8446 4.1.2), with the settings listed above.
+func hello(t):
+    let b = t.hello
+    let k = t.keys
+    do shorten(b, 0)
+    do add8(b, 1)
+    do add8(b, 0)
+    do add16(b, 0)
+    do add16(b, 771)                        -- 0x0303: the true versions are in setting 43
+    do add_span(b, k, at_ours(), 32)
+    do add8(b, 32)
+    do add_span(b, k, at_session(), 32)
+    do add16(b, 18)
+    do add16(b, 4867)                       -- 0x1303 TLS_CHACHA20_POLY1305_SHA256
+    do add16(b, 4865)                       -- 0x1301 TLS_AES_128_GCM_SHA256
+    do add16(b, 4866)                       -- 0x1302 TLS_AES_256_GCM_SHA384
+    do add16(b, 52393)                      -- 0xCCA9 ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    do add16(b, 52392)                      -- 0xCCA8 ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    do add16(b, 49195)                      -- 0xC02B ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    do add16(b, 49199)                      -- 0xC02F ECDHE_RSA_WITH_AES_128_GCM_SHA256
+    do add16(b, 49196)                      -- 0xC02C ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    do add16(b, 49200)                      -- 0xC030 ECDHE_RSA_WITH_AES_256_GCM_SHA384
+    do add8(b, 1)
+    do add8(b, 0)                           -- no packing
+    do add16(b, 0)
+    let all = buffer_length(b)
+    -- 0, the site's name (6066 3)
+    let from = setting(b, 0)
+    do add16(b, count(t.name) + 3)
+    do add8(b, 0)
+    do add16(b, count(t.name))
+    do extend(b, t.name)
+    do put_key(b, from)
+    -- 10, the curves: x25519, secp256r1 (8446 4.2.7)
+    from = setting(b, 10)
+    do add16(b, 4)
+    do add16(b, 29)
+    do add16(b, 23)
+    do put_key(b, from)
+    -- 11, points written in full (8422 5.1.2), for 1.2
+    from = setting(b, 11)
+    do add8(b, 1)
+    do add8(b, 0)
+    do put_key(b, from)
+    -- 13, the kinds of signature (8446 4.2.3): 0x0403 0x0503 0x0804 0x0805 0x0806, and for 1.2 0x0401 0x0501 0x0601
+    from = setting(b, 13)
+    do add16(b, 16)
+    do add16(b, 1027)
+    do add16(b, 1283)
+    do add16(b, 2052)
+    do add16(b, 2053)
+    do add16(b, 2054)
+    do add16(b, 1025)
+    do add16(b, 1281)
+    do add16(b, 1537)
+    do put_key(b, from)
+    -- 16, what will be spoken inside (7301 3.1)
+    from = setting(b, 16)
+    do add16(b, 9)
+    do add8(b, 8)
+    do extend(b, "http/1.1")
+    do put_key(b, from)
+    -- 23, the extended master secret (7627 5.1), for 1.2
+    from = setting(b, 23)
+    do put_key(b, from)
+    -- 43, the versions: 1.3 (0x0304), then 1.2 (0x0303) (8446 4.2.1)
+    from = setting(b, 43)
+    do add8(b, 4)
+    do add16(b, 772)
+    do add16(b, 771)
+    do put_key(b, from)
+    -- 51, a share for each curve (8446 4.2.8)
+    from = setting(b, 51)
+    do add16(b, 105)
+    do add16(b, 29)
+    do add16(b, 32)
+    do add_span(b, k, at_public_x(), 32)
+    do add16(b, 23)
+    do add16(b, 65)
+    do add_span(b, k, at_public_p(), 65)
+    do put_key(b, from)
+    -- 0xff01, no greeting went before this one (5746 3.4), for 1.2
+    from = setting(b, 65281)
+    do add8(b, 0)
+    do put_key(b, from)
+    do put16(b, all - 2, buffer_length(b) - all)
+    do put24(b, 1, buffer_length(b) - 4)
+end
+
+-- Whether the site may sign with this kind: the eight of the hello.
+func offered(scheme):
+    if scheme == 1027 or scheme == 1283: return true end
+    if scheme == 2052 or scheme == 2053 or scheme == 2054: return true end
+    return scheme == 1025 or scheme == 1281 or scheme == 1537
+end
+
+-- The site's hello. ----------------------------------------------------------------------------------------------
+
+-- 7301 3.1: the site's answer names one protocol, and it is the one that was offered. 0, or a code.
+func protocol(r):
+    let list = enter(r, 2)
+    let one = enter(r, 1)
+    let at, n = rest(r)
+    do leave(r, one)
+    do leave(r, list)
+    if r.bad: return 307 end
+    if n != 8 or not is(r.b, at, "http/1.1"): return 305 end
+    return 0
+end
+
+-- Reads the site's hello, the message in hand (8446 4.1.3, 5246 7.4.1.3): 0, with the version, the way of
+-- sealing and its checksum chosen, the running checksum begun, and for 1.3 the keys agreed; or a code.
+func their_hello(t):
+    let r = t.reader
+    let b = t.shake
+    let k = t.keys
+    do begin(r, b, t.msg_at + 4, t.msg_at + t.msg_size)
+    let legacy = number(r, 2)
+    let random = span(r, 32)
+    let id = enter(r, 1)
+    let echo, echoed = rest(r)
+    do leave(r, id)
+    let suite = number(r, 2)
+    let packing = number(r, 1)
+    if r.bad: return 307 end
+    -- 4.1.3: a site older than 1.2 names itself here
+    if legacy < 771: return 302 end
+    if legacy != 771: return 307 end
+    -- 4.1.4: this random number says "say hello again, otherwise"
+    if is(b, random, "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"): return 315 end
+    if packing != 0 or echoed > 32: return 307 end
+    -- The settings: each at most once, and none that was not sent (4.2). seen has a bit for each kind.
+    let seen = 0
+    let version = 12
+    let group = 0
+    let share = 0
+    let share_size = 0
+    if more(r):
+        let all = enter(r, 2)
+        while more(r):
+            let number = number(r, 2)
+            let one = enter(r, 2)
+            if r.bad: return 307 end
+            let bit = 0
+            if number == 43: bit = 1 end
+            if number == 51: bit = 2 end
+            if number == 0: bit = 4 end
+            if number == 11: bit = 8 end
+            if number == 16: bit = 16 end
+            if number == 23: bit = 32 end
+            if number == 65281: bit = 64 end
+            if bit == 0 or (seen & bit) != 0: return 305 end
+            seen = seen | bit
+            if number == 43:
+                -- 4.2.1: the version it chose; only 1.3 is ever named this way
+                if number(r, 2) != 772: return 302 end
+                version = 13
+            elif number == 51:
+                -- 4.2.8: its share, on one curve
+                group = number(r, 2)
+                let inner = enter(r, 2)
+                let at, n = rest(r)
+                share = at
+                share_size = n
+                do leave(r, inner)
+            elif number == 11:
+                -- 8422 5.1.2: the forms of a point it can read; the plain one, 0, must be among them
+                let forms = enter(r, 1)
+                let plain = false
+                while more(r):
+                    if number(r, 1) == 0: plain = true end
+                end
+                do leave(r, forms)
+                if not r.bad and not plain: return 307 end
+            elif number == 16:
+                let code = protocol(r)
+                if code != 0: return code end
+            elif number == 65281:
+                -- 5746 3.4: one byte, the length 0 of nothing: no greeting went before
+                let none = enter(r, 1)
+                do leave(r, none)
+            end
+            -- numbers 0 and 23 carry nothing (6066 3, 7627 5.1), and every one ends where it says
+            do leave(r, one)
+        end
+        do leave(r, all)
+    end
+    if not whole(r): return 307 end
+    do buffer_copy(k, at_theirs(), b, random, 32)
+    t.suite = suite
+    t.rsa = false
+    t.size = 32
+    if version == 13:
+        -- 4.1.3: in a 1.3 hello stand the version and the share, and nothing else
+        if seen != 3: return 305 end
+        if suite == 4867:
+            t.cipher = 20
+        elif suite == 4865:
+            t.cipher = 128
+        elif suite == 4866:
+            t.cipher = 256
+            t.size = 48
+        else:
+            return 303
+        end
+        -- 4.1.3: the session id comes back as it went
+        if echoed != 32 or not hash.same(b, echo, k, at_session(), 32): return 307 end
+        -- 4.2.8: a curve that was offered, and a share of exactly its length (curves.herb reads no length)
+        let agreed = false
+        if group == 29 and share_size == 32:
+            agreed = curves.x25519(t.curves, k, at_shared(), k, at_secret_x(), b, share)
+        elif group == 23 and share_size == 65:
+            agreed = curves.p256_shared(t.curves, k, at_shared(), k, at_secret_p(), b, share)
+        else:
+            return 304
+        end
+        -- 7.4.2: a share that leads to no secret ends the greeting
+        if not agreed: return 312 end
+    else:
+        -- 1.2: no share here; the two protections must both be confirmed (7627 5.2, 5746 3.4)
+        if (seen & 2) != 0: return 305 end
+        if (seen & 96) != 96: return 319 end
+        if suite == 52393 or suite == 52392:
+            t.cipher = 20
+        elif suite == 49195 or suite == 49199:
+            t.cipher = 128
+        elif suite == 49196 or suite == 49200:
+            t.cipher = 256
+            t.size = 48
+        else:
+            return 303
+        end
+        t.rsa = suite == 52392 or suite == 49199 or suite == 49200
+        -- 8446 4.1.3: a site that knows 1.3 and was made to answer with less ends its random number so
+        if is(b, random + 24, "DOWNGRD") and buffer_get(b, random + 31) < 2: return 311 end
+    end
+    t.group = group
+    t.version = version
+    -- The one place where the checksum is chosen, for the running checksum and for every key.
+    if t.size == 48:
+        t.hash = t.hash384
+        t.hmac = t.hmac384
+    else:
+        t.hash = t.hash256
+        t.hmac = t.hmac256
+    end
+    do hash.start(t.hash)
+    do hash.peek(t.hash, k, at_empty())
+    do hash.update(t.hash, t.hello, 0, buffer_length(t.hello))
+    do note(t)
+    return 0
+end
+
+-- The certificates, and the proof. -------------------------------------------------------------------------------
+
+-- Takes the certificates of the message in hand into t.certs, the site's own first. 1.3 (8446 4.4.2) has a
+-- context in front, which is empty, and settings behind each certificate, of which none was asked for; 1.2 (5246
+-- 7.4.2) has neither.
+func certificates(t):
+    let r = t.reader
+    do begin(r, t.shake, t.msg_at + 4, t.msg_at + t.msg_size)
+    if t.version == 13:
+        let context = enter(r, 1)
+        do leave(r, context)
+    end
+    let list = enter(r, 3)
+    do certs.start(t.certs)
+    let many = 0
+    while more(r):
+        let one = enter(r, 3)
+        let at, n = rest(r)
+        do leave(r, one)
+        if t.version == 13:
+            let more = enter(r, 2)
+            if more(r): return 305 end
+            do leave(r, more)
+        end
+        if r.bad or n == 0: return 307 end
+        let code = certs.push(t.certs, r.b, at, n)
+        if code != 0: return code end
+        many = many + 1
+    end
+    do leave(r, list)
+    if not whole(r): return 307 end
+    if many == 0: return 504 end
+    return 0
+end
+
+-- Whether the certificates that came prove the site to be t.name, now, by this computer's clock: certs.check's
+-- code, or 1 when until came first: the check looks at the clock before each signature it works out, and it is asked
+-- once more behind it.
+func trust(t, until):
+    -- clock_gettime (228) of CLOCK_REALTIME (0): seconds since 1970
+    let r = linux_syscall6(228, 0, buffer_address(t.clock), 0, 0, 0, 0)
+    if r != 0:
+        t.error = 0 - r
+        return 318
+    end
+    t.certs.until = until
+    let code = certs.check(t.certs, t.name, linux.u64(t.clock, 0))
+    if code != 0: return code end
+    let now = linux.clock_ms(t.clock)
+    if linux.is_error(now):
+        t.error = 0 - now
+        return 318
+    end
+    if now >= until: return 1 end
+    return 0
+end
+
+-- TLS 1.3. -------------------------------------------------------------------------------------------------------
+
+-- 8446 7.1, as far as the Handshake Secret and the two secrets under it: from the agreed secret and the checksum
+-- of both hellos, which are in their places in t.keys.
+func tls13_first_keys(t):
+    let k = t.keys
+    let m = t.hmac
+    let n = t.size
+    -- Early Secret = HKDF-Extract(0, 0): there is no key from an earlier visit
+    do hash.hkdf_extract(m, k, at_zeros(), 0, k, at_zeros(), n, k, at_early())
+    -- Derive-Secret(., "derived", ""), whose context is the checksum of nothing
+    do hash.hkdf_expand_label(m, k, at_early(), "derived", k, at_empty(), n, k, at_early(), n)
+    do hash.hkdf_extract(m, k, at_early(), n, k, at_shared(), 32, k, at_first())
+    do hash.hkdf_expand_label(m, k, at_first(), "c hs traffic", k, at_sum(), n, k, at_out_secret(), n)
+    do hash.hkdf_expand_label(m, k, at_first(), "s hs traffic", k, at_sum(), n, k, at_in_secret(), n)
+end
+
+-- 7.1, the Master Secret and the two secrets of the page under it, from the checksum through the site's closing
+-- check. They take the places of the greeting's two.
+func tls13_last_keys(t):
+    let k = t.keys
+    let m = t.hmac
+    let n = t.size
+    do hash.hkdf_expand_label(m, k, at_first(), "derived", k, at_empty(), n, k, at_early(), n)
+    do hash.hkdf_extract(m, k, at_early(), n, k, at_zeros(), n, k, at_master())
+    do hash.hkdf_expand_label(m, k, at_master(), "c ap traffic", k, at_sum(), n, k, at_out_secret(), n)
+    do hash.hkdf_expand_label(m, k, at_master(), "s ap traffic", k, at_sum(), n, k, at_in_secret(), n)
+end
+
+-- 7.3: the key and the iv that a traffic secret gives.
+func tls13_traffic(t, secret, key, iv):
+    let size = 32
+    if t.cipher == 128: size = 16 end
+    do hash.hkdf_expand_label(t.hmac, t.keys, secret, "key", t.keys, at_zeros(), 0, t.keys, key, size)
+    do hash.hkdf_expand_label(t.hmac, t.keys, secret, "iv", t.keys, at_zeros(), 0, t.keys, iv, 12)
+end
+
+-- 4.4.4: the closing check under a traffic secret, of the checksum in its place: into the place of the proof.
+func tls13_proof(t, secret):
+    let k = t.keys
+    do hash.hkdf_expand_label(t.hmac, k, secret, "finished", k, at_zeros(), 0, k, at_check(), t.size)
+    do hash.hmac_of(t.hmac, k, at_check(), t.size, k, at_sum(), t.size, k, at_proof())
+end
+
+-- 4.3.1, the site's settings: only the three that answer something of the hello (4.2), each once. The name (0)
+-- comes back empty; the curves (10) are a list for a later visit, read and not used; the protocol (16).
+func tls13_settings(t):
+    let r = t.reader
+    do begin(r, t.shake, t.msg_at + 4, t.msg_at + t.msg_size)
+    let all = enter(r, 2)
+    let seen = 0
+    while more(r):
+        let number = number(r, 2)
+        let one = enter(r, 2)
+        if r.bad: return 307 end
+        let bit = 0
+        if number == 0: bit = 1 end
+        if number == 10: bit = 2 end
+        if number == 16: bit = 4 end
+        if bit == 0 or (seen & bit) != 0: return 305 end
+        seen = seen | bit
+        if number == 10:
+            let list = enter(r, 2)
+            let at, n = rest(r)
+            do leave(r, list)
+            if n < 2 or n % 2 != 0 or at < 0: return 307 end
+        elif number == 16:
+            let code = protocol(r)
+            if code != 0: return code end
+        end
+        do leave(r, one)
+    end
+    do leave(r, all)
+    if not whole(r): return 307 end
+    return 0
+end
+
+-- 4.4.3, the site's signature, the message in hand: over 64 blanks, the standard's words, a zero and the
+-- checksum of all messages through its certificates (in its place in t.keys). 0 only when the certificates hold
+-- for the name and the signature is that of the first one's key.
+func tls13_signature(t, until):
+    let r = t.reader
+    do begin(r, t.shake, t.msg_at + 4, t.msg_at + t.msg_size)
+    let scheme = number(r, 2)
+    let sig = enter(r, 2)
+    let at, n = rest(r)
+    do leave(r, sig)
+    if not whole(r): return 307 end
+    if not offered(scheme): return 323 end
+    t.scheme = scheme
+    let s = t.signed
+    for i in 0 until 64: do buffer_set(s, i, 32) end
+    do linux.put_text(s, 64, "TLS 1.3, server CertificateVerify")
+    do buffer_set(s, 97, 0)
+    do buffer_copy(s, 98, t.keys, at_sum(), t.size)
+    let code = trust(t, until)
+    if code != 0: return code end
+    return certs.verify(t.certs, 13, scheme, s, 0, 98 + t.size, t.shake, at, n)
+end
+
+-- The greeting of 1.3 from the site's hello on (8446 2): 0 when all of it held.
+func tls13_greeting(t, w, until):
+    let k = t.keys
+    let s = t.signed
+    -- the keys of the greeting: what goes either way from here on is sealed, a warning of ours too (6)
+    do sum(t)
+    do tls13_first_keys(t)
+    do tls13_traffic(t, at_out_secret(), at_out_key(), at_out_iv())
+    do aead.key(t.sealer, t.cipher, k, at_out_key())
+    t.out_on = true
+    t.out_seq = 0
+    do tls13_traffic(t, at_in_secret(), at_in_key(), at_in_iv())
+    do aead.key(t.opener, t.cipher, k, at_in_key())
+    let code = clean(t)
+    if code != 0: return code end
+    t.in_on = true
+    t.in_seq = 0
+    -- its settings
+    code = expect(t, w, 8, until)
+    if code != 0: return code end
+    code = tls13_settings(t)
+    if code != 0: return code end
+    do note(t)
+    -- its certificates
+    code = expect(t, w, 11, until)
+    if code != 0: return code end
+    code = certificates(t)
+    if code != 0: return code end
+    do note(t)
+    do sum(t)
+    -- its signature over all so far, and whether the certificates are to be believed
+    code = expect(t, w, 15, until)
+    if code != 0: return code end
+    code = tls13_signature(t, until)
+    if code != 0: return code end
+    do note(t)
+    do sum(t)
+    -- its closing check (4.4.4): the HMAC of the checksum so far under its own key, every byte compared
+    do tls13_proof(t, at_in_secret())
+    code = expect(t, w, 20, until)
+    if code != 0: return code end
+    if t.msg_size != 4 + t.size: return 307 end
+    if not hash.same(t.shake, t.msg_at + 4, k, at_proof(), t.size): return 310 end
+    code = clean(t)
+    if code != 0: return code end
+    do note(t)
+    do sum(t)
+    -- this side: a change-of-keys record for boxes on the way that expect one (D.4), then its closing check
+    -- under the greeting's key
+    do tls13_proof(t, at_out_secret())
+    code = tls13_change(t, w, until)
+    if code != 0: return code end
+    do buffer_set(s, 0, 20)
+    do put24(s, 1, t.size)
+    do buffer_copy(s, 4, k, at_proof(), t.size)
+    code = send_record(t, w, 22, s, 0, 4 + t.size, until)
+    if code != 0: return code end
+    -- the keys of the page, both ways, each counting its pieces from 0 again
+    do tls13_last_keys(t)
+    do tls13_traffic(t, at_in_secret(), at_in_key(), at_in_iv())
+    do aead.key(t.opener, t.cipher, k, at_in_key())
+    t.in_seq = 0
+    do tls13_traffic(t, at_out_secret(), at_out_key(), at_out_iv())
+    do aead.key(t.sealer, t.cipher, k, at_out_key())
+    t.out_seq = 0
+    return 0
+end
+
+-- 4.6.1: a ticket for a later visit, the message in hand. It is never used; it must still be one.
+func tls13_ticket(t):
+    let r = t.reader
+    do begin(r, t.shake, t.msg_at + 4, t.msg_at + t.msg_size)
+    do span(r, 8)
+    let nonce = enter(r, 1)
+    do rest(r)
+    do leave(r, nonce)
+    let ticket = enter(r, 2)
+    let at, n = rest(r)
+    do leave(r, ticket)
+    let settings = enter(r, 2)
+    do rest(r)
+    do leave(r, settings)
+    if not whole(r) or n < 1 or at < 0: return 307 end
+    return 0
+end
+
+-- TLS 1.2. -------------------------------------------------------------------------------------------------------
+
+-- 8422 5.4, the site's key, the message in hand: a curve by its name, the site's point on it, and its signature
+-- over both random numbers and these (5246 7.4.3). 0 only when the certificates hold for the name, the signature
+-- is that of the first one's key, and the keys are agreed.
+func tls12_their_key(t, until):
+    let r = t.reader
+    let k = t.keys
+    let b = t.shake
+    do begin(r, b, t.msg_at + 4, t.msg_at + t.msg_size)
+    let from = r.at
+    let named = number(r, 1)
+    let group = number(r, 2)
+    let point = enter(r, 1)
+    let key, key_size = rest(r)
+    do leave(r, point)
+    let stop = r.at
+    let scheme = number(r, 2)
+    let sig = enter(r, 2)
+    let at, n = rest(r)
+    do leave(r, sig)
+    if not whole(r): return 307 end
+    -- 3 is "a curve by its name"; the curve is one of the two offered, the point exactly as long as it must be
+    if named != 3: return 304 end
+    if not ((group == 29 and key_size == 32) or (group == 23 and key_size == 65)): return 304 end
+    -- a kind that was offered, and the one family that the way of sealing names: RSA, or a curve
+    if not offered(scheme): return 323 end
+    let curve = scheme == 1027 or scheme == 1283
+    if curve == t.rsa: return 323 end
+    t.scheme = scheme
+    let s = t.signed
+    do buffer_copy(s, 0, k, at_ours(), 32)
+    do buffer_copy(s, 32, k, at_theirs(), 32)
+    do buffer_copy(s, 64, b, from, stop - from)
+    let code = trust(t, until)
+    if code != 0: return code end
+    code = certs.verify(t.certs, 12, scheme, s, 0, 64 + stop - from, b, at, n)
+    if code != 0: return code end
+    t.group = group
+    let agreed = false
+    if group == 29:
+        agreed = curves.x25519(t.curves, k, at_shared(), k, at_secret_x(), b, key)
+    else:
+        agreed = curves.p256_shared(t.curves, k, at_shared(), k, at_secret_p(), b, key)
+    end
+    if not agreed: return 312 end
+    return 0
+end
+
+-- The greeting of 1.2 from the site's hello on (5246 7.3): 0 when all of it held.
+func tls12_greeting(t, w, until):
+    let k = t.keys
+    let s = t.signed
+    let m = t.hmac
+    let code = expect(t, w, 11, until)
+    if code != 0: return code end
+    code = certificates(t)
+    if code != 0: return code end
+    do note(t)
+    code = expect(t, w, 12, until)
+    if code != 0: return code end
+    code = tls12_their_key(t, until)
+    if code != 0: return code end
+    do note(t)
+    -- the end of its hello (7.4.5): empty, and nothing behind it before this side's turn
+    code = expect(t, w, 14, until)
+    if code != 0: return code end
+    if t.msg_size != 4: return 307 end
+    code = clean(t)
+    if code != 0: return code end
+    do note(t)
+    -- this side's key (8422 5.7): its share on the curve the site chose, behind its length
+    let share = 32
+    let from = at_public_x()
+    if t.group == 23:
+        share = 65
+        from = at_public_p()
+    end
+    do buffer_set(s, 0, 16)
+    do put24(s, 1, share + 1)
+    do buffer_set(s, 4, share)
+    do buffer_copy(s, 5, k, from, share)
+    code = send_record(t, w, 22, s, 0, 5 + share, until)
+    if code != 0: return code end
+    do hash.update(t.hash, s, 0, 5 + share)
+    -- 7627 4: the master secret, from the agreed secret and the checksum of every message so far
+    do sum(t)
+    do hash.prf12(m, k, at_shared(), 32, "extended master secret", k, at_sum(), t.size, k, at_master(), 48)
+    -- 5246 6.3: the key block, from the master secret and the site's random number with ours behind it. Of it:
+    -- our key, the site's key, our iv, the site's iv (AEAD has no MAC keys). 5288 3: with AES-GCM an iv is 4.
+    do buffer_copy(k, at_early(), k, at_theirs(), 32)
+    do buffer_copy(k, at_early() + 32, k, at_ours(), 32)
+    do hash.prf12(m, k, at_master(), 48, "key expansion", k, at_early(), 64, k, at_block(), 88)
+    let size = 32
+    let iv = 4
+    if t.cipher == 128: size = 16 end
+    if t.cipher == 20: iv = 12 end
+    do buffer_copy(k, at_out_key(), k, at_block(), size)
+    do buffer_copy(k, at_in_key(), k, at_block() + size, size)
+    do buffer_copy(k, at_out_iv(), k, at_block() + 2 * size, iv)
+    do buffer_copy(k, at_in_iv(), k, at_block() + 2 * size + iv, iv)
+    -- the change of keys (7.1), then our closing check under them (7.4.9): 12 bytes from the same checksum
+    do buffer_set(s, 0, 1)
+    code = send_record(t, w, 20, s, 0, 1, until)
+    if code != 0: return code end
+    do aead.key(t.sealer, t.cipher, k, at_out_key())
+    t.out_on = true
+    t.out_seq = 0
+    do hash.prf12(m, k, at_master(), 48, "client finished", k, at_sum(), t.size, k, at_proof(), 12)
+    do buffer_set(s, 0, 20)
+    do put24(s, 1, 12)
+    do buffer_copy(s, 4, k, at_proof(), 12)
+    code = send_record(t, w, 22, s, 0, 16, until)
+    if code != 0: return code end
+    do hash.update(t.hash, s, 0, 16)
+    -- the site's change of keys: one piece in the clear, the single byte 1, and no message before it
+    t.due = 1020
+    code = piece(t, w, until)
+    if code != 0: return code end
+    if t.kind == 21: return warned(t) end
+    if t.kind != 20: return order(t, 1000 + t.kind) end
+    if t.stop - t.from != 1 or buffer_get(t.came, t.from) != 1: return 307 end
+    t.from = t.stop
+    do aead.key(t.opener, t.cipher, k, at_in_key())
+    t.in_on = true
+    t.in_seq = 0
+    -- its closing check, over every message and ours among them, every byte compared
+    do sum(t)
+    do hash.prf12(m, k, at_master(), 48, "server finished", k, at_sum(), t.size, k, at_proof(), 12)
+    code = expect(t, w, 20, until)
+    if code != 0: return code end
+    if t.msg_size != 16: return 307 end
+    if not hash.same(t.shake, t.msg_at + 4, k, at_proof(), 12): return 310 end
+    return clean(t)
+end
+
+-- The four that wire.herb calls. ---------------------------------------------------------------------------------
+
+-- The whole greeting on the open connection w, for the site called name: 0 once every check has held and both
+-- sides have the keys. After any other code the connection is of no more use.
+func start(t, w, name, until):
+    do reset(t)
+    t.stage = 1
+    t.name = name
+    let code = greeting(t, w, until)
+    -- the secret numbers of the agreement have done their work, whatever came of it
+    do wipe(t.keys, at_secret_x(), 64)
+    do wipe(t.keys, at_shared(), 32)
+    do wipe(t.keys, at_early(), 128)
+    do wipe(t.keys, at_master(), 64)
+    do wipe(t.keys, at_block(), 88)
+    if code != 0:
+        do tell(t, w, code)
+        t.failed = code
+        return code
+    end
+    t.stage = 2
+    t.due = 1023
+    t.from = 0
+    t.stop = 0
+    return 0
+end
+
+func greeting(t, w, until):
+    let k = t.keys
+    if not name_fits(t.name): return 322 end
+    if not hash.secret_random(k, 0, 128): return 313 end
+    do curves.x25519_public(t.curves, k, at_public_x(), k, at_secret_x())
+    -- one secret in 2^32 is no number that secp256r1 can use: another is drawn
+    let tries = 0
+    while not curves.p256_public(t.curves, k, at_public_p(), k, at_secret_p()):
+        tries = tries + 1
+        if tries == 8 or not hash.secret_random(k, at_secret_p(), 32): return 313 end
+    end
+    do hello(t)
+    let code = send_record(t, w, 22, t.hello, 0, buffer_length(t.hello), until)
+    if code != 0: return code end
+    code = expect(t, w, 2, until)
+    if code != 0: return code end
+    code = their_hello(t)
+    if code != 0: return code end
+    if t.version == 13: return tls13_greeting(t, w, until) end
+    return tls12_greeting(t, w, until)
+end
+
+-- What the piece that came is, once the greeting is over: 0 when it is bytes of the page (or nothing that
+-- matters), with t.stage 3 when it was the site's word that it is done; or a code.
+func sort(t):
+    if t.kind == 23:
+        -- 8446 5.1: a message that is half here cannot have a page's bytes in its middle
+        if t.part != t.part_stop: return order(t, 1031) end
+        return 0
+    end
+    if t.kind == 21:
+        let code = warned(t)
+        t.from = t.stop
+        if code != 1000: return code end
+        t.stage = 3
+        return 0
+    end
+    if t.kind != 22: return order(t, 1000 + t.kind) end
+    let full = gather(t)
+    if full != 0: return full end
+    while true:
+        let ready = waiting(t)
+        if ready == 0: return 0 end
+        if ready != 1: return ready end
+        -- 5246 7.4.1.1: in 1.2 the only message that may come now is a call to begin anew [0], which is not done here
+        if t.version == 12 and t.msg == 0: return 316 end
+        if t.version == 12: return order(t, t.msg) end
+        -- 8446 4.6: a ticket [4] is dropped; new keys [24] are not done here; nothing else may come
+        if t.msg == 24: return 316 end
+        if t.msg != 4: return order(t, t.msg) end
+        let form = tls13_ticket(t)
+        if form != 0: return form end
+    end
+end
+
+-- Up to most bytes of the page into b at at: how many, 0 once the site has said that it is done, or 0 - code.
+func read(t, w, b, at, most, until):
+    if t.failed != 0: return 0 - t.failed end
+    while t.from == t.stop:
+        if t.stage == 3: return 0 end
+        let code = piece(t, w, until)
+        if code == 0: code = sort(t) end
+        if code != 0:
+            do tell(t, w, code)
+            t.failed = code
+            return 0 - code
+        end
+    end
+    let n = t.stop - t.from
+    if n > most: n = most end
+    do buffer_copy(b, at, t.came, t.from, n)
+    t.from = t.from + n
+    return n
+end
+
+-- Sends the count bytes of b at at, in sealed pieces of at most 16,384: 0, or a code.
+func send(t, w, b, at, count, until):
+    if t.failed != 0: return t.failed end
+    while count > 0:
+        let n = count
+        if n > most_plain(): n = most_plain() end
+        let code = send_record(t, w, 23, b, at, n, until)
+        if code != 0:
+            t.failed = code
+            return code
+        end
+        at = at + n
+        count = count - n
+    end
+    return 0
+end
+
+-- This side's word that it is done (8446 6.1), once, and only where nothing went wrong before.
+func close(t, w):
+    if t.stage < 2 or t.failed != 0 or t.said: return end
+    t.said = true
+    do warn(t, w, 1, 0)
+end
+
+-- In words. ------------------------------------------------------------------------------------------------------
+
+-- Text from outside, fit to be shown: 60 bytes of it at most, a ? for every byte that is no plain letter or sign.
+func plain(s):
+    let out = new_buffer()
+    for i, c in s:
+        if i == 60:
+            do extend(out, "...")
+            break
+        end
+        if c < 33 or c > 126 or c == '"' or c == '&' or c == '<' or c == '>' or c == '\\':
+            do extend(out, "?")
+        else:
+            do append(out, c)
+        end
+    end
+    return freeze(out)
+end
+
+-- What a message of the greeting is called, by its number; 1000 and up are kinds of piece.
+func called(n):
+    if n == 0: return "a call to begin anew" end
+    if n == 2: return "its hello" end
+    if n == 4: return "a ticket for a later visit" end
+    if n == 8: return "its settings" end
+    if n == 11: return "its certificates" end
+    if n == 12: return "its key" end
+    if n == 13: return "a demand for a certificate" end
+    if n == 14: return "the end of its hello" end
+    if n == 15: return "its signature" end
+    if n == 20: return "its closing check" end
+    if n == 24: return "a call for new keys" end
+    if n == 1000: return "a sealed piece with nothing in it" end
+    if n == 1020: return "the change of keys" end
+    if n == 1021: return "a warning in the clear" end
+    if n == 1022: return "a message in the clear" end
+    if n == 1023: return "bytes of the page" end
+    if n == 1030: return "more than one message in a piece that only one may be in" end
+    if n > 1000: return concat("a piece of kind ", n - 1000) end
+    return concat("a message of kind ", n)
+end
+
+-- The one that was due, with its verb: the settings and the certificates are many.
+func was_due(n):
+    if n == 8 or n == 11: return concat(called(n), " were due") end
+    return concat(called(n), " was due")
+end
+
+-- What the site's own warning number says (8446 6.2, 5246 7.2.2).
+func warning(t, n):
+    if n == 0: return "it closed the conversation before the greeting was over" end
+    if n == 10: return "it did not expect what this program sent" end
+    if n == 20 or n == 51: return "what this program sent did not arrive there as it was sealed" end
+    if n == 22: return "this program sent it a piece too long" end
+    if n == 40: return "it has no way of encryption in common with this program" end
+    if n == 47 or n == 50: return "it could not read what this program sent" end
+    if n == 49: return "it lets this program not in" end
+    if n == 70: return "it speaks no version of the encryption that this program does" end
+    if n == 71: return "it finds what this program offers not safe enough" end
+    if n == 80: return "it had a fault of its own" end
+    if n == 86: return "it takes this program for one that fell back to an older version" end
+    if n == 90: return "it gave up" end
+    if n == 109: return "it misses a setting in this program's hello" end
+    if n == 112: return concat("it knows no site called \"", plain(t.name), "\"") end
+    if n == 116: return "it demands a certificate from this program, which has none" end
+    if n == 120: return "it does not speak HTTP/1.1" end
+    return concat("its warning number ", n)
+end
+
+-- The sentence for a code of 300 to 399 or from 1000 up, to stand behind "cannot get ADDRESS: ". Makes its text.
+func why(t, code):
+    if code >= 1000: return concat("the site broke off the encrypted conversation: ", warning(t, code - 1000)) end
+    if code == 300: return "something answers there, but not with the encryption that https needs; perhaps it speaks only http://" end
+    if code == 301: return "the site sent a piece longer than the encryption allows" end
+    if code == 302: return "the site offers only an older version of the encryption, which is not safe" end
+    if code == 303: return "the site chose a way of sealing that was not offered to it" end
+    if code == 304: return "the site chose a way of agreeing on keys that was not offered to it" end
+    if code == 305: return "the site's greeting has a setting that was not asked for, or one twice" end
+    if code == 306:
+        if t.stage == 1: return concat("the site did not keep the order of the greeting: ", called(t.got), " came where ", was_due(t.due)) end
+        if t.got == 1031: return "the site did not keep to the rules of the conversation: bytes of the page came in the middle of a message" end
+        return concat("the site did not keep to the rules of the conversation: ", called(t.got), " came in the middle of the page")
+    end
+    if code == 307: return "the site sent a message that is not written as the standard has it" end
+    if code == 308: return "the site sent a message of more than 65,536 bytes in its greeting" end
+    if code == 309: return "a piece of the conversation was not as the site sealed it: it was changed or damaged on the way" end
+    if code == 310: return "the site's closing check of the greeting is false: the greeting was changed on the way, or the site does not hold the keys" end
+    if code == 311: return "the site answered in the older version although it knows the newer: something on the way has meddled with the greeting" end
+    if code == 312: return "the site's part of the key agreement is one that no key can be made of" end
+    if code == 313: return "Linux gave no random numbers to make keys of" end
+    if code == 314: return "the site demands a certificate from this program, which has none" end
+    if code == 315: return "the site asks for the hello a second time in another form, which is not done here" end
+    if code == 316: return "the site asks for new keys or a new greeting in the middle of the conversation, which is not done here" end
+    if code == 317: return "the site sent more pieces under one key than is safe" end
+    if code == 318: return concat("this computer's clock cannot be read (error ", t.error, " of Linux), so no certificate can be checked") end
+    if code == 319: return "the site speaks only the older version of the encryption, and without the two protections that are required with it" end
+    if code == 320: return "the site sent a warning that is not written as it should be" end
+    if code == 322: return concat("\"", plain(t.name), "\" is not a name that a certificate can be checked for") end
+    if code == 323: return "the site signed in a way that was not offered to it" end
+    return concat("the encryption failed with code ", code)
+end

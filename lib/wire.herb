@@ -1,0 +1,213 @@
+use certs, linux, tls
+
+-- wire.herb: one connection to a computer whose number is known, plain or encrypted, behind five functions that
+-- are the same for both. Requires lib/linux.herb and tls.herb (with hash, aead, curves and certs); no main.
+--
+--   let w = wire.new()                                  once: all the room it will ever need
+--   let code = wire.open(w, address, 443, until)        a plain connection to a 32-bit IPv4 address
+--   code = wire.secure(w, "example.com", until)         encryption on it, and the proof that this is example.com
+--   code = wire.send(w, b, at, count, until)           0 once all are sent
+--   let n = wire.read(w, b, at, most, until)            how many bytes came; 0 at a proper end; or 0 - code
+--   do wire.close(w)                                    right at any time
+--   wire.why(w, code)                                   the sentence for a code that is not 0
+--
+-- A moment (until) is in milliseconds as linux.clock_ms counts. Nothing here takes heap after wire.new, but that
+-- wire.why makes its sentence. Without wire.secure the bytes go as they are, for anyone on the way to read and to
+-- change. With it, nothing is sent and nothing is given out before the site has shown a certificate for that name
+-- which holds by this computer's list of authorities (w.tls.certs, filled with certs.load), has proved that it holds
+-- that certificate's key, and both sides have the same record of all that was said (tls.herb). No setting turns
+-- any of that off.
+--
+-- A proper end. A plain connection ends when the other side closes it, and wire.read then gives 0. An encrypted
+-- one ends properly only with the site's sealed word that it is done; a connection that just stops is code 2, for
+-- anyone on the way can stop it, and a page cut short must not be taken for a whole one.
+--
+-- Codes: 0 done; 1 the time limit passed; 2 the connection was cut; 3 refused; 4 no way there; 5 another Linux
+-- error (w.error keeps which); 300 to 399 the encryption (tls.herb has the list); 500 to 599 the site's
+-- certificates (certs.herb); 1000 + N the site broke the conversation off with its warning number N.
+
+record Line:
+    fd: int
+    error: int
+    address: buffer
+    poll: buffer
+    clock: buffer
+    option: buffer
+    secure: bool       -- whether wire.secure has given 0 on this connection
+    tls: tls.Tls
+end
+
+func new():
+    return Line(-1, 0, linux.bytes(16), linux.bytes(8), linux.bytes(16), linux.bytes(8), false, tls.new())
+end
+
+-- The code for a raw -errno. 110 is Linux giving up a connection that stood, for the other side has not answered for
+-- many minutes: that is a cut and not the time limit of this call.
+func code(w, r):
+    let e = 0 - r
+    if e == 104 or e == 32 or e == 110: return 2 end
+    if e == 111: return 3 end
+    if e == 101 or e == 113 or e == 100 or e == 112: return 4 end
+    w.error = e
+    return 5
+end
+
+-- Waits until fd is ready for events (1 to read, 4 to write) or the moment until has come:
+-- 0 ready (or hung up, which the next call on it then reports), 1 the limit passed, or a code.
+func wait(w, events, until):
+    while true:
+        let now = linux.clock_ms(w.clock)
+        if linux.is_error(now): return code(w, now) end
+        if now >= until: return 1 end
+        let ready = linux.poll(w.fd, w.poll, events, until - now)
+        if ready != 0 and ready != 0 - 4:
+            if linux.is_error(ready): return code(w, ready) end
+            return 0
+        end
+    end
+end
+
+-- Right at any time. On an encrypted connection the site is told first that this side is done, if that can be
+-- sent without waiting.
+func close(w):
+    if w.fd >= 0:
+        if w.secure: do tls.close(w.tls, w) end
+        do part(w)
+    end
+    w.fd = -1
+    w.secure = false
+end
+
+-- Closes the connection. What has come and was not read (the site's word that it is done, mostly) is read off
+-- first, 256 KiB of it at most and without waiting: Linux tells the other side of a connection closed on unread bytes
+-- that it broke, and then what this side said last can be lost on its way.
+func part(w):
+    let came = w.tls.came
+    for i in 0 until 16:
+        if linux.receive(w.fd, came, 0, buffer_length(came), linux.msg_dontwait()) <= 0: break end
+    end
+    do linux.close(w.fd)
+end
+
+-- Connects to a 32-bit IPv4 address (as net.ipv4 gives one) at a port, by the moment until. The connection is
+-- plain until wire.secure is called on it.
+func open(w, address, port, until):
+    do close(w)
+    do tls.reset(w.tls)
+    w.error = 0
+    if address < 0 or address > 4294967295 or port < 1 or port > 65535: do linux.die("wire.open: no such address or port\n") end
+    let fd = linux.socket(linux.af_inet(), linux.sock_stream() | linux.sock_nonblock() | linux.sock_cloexec(), linux.ipproto_tcp())
+    if linux.is_error(fd): return code(w, fd) end
+    w.fd = fd
+    let a = w.address
+    do buffer_set(a, 0, 2)
+    do buffer_set(a, 1, 0)
+    do buffer_set(a, 2, port >> 8)
+    do buffer_set(a, 3, port & 255)
+    do buffer_set(a, 4, address >> 24)
+    do buffer_set(a, 5, (address >> 16) & 255)
+    do buffer_set(a, 6, (address >> 8) & 255)
+    do buffer_set(a, 7, address & 255)
+    do linux.put64(a, 8, 0)
+    let code = 0
+    let r = linux.connect(fd, a, 16)
+    if r == 0 - 115:
+        code = wait(w, 4, until)
+        if code == 0:
+            r = linux.get_option(fd, linux.sol_socket(), linux.so_error(), w.option)
+            if r == 0: r = 0 - linux.u32(w.option, 0) end
+        end
+    end
+    if code == 0 and r == 0 - 110: code = 1 end
+    if code == 0 and r != 0: code = code(w, r) end
+    -- 1 is TCP_NODELAY: a small piece goes at once. Linux would hold it back until the one before was answered for, and
+    -- the greeting's last pieces are small ones in a row: 40 ms lost in every fetch.
+    if code == 0: do linux.set_option(fd, linux.ipproto_tcp(), 1, w.option, 1) end
+    if code != 0: do close(w) end
+    return code
+end
+
+-- Encryption on the connection that wire.open made, with the site called name: 0 once the site has proved that it
+-- is name and both sides hold the keys; with any other code the connection has been closed. From then
+-- on wire.read and wire.send seal and open what they carry. The authorities are those that certs.load put into
+-- w.tls.certs; with none there, nobody is trusted.
+func secure(w, name, until):
+    if w.fd < 0: do linux.die("wire.secure: there is no connection: wire.open comes first\n") end
+    if w.secure: do linux.die("wire.secure: this connection is encrypted already\n") end
+    let code = tls.start(w.tls, w, name, until)
+    w.secure = code == 0
+    -- a connection on which the greeting failed is closed here and now: a caller that goes on all the same must
+    -- not find a plain connection under its hands and send its request down it in the clear
+    if code != 0:
+        do part(w)
+        w.fd = -1
+    end
+    return code
+end
+
+-- Up to most bytes into b at at: how many came (1 or more), 0 when the other side has ended
+-- the conversation properly, or 0 - code.
+func read(w, b, at, most, until):
+    do linux.require_range(b, at, most)
+    if most < 1: do linux.die("wire.read: room for at least one byte is wanted\n") end
+    if w.secure: return tls.read(w.tls, w, b, at, most, until) end
+    return plain_read(w, b, at, most, until)
+end
+
+-- All count bytes of b from at: 0, or a code, and then some of them may have gone.
+func send(w, b, at, count, until):
+    do linux.require_range(b, at, count)
+    if w.secure: return tls.send(w.tls, w, b, at, count, until) end
+    return plain_write(w, b, at, count, until)
+end
+
+-- The bytes as they are on the connection, under the encryption or without any.
+func plain_read(w, b, at, most, until):
+    while true:
+        let n = linux.receive(w.fd, b, at, most, linux.msg_dontwait())
+        if n >= 0: return n end
+        if n == 0 - 11:
+            let code = wait(w, 1, until)
+            if code != 0: return 0 - code end
+        elif n != 0 - 4:
+            return 0 - code(w, n)
+        end
+    end
+end
+
+func plain_write(w, b, at, count, until):
+    while count > 0:
+        let n = linux.send(w.fd, b, at, count, linux.msg_dontwait() | linux.msg_nosignal())
+        if n > 0:
+            at = at + n
+            count = count - n
+        elif n == 0 - 11:
+            let code = wait(w, 4, until)
+            if code != 0: return code end
+        elif n != 0 - 4:
+            if n == 0: return 2 end
+            return code(w, n)
+        end
+    end
+    return 0
+end
+
+-- The sentence for a code, to stand behind "cannot get ADDRESS: ". Makes its text.
+func why(w, code):
+    if code >= 300 and code < 400: return tls.why(w.tls, code) end
+    if code >= 500 and code < 600: return certs.why(w.tls.certs, code) end
+    if code == 1 and w.tls.certs.late: return certs.why(w.tls.certs, code) end
+    if code >= 1000: return tls.why(w.tls, code) end
+    if tls.busy(w.tls) and code == 1: return "the time limit came while the encryption was being agreed with the site" end
+    if tls.busy(w.tls) and code == 2 and w.tls.version == 0: return "the site cut the connection instead of agreeing on encryption; perhaps it speaks only http://" end
+    if tls.busy(w.tls) and code == 2: return "the site cut the connection while the encryption was being agreed" end
+    if code == 1: return "it took longer than the time limit" end
+    if code == 2: return "the connection was cut" end
+    if code == 3: return "the computer there refused the connection" end
+    if code == 4: return "there is no way to that computer from here" end
+    if w.error == 1 or w.error == 13: return "Linux does not allow this program the connection; perhaps a firewall on this computer forbids it" end
+    if w.error == 12 or w.error == 105: return "this computer has no memory left for the connection" end
+    if w.error == 23: return "too many files are open on this computer for one more connection" end
+    if w.error == 24: return "this program has too many files open for one more connection" end
+    return concat("Linux gave error ", w.error)
+end

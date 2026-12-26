@@ -1,0 +1,748 @@
+use linux, text
+
+-- inflate.herb: what was packed with gzip or zlib, unpacked. Read it beside
+-- three standards: RFC 1951 (deflate, the packing itself), RFC 1952 (gzip, the
+-- wrapping most sites use) and RFC 1950 (zlib, the other one). A number like
+-- "1951 3.2.7" names the place. Requires lib/linux.herb and lib/text.herb; no
+-- main. An Inflate (inflate.new(), once) holds all the room there is need of,
+-- so unpacking takes no heap but for what out grows by.
+--
+--   let z = inflate.new()
+--   let page = new_buffer()
+--   let code = inflate.gzip(z, packed, 0, buffer_length(packed), page, 33554432)
+--   if code != 0: do stop(inflate.why(z, code)) end
+--
+-- The plain bytes are added to the end of out. They stay there only when all
+-- of it was right, checksum and length too: on any other code out is as long
+-- as it was before, and holds what it held. `most` is how many may come out at
+-- the most: a few bytes can be made to unpack to millions. More than 512 MiB
+-- never come out, whatever `most` says. Leave room for the buffer to grow:
+-- while its bytes are being copied, both the old and new buffers take space.
+--
+-- Unpacking waits for nothing, but a page made to do harm can cost much of the
+-- processor's time. So z.until is the moment, as linux.clock_ms counts, when it
+-- gives up with code 1; 0, as inflate.new leaves it, is no such moment. It stays
+-- as it was set: whoever fetches sets it before every call.
+--
+--   z.until = until
+--
+-- Codes: 0 done; 1 z.until came; and the ones that mean the input is refused:
+--   200 not packed this way at all     201 a way of packing not known here
+--   202 the wrapping's head is wrong   203 the input ends too early
+--   204 the input goes on after its end
+--   205 a block of no known kind       206 a stored block's lengths disagree
+--   207 a block's codes make no sense  208 a code that stands for nothing
+--   209 a copy from before the start   210 the checksum is wrong
+--   211 the length is wrong            212 more than `most` bytes come out
+
+-- The three texts leave a few things open. This is what is done here, and each
+-- is what zlib does, the program these texts were written from:
+--   - A block may name 30 distance codes and not 32 (1951 3.2.7 has "1 - 32",
+--     3.2.6 says that 30 and 31 never occur).
+--   - A set of codes that leaves some unused is refused, but for a single code
+--     of one bit, for distances or for literals (1951 3.2.7 names distances).
+--   - Length code 284 with all its extra bits set is 258, as code 285 is.
+--   - The window size in a zlib head is not held against the distances in it.
+-- Two things are stricter than zlib: bytes after the end are refused, and an
+-- empty input is one that ends too early.
+
+-- A set of Huffman codes (1951 3.2.2). counts: how many codes there are of each
+-- length, 1 to 15 (the text's bl_count). symbols: those that have a code, in
+-- the order of their codes. These two say all there is to say, and inflate.walk
+-- reads by them. next: while symbols is filled, where in it the next code of
+-- each length goes. quick is for speed: at the place that the next bits of input
+-- make (as many as mask covers) stands what inflate.walk would find there, or 0
+-- when the code is longer than that, or is none.
+record InflateCodes:
+    counts: array(int)
+    symbols: array(int)
+    next: array(int)
+    quick: array(int)
+    mask: int
+end
+
+-- from, at, stop: where the packed bytes begin in b, the next to take, and
+-- their end. hold, bits: the bits taken from b and not used yet, the next one
+-- lowest, and how many. first: how long out was. start: where in out this
+-- gzip member's bytes begin. put: where the next plain byte goes. limit: where
+-- `most` ends. until: see the top. blocks: how many were begun in this call.
+-- clock: room for Linux to write the time in. told: the length a gzip member
+-- gives for itself. lengths: the
+-- code lengths a block gives, up to 286 + 30. sizes: the codes those are
+-- written in; literals, distances: a block's own; and the fixed ones. order and
+-- the four tables: 1951 3.2.7 and 3.2.5. crc: 1952 section 8.
+record Inflate:
+    from: int
+    at: int
+    stop: int
+    hold: int
+    bits: int
+    first: int
+    start: int
+    put: int
+    limit: int
+    until: int
+    blocks: int
+    clock: buffer
+    told: int
+    lengths: array(int)
+    sizes: InflateCodes
+    literals: InflateCodes
+    distances: InflateCodes
+    fixed_literals: InflateCodes
+    fixed_distances: InflateCodes
+    order: array(int)
+    length_base: array(int)
+    length_extra: array(int)
+    distance_base: array(int)
+    distance_extra: array(int)
+    crc: array(int)
+end
+
+func zero_span(count):
+    let a = new_array(int)
+    for i in 0 until count: do add(a, 0) end
+    return a
+end
+
+-- Codes for so many symbols, with a quick table of so many places.
+func codes_new(symbols, places):
+    return InflateCodes(zero_span(16), zero_span(symbols), zero_span(16), zero_span(places), 0)
+end
+
+func new():
+    let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    -- 1951 3.2.5: the first length of codes 257 to 285, and how many extra bits
+    -- each has; the first distance of codes 0 to 29, and theirs.
+    let length_base = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+        67, 83, 99, 115, 131, 163, 195, 227, 258
+    ]
+    let length_extra = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+        4, 4, 4, 4, 5, 5, 5, 5, 0
+    ]
+    let distance_base = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513,
+        769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    ]
+    let distance_extra = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+        9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    ]
+    let lengths = zero_span(316)
+    let sizes = codes_new(19, 1)
+    let literals = codes_new(286, 1024)
+    let distances = codes_new(30, 256)
+    let fixed_literals = codes_new(288, 512)
+    let fixed_distances = codes_new(32, 32)
+    let crc = zero_span(256)
+    let z = Inflate(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, linux.bytes(16), 0, lengths, sizes, literals, distances, fixed_literals, fixed_distances, order, length_base, length_extra, distance_base, distance_extra, crc)
+    -- 1951 3.2.6: the fixed codes, by their lengths.
+    for i in 0 until 288:
+        let size = 8
+        if i >= 144 and i < 256: size = 9 end
+        if i >= 256 and i < 280: size = 7 end
+        do set(z.lengths, i, size)
+    end
+    do codes(z.fixed_literals, z.lengths, 0, 288)
+    do quick(z.fixed_literals)
+    for i in 0 until 32: do set(z.lengths, i, 5) end
+    do codes(z.fixed_distances, z.lengths, 0, 32)
+    do quick(z.fixed_distances)
+    -- 1952 section 8, make_crc_table; 3988292384 is the text's edb88320.
+    for i in 0 until 256:
+        let c = i
+        for k in 0 until 8:
+            if (c & 1) == 1: c = (c >> 1) ^ 3988292384 else: c = (c >> 1) end
+        end
+        do set(z.crc, i, c)
+    end
+    return z
+end
+
+-- 1951 3.2.2: the codes for count symbols, out of their lengths in a from
+-- `from`. Gives how many codes of 15 bits are left over: 0 when the set is
+-- full, below 0 when there are more codes than there can be (and then c is not
+-- to be used).
+func codes(c, a, from, count):
+    let counts = c.counts
+    for n in 0 until 16: do set(counts, n, 0) end
+    for i in from until from + count:
+        let n = get(a, i)
+        if n > 0: do set(counts, n, get(counts, n) + 1) end
+    end
+    let left = 1
+    for n in 1 until 16:
+        left = left * 2 - get(counts, n)
+        if left < 0: return left end
+    end
+    -- Codes go up with their length, and within one length with their symbol.
+    let next = c.next
+    do set(next, 1, 0)
+    for n in 1 until 15: do set(next, n + 1, get(next, n) + get(counts, n)) end
+    for i in from until from + count:
+        let n = get(a, i)
+        if n > 0:
+            do set(c.symbols, get(next, n), i - from)
+            do set(next, n, get(next, n) + 1)
+        end
+    end
+    return left
+end
+
+-- 1951 3.2.7: whether a set with so many codes left over may be used: a full
+-- one, or one with no code at all, which leaves all 32768 of them, or one whose
+-- only code has one bit, which leaves half.
+func usable(c, left):
+    return left == 0 or left == 32768 or (left == 16384 and get(c.counts, 1) == 1)
+end
+
+-- Reads one symbol a bit at a time from the lowest bits of hold, as 1951 3.2.2
+-- lays the codes out: those of one length follow one another, and the first of
+-- them is twice the one after the last of the length before. A code comes with
+-- its highest bit first (3.1.1). Gives the symbol * 16 + how many bits it took,
+-- or 0 when no code begins so.
+func walk(c, hold):
+    let code = 0
+    let first = 0
+    let place = 0
+    for n in 1 until 16:
+        code = code * 2 + (hold & 1)
+        hold = (hold >> 1)
+        let here = get(c.counts, n)
+        if code - first < here: return get(c.symbols, place + code - first) * 16 + n end
+        place = place + here
+        first = (first + here) * 2
+    end
+    return 0
+end
+
+-- Fills the quick table: at each place whose lowest bits are a code, that code's
+-- symbol * 16 + its length. It is as large as the longest code asks for, and no
+-- larger than the room it was given.
+func quick(c):
+    let widest = 0
+    for n in 1 until 16:
+        if get(c.counts, n) > 0 and (1 << n) <= count(c.quick): widest = n end
+    end
+    let places = (1 << widest)
+    c.mask = places - 1
+    for i in 0 until places: do set(c.quick, i, 0) end
+    let code = 0
+    let place = 0
+    for n in 1 until widest + 1:
+        for k in 0 until get(c.counts, n):
+            let at = turned(code, n)
+            while at < places:
+                do set(c.quick, at, get(c.symbols, place) * 16 + n)
+                at = at + (1 << n)
+            end
+            code = code + 1
+            place = place + 1
+        end
+        code = code * 2
+    end
+end
+
+-- No quick table: one place, which says nothing.
+func unquick(c):
+    c.mask = 0
+    do set(c.quick, 0, 0)
+end
+
+-- The low n bits of code, the first last.
+func turned(code, n):
+    let turned = 0
+    for k in 0 until n:
+        turned = turned * 2 + (code & 1)
+        code = (code >> 1)
+    end
+    return turned
+end
+
+-- Taking in bits and bytes.
+
+-- The next n bits, 16 at most, as a number, the first of them lowest (1951
+-- 3.1.1); or -1 when the input ends before.
+func bits(z, b, n):
+    while z.bits < n:
+        if z.at == z.stop: return -1 end
+        z.hold = z.hold | (buffer_get(b, z.at) << z.bits)
+        z.at = z.at + 1
+        z.bits = z.bits + 8
+    end
+    let value = (z.hold & ((1 << n) - 1))
+    z.hold = (z.hold >> n)
+    z.bits = z.bits - n
+    return value
+end
+
+-- On to the next whole byte: what is left of this one is dropped, and whole
+-- bytes that were taken in already are given back.
+func align(z):
+    z.at = z.at - floor(z.bits / 8)
+    z.hold = 0
+    z.bits = 0
+end
+
+-- The next `size` bytes as a number, the lowest first (1951 3.1, 1952 2.1); or
+-- -1 when the input ends before. Only where a whole byte begins.
+func number(z, b, size):
+    if z.stop - z.at < size: return -1 end
+    let value = 0
+    for i in 0 until size: value = value | (buffer_get(b, z.at + i) << (i * 8)) end
+    z.at = z.at + size
+    return value
+end
+
+-- Whether z.until has come.
+func late(z):
+    if z.until == 0: return false end
+    let now = linux.clock_ms(z.clock)
+    return linux.is_error(now) or now >= z.until
+end
+
+-- Makes out longer, by as much as came out so far, at least 4096 bytes and at
+-- most 65536, but never past limit. (A block looks at the clock each time it
+-- asks for this, and so once in 65536 bytes.)
+func grow(z, out):
+    let room = buffer_length(out)
+    let more = room - z.first
+    if more < 4096: more = 4096 end
+    if more > 65536: more = 65536 end
+    if more > z.limit - room: more = z.limit - room end
+    do buffer_fill(out, more, 0)
+    return room + more
+end
+
+-- 1951 3.2.3: block after block, up to the one marked last. A code.
+func blocks(z, b, out):
+    z.start = z.put
+    let last = 0
+    while last == 0:
+        -- Blocks may bring nothing out, and there can be millions of them.
+        if z.blocks % 256 == 0 and late(z): return 1 end
+        z.blocks = z.blocks + 1
+        last = bits(z, b, 1)
+        let kind = bits(z, b, 2)
+        if kind < 0: return 203 end
+        let code = 205
+        if kind == 0:
+            code = stored(z, b, out)
+        elif kind == 1:
+            code = packed(z, b, out, z.fixed_literals, z.fixed_distances)
+        elif kind == 2:
+            code = dynamic(z, b)
+            if code == 0: code = packed(z, b, out, z.literals, z.distances) end
+        end
+        if code != 0: return code end
+    end
+    do align(z)
+    return 0
+end
+
+-- 1951 3.2.4: a block that was not packed. A code.
+func stored(z, b, out):
+    do align(z)
+    let size = number(z, b, 2)
+    let opposite = number(z, b, 2)
+    if opposite < 0: return 203 end
+    if size + opposite != 65535: return 206 end
+    if size > z.stop - z.at: return 203 end
+    if size > z.limit - z.put: return 212 end
+    while buffer_length(out) - z.put < size: do grow(z, out) end
+    do buffer_copy(out, z.put, b, z.at, size)
+    z.at = z.at + size
+    z.put = z.put + size
+    return 0
+end
+
+-- 1951 3.2.7: the head of a block that brings its own codes, which it leaves in
+-- z.literals and z.distances. A code.
+func dynamic(z, b):
+    let head = bits(z, b, 14)
+    if head < 0: return 203 end
+    let literals = (head & 31) + 257
+    let distances = ((head >> 5) & 31) + 1
+    let sizes = (head >> 10) + 4
+    if literals > 286 or distances > 30: return 207 end
+    -- First the codes that the lengths of the other two are written in.
+    let a = z.lengths
+    for i in 0 until 19: do set(a, i, 0) end
+    for i in 0 until sizes:
+        let n = bits(z, b, 3)
+        if n < 0: return 203 end
+        do set(a, get(z.order, i), n)
+    end
+    if codes(z.sizes, a, 0, 19) != 0: return 207 end
+    -- Then those lengths, in one row for both.
+    let i = 0
+    while i < literals + distances:
+        let symbol = symbol(z, b, z.sizes)
+        if symbol < 0: return 203 end
+        if symbol < 16:
+            do set(a, i, symbol)
+            i = i + 1
+        else:
+            -- 16: the length before, 3 to 6 times; 17: 0, 3 to 10 times; 18: 0,
+            -- 11 to 138 times.
+            let least = 3
+            let extra = 2
+            if symbol == 17: extra = 3 end
+            if symbol == 18:
+                least = 11
+                extra = 7
+            end
+            let more = bits(z, b, extra)
+            if more < 0: return 203 end
+            let times = least + more
+            if times > literals + distances - i: return 207 end
+            let again = 0
+            if symbol == 16:
+                if i == 0: return 207 end
+                again = get(a, i - 1)
+            end
+            for k in 0 until times: do set(a, i + k, again) end
+            i = i + times
+        end
+    end
+    -- Without a code for 256 the block could never end.
+    if get(a, 256) == 0: return 207 end
+    if not usable(z.literals, codes(z.literals, a, 0, literals)): return 207 end
+    if not usable(z.distances, codes(z.distances, a, literals, distances)): return 207 end
+    do unquick(z.literals)
+    do unquick(z.distances)
+    return 0
+end
+
+-- The next symbol of a full set of codes, or -1 when the input ends before.
+func symbol(z, b, c):
+    while z.bits < 15 and z.at < z.stop:
+        z.hold = z.hold | (buffer_get(b, z.at) << z.bits)
+        z.at = z.at + 1
+        z.bits = z.bits + 8
+    end
+    let found = walk(c, z.hold)
+    if (found & 15) > z.bits: return -1 end
+    z.hold = (z.hold >> (found & 15))
+    z.bits = z.bits - (found & 15)
+    return (found >> 4)
+end
+
+-- 1951 3.2.3 and 3.2.5: the packed part of a block, in the codes given: single
+-- bytes, and copies of what came out before. A code. Nearly all the time goes
+-- here, so what it needs of z is kept in names of its own and put back after.
+-- hold never has more than 55 bits, and above the ones it has it is all zeros:
+-- so past the end of the input a code may be found that is not there, and then
+-- bits falls below 0.
+func packed(z, b, out, literals, distances):
+    let at = z.at
+    let stop = z.stop
+    let hold = z.hold
+    let bits = z.bits
+    let put = z.put
+    let room = buffer_length(out)
+    let quick = literals.quick
+    let mask = literals.mask
+    let walked = 0
+    let code = 0
+    while true:
+        -- 48 bits are enough for one pass: 15 for a length's code, 5 more with
+        -- it, 15 for a distance's code and 13 more with that.
+        while bits < 48 and at < stop:
+            hold = hold | (buffer_get(b, at) << bits)
+            at = at + 1
+            bits = bits + 8
+        end
+        -- And 258 bytes of room, the longest copy, unless limit is nearer.
+        if room - put < 258 and room < z.limit:
+            if late(z):
+                code = 1
+                break
+            end
+            room = grow(z, out)
+        end
+        let found = get(quick, (hold & mask))
+        if found == 0:
+            found = walk(literals, hold)
+            -- A quick table takes longer to make than a short block to read, so
+            -- it is made once a block has gone on for a while. (A page made to
+            -- do harm could be a million of the shortest blocks.)
+            walked = walked + 1
+            if walked == 1000 and mask == 0:
+                do quick(literals)
+                do quick(distances)
+                mask = literals.mask
+            end
+        end
+        hold = (hold >> (found & 15))
+        bits = bits - (found & 15)
+        if bits < 0:
+            code = 203
+            break
+        end
+        if found == 0:
+            code = 208
+            break
+        end
+        let symbol = (found >> 4)
+        if symbol < 256:
+            if put == room:
+                code = 212
+                break
+            end
+            do buffer_set(out, put, symbol)
+            put = put + 1
+            continue
+        end
+        if symbol == 256: break end
+        if symbol > 285:
+            code = 208
+            break
+        end
+        -- Extra bits are packed as every number is, the lowest first (3.1.1);
+        -- "most-significant bit first" in 3.2.5 is how the text prints them.
+        let extra = get(z.length_extra, symbol - 257)
+        let size = get(z.length_base, symbol - 257) + (hold & ((1 << extra) - 1))
+        hold = (hold >> extra)
+        bits = bits - extra
+        found = get(distances.quick, (hold & distances.mask))
+        if found == 0: found = walk(distances, hold) end
+        hold = (hold >> (found & 15))
+        bits = bits - (found & 15)
+        if found == 0 or (found >> 4) > 29:
+            code = 208
+            if bits < 0: code = 203 end
+            break
+        end
+        extra = get(z.distance_extra, (found >> 4))
+        let back = get(z.distance_base, (found >> 4)) + (hold & ((1 << extra) - 1))
+        hold = (hold >> extra)
+        bits = bits - extra
+        if bits < 0:
+            code = 203
+            break
+        end
+        if back > put - z.start:
+            code = 209
+            break
+        end
+        if size > room - put:
+            code = 212
+            break
+        end
+        -- A copy may reach into itself (3.2.3), so no more than `back` bytes go at
+        -- a time; what they put down is there to be copied with them the next.
+        while size > 0:
+            let part = size
+            if part > back: part = back end
+            do buffer_copy(out, put, out, put - back, part)
+            put = put + part
+            size = size - part
+            back = back + part
+        end
+    end
+    z.at = at
+    z.hold = hold
+    z.bits = bits
+    z.put = put
+    return code
+end
+
+-- The checksums.
+
+-- 1952 section 8: the CRC-32 of the bytes of b at at up to stop; -1 when z.until came.
+func crc(z, b, at, stop):
+    let table = z.crc
+    let c = 4294967295
+    while at < stop:
+        if late(z): return -1 end
+        let pause = at + 1048576
+        if pause > stop: pause = stop end
+        for i in at until pause: c = get(table, ((c ^ buffer_get(b, i)) & 255)) ^ (c >> 8) end
+        at = pause
+    end
+    return c ^ 4294967295
+end
+
+-- 1950 section 9: the Adler-32 of the bytes of b at at up to stop; -1 when z.until came. The text
+-- takes both sums modulo 65521 at every byte; done once in 65536 bytes it comes
+-- to the same, and s2 stays below 2^40 between.
+func adler(z, b, at, stop):
+    let s1 = 1
+    let s2 = 0
+    let steps = 0
+    while at < stop:
+        if (steps & 15) == 0 and late(z): return -1 end
+        steps = steps + 1
+        let pause = at + 65536
+        if pause > stop: pause = stop end
+        for i in at until pause:
+            s1 = s1 + buffer_get(b, i)
+            s2 = s2 + s1
+        end
+        s1 = s1 % 65521
+        s2 = s2 % 65521
+        at = pause
+    end
+    return s2 * 65536 + s1
+end
+
+-- The wrappings.
+
+func begin(z, b, at, count, out, most):
+    do linux.require_range(b, at, count)
+    if most < 0: do linux.die("inflate: the most bytes wanted cannot be below zero\n") end
+    z.from = at
+    z.at = at
+    z.stop = at + count
+    z.hold = 0
+    z.bits = 0
+    z.first = buffer_length(out)
+    z.put = z.first
+    if most > 536870912: most = 536870912 end
+    z.limit = z.first + most
+    z.blocks = 0
+end
+
+-- out up to the last plain byte, or as it was when something was wrong; and
+-- then at back to the byte where it was found, for inflate.why.
+func trail_end(z, out, code):
+    if code != 0:
+        z.put = z.first
+        if z.bits > 0: do align(z) end
+    end
+    do shorten(out, z.put)
+    return code
+end
+
+-- 1952 2.2: one member after another, with nothing before, between or behind.
+func gzip(z, b, at, count, out, most):
+    do begin(z, b, at, count, out, most)
+    let code = member(z, b, out)
+    while code == 0 and z.at < z.stop:
+        let behind = z.at
+        code = member(z, b, out)
+        if code == 200:
+            code = 204
+            z.at = behind
+        end
+    end
+    return trail_end(z, out, code)
+end
+
+-- 1952 2.3: one member. A code.
+func member(z, b, out):
+    let code = gzip_head(z, b)
+    if code == 0: code = blocks(z, b, out) end
+    if code != 0: return code end
+    let sum = number(z, b, 4)
+    if sum < 0: return 203 end
+    let got = crc(z, out, z.start, z.put)
+    if got < 0: return 1 end
+    if sum != got: return 210 end
+    z.told = number(z, b, 4)
+    if z.told < 0: return 203 end
+    if z.told != ((z.put - z.start) & 4294967295): return 211 end
+    return 0
+end
+
+-- 1952 2.3 and 2.3.1: a member's head, passed over once it was looked at. A code.
+func gzip_head(z, b):
+    let from = z.at
+    let id1 = number(z, b, 1)
+    let id2 = number(z, b, 1)
+    if id1 < 0 or (id1 == 31 and id2 < 0): return 203 end
+    if id1 != 31 or id2 != 139: return 200 end
+    let method = number(z, b, 1)
+    let flags = number(z, b, 1)
+    if method >= 0 and method != 8: return 201 end
+    if flags >= 0 and (flags & 224) != 0: return 201 end
+    -- MTIME, XFL and OS say nothing that is wanted here.
+    if flags < 0 or number(z, b, 6) < 0: return 203 end
+    if (flags & 4) != 0:
+        let size = number(z, b, 2)
+        if size < 0 or size > z.stop - z.at: return 203 end
+        z.at = z.at + size
+    end
+    if (flags & 8) != 0:
+        let c = past_zero(z, b)
+        if c != 0: return c end
+    end
+    if (flags & 16) != 0:
+        let c = past_zero(z, b)
+        if c != 0: return c end
+    end
+    if (flags & 2) != 0:
+        let got = crc(z, b, from, z.at)
+        if got < 0: return 1 end
+        let right = (got & 65535)
+        let sum = number(z, b, 2)
+        if sum < 0: return 203 end
+        if sum != right: return 202 end
+    end
+    return 0
+end
+
+-- Past a name or a comment, which ends with a zero byte: 0 when found, 1 if z.until came, 203 when none comes.
+func past_zero(z, b):
+    let steps = 0
+    while z.at < z.stop:
+        if (steps & 1048575) == 0 and late(z): return 1 end
+        steps = steps + 1
+        z.at = z.at + 1
+        if buffer_get(b, z.at - 1) == 0: return 0 end
+    end
+    return 203
+end
+
+-- 1950 2.2: one zlib stream, and nothing behind it. Here the highest byte of a
+-- number comes first (2.1).
+func zlib(z, b, at, count, out, most):
+    do begin(z, b, at, count, out, most)
+    let code = zlib_head(z, b)
+    if code == 0: code = blocks(z, b, out) end
+    if code == 0:
+        if z.stop - z.at < 4:
+            code = 203
+        else:
+            let sum = 0
+            for i in 0 until 4: sum = sum * 256 + number(z, b, 1) end
+            let got = adler(z, out, z.start, z.put)
+            if got < 0:
+                code = 1
+            elif sum != got:
+                code = 210
+            end
+        end
+    end
+    if code == 0 and z.at < z.stop: code = 204 end
+    return trail_end(z, out, code)
+end
+
+-- 1950 2.2: the two bytes in front. A code.
+func zlib_head(z, b):
+    let cmf = number(z, b, 1)
+    let flg = number(z, b, 1)
+    if flg < 0: return 203 end
+    if (cmf * 256 + flg) % 31 != 0: return 200 end
+    -- CM is 8, CINFO 7 at most, and FDICT is not set.
+    if (cmf & 15) != 8 or (cmf >> 4) > 7 or (flg & 32) != 0: return 201 end
+    return 0
+end
+
+-- What a code of the last call says, for a person: small letter first, no full
+-- stop, fit to stand behind "cannot get ADDRESS: ". Makes a text.
+func why(z, code):
+    if code == 0: return "nothing is wrong with it" end
+    if code == 1: return concat("the time limit came while its ", text.commas(z.stop - z.from), " packed bytes were being unpacked") end
+    if code == 200: return "it was said to be packed, and it is not packed that way" end
+    if code == 201: return "it is packed in a way that is not known here" end
+    if code == 203: return concat("it came cut short: its ", text.commas(z.stop - z.from), " packed bytes end too early") end
+    if code == 204: return concat("it came with ", text.commas(z.stop - z.at), " bytes too many behind its end") end
+    if code == 212: return concat("it is larger, once unpacked, than the ", text.commas(z.limit - z.first), " bytes allowed") end
+    if code == 210: return "it came damaged: its checksum is wrong" end
+    if code == 211: return concat("it came damaged: it says that its length is ", text.commas(z.told), " bytes, and it is not") end
+    return concat("it came damaged: no sense can be made of it at byte ", text.commas(z.at - z.from), " of ", text.commas(z.stop - z.from))
+end

@@ -1,0 +1,812 @@
+use hash, linux, net, text
+
+-- dns.herb: the IPv4 addresses of a computer whose name is known.
+-- Requires lib/linux.herb, lib/text.herb, lib/net.herb, and hash.herb for hash.secret_random. No main.
+--
+--   let n = dns.new()                                     once
+--   let code = dns.lookup(n, "example.com", until)        0, or why not
+--   dns.found(n), dns.address(n, 0)                     1 to 8 addresses, the first to be tried first
+--   dns.why(n, code)                                      the sentence for a code that is not 0
+--
+-- until is a moment in milliseconds as linux.clock_ms counts them. The answer is looked for where
+-- other programs on this computer look: in /etc/hosts, then with the name servers of
+-- /etc/resolv.conf. Both files are read anew every time. After dns.new only dns.why takes heap.
+--
+-- What is asked is one question of the standard, for the A records (IPv4 addresses) of one name,
+-- over UDP and over TCP when the answer is cut short. The standards, by the number of their RFC:
+--   1034 what an answer means            1035 how a message is written
+--   2181 9 (cut short), 10.1 (aliases)   2308 2 (no such name, no such address)
+--   5452 9 (which answers count)         6761 6.3, 6.4 (localhost, .invalid)
+--   7686 2 (.onion), 9476 2 (.alt)       7766 8 (TCP)
+--   9267 (the known mistakes in reading a message)
+-- What comes from the network is believed in nothing: every place is held to the message's end
+-- before it is read, and every loop ends because a place moves on or a moment comes.
+--
+-- Codes: 0 done; 1 until came before each name server had its time; 2 a name server cut the
+-- connection; 3 its computer refused the question; 4 no way to it; 5 another Linux error; and
+--   100 there is no such name                  106 only addresses where no computer can be
+--   101 the name has no IPv4 address           107 the name server does not look names up
+--   102 that is not a name                     108 no name server with an IPv4 address is set
+--   103 no name server answered                109 one of the two files cannot be read
+--   104 the name server says it failed         110 no random numbers from Linux
+--   105 its answer makes no sense              111 its long answer cannot be fetched over TCP
+--                                              112 its answer is longer than the 4,096 bytes read
+-- Two more never leave this file: 120, the answer was cut short; 121, it answers something else.
+
+-- A file that is read word by word through a fixed room, however large it is.
+record NamesFile:
+    fd: int
+    error: int         -- 0, or the raw -errno that ended the reading
+    chunk: buffer      -- 4,096 bytes of the file, have of them read, at the next to look at
+    have: int
+    at: int
+    word: buffer       -- the last word, in small letters; of a longer one its first 255
+    place: int         -- which word of its line that is, from 0
+    remark: bool       -- whether the rest of the line is one
+end
+
+record Book:
+    found: array(int)      -- the addresses, 8 at most
+    servers: array(int)    -- the name servers, 3 at most
+    domains: buffer        -- the search list, a blank after each domain, 6 at most
+    host: buffer           -- the name looked up: small letters, no dot at its end
+    asked: buffer          -- the name in the question: host, or host and a domain behind it
+    question: buffer       -- the question as TCP wants it, two bytes of length in front
+    reply: buffer          -- what came back, 4,096 bytes at most
+    want: buffer           -- the name whose records are looked for, as a message has it
+    owner: buffer          -- the name a record belongs to
+    alias: buffer          -- the name a CNAME record gives
+    file: NamesFile
+    fd: int
+    address: buffer
+    poll: buffer
+    clock: buffer
+    option: buffer
+    whole: bool            -- whether host has a dot in it, or was given with one at its end
+    flaw: int              -- why the name is none (dns.take)
+    server: int            -- for dns.why: the server the code is about, -1 for /etc/hosts
+    rcode: int             --   the number it gave
+    error: int             --   the Linux error
+    unread: string         --   the file that could not be read
+    hosts: buffer          -- where the two files are, the port of a name server, and how long one is
+    settings: buffer       --   waited for, in milliseconds; a test sets others
+    port: int
+    patience: int
+    given: int             -- how long the last question waited for its answer, in milliseconds
+end
+
+func new():
+    let found = new_array(int)
+    for i in 0 until 8: do add(found, 0) end
+    let servers = new_array(int)
+    for i in 0 until 3: do add(servers, 0) end
+    let file = NamesFile(-1, 0, linux.bytes(4096), 0, 0, room(255), 0, false)
+    let hosts = linux.cstring("/etc/hosts")
+    let settings = linux.cstring("/etc/resolv.conf")
+    return Book(
+        found, servers, room(6 * 254), room(253), room(253), room(273),
+        linux.bytes(4096), room(255), room(255), room(255), file, -1,
+        linux.bytes(16), linux.bytes(8), linux.bytes(16), linux.bytes(8),
+        false, 0, -1, 0, 0, "", hosts, settings, 53, 2000, 0)
+end
+
+-- An empty buffer that holds size bytes before it takes heap again.
+func room(size):
+    let b = linux.bytes(size)
+    do shorten(b, 0)
+    return b
+end
+
+func found(n): return count(n.found) end
+func address(n, i): return get(n.found, i) end
+
+-- 1. The lookup.
+
+func lookup(n, name, until):
+    do shorten(n.found, 0)
+    n.server = -1
+    n.flaw = take(n, name)
+    if n.flaw == 6:
+        -- All figures behind the last dot: an address, or nothing at all.
+        let written = net.ipv4(name)
+        if not written.0: return 102 end
+        do add(n.found, written.1)
+        return 0
+    end
+    if n.flaw != 0: return 102 end
+    let code = from_hosts(n)
+    if code != 100: return code end
+    -- RFC 6761 6.3: localhost, and what ends in .localhost, is this computer; nobody is asked.
+    if ends(n.host, "localhost"):
+        do add(n.found, 2130706433)
+        return 0
+    end
+    code = settings(n)
+    if code != 0: return code end
+    if n.whole: return ask(n, n.host, until) end
+    -- A name without a dot is tried in each domain of the search list, then as it is. Only a plain
+    -- no goes on to the next: after a failure the next could be another computer of that name.
+    let at = 0
+    let best = 100
+    while at < buffer_length(n.domains):
+        let stop = text.up_to(n.domains, at, buffer_length(n.domains), ' ')
+        do shorten(n.asked, 0)
+        if buffer_length(n.host) + 1 + stop - at <= 253:
+            do text.add_span(n.asked, n.host, 0, buffer_length(n.host))
+            do append(n.asked, '.')
+            do text.add_span(n.asked, n.domains, at, stop - at)
+            code = ask(n, n.asked, until)
+            if code != 100 and code != 101: return code end
+            if code == 101: best = 101 end
+        end
+        at = stop + 1
+    end
+    code = ask(n, n.host, until)
+    if code == 100: return best end
+    return code
+end
+
+-- Asks every server for name: 0 with the addresses kept, or the code. A server that fails or keeps
+-- silent sends us to the next; one that knows (yes, no, or a blocked name) ends it. Two rounds, or
+-- as many as there is time for while nothing but silence comes: a name server on this computer that
+-- lost a packet of its own on the way out may take 5 s to ask again. Each round waits 2 s longer
+-- than the one before, 2, 4 and what is left of the 10 s that web.herb gives a name: where the
+-- line is slow (a satellite, a full hotspot) every answer may take 3 s, and rounds of 2 s would
+-- shut the door on each of them. An answer counts only while its own question waits, so what is
+-- heard is a lone server that needs less than 4 s for every answer (less than 3 s where the whole
+-- time is 5 s), and one behind a server that is silent when it needs less than 2 s.
+func ask(n, name, until):
+    -- Names that are in no name server, and that none is to hear of: RFC 6761 6.3 and 6.4, RFC 7686 2
+    -- (computers that only Tor reaches), RFC 9476 2.
+    if ends(name, "localhost") or ends(name, "invalid"): return 100 end
+    if ends(name, "onion") or ends(name, "alt"): return 100 end
+    let trouble = 103
+    let culprit = get(n.servers, 0)
+    let turn = 0
+    let over = false
+    while not over and (turn < 2 or trouble == 103):
+        for server in n.servers:
+            n.server = server
+            n.given = n.patience * (turn + 1)
+            let code = talk(n, server, name, false, until)
+            if code == 120:
+                code = talk(n, server, name, true, until)
+                -- It is there, for it did answer: only the long answer cannot be had.
+                if code == 103 or code == 3 or code == 4: code = 111 end
+            end
+            if code == 0 or code == 100 or code == 101 or code == 106: return code end
+            if code == 110: return code end
+            if code == 1:
+                -- Once each had its time, what came of it says more than that until came.
+                if turn == 0: return 1 end
+                over = true
+                break
+            end
+            if code != 103:
+                trouble = code
+                culprit = server
+            end
+        end
+        turn = turn + 1
+    end
+    n.server = culprit
+    return trouble
+end
+
+-- 2. The name as it was given.
+
+-- Puts name into n.host, in small letters and without a dot at its end: 0, or what is wrong with
+-- it, as dns.form says. Of one that is too long only the start is kept.
+func take(n, name):
+    let stop = count(name)
+    n.whole = has(name, ".")
+    if stop > 0 and get(name, stop - 1) == '.': stop = stop - 1 end
+    do shorten(n.host, 0)
+    for i in 0 until stop:
+        if i < 253: do append(n.host, small(get(name, i))) end
+    end
+    if stop > 253: return 2 end
+    return form(n.host, stop)
+end
+
+-- What is wrong with the name in the first stop bytes of b, 253 at most: 0 nothing; 1 it is empty;
+-- 3 a dot with nothing before it; 4 more than 63 bytes between two dots (RFC 1035 2.3.4); 5 a sign
+-- that is no letter a to z, figure, - or _ (2.3.1; the _ is not in it, but is met); 6 its last part
+-- is all figures, so it is an address or nothing, and no name (RFC 1123 2.1).
+func form(b, stop):
+    if stop == 0: return 1 end
+    let part = 0
+    let figures = true
+    for i in 0 until stop:
+        let c = buffer_get(b, i)
+        if c == '.':
+            if part == 0: return 3 end
+            part = 0
+            figures = true
+        elif text.is_digit(c) or (c >= 'a' and c <= 'z') or c == '-' or c == '_':
+            part = part + 1
+            if part > 63: return 4 end
+            if not text.is_digit(c): figures = false end
+        else:
+            return 5
+        end
+    end
+    if part == 0: return 3 end
+    if figures: return 6 end
+    return 0
+end
+
+-- A capital A to Z as its small letter, any other byte as it is: RFC 1035 2.3.3 holds two names
+-- for the same whatever their capitals.
+func small(c):
+    if c >= 'A' and c <= 'Z': return c + 32 end
+    return c
+end
+
+-- net.ipv4 for a word of a file: (true, address) when all of b is a dotted IPv4 address, else
+-- (false, 0).
+func dotted(b):
+    let address = 0
+    let at = 0
+    for part in 0 until 4:
+        if part > 0:
+            if at >= buffer_length(b) or buffer_get(b, at) != '.': return (false, 0) end
+            at = at + 1
+        end
+        let ok, value, next = text.read_whole_at_strict(b, at, buffer_length(b))
+        if not ok or value > 255: return (false, 0) end
+        address = ((address << 8) | value)
+        at = next
+    end
+    return (at == buffer_length(b), address)
+end
+
+func same(a, b):
+    if buffer_length(a) != buffer_length(b): return false end
+    for i, c in a:
+        if c != buffer_get(b, i): return false end
+    end
+    return true
+end
+
+-- Whether the last part of the name in b is word, or all of it is.
+func ends(b, word):
+    let from = buffer_length(b) - count(word)
+    return text.is_exactly(b, from, buffer_length(b), word) and (from == 0 or buffer_get(b, from - 1) == '.')
+end
+
+-- Keeps address, unless it is there already or there are 8. No computer can have one that starts
+-- with 0 or with 224 and up (RFC 1122 3.2.1.3): lists that block a site give such ones, and Linux
+-- would take 0.0.0.0 for this computer. False for these.
+func keep(n, address):
+    if (address >> 24) == 0 or (address >> 24) >= 224: return false end
+    if count(n.found) < 8 and not has(n.found, address): do add(n.found, address) end
+    return true
+end
+
+-- 3. The two files.
+
+func open(f, path):
+    f.error = 0
+    f.have = 0
+    f.at = 0
+    f.place = -1
+    f.remark = false
+    f.fd = linux.open(path, linux.o_cloexec() | linux.o_nonblock(), 0)
+    if linux.is_error(f.fd): f.error = f.fd end
+    return f.error
+end
+
+-- Whether there is a byte at f.at, reading on in the file where the room is used up.
+func more(f):
+    while f.at == f.have and f.error == 0:
+        let r = linux.read(f.fd, f.chunk, 0, 4096)
+        if r == 0: return false end
+        if r > 0:
+            f.have = r
+            f.at = 0
+        elif r != 0 - 4:
+            f.error = r
+        end
+    end
+    return f.error == 0
+end
+
+-- The next word of the file, into f.word and f.place; false at the end. A # or a ; ends the line.
+func next(f):
+    let word = f.word
+    do shorten(word, 0)
+    while more(f):
+        let c = buffer_get(f.chunk, f.at)
+        let gap = text.gap(c)
+        let remark = c == '#' or c == ';'
+        -- What ends a word is left for the next call.
+        if (gap or remark) and buffer_length(word) > 0: return true end
+        f.at = f.at + 1
+        if c == '\n':
+            f.place = -1
+            f.remark = false
+        elif remark:
+            f.remark = true
+        elif not gap and not f.remark:
+            if buffer_length(word) == 0: f.place = f.place + 1 end
+            if buffer_length(word) < 255: do append(word, small(c)) end
+        end
+    end
+    return buffer_length(word) > 0
+end
+
+-- Closes the file: 0, or 109 when it could not be read to its end. One that is not there (2) is no
+-- fault: it says nothing. path is for the sentence.
+func close(n, path):
+    let f = n.file
+    if f.fd >= 0: do linux.close(f.fd) end
+    f.fd = -1
+    if f.error == 0 or f.error == 0 - 2: return 0 end
+    n.error = 0 - f.error
+    n.unread = path
+    return 109
+end
+
+-- /etc/hosts, hosts(5): on each line an address and the names it has. 0 with the addresses kept;
+-- 100 when the name is not there; 106 when it is there to be blocked, and then no server is asked.
+func from_hosts(n):
+    let f = n.file
+    do open(f, n.hosts)
+    let blocked = false
+    let given = (false, 0)
+    while next(f):
+        if f.place == 0:
+            given = dotted(f.word)
+        elif given.0 and same(f.word, n.host):
+            if not keep(n, given.1): blocked = true end
+        end
+    end
+    if close(n, "/etc/hosts") != 0:
+        do shorten(n.found, 0)
+        return 109
+    end
+    if count(n.found) > 0: return 0 end
+    if blocked: return 106 end
+    return 100
+end
+
+-- /etc/resolv.conf, resolv.conf(5): the first three IPv4 addresses behind nameserver, and the
+-- domains of the last search or domain line, but for those that cannot be one (as "." is not).
+-- Without a nameserver line there is a server at 127.0.0.1. The options are not looked at.
+-- 0, or 109, or 108 when no server has an IPv4 address.
+func settings(n):
+    let f = n.file
+    do open(f, n.settings)
+    do shorten(n.servers, 0)
+    do shorten(n.domains, 0)
+    let some = false
+    let kind = 0
+    let domains = 0
+    while next(f):
+        let size = buffer_length(f.word)
+        if f.place == 0:
+            kind = 0
+            if text.is_exactly(f.word, 0, size, "nameserver"):
+                kind = 1
+                some = true
+            elif text.is_exactly(f.word, 0, size, "search") or text.is_exactly(f.word, 0, size, "domain"):
+                kind = 2
+                domains = 0
+                do shorten(n.domains, 0)
+            end
+        elif kind == 1 and f.place == 1:
+            let server = dotted(f.word)
+            if server.0 and count(n.servers) < 3: do add(n.servers, server.1) end
+        elif kind == 2 and domains < 6:
+            if buffer_get(f.word, size - 1) == '.': size = size - 1 end
+            if size <= 253 and form(f.word, size) == 0:
+                domains = domains + 1
+                do text.add_span(n.domains, f.word, 0, size)
+                do append(n.domains, ' ')
+            end
+        end
+    end
+    if close(n, "/etc/resolv.conf") != 0: return 109 end
+    if not some: do add(n.servers, 2130706433) end
+    if count(n.servers) == 0: return 108 end
+    return 0
+end
+
+-- 4. The question, RFC 1035 4.1 (its length in front is 4.2.2's, for TCP).
+
+-- Into n.question, for the A records of name, whose form is right, with a new random ID (RFC 5452
+-- 9.2): false when Linux gives no random numbers.
+func question(n, name):
+    let q = n.question
+    let size = buffer_length(name)
+    do shorten(q, 0)
+    do add16(q, 12 + 1 + size + 1 + 4)
+    -- 4.1.1, the header: ID; a query, recursion desired; one question, and no records.
+    do buffer_fill(q, 2, 0)
+    if not hash.secret_random(q, 2, 2): return false end
+    do add16(q, 256)
+    do add16(q, 1)
+    do buffer_fill(q, 6, 0)
+    -- 4.1.2, the question: QNAME, each part with its length before it, 0 at the end.
+    let at = 0
+    while at < size:
+        let stop = text.up_to(name, at, size, '.')
+        do append(q, stop - at)
+        do text.add_span(q, name, at, stop - at)
+        at = stop + 1
+    end
+    do append(q, 0)
+    -- QTYPE 1 is A, 3.2.2; QCLASS 1 is IN, 3.2.4.
+    do add16(q, 1)
+    do add16(q, 1)
+    return true
+end
+
+func add16(b, v):
+    do append(b, (v >> 8))
+    do append(b, (v & 255))
+end
+
+-- The number in two bytes of b, the higher first (RFC 1035 2.3.2).
+func u16(b, at): return ((buffer_get(b, at) << 8) | buffer_get(b, at + 1)) end
+
+-- 5. The answer. A message is the first size bytes of b.
+
+-- A name that starts at at, 4.1.4, into out: its parts, each with its length before it, 0 at the
+-- end, small letters. Gives the place behind the name, or -1 when it is none.
+-- It ends: a pointer may only lead to before the part of the name it stands in, so that these
+-- parts start ever earlier, and within one the place only grows.
+func name(b, size, at, out):
+    do shorten(out, 0)
+    let next = -1
+    let start = at
+    while at < size:
+        let c = buffer_get(b, at)
+        if c >= 192:
+            if at + 1 >= size: return -1 end
+            let to = u16(b, at) - 49152
+            if to < 12 or to >= start: return -1 end
+            if next < 0: next = at + 2 end
+            start = to
+            at = to
+        elif c >= 64:
+            return -1
+        elif c == 0:
+            do append(out, 0)
+            if next < 0: next = at + 1 end
+            return next
+        else:
+            -- 2.3.4: 255 bytes at most, the 0 that is still to come among them.
+            if at + 1 + c > size or buffer_length(out) + 1 + c + 1 > 255: return -1 end
+            do append(out, c)
+            for i in at + 1 until at + 1 + c: do append(out, small(buffer_get(b, i))) end
+            at = at + 1 + c
+        end
+    end
+    return -1
+end
+
+-- The record at at, 4.1.3: (type, where its data starts, how long that is), its owner in n.owner;
+-- type is 0 when its class is not IN. (-1, 0, 0) when it is not whole or its data not as its type
+-- has them: an address is 4 bytes (3.4.1); a CNAME one name (3.3.1), which goes into n.alias.
+func rr_step(n, b, size, at):
+    at = name(b, size, at, n.owner)
+    if at < 0 or at + 10 > size: return (-1, 0, 0) end
+    let kind = u16(b, at)
+    let class = u16(b, at + 2)
+    let length = u16(b, at + 8)
+    let data = at + 10
+    if data + length > size: return (-1, 0, 0) end
+    if class != 1: return (0, data, length) end
+    if kind == 1 and length != 4: return (-1, 0, 0) end
+    if kind == 5 and name(b, size, data, n.alias) != data + length: return (-1, 0, 0) end
+    return (kind, data, length)
+end
+
+-- Whether the message is the reply to n.question, RFC 5452 9.1. (Who sent it, Linux has seen to:
+-- the socket is connected.) The question must come back as it went out, but for capitals; no
+-- pointer can stand in it, since there is no name before it.
+func ours(n, b, size):
+    let q = n.question
+    if size < buffer_length(q) - 2: return false end
+    if u16(b, 0) != u16(q, 2): return false end
+    -- 4.1.1: QR 1, a response; OPCODE 0, a standard query; QDCOUNT 1.
+    if (buffer_get(b, 2) & 248) != 128 or u16(b, 4) != 1: return false end
+    for i in 12 until buffer_length(q) - 2:
+        if small(buffer_get(b, i)) != buffer_get(q, i + 2): return false end
+    end
+    return true
+end
+
+-- What the message says: 0 with the addresses kept, or a code.
+func answer(n, b, size):
+    if not ours(n, b, size): return 121 end
+    -- TC, cut short: RFC 2181 9 has all of it thrown away.
+    if (buffer_get(b, 2) & 2) != 0: return 120 end
+    let rcode = (buffer_get(b, 3) & 15)
+    if rcode != 0 and rcode != 3:
+        n.rcode = rcode
+        return 104
+    end
+    -- All the records that are said to be there must be, in all three sections (RFC 9267 6). Bytes
+    -- behind the last are not looked at.
+    let first = buffer_length(n.question) - 2
+    let answers = u16(b, 6)
+    let at = first
+    for i in 0 until answers + u16(b, 8) + u16(b, 10):
+        let kind, data, length = rr_step(n, b, size, at)
+        if kind < 0: return 105 end
+        at = data + length
+    end
+    -- RFC 2308 2.1: the name, or the one its aliases lead to, does not exist.
+    if rcode == 3: return 100 end
+    -- RFC 1034 3.6.2: from alias to alias, 8 at most, to the name that has the addresses. The order
+    -- of the records says nothing, and one that belongs to no name on this way is not looked at.
+    do name(b, size, 12, n.want)
+    let links = 0
+    while true:
+        let alias = alias(n, b, size, first, answers)
+        if alias < 0: return 105 end
+        if alias == 0: break end
+        links = links + 1
+        if links > 8: return 105 end
+        do name(b, size, alias, n.want)
+    end
+    let blocked = false
+    at = first
+    for i in 0 until answers:
+        let kind, data, length = rr_step(n, b, size, at)
+        if kind == 1 and same(n.owner, n.want):
+            if not keep(n, ((u16(b, data) << 16) | u16(b, data + 2))): blocked = true end
+        end
+        at = data + length
+    end
+    if count(n.found) > 0: return 0 end
+    if blocked: return 106 end
+    -- No address. That is a no (RFC 2308 2.2) from a server that looks names up (RA), or from the
+    -- one that is the authority for this very name (AA); from another it only says: ask elsewhere.
+    if (buffer_get(b, 3) & 128) != 0 or ((buffer_get(b, 2) & 4) != 0 and links == 0): return 101 end
+    return 107
+end
+
+-- Where in the message the name stands that n.want is an alias for: 0 when it is none, -1 when
+-- two records give it two (RFC 2181 10.1 allows one).
+func alias(n, b, size, first, answers):
+    let at = first
+    let place = 0
+    for i in 0 until answers:
+        let kind, data, length = rr_step(n, b, size, at)
+        if kind == 5 and same(n.owner, n.want):
+            if place != 0:
+                -- The same record twice is one: n.owner is free now for the first one's name.
+                do name(b, size, place, n.owner)
+                if not same(n.owner, n.alias): return -1 end
+            end
+            place = data
+        end
+        at = data + length
+    end
+    return place
+end
+
+-- 6. The network.
+
+-- One question to one server, by TCP when stream is true, and what came of it. A new ID and a new
+-- socket each time, with a port that Linux picks at random (RFC 5452 9.2). 1 when until came; 103
+-- when nothing came in the time a server has.
+func talk(n, server, name, stream, until):
+    let now = linux.clock_ms(n.clock)
+    if linux.is_error(now): return code(n, now) end
+    if now >= until: return 1 end
+    if not question(n, name): return 110 end
+    let stop = until
+    if stop > now + n.given: stop = now + n.given end
+    let code = connect(n, server, stream, stop)
+    if code == 0:
+        if stream: code = by_stream(n, stop) else: code = by_packet(n, stop) end
+    end
+    if n.fd >= 0: do linux.close(n.fd) end
+    n.fd = -1
+    if code == 1 or code == 121:
+        -- The time was up, and what came, if anything (121), was no answer to this question.
+        if stop == until: return 1 end
+        if code == 121: return 105 end
+        return 103
+    end
+    return code
+end
+
+-- RFC 1035 4.2.1. What is not the answer to this question is passed over, whoever sent it, for as
+-- long as there is time: 121 when until came and there was only such, 1 when there was nothing.
+func by_packet(n, until):
+    let sent = send(n, 2, until)
+    if sent != 0: return sent end
+    let strange = false
+    while true:
+        -- One byte more than the 512 that may come, to see when there are more: cut short too.
+        let got = receive(n, 0, 513, until)
+        if got == 0 - 1 and strange: return 121 end
+        if got < 0: return 0 - got end
+        if ours(n, n.reply, got):
+            if got > 512: return 120 end
+            return answer(n, n.reply, got)
+        end
+        strange = true
+    end
+end
+
+-- RFC 1035 4.2.2, RFC 7766 8: the length in two bytes, then the message. On this connection there
+-- is one answer to come, so whatever is wrong with it is the end.
+func by_stream(n, until):
+    let code = send(n, 0, until)
+    if code == 0: code = receive_all(n, 2, until) end
+    if code != 0: return code end
+    let size = u16(n.reply, 0)
+    if size > buffer_length(n.reply): return 112 end
+    code = receive_all(n, size, until)
+    if code != 0: return code end
+    code = answer(n, n.reply, size)
+    if code == 120 or code == 121: return 105 end
+    return code
+end
+
+-- The code for r, a raw -errno.
+func code(n, r):
+    let e = 0 - r
+    if e == 104 or e == 32 or e == 110: return 2 end
+    if e == 111: return 3 end
+    if e == 100 or e == 101 or e == 112 or e == 113: return 4 end
+    n.error = e
+    return 5
+end
+
+func connect(n, server, stream, until):
+    -- 2 is SOCK_DGRAM, 17 is UDP.
+    let kind = 2
+    let protocol = 17
+    if stream:
+        kind = linux.sock_stream()
+        protocol = linux.ipproto_tcp()
+    end
+    let fd = linux.socket(linux.af_inet(), kind | linux.sock_nonblock() | linux.sock_cloexec(), protocol)
+    if linux.is_error(fd): return code(n, fd) end
+    n.fd = fd
+    do net.sockaddr(n.address, server, n.port)
+    let r = linux.connect(fd, n.address, 16)
+    -- 115 is EINPROGRESS: how it ended is known when the socket can be written to.
+    if r == 0 - 115:
+        let code = wait(n, 4, until)
+        if code != 0: return code end
+        r = linux.get_option(fd, linux.sol_socket(), linux.so_error(), n.option)
+        if r == 0: r = 0 - linux.u32(n.option, 0) end
+    end
+    if r != 0: return code(n, r) end
+    return 0
+end
+
+-- Until the socket is ready for events (1 to read, 4 to write): 0, or 1 when until came first.
+func wait(n, events, until):
+    while true:
+        let now = linux.clock_ms(n.clock)
+        if linux.is_error(now): return code(n, now) end
+        if now >= until: return 1 end
+        let ready = linux.poll(n.fd, n.poll, events, until - now)
+        if ready != 0 and ready != 0 - 4:
+            if linux.is_error(ready): return code(n, ready) end
+            return 0
+        end
+    end
+end
+
+-- All of n.question from from on.
+func send(n, from, until):
+    let q = n.question
+    while from < buffer_length(q):
+        let r = linux.send(n.fd, q, from, buffer_length(q) - from, linux.msg_dontwait() | linux.msg_nosignal())
+        if r == 0 - 11:
+            let code = wait(n, 4, until)
+            if code != 0: return code end
+        elif linux.is_error(r):
+            if r != 0 - 4: return code(n, r) end
+        else:
+            from = from + r
+        end
+    end
+    return 0
+end
+
+-- Up to most bytes into n.reply at at: how many (0 is an empty packet, or the end of a stream), or
+-- 0 - code. The clock is looked at each time, so that no flood of packets holds us past until.
+func receive(n, at, most, until):
+    while true:
+        let code = wait(n, 1, until)
+        if code != 0: return 0 - code end
+        let r = linux.receive(n.fd, n.reply, at, most, linux.msg_dontwait())
+        if r >= 0: return r end
+        if r != 0 - 4 and r != 0 - 11: return 0 - code(n, r) end
+    end
+end
+
+-- Exactly size bytes of a stream into n.reply: 0, or a code.
+func receive_all(n, size, until):
+    let at = 0
+    while at < size:
+        let r = receive(n, at, size - at, until)
+        if r < 0: return 0 - r end
+        if r == 0: return 2 end
+        at = at + r
+    end
+    return 0
+end
+
+-- 7. The sentence for a code, to stand behind "cannot get ADDRESS: ". Makes texts.
+func why(n, code):
+    if code == 102: return flaw(n.flaw) end
+    let name = freeze(n.host)
+    let server = "/etc/hosts"
+    if n.server >= 0:
+        let b = new_buffer()
+        do net.add_address(b, n.server)
+        server = concat("the name server ", freeze(b))
+    end
+    -- What a name server is like whose own way out is gone: it says that it failed, or nothing at all.
+    let offline = "; perhaps this computer is not on the internet just now"
+    let remark = ""
+    if ends(n.host, "local"):
+        remark = " (names that end in .local are given out by the devices themselves; here only a name server is asked)"
+    end
+    if code == 1 and (n.server >> 24) == 127: return concat("looking up ", name, " took longer than the time limit", offline) end
+    if code == 1: return concat("looking up ", name, " took longer than the time limit") end
+    if code == 2: return concat(server, " cut the connection") end
+    if code == 3: return concat(server, " refused the question: perhaps none runs at that address") end
+    if code == 4: return concat("there is no way from here to ", server, ": this computer may be off the network") end
+    if code == 5: return concat(name, " could not be looked up: ", error(n.error)) end
+    if code == 100:
+        if n.whole and ends(n.host, "onion"): return concat(name, " can be reached only through the Tor network, which is not in use here") end
+        return concat("there is no such name as ", name, remark)
+    end
+    if code == 101: return concat(name, " has no IPv4 address, and no other kind is known here") end
+    if code == 103:
+        if count(n.servers) == 1: return concat(server, " did not answer in time", offline) end
+        return concat("none of the ", count(n.servers), " name servers in /etc/resolv.conf answered in time", offline)
+    end
+    if code == 104:
+        if n.rcode == 2: return concat(server, " could not find out about ", name, offline) end
+        if n.whole and remark == "" and (n.server >> 24) == 127: remark = offline end
+        if not n.whole: remark = ", which has no dot in it" end
+        if n.rcode == 5: return concat(server, " refuses to look up ", name, remark) end
+        return concat(server, " gave error ", n.rcode, " for ", name)
+    end
+    if code == 105: return concat("the answer of ", server, " about ", name, " makes no sense") end
+    if code == 106: return concat(server, " blocks ", name, ": it gives an address where no computer can be") end
+    if code == 107: return concat(server, " does not look up names for this computer") end
+    if code == 108: return "no name server in /etc/resolv.conf has an IPv4 address" end
+    if code == 109: return concat("cannot read ", n.unread, ": ", error(n.error)) end
+    if code == 110: return "Linux gave no random numbers" end
+    if code == 111:
+        return concat(server, " has a long answer about ", name, " that cannot be fetched: long ones go over TCP, which a firewall on the way may block")
+    end
+    if code == 112: return concat("the answer of ", server, " about ", name, " is longer than the 4,096 bytes that are read here") end
+    return concat("looking up ", name, " failed with code ", code)
+end
+
+-- Why Linux refused, in words, for the errors that a person may meet.
+func error(error):
+    if error == 1 or error == 13: return "Linux does not allow it" end
+    if error == 12 or error == 105: return "this computer has no memory left" end
+    if error == 23: return "too many files are open on this computer" end
+    if error == 24: return "this program has too many files open" end
+    return concat("Linux gave error ", error)
+end
+
+func flaw(flaw):
+    if flaw == 1: return "there is no name of a computer in it" end
+    if flaw == 2: return "the name is longer than the 253 letters a name may have" end
+    if flaw == 3: return "the name has a dot with nothing before it" end
+    if flaw == 4: return "a part of the name is longer than 63 letters" end
+    if flaw == 5:
+        return "the name has a sign in it that is not a to z, 0 to 9, - or _ (a name with other letters also has a form that begins with xn--)"
+    end
+    return "an address in numbers is four of them from 0 to 255, with dots between, as in 192.168.1.20"
+end

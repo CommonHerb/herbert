@@ -26946,4 +26946,759 @@ true false false false false
 true false false false false
 ----
 end
-cases 632
+case inflate: gzip, two members of it and zlib unpacked; one byte more than is allowed, a byte missing, a byte too many, a wrong checksum and another way of packing each say what is wrong
+libs linux text inflate
+source until ----
+use inflate
+
+func unhex(b, s):
+    do shorten(b, 0)
+    for i in 0 until floor(count(s) / 2): do append(b, digit(get(s, 2 * i)) * 16 + digit(get(s, 2 * i + 1))) end
+    return b
+end
+
+func hexed(b, at, n):
+    let out = new_buffer()
+    for i in at until at + n: do extend(out, slice("0123456789abcdef", floor(buffer_get(b, i) / 16), floor(buffer_get(b, i) / 16) + 1), slice("0123456789abcdef", buffer_get(b, i) % 16, buffer_get(b, i) % 16 + 1)) end
+    return freeze(out)
+end
+
+func digit(c):
+    if c < 'a': return c - '0' end
+    return c - 'a' + 10
+end
+
+-- The numbers behind the texts: python3 -c 'import gzip, zlib ...' made them of the plain text below.
+func main():
+    let z = inflate.new()
+    let b = new_buffer()
+    let out = new_buffer()
+    let gzip = "1f8b08000000000000ff732aca4c494f5548cec92f4e4d5128cd2bc9cc51c8cbcfcfd35370a2a20c00e12fef3a66000000"
+    let zlib = "78da732aca4c494f5548cec92f4e4d5128cd2bc9cc51c8cbcfcfd35370a2a20c00708b251f"
+    do unhex(b, gzip)
+    let n = buffer_length(b)
+    do print(inflate.gzip(z, b, 0, n, out, 1000), " ", freeze(out))
+    -- two members one behind the other are one text
+    do buffer_fill(b, n, 0)
+    do buffer_copy(b, n, b, 0, n)
+    do shorten(out, 0)
+    do print(inflate.gzip(z, b, 0, 2 * n, out, 1000), " ", buffer_length(out))
+    do shorten(b, n)
+    let code = 0
+    -- one byte more than is allowed; the last byte missing; a byte behind the end; a wrong checksum
+    do shorten(out, 0)
+    code = inflate.gzip(z, b, 0, n, out, 101)
+    do print(inflate.why(z, code))
+    do shorten(out, 0)
+    code = inflate.gzip(z, b, 0, n - 1, out, 1000)
+    do print(inflate.why(z, code))
+    do append(b, 0)
+    do shorten(out, 0)
+    code = inflate.gzip(z, b, 0, n + 1, out, 1000)
+    do print(inflate.why(z, code))
+    do shorten(b, n)
+    do buffer_set(b, n - 8, buffer_get(b, n - 8) ^ 1)
+    do shorten(out, 0)
+    code = inflate.gzip(z, b, 0, n, out, 1000)
+    do print(inflate.why(z, code))
+    do unhex(b, zlib)
+    do shorten(out, 0)
+    do print(inflate.zlib(z, b, 0, buffer_length(b), out, 1000), " ", buffer_length(out))
+    do shorten(out, 0)
+    code = inflate.gzip(z, b, 0, buffer_length(b), out, 1000)
+    do print(inflate.why(z, code))
+end
+----
+stdout until ----
+0 Bridge closed until noon. Bridge closed until noon. Bridge closed until noon. Bridge closed until noon
+0 204
+it is larger, once unpacked, than the 101 bytes allowed
+it came cut short: its 48 packed bytes end too early
+it came with 1 bytes too many behind its end
+it came damaged: its checksum is wrong
+0 102
+it was said to be packed, and it is not packed that way
+----
+end
+case dns: looked up in the file of this computer's own names, and with a name server in a child, which answers with an alias and two addresses, with no such name, and with an address where no computer can be; and names that are none
+libs linux text files net sha256 hash dns
+source until ----
+use dns, files, linux, net
+
+func look(n, name):
+    let code = dns.lookup(n, name, linux.clock_ms(linux.bytes(16)) + 5000)
+    if code != 0:
+        do print(name, ": ", code, " ", dns.why(n, code))
+        return
+    end
+    let b = new_buffer()
+    for i in 0 until dns.found(n):
+        do append(b, ' ')
+        do net.add_address(b, dns.address(n, i))
+    end
+    do print(name, ":", freeze(b))
+end
+
+-- A name server that answers three questions and ends: with two addresses behind an alias, with "no such name", and
+-- with an address where no computer can be.
+func serve(fd):
+    let b = linux.bytes(512)
+    let peer = linux.bytes(16)
+    let size = linux.bytes(4)
+    let turn = 0
+    while turn < 3:
+        do linux.put32(size, 0, 16)
+        let got = linux_syscall6(45, fd, buffer_address(b), 512, 0, buffer_address(peer), buffer_address(size))
+        if got < 17: continue end
+        let a = new_buffer()
+        do buffer_fill(a, got, 0)
+        do buffer_copy(a, 0, b, 0, got)
+        do buffer_set(a, 2, 129)
+        do buffer_set(a, 3, 128)
+        if turn == 0:
+            do buffer_set(a, 7, 3)
+            -- the name in the question is an alias for "a" in front of what stands there from its second part on
+            do extend(a, "\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x04\x01a\xc0\x10")
+            let to = got + 12
+            for last in [7, 8]:
+                do append(a, 192 | (to >> 8))
+                do append(a, to & 255)
+                do extend(a, "\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02")
+                do append(a, last)
+            end
+        elif turn == 1:
+            do buffer_set(a, 3, 131)
+        else:
+            do buffer_set(a, 7, 1)
+            do extend(a, "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x00\x00\x00\x00")
+        end
+        do linux_syscall6(44, fd, buffer_address(a), buffer_length(a), 0, buffer_address(peer), 16)
+        turn = turn + 1
+    end
+end
+
+func main():
+    do files.save("hosts", "127.0.0.1 localhost\n192.168.1.20\tprompter Prompter.house  # the one in the studio\n192.168.1.21 prompter\n0.0.0.0 ads.example\n")
+    do files.save("resolv", "# made by the case\nnameserver 127.0.0.1\n")
+    let n = dns.new()
+    n.hosts = linux.cstring("hosts")
+    n.settings = linux.cstring("resolv")
+    do look(n, "PROMPTER")
+    do look(n, "prompter.house.")
+    do look(n, "ads.example")
+    do look(n, "10.0.0.7")
+    do look(n, "10.0.0.256")
+    do look(n, "no name")
+    do look(n, "two..dots")
+    do look(n, "x.localhost")
+    do look(n, "hidden.onion")
+    -- a name server of the case's own, on a port that Linux picks
+    let fd = linux.socket(linux.af_inet(), 2, 0)
+    let a = linux.bytes(16)
+    do net.sockaddr(a, 2130706433, 0)
+    if fd < 0 or linux.bind(fd, a, 16) != 0: do stop("no port for the name server") end
+    let size = linux.bytes(4)
+    do linux.put32(size, 0, 16)
+    do linux_syscall6(51, fd, buffer_address(a), buffer_address(size), 0, 0, 0)
+    n.port = buffer_get(a, 2) * 256 + buffer_get(a, 3)
+    let child = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if child < 0: do stop("could not start the child") end
+    if child == 0:
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+        do serve(fd)
+        do process_exit(0)
+    end
+    do look(n, "www.news.example")
+    do look(n, "nobody.example")
+    do look(n, "blocked.example")
+    do linux.close(fd)
+    let status = linux.bytes(4)
+    let got = linux_syscall6(61, child, buffer_address(status), 0, 0, 0, 0)
+    while got == -4: got = linux_syscall6(61, child, buffer_address(status), 0, 0, 0, 0) end
+    if got != child or linux.u32(status, 0) != 0: do stop("the child did not finish cleanly") end
+end
+----
+stdout until ----
+PROMPTER: 192.168.1.20 192.168.1.21
+prompter.house.: 192.168.1.20
+ads.example: 106 /etc/hosts blocks ads.example: it gives an address where no computer can be
+10.0.0.7: 10.0.0.7
+10.0.0.256: 102 an address in numbers is four of them from 0 to 255, with dots between, as in 192.168.1.20
+no name: 102 the name has a sign in it that is not a to z, 0 to 9, - or _ (a name with other letters also has a form that begins with xn--)
+two..dots: 102 the name has a dot with nothing before it
+x.localhost: 127.0.0.1
+hidden.onion: 100 hidden.onion can be reached only through the Tor network, which is not in use here
+www.news.example: 192.0.2.7 192.0.2.8
+nobody.example: 100 there is no such name as nobody.example
+blocked.example: 106 the name server 127.0.0.1 blocks blocked.example: it gives an address where no computer can be
+----
+end
+case certs: a certificate for news.example holds for its names, from its first second to its last, and up to the root in the list alone; another name, another moment, another root, a bit changed and a byte missing each say what is wrong
+libs linux text files program sha256 hash curves certs
+source until ----
+use certs, curves, files, program, text
+
+-- What stands between the two lines of a PEM file, as bytes.
+func one(pem):
+    let b = new_buffer()
+    let bits = 0
+    let n = 0
+    for c in join(slice(text.split_lines(pem), 1, count(text.split_lines(pem)) - 1), ""):
+        let v = find("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", letter(c))
+        if v < 0: break end
+        n = n * 64 + v
+        bits = bits + 6
+        if bits >= 8:
+            bits = bits - 8
+            do append(b, n >> bits)
+            n = n & ((1 << bits) - 1)
+        end
+    end
+    return b
+end
+
+func ask(c, b, name, now):
+    do certs.start(c)
+    let code = certs.push(c, b, 0, buffer_length(b))
+    if code == 0: code = certs.check(c, name, now) end
+    if code == 0: do print(name, ": it holds") else: do print(name, ": ", certs.why(c, code)) end
+end
+
+func main():
+    -- three certificates come in: the root, the site's own, and a root that signed nothing here
+    let given = text.split(program.input(), "\n\n")
+    do files.save("roots.pem", get(given, 0))
+    do files.save("others.pem", get(given, 2))
+    do files.save("none.pem", "nothing here\n")
+    let site = one(get(given, 1))
+    let now = 1798156800
+    let c = certs.new(curves.new())
+    do ask(c, site, "news.example", now)
+    do print(certs.load(c, "roots.pem"), " ", certs.loaded(c))
+    do ask(c, site, "news.example", now)
+    do ask(c, site, "NEWS.example", now)
+    do ask(c, site, "www.news.example", now)
+    do ask(c, site, "a.www.news.example", now)
+    do ask(c, site, "example", now)
+    do ask(c, site, "news.example", 946684799)
+    do ask(c, site, "news.example", 946684800)
+    do ask(c, site, "news.example", 32503593600)
+    do ask(c, site, "news.example", 32503593601)
+    -- one bit changed in the signature, in the middle, and at the end the last byte left out
+    let n = buffer_length(site)
+    do buffer_set(site, n - 1, buffer_get(site, n - 1) ^ 1)
+    do ask(c, site, "news.example", now)
+    do buffer_set(site, n - 1, buffer_get(site, n - 1) ^ 1)
+    do shorten(site, n - 1)
+    do ask(c, site, "news.example", now)
+    -- another authority, and lists that are none
+    site = one(get(given, 1))
+    do certs.load(c, "others.pem")
+    do ask(c, site, "news.example", now)
+    do print(certs.why(c, certs.load(c, "none.pem")))
+    do print(certs.why(c, certs.load(c, "no-roots.pem")))
+    do ask(c, site, "news.example", now)
+end
+----
+stdin 1458
+-----BEGIN CERTIFICATE-----
+MIIBKzCB0qADAgECAgEBMAoGCCqGSM49BAMCMBQxEjAQBgNVBAMMCUNhc2UgUm9v
+dDAgFw0wMDAxMDEwMDAwMDBaGA8yOTk5MTIzMTAwMDAwMFowFDESMBAGA1UEAwwJ
+Q2FzZSBSb290MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgppozONYH/lG0xom
+KCOCMlFF9hPa4/G2IcFrriakKoxKZjTw4xS+MDvacW0joD6bk4WqL2nnY7b74p/A
+HLf+pqMTMBEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiAcnlaN
+rDXmHSKG42lZS2fSC0w7HTlIZb3KHBpeSpqBrAIhAMETTtToShJyPb4o5k+yOZjD
+9F83w+L0tGVVvH9qQNcO
+-----END CERTIFICATE-----
+
+-----BEGIN CERTIFICATE-----
+MIIBUzCB+6ADAgECAgEDMAoGCCqGSM49BAMCMBQxEjAQBgNVBAMMCUNhc2UgUm9v
+dDAgFw0wMDAxMDEwMDAwMDBaGA8yOTk5MTIzMTAwMDAwMFowFzEVMBMGA1UEAwwM
+bmV3cy5leGFtcGxlMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEl1mLkhj/VhRh
+/l28a29c0eul9cQPBz82oLxxx8+br3EP/G8ksSZjlQZbwKksnj7PVntIF9oZEpdR
+nzdpyc8kWqM5MDcwDAYDVR0TAQH/BAIwADAnBgNVHREEIDAeggxuZXdzLmV4YW1w
+bGWCDioubmV3cy5leGFtcGxlMAoGCCqGSM49BAMCA0cAMEQCIH2eyK6WNkyUqP0Q
+NEyCF33NYjI4pINqGCtHSq9zoqiTAiBERgDoCb+yXC9j6ihxISvDijWRKDK3URrW
+Kl9bXxhOzw==
+-----END CERTIFICATE-----
+
+-----BEGIN CERTIFICATE-----
+MIIBLTCB1KADAgECAgECMAoGCCqGSM49BAMCMBUxEzARBgNVBAMMCk90aGVyIFJv
+b3QwIBcNMDAwMTAxMDAwMDAwWhgPMjk5OTEyMzEwMDAwMDBaMBUxEzARBgNVBAMM
+Ck90aGVyIFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARXClZIphfvZ5Zp
+2JTachyeJkZKfm+3zmQ2Fk+kX8QYgi3xJkeqhC4skL0+vOtXGdGCofhC7NyYQkPJ
+yauhHfwGoxMwETAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIGPj
+rA2BdXtM/PKz1aVYoTQ04lnJ2b+6Id8uLT6Sr6OaAiEAkWL7NjC8gesmjyUqRjLv
+BEHiNOQazKMq6onigO4J4MI=
+-----END CERTIFICATE-----
+
+stdout until ----
+news.example: no list of trusted authorities has been read
+0 1
+news.example: it holds
+NEWS.example: it holds
+www.news.example: it holds
+a.www.news.example: the site's certificate is for "news.example" and one more, not for "a.www.news.example"
+example: the site's certificate is for "news.example" and one more, not for "example"
+news.example: the site's certificate is not good before 2000-01-01 (this computer's clock says 1999-12-31)
+news.example: it holds
+news.example: it holds
+news.example: the site's certificate ran out on 2999-12-31 at 00:00:00 (this computer's clock says 00:00:01, both in UTC)
+news.example: the signature on the site's certificate is false
+news.example: certificate 1 of those the site sent is not put together as the standard has it, at its byte 1
+news.example: the site's certificate leads up to "Case Root", which is not among the authorities that this computer trusts
+there is no authority to trust in none.pem
+the list of trusted authorities no-roots.pem cannot be read: there is no such file
+news.example: there is no authority to trust in no-roots.pem
+----
+end
+case tls: two conversations that openssl had with this client, 1.3 and 1.2, give their page again; for another name, by another list, without the last word, and with a bit changed in the key, the signature or the page they give none
+libs linux text files program net sha256 hash aead curves certs wire tls
+source until ----
+use certs, curves, files, linux, program, text, tls, wire
+
+func unhex(b, s):
+    do shorten(b, 0)
+    for i in 0 until floor(count(s) / 2): do append(b, digit(get(s, 2 * i)) * 16 + digit(get(s, 2 * i + 1))) end
+    return b
+end
+
+func hexed(b, at, n):
+    let out = new_buffer()
+    for i in at until at + n: do extend(out, slice("0123456789abcdef", floor(buffer_get(b, i) / 16), floor(buffer_get(b, i) / 16) + 1), slice("0123456789abcdef", buffer_get(b, i) % 16, buffer_get(b, i) % 16 + 1)) end
+    return freeze(out)
+end
+
+func digit(c):
+    if c < 'a': return c - '0' end
+    return c - 'a' + 10
+end
+
+-- The greeting of wire.secure with numbers that are known in place of Linux's random ones, so that a site's answer to it
+-- can be kept: 0, or why not. tls.start and tls.greeting (tls.herb) are the same steps.
+func greet(w, name, until, send):
+    let t = w.tls
+    let k = t.keys
+    do tls.reset(t)
+    t.stage = 1
+    t.name = name
+    for i in 0 until 128: do buffer_set(k, i, (i * 7 + 1) & 255) end
+    do curves.x25519_public(t.curves, k, tls.at_public_x(), k, tls.at_secret_x())
+    do curves.p256_public(t.curves, k, tls.at_public_p(), k, tls.at_secret_p())
+    do tls.hello(t)
+    let code = 0
+    if send: code = tls.send_record(t, w, 22, t.hello, 0, buffer_length(t.hello), until) end
+    if code == 0: code = tls.expect(t, w, 2, until) end
+    if code == 0: code = tls.their_hello(t) end
+    if code == 0 and t.version == 13: code = tls.tls13_greeting(t, w, until) end
+    if code == 0 and t.version == 12: code = tls.tls12_greeting(t, w, until) end
+    if code != 0: return code end
+    t.stage = 2
+    t.due = 1023
+    t.from = 0
+    t.stop = 0
+    w.secure = true
+    return 0
+end
+
+-- One conversation as a site had it with this client (recorded with openssl s_server): its pieces, all but
+-- the last `less`, wait in a socket pair, with the byte at `wrong` of piece `piece` changed. What is read is printed.
+func talk(roots, name, pieces, piece, wrong, less):
+    let w = wire.new()
+    do certs.load(w.tls.certs, roots)
+    let pair = linux.bytes(8)
+    do linux_syscall6(53, 1, 1, 0, buffer_address(pair), 0, 0)
+    let far = linux.u32(pair, 4)
+    let b = new_buffer()
+    for i in 0 until count(pieces) - less:
+        do unhex(b, get(pieces, i))
+        if i == piece: do buffer_set(b, wrong, buffer_get(b, wrong) ^ 1) end
+        do linux.write_all(far, b, 0, buffer_length(b))
+    end
+    -- this side's own words have room in the pair; nobody reads them
+    do linux_syscall6(48, far, 1, 0, 0, 0, 0)
+    w.fd = linux.u32(pair, 0)
+    let until = linux.clock_ms(linux.bytes(16)) + 5000
+    let code = greet(w, name, until, true)
+    let page = linux.bytes(4096)
+    let have = 0
+    while code == 0:
+        let n = wire.read(w, page, have, 4096 - have, until)
+        if n == 0: break end
+        if n < 0: code = 0 - n else: have = have + n end
+    end
+    do print(have, " bytes; ", text.split_lines(text.of(page, 0, have)))
+    if code != 0: do print("  ", wire.why(w, code)) end
+    do linux.close(w.fd)
+    do linux.close(far)
+end
+
+func main():
+    let given = text.split(program.input(), "\n\n")
+    do files.save("roots.pem", get(given, 0))
+    do files.save("others.pem", get(given, 1))
+    for i in [2, 3]:
+        let pieces = text.split_lines(get(given, i))
+        do talk("roots.pem", "news.example", pieces, -1, 0, 0)
+        -- 1.2 has a certificate to look at; in 1.3 the name is in every key, so the site's first sealed piece does not open
+        do talk("roots.pem", "other.example", pieces, -1, 0, 0)
+        do talk("others.pem", "news.example", pieces, -1, 0, 0)
+        -- its last word, that it is done, is missing: what came is no whole page
+        do talk("roots.pem", "news.example", pieces, -1, 0, 1)
+        -- a bit in its share of the key agreement; in 1.2 in its signature, which goes in the clear; and in the page
+        if i == 2:
+            do talk("roots.pem", "news.example", pieces, 0, 110, 0)
+        else:
+            do talk("roots.pem", "news.example", pieces, 2, 20, 0)
+            do talk("roots.pem", "news.example", pieces, 2, 110, 0)
+        end
+        do talk("roots.pem", "news.example", pieces, count(pieces) - 2, 20, 0)
+    end
+end
+----
+stdin 4538
+-----BEGIN CERTIFICATE-----
+MIIBKzCB0qADAgECAgEBMAoGCCqGSM49BAMCMBQxEjAQBgNVBAMMCUNhc2UgUm9v
+dDAgFw0wMDAxMDEwMDAwMDBaGA8yOTk5MTIzMTAwMDAwMFowFDESMBAGA1UEAwwJ
+Q2FzZSBSb290MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgppozONYH/lG0xom
+KCOCMlFF9hPa4/G2IcFrriakKoxKZjTw4xS+MDvacW0joD6bk4WqL2nnY7b74p/A
+HLf+pqMTMBEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiAcnlaN
+rDXmHSKG42lZS2fSC0w7HTlIZb3KHBpeSpqBrAIhAMETTtToShJyPb4o5k+yOZjD
+9F83w+L0tGVVvH9qQNcO
+-----END CERTIFICATE-----
+
+-----BEGIN CERTIFICATE-----
+MIIBLTCB1KADAgECAgECMAoGCCqGSM49BAMCMBUxEzARBgNVBAMMCk90aGVyIFJv
+b3QwIBcNMDAwMTAxMDAwMDAwWhgPMjk5OTEyMzEwMDAwMDBaMBUxEzARBgNVBAMM
+Ck90aGVyIFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARXClZIphfvZ5Zp
+2JTachyeJkZKfm+3zmQ2Fk+kX8QYgi3xJkeqhC4skL0+vOtXGdGCofhC7NyYQkPJ
+yauhHfwGoxMwETAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIGPj
+rA2BdXtM/PKz1aVYoTQ04lnJ2b+6Id8uLT6Sr6OaAiEAkWL7NjC8gesmjyUqRjLv
+BEHiNOQazKMq6onigO4J4MI=
+-----END CERTIFICATE-----
+
+160303007a0200007603031237a58ea96db5ec12427339d21f6d8820b03c53bd67fd4853d9243fd3ed50f120e1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3ba130300002e002b0002030400330024001d00206f8322487f9869d6c212996e2879c31e503ddfeb659b4f61eba68d66cee2084a
+140303000101
+170303002db8c2a38074e1f93c3e4f943700189490f1f713e20d513cc57fe4adb9b0a0dd691ed405f3294217c12d2eace23d
+17030301753b747211aa245855226b8abb8b38e9f3eed61dea309ba791e29c646a7f57f68edfb7169854cfcccdd24fc85eb1f1c76e8ec63a06933495194f427f839b652af3b1531636d2a1a4a274d1b61db6e915c7522d772e0fad5cd6e69e65cd7e73730534693b5ab370486983820b9e5ff452ffa658cee7900f6100395ef9ec25540239b9cdc79bdff64ffd448f7719cdfea9358937182f82d585933f0101e7e00499e6d15d059b1772632894dfb73924c9ba83a73033e41410305124acc840f033fbfd9718013d317031090dbd0459cc5a1d740508ce881b3a83157c42ea2b73f5ffceddd68365d5a9e40b8b41430c66db8c21e25c8c9b2cfd32d7f361788aaed22a1f126d624ec26c814a8e98f4b92200c8ca503fb805f3f955ccbccb3b709ef4df5e1c5503a61ffcd9d14ffa836dd63cfadef6bc856ad26fbf75f6f801d0468ea9570067c9e4a4abb60d6f2438fef654b4de3a9d1e5bd47f7142cd7bcf3ae5111179f0e692ba1a926e9882f933534eae525ba18c5efb6c
+1703030060a31a8c8361a9977bce4f9dc869944f4855a977f45323635605bdb194b904fdd082595888331c53b274c348a10de0ab471d8ed860711c9e4e70b649630b8784438f4e9e0522f167c841dbbe4ab7611e32cc4d3efa1f858ac4ef52fb5fd18bc049
+17030300350d03cd52bcff22bfa1c4344e8e91829ae6e3043bda5da709b11e738f1116ff9cac963249bcd3b1f0411f407117970ae4cef36039c7
+17030300ea2fe8b72328579d24420b72e1ac8b7495bff78b0ed87638a21decb3fe8ddb7da5fa1e57b74f94b494cb7cf1f6890f8c6691e96352433ca58db3d8738eb34f6a32013ca65a47c889374e1ab9759df89e23eb956146822c96bfc909f6b663e55c80e7a324aaeeb586e1c01c74d54eb2c07faf7119dd973be49f8ec665a4b9024ccbda1d87c4ace19345975ac9df04f368ce6e1ea6e7a32966d2b84fd51dd39d3d52c91d344144939089a39483ea3e63988c102678f67fb92aa313c5e820b9bad61003e0c052510524f0663869f5d68e49e6d147613698e5ebac3941e05ebeb89a3508a182c9a346cb6da8d5
+170303004a719cb75608869473af6e20ed09b693a060a782a555476b033f67af84bc02100a1632c36aec4394d5834d511bc0b76e4055869110e770922a478b0a19801185a47ff504882e2b2c913d88
+170303001312ac8a2533a92a0c02bb2fcc30dcffc1eb616f
+
+160303005d020000590303369ce632e97828c6ac5e05f4854e4836df5abd6a09ab7584aac5b671602472b82030005f4336c72cc70bb6d9e7a8efbda02b3f57cca01ccb4073e1e613337a5b5ecca9000011ff01000100000b00040300010200170000
+16030301610b00015d00015a000157308201533081fba003020102020103300a06082a8648ce3d04030230143112301006035504030c094361736520526f6f743020170d3030303130313030303030305a180f32393939313233313030303030305a30173115301306035504030c0c6e6577732e6578616d706c653059301306072a8648ce3d020106082a8648ce3d0301070342000497598b9218ff561461fe5dbc6b6f5cd1eba5f5c40f073f36a0bc71c7cf9baf710ffc6f24b1266395065bc0a92c9e3ecf567b4817da191297519f3769c9cf245aa3393037300c0603551d130101ff0402300030270603551d110420301e820c6e6577732e6578616d706c65820e2a2e6e6577732e6578616d706c65300a06082a8648ce3d040302034700304402207d9ec8ae96364c94a8fd10344c82177dcd623238a4836a182b474aaf73a2a8930220444600e809bfb25c2f63ea2871212bc38a35912832b7511ad62a5f5b5f184ecf
+16030300740c00007003001d20b7d6b8f2183b4fb93ba42875b1e464e7e41f8e27e5951adaaff6bfdec990243e040300483046022100e41339ae51a1c63ce2c2bce4cc1b5a89f175947e1c901b0bd46586d7a6e6159e0221009d6365cfb12657ce528cbbe63fd32693f8ff63e21d385b99ef783652f80361f0
+16030300040e000000
+140303000101
+1603030020b7c99199558b71ddf30a9a84168d1155f26c70358434231d51c0b418aa75b514
+170303004960b813d9339ca69acee5288530b2f5c300ef574a084cbd53eb3c3f5c1fce65c520a0aab3d93898486354d9a2cab7e2708e3bebdbfcb7bf416611246640b896006be7bebeacac30a6db
+1503030012818d7bde3a697b606a8ed7f98231ba684691
+
+stdout until ----
+57 bytes; ["HTTP/1.0 200 OK", "Content-Length: 18", "", "Snow by morning."]
+0 bytes; []
+  a piece of the conversation was not as the site sealed it: it was changed or damaged on the way
+0 bytes; []
+  the site's certificate leads up to "Case Root", which is not among the authorities that this computer trusts
+57 bytes; ["HTTP/1.0 200 OK", "Content-Length: 18", "", "Snow by morning."]
+  the connection was cut
+0 bytes; []
+  a piece of the conversation was not as the site sealed it: it was changed or damaged on the way
+0 bytes; []
+  a piece of the conversation was not as the site sealed it: it was changed or damaged on the way
+57 bytes; ["HTTP/1.0 200 OK", "Content-Length: 18", "", "Snow by morning."]
+0 bytes; []
+  the site's certificate is for "news.example" and one more, not for "other.example"
+0 bytes; []
+  the site's certificate leads up to "Case Root", which is not among the authorities that this computer trusts
+57 bytes; ["HTTP/1.0 200 OK", "Content-Length: 18", "", "Snow by morning."]
+  the connection was cut
+0 bytes; []
+  the site did not prove that the certificate it showed is its own
+0 bytes; []
+  the site did not prove that the certificate it showed is its own
+0 bytes; []
+  a piece of the conversation was not as the site sealed it: it was changed or damaged on the way
+----
+end
+case tls: the greeting of RFC 8448 section 3, piece by piece: every secret, key, closing check and seal
+libs linux text files program net sha256 hash aead curves certs wire tls
+source until ----
+use aead, curves, hash, linux, program, text, tls, wire
+
+-- tls.herb held to RFC 8448 section 3, "Simple 1-RTT Handshake", whose numbers come in; a line for each check.
+func hex_value(c):
+    if c >= '0' and c <= '9': return c - '0' end
+    return c - 'a' + 10
+end
+
+func vectors():
+    let s = program.input()
+    let all = new_map(string, buffer)
+    let at = 0
+    while at < count(s):
+        let line = text.line_at(s, at)
+        at = line.1
+        let name = text.before(line.0, " ")
+        let hex = text.after(line.0, " ")
+        let b = new_buffer()
+        for i in 0 until floor(count(hex) / 2): do append(b, hex_value(get(hex, 2 * i)) * 16 + hex_value(get(hex, 2 * i + 1))) end
+        do set(all, name, b)
+    end
+    return all
+end
+
+-- 0 when it holds, 1 when not; a line either way.
+func check(what, holds):
+    if holds:
+        do print("ok     ", what)
+        return 0
+    end
+    do print("WRONG  ", what)
+    return 1
+end
+
+func same(what, b, at, want):
+    let n = buffer_length(want)
+    let holds = linux.in_range(b, at, n)
+    if holds:
+        for i in 0 until n:
+            if buffer_get(b, at + i) != buffer_get(want, i): holds = false end
+        end
+    end
+    return check(concat(what, " (", n, " bytes)"), holds)
+end
+
+func put(fd, b):
+    if linux.write_all(fd, b, 0, buffer_length(b)) != 0: do linux.die("kat8448: cannot write to the socket pair\n") end
+end
+
+func take(fd, b, n):
+    let have = 0
+    while have < n:
+        let got = linux.read(fd, b, have, n - have)
+        if got <= 0: do linux.die("kat8448: nothing to read back\n") end
+        have = have + got
+    end
+end
+
+func main():
+    let v = vectors()
+    let w = wire.new()
+    let t = w.tls
+    let k = t.keys
+    let s = t.signed
+    let pair = linux.bytes(8)
+    if linux_syscall6(53, 1, 1, 0, buffer_address(pair), 0, 0) != 0: do linux.die("kat8448: no socket pair\n") end
+    w.fd = linux.u32(pair, 0)
+    let far = linux.u32(pair, 4)
+    let clock = linux.bytes(16)
+    let until = linux.clock_ms(clock) + 5000
+    let back = linux.bytes(256)
+    let bad = 0
+    -- the client's hello and its secret number, as the RFC has them
+    do tls.reset(t)
+    t.stage = 1
+    do shorten(t.hello, 0)
+    do tls.add_span(t.hello, get(v, "client_hello"), 0, buffer_length(get(v, "client_hello")))
+    do buffer_copy(k, tls.at_secret_x(), get(v, "client_private"), 0, 32)
+    -- the site's hello, a piece in the clear
+    do put(far, get(v, "server_hello_record"))
+    let code = tls.expect(t, w, 2, until)
+    bad = bad + check("the site's hello is read as one message of 90 bytes", code == 0 and t.msg_size == 90)
+    -- what tls.their_hello chooses for TLS_AES_128_GCM_SHA256 (not called here)
+    t.version = 13
+    t.suite = 4865
+    t.cipher = 128
+    t.size = 32
+    t.hash = t.hash256
+    t.hmac = t.hmac256
+    do hash.start(t.hash)
+    do hash.peek(t.hash, k, tls.at_empty())
+    do hash.update(t.hash, t.hello, 0, buffer_length(t.hello))
+    do tls.note(t)
+    let agreed = curves.x25519(t.curves, k, tls.at_shared(), k, tls.at_secret_x(), get(v, "server_public"), 0)
+    bad = bad + check("the key agreement gives a secret", agreed)
+    bad = bad + same("the agreed secret", k, tls.at_shared(), get(v, "ikm"))
+    do tls.sum(t)
+    do tls.tls13_first_keys(t)
+    bad = bad + same("Handshake Secret", k, tls.at_first(), get(v, "handshake_secret"))
+    bad = bad + same("client handshake traffic secret", k, tls.at_out_secret(), get(v, "c_hs"))
+    bad = bad + same("server handshake traffic secret", k, tls.at_in_secret(), get(v, "s_hs"))
+    do tls.tls13_traffic(t, tls.at_in_secret(), tls.at_in_key(), tls.at_in_iv())
+    bad = bad + same("the site's key for the greeting", k, tls.at_in_key(), get(v, "s_hs_key"))
+    bad = bad + same("the site's iv for the greeting", k, tls.at_in_iv(), get(v, "s_hs_iv"))
+    do aead.key(t.opener, t.cipher, k, tls.at_in_key())
+    bad = bad + check("nothing waits when the keys change", tls.clean(t) == 0)
+    t.in_on = true
+    t.in_seq = 0
+    -- the sealed part of the greeting: one piece, four messages
+    do put(far, get(v, "server_flight_record"))
+    let flight = get(v, "server_flight")
+    code = tls.expect(t, w, 8, until)
+    bad = bad + check("the sealed piece opens, and its first message is the settings", code == 0)
+    let at = 0
+    let part = new_buffer()
+    do tls.add_span(part, t.shake, t.msg_at, t.msg_size)
+    bad = bad + same("the settings as the RFC has them", flight, at, part)
+    at = at + t.msg_size
+    bad = bad + check("they name a setting that this client never asks for, which is refused (305)", tls.tls13_settings(t) == 305)
+    do tls.note(t)
+    code = tls.expect(t, w, 11, until)
+    do shorten(part, 0)
+    do tls.add_span(part, t.shake, t.msg_at, t.msg_size)
+    bad = bad + check("the certificates come next", code == 0)
+    bad = bad + same("the certificates as the RFC has them", flight, at, part)
+    at = at + t.msg_size
+    do tls.note(t)
+    code = tls.expect(t, w, 15, until)
+    do shorten(part, 0)
+    do tls.add_span(part, t.shake, t.msg_at, t.msg_size)
+    bad = bad + check("the signature comes next", code == 0)
+    bad = bad + same("the signature as the RFC has it", flight, at, part)
+    at = at + t.msg_size
+    do tls.note(t)
+    do tls.sum(t)
+    do tls.tls13_proof(t, tls.at_in_secret())
+    bad = bad + same("the site's closing check, worked out here", k, tls.at_proof(), get(v, "server_finished"))
+    code = tls.expect(t, w, 20, until)
+    bad = bad + check("the site's closing check comes and holds", code == 0 and t.msg_size == 36 and hash.same(t.shake, t.msg_at + 4, k, tls.at_proof(), 32))
+    bad = bad + check("the four messages are the whole piece", at + t.msg_size == buffer_length(flight) and tls.clean(t) == 0)
+    do tls.note(t)
+    do tls.sum(t)
+    -- this side's closing check, and how it goes out
+    do tls.tls13_proof(t, tls.at_out_secret())
+    bad = bad + same("this side's closing check", k, tls.at_proof(), get(v, "client_finished"))
+    do tls.tls13_traffic(t, tls.at_out_secret(), tls.at_out_key(), tls.at_out_iv())
+    bad = bad + same("this side's key for the greeting", k, tls.at_out_key(), get(v, "c_hs_key"))
+    bad = bad + same("this side's iv for the greeting", k, tls.at_out_iv(), get(v, "c_hs_iv"))
+    do aead.key(t.sealer, t.cipher, k, tls.at_out_key())
+    t.out_on = true
+    -- the RFC's client sends no change-of-keys record in front, so this one has "sent" its own already
+    t.changed = true
+    t.out_seq = 0
+    do buffer_set(s, 0, 20)
+    do tls.put24(s, 1, 32)
+    do buffer_copy(s, 4, k, tls.at_proof(), 32)
+    code = tls.send_record(t, w, 22, s, 0, 36, until)
+    do take(far, back, 58)
+    bad = bad + check("it is sent", code == 0)
+    bad = bad + same("this side's closing check as it goes out, sealed", back, 0, get(v, "client_finished_record"))
+    -- the keys of the page
+    do tls.tls13_last_keys(t)
+    bad = bad + same("Master Secret", k, tls.at_master(), get(v, "master"))
+    bad = bad + same("client application traffic secret", k, tls.at_out_secret(), get(v, "c_ap"))
+    bad = bad + same("server application traffic secret", k, tls.at_in_secret(), get(v, "s_ap"))
+    do tls.tls13_traffic(t, tls.at_in_secret(), tls.at_in_key(), tls.at_in_iv())
+    bad = bad + same("the site's key for the page", k, tls.at_in_key(), get(v, "s_ap_key"))
+    bad = bad + same("the site's iv for the page", k, tls.at_in_iv(), get(v, "s_ap_iv"))
+    do aead.key(t.opener, t.cipher, k, tls.at_in_key())
+    t.in_seq = 0
+    do tls.tls13_traffic(t, tls.at_out_secret(), tls.at_out_key(), tls.at_out_iv())
+    bad = bad + same("this side's key for the page", k, tls.at_out_key(), get(v, "c_ap_key"))
+    bad = bad + same("this side's iv for the page", k, tls.at_out_iv(), get(v, "c_ap_iv"))
+    do aead.key(t.sealer, t.cipher, k, tls.at_out_key())
+    t.out_seq = 0
+    t.stage = 2
+    t.due = 1023
+    t.from = 0
+    t.stop = 0
+    -- the site's ticket (piece 0), its 50 bytes of page (piece 1), its word that it is done (piece 2)
+    do put(far, get(v, "ticket_record"))
+    do put(far, get(v, "server_data_record"))
+    do put(far, get(v, "server_alert_record"))
+    let page = linux.bytes(100)
+    let n = tls.read(t, w, page, 0, 100, until)
+    bad = bad + check("the ticket is dropped and 50 bytes of page come", n == 50)
+    bad = bad + same("the page", page, 0, get(v, "server_data"))
+    n = tls.read(t, w, page, 0, 100, until)
+    bad = bad + check("then the proper end", n == 0 and t.stage == 3)
+    -- this side's 50 bytes (piece 0) and its word that it is done (piece 1)
+    code = tls.send(t, w, get(v, "client_data"), 0, 50, until)
+    do take(far, back, 72)
+    bad = bad + check("this side's bytes are sent", code == 0)
+    bad = bad + same("this side's bytes as they go out, sealed", back, 0, get(v, "client_data_record"))
+    do tls.close(t, w)
+    do take(far, back, 24)
+    bad = bad + same("this side's word that it is done, sealed", back, 0, get(v, "client_alert_record"))
+    do print(bad, " of the checks against RFC 8448 did not hold")
+    if bad != 0: do process_exit(1) end
+end
+----
+stdin until ----
+client_private 49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005
+server_public c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f
+client_hello 010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001
+server_hello_record 160303005a020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304
+ikm 8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d
+handshake_secret 1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac
+c_hs b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21
+s_hs b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38
+master 18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919
+s_hs_key 3fce516009c21727d0f2e4e86ee403bc
+s_hs_iv 5d313eb2671276ee13000b30
+server_finished 9b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718
+server_flight 080000240022000a00140012001d00170018001901000101010201030104001c00024001000000000b0001b9000001b50001b0308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a06035504031303727361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0ccb0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b42b4de100000f000084080400805a747c5d88fa9bd2e55ab085a61015b7211f824cd484145ab3ff52f1fda8477b0b7abc90db78e2d33a5c141a078653fa6bef780c5ea248eeaaa785c4f394cab6d30bbe8d4859ee511f602957b15411ac027671459e46445c9ea58c181e818e95b8c3fb0bf3278409d3be152a3da5043e063dda65cdf5aea20d53dfacd42f74f3140000209b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718
+server_flight_record 17030302a2d1ff334a56f5bff6594a07cc87b580233f500f45e489e7f33af35edf7869fcf40aa40aa2b8ea73f848a7ca07612ef9f945cb960b4068905123ea78b111b429ba9191cd05d2a389280f526134aadc7fc78c4b729df828b5ecf7b13bd9aefb0e57f271585b8ea9bb355c7c79020716cfb9b1183ef3ab20e37d57a6b9d7477609aee6e122a4cf51427325250c7d0e509289444c9b3a648f1d71035d2ed65b0e3cdd0cbae8bf2d0b227812cbb360987255cc744110c453baa4fcd610928d809810e4b7ed1a8fd991f06aa6248204797e36a6a73b70a2559c09ead686945ba246ab66e5edd8044b4c6de3fcf2a89441ac66272fd8fb330ef8190579b3684596c960bd596eea520a56a8d650f563aad27409960dca63d3e688611ea5e22f4415cf9538d51a200c27034272968a264ed6540c84838d89f72c24461aad6d26f59ecaba9acbbb317b66d902f4f292a36ac1b639c637ce343117b659622245317b49eeda0c6258f100d7d961ffb138647e92ea330faeea6dfa31c7a84dc3bd7e1b7a6c7178af36879018e3f252107f243d243dc7339d5684c8b0378bf30244da8c87c843f5e56eb4c5e8280a2b48052cf93b16499a66db7cca71e4599426f7d461e66f99882bd89fc50800becca62d6c74116dbd2972fda1fa80f85df881edbe5a37668936b335583b599186dc5c6918a396fa48a181d6b6fa4f9d62d513afbb992f2b992f67f8afe67f76913fa388cb5630c8ca01e0c65d11c66a1e2ac4c85977b7c7a6999bbf10dc35ae69f5515614636c0b9b68c19ed2e31c0b3b66763038ebba42f3b38edc0399f3a9f23faa63978c317fc9fa66a73f60f0504de93b5b845e275592c12335ee340bbc4fddd502784016e4b3be7ef04dda49f4b440a30cb5d2af939828fd4ae3794e44f94df5a631ede42c1719bfdabf0253fe5175be898e750edc53370d2b
+c_ap 9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5
+s_ap a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643
+s_ap_key 9f02283b6c9c07efc26bb9f2ac92e356
+s_ap_iv cf782b88dd83549aadf1e984
+c_hs_key dbfaa693d1762c5b666af5d950258d01
+c_hs_iv 5bd3c71b836e0b76bb73265f
+client_finished a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61
+client_finished_record 170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1caeacab6867d726c40546
+c_ap_key 17422dda596ed5d9acd890e3c63f5051
+c_ap_iv 5b78923dee08579033e523d9
+ticket_record 17030300de3a6b8f90414a97d6959c3487680de5134a2b240e6cffac116e95d41d6af8f6b580dcf3d11d63c758db289a015940252f55713e061dc13e078891a38efbcf5753ad8ef170ad3c7353d16d9da773b9ca7f2b9fa1b6c0d4a3d03f75e09c30ba1e62972ac46f75f7b981be63439b2999ce13064615139891d5e4c5b406f16e3fc181a77ca475840025db2f0a77f81b5ab05b94c01346755f69232c86519d86cbeeac87aac347d143f9605d64f650db4d023e70e952ca49fe5137121c74bc2697687e248746d6df353005f3bce18696129c8153556b3b6c6779b37bf15985684f
+client_data 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031
+client_data_record 1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae63aeebb21694915e4
+server_data 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031
+server_data_record 17030300432e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36e30efaf97d90e6dffc602dcb501a59a8fcc49c4bf2e5f0a21c0047c2abf332540dd032e167c2955d
+client_alert_record 1703030013c9872760655666b74d7ff1153efd6db6d0b0e3
+server_alert_record 1703030013b58fd67166ebf599d24720cfbe7efa7a8864a9
+----
+stdout until ----
+ok     the site's hello is read as one message of 90 bytes
+ok     the key agreement gives a secret
+ok     the agreed secret (32 bytes)
+ok     Handshake Secret (32 bytes)
+ok     client handshake traffic secret (32 bytes)
+ok     server handshake traffic secret (32 bytes)
+ok     the site's key for the greeting (16 bytes)
+ok     the site's iv for the greeting (12 bytes)
+ok     nothing waits when the keys change
+ok     the sealed piece opens, and its first message is the settings
+ok     the settings as the RFC has them (40 bytes)
+ok     they name a setting that this client never asks for, which is refused (305)
+ok     the certificates come next
+ok     the certificates as the RFC has them (445 bytes)
+ok     the signature comes next
+ok     the signature as the RFC has it (136 bytes)
+ok     the site's closing check, worked out here (32 bytes)
+ok     the site's closing check comes and holds
+ok     the four messages are the whole piece
+ok     this side's closing check (32 bytes)
+ok     this side's key for the greeting (16 bytes)
+ok     this side's iv for the greeting (12 bytes)
+ok     it is sent
+ok     this side's closing check as it goes out, sealed (58 bytes)
+ok     Master Secret (32 bytes)
+ok     client application traffic secret (32 bytes)
+ok     server application traffic secret (32 bytes)
+ok     the site's key for the page (16 bytes)
+ok     the site's iv for the page (12 bytes)
+ok     this side's key for the page (16 bytes)
+ok     this side's iv for the page (12 bytes)
+ok     the ticket is dropped and 50 bytes of page come
+ok     the page (50 bytes)
+ok     then the proper end
+ok     this side's bytes are sent
+ok     this side's bytes as they go out, sealed (72 bytes)
+ok     this side's word that it is done, sealed (24 bytes)
+0 of the checks against RFC 8448 did not hold
+----
+end
+cases 637
