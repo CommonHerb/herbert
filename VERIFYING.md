@@ -18,6 +18,7 @@ none of them would notice.
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
 | `make player` | the everyday programs' command lines; snake, countdown and prompter used at a terminal, and the terminal left as it was, with nothing running behind; the sizes Scope shows, however large | `checks/player.herb` |
+| `make learn` | every named file, command, answer, refusal, conversation and drawn page in [docs/LEARN.md](docs/LEARN.md), in order, on a terminal and a hidden display of its own | `checks/learn.herb` |
 
 ## Which to run
 
@@ -81,8 +82,8 @@ passed or not.
 
 ## What the checks need
 
-- Linux on x86-64, make, git, coreutils (`make command` starts `/usr/bin/env`), `cmp` and `find`; `make hands` also
-  `/usr/bin/Xvfb`. Emulated x86-64 may be
+- Linux on x86-64, make, git, coreutils (`make command` and `make learn` start `/usr/bin/env`), `cmp` and `find`;
+  `make hands` and `make learn` also `/usr/bin/Xvfb`. Emulated x86-64 may be
   too slow for the time limits.
 - A user who is not the administrator: some files must refuse. Umask 022, 002 or 077.
 - `$TMPDIR`, if set, absolute and without a line break, on a file system that keeps ACLs and allows a position past 8

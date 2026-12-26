@@ -1,0 +1,515 @@
+-- The beginner's book (docs/LEARN.md), run in order as a reader runs it: each
+-- named box is saved into one practice folder, each command box is run there
+-- with the herbert command and this checkout's library, and the box after it
+-- is compared letter for letter. Conversations (console) and the full-screen
+-- panel (screen) run on a private terminal (lib/stage.herb), and the window
+-- chapter (lamp.herb) on a private Xvfb display server, so neither the
+-- caller's terminal nor any desktop display is touched.
+--
+--   learn HERBERT COMPILER ROOT UNDER [XVFB]
+--
+-- HERBERT is the built command, COMPILER the compiler, ROOT the checkout,
+-- UNDER a folder to work under, and XVFB the display server (/usr/bin/Xvfb
+-- when not given). All are absolute paths. Exit status 0 when every check
+-- gave its answer, 1 when one did not, 2 when the check could not do its own
+-- work. The last checks are planted failures.
+
+use child, files, folder, linux, stage, text
+
+record Fence:
+    line: int
+    kind: string
+    name: string
+    body: string
+end
+
+record Learn:
+    child: child.Child
+    work: string
+    herbert: string
+    xvfb: string
+    server: int
+    display: string
+    got: string
+    passed: int
+    failed: int
+end
+
+func learn_die(message):
+    do stderr_write(concat("learn checks: ", message, "\n"))
+    do process_exit(2)
+end
+
+func learn_stop_display(l):
+    if l.server >= 2 and l.server <= 4194304:
+        let status = linux.bytes(8)
+        do linux_syscall6(62, l.server, 15, 0, 0, 0, 0)
+        let w = linux_syscall6(61, l.server, buffer_address(status), 0, 0, 0, 0)
+        while w == 0 - 4:
+            w = linux_syscall6(61, l.server, buffer_address(status), 0, 0, 0, 0)
+        end
+        l.server = 0
+    end
+end
+
+func learn_lost(l, message):
+    do learn_stop_display(l)
+    do stderr_write(concat("learn checks: ", message, "\nlearn checks: what the run left is in ", l.work, "\n"))
+    do process_exit(2)
+end
+
+func learn_make_folder(l, path):
+    if linux.is_error(linux_syscall6(83, buffer_address(linux.cstring(path)), 448, 0, 0, 0, 0)):
+        do learn_lost(l, concat("cannot make the folder ", path))
+    end
+end
+
+func learn_copy_program(from, to):
+    do files.save(to, files.read(from))
+    do linux_syscall6(90, buffer_address(linux.cstring(to)), 493, 0, 0, 0, 0)
+end
+
+-- Start Xvfb once on a display number of its own choosing (-displayfd), listening
+-- on this machine only, and record DISPLAY=:N for lamp.herb.
+func learn_display(l):
+    if l.server != 0: return end
+    let pipe = linux.bytes(8)
+    if linux.is_error(linux_syscall6(293, buffer_address(pipe), 0, 0, 0, 0, 0)):
+        do learn_lost(l, "Linux gave no pipe")
+    end
+    let reader = linux.u32(pipe, 0)
+    let writer = linux.u32(pipe, 4)
+    do linux_syscall6(72, reader, 2, 1, 0, 0, 0)
+    let xvfb = linux.cstring(l.xvfb)
+    let argv = child.new_arguments(8)
+    do child.put_argument(argv, 0, xvfb)
+    do child.put_argument(argv, 1, linux.cstring("-displayfd"))
+    do child.put_argument(argv, 2, linux.cstring(concat(writer)))
+    do child.put_argument(argv, 3, linux.cstring("-screen"))
+    do child.put_argument(argv, 4, linux.cstring("0"))
+    do child.put_argument(argv, 5, linux.cstring("1280x1024x24"))
+    do child.put_argument(argv, 6, linux.cstring("-nolisten"))
+    do child.put_argument(argv, 7, linux.cstring("tcp"))
+    let envp = child.new_arguments(1)
+    do child.put_argument(envp, 0, linux.cstring("PATH=/usr/bin:/bin"))
+    let log = linux.cstring(concat(l.work, "/xvfb.log"))
+    let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux.is_error(pid): do learn_lost(l, "Linux started no display process") end
+    if pid == 0:
+        do linux_syscall6(157, 1, 15, 0, 0, 0, 0)
+        if linux_syscall6(110, 0, 0, 0, 0, 0, 0) != me: do process_exit(127) end
+        do linux_syscall6(160, 4, buffer_address(l.child.core), 0, 0, 0, 0)
+        let i = linux.open(l.child.null, 0, 0)
+        let o = linux.open(log, 1089, 384)
+        if not linux.is_error(i) and not linux.is_error(o):
+            do linux_syscall6(33, i, 0, 0, 0, 0, 0)
+            do linux_syscall6(33, o, 1, 0, 0, 0, 0)
+            do linux_syscall6(33, o, 2, 0, 0, 0, 0)
+            do linux.close(i)
+            do linux.close(o)
+            if writer > 3: do linux_syscall6(436, 3, writer - 1, 0, 0, 0, 0) end
+            do linux_syscall6(436, writer + 1, 4294967295, 0, 0, 0, 0)
+            do linux_syscall6(59, buffer_address(xvfb), buffer_address(argv), buffer_address(envp), 0, 0, 0)
+        end
+        do process_exit(127)
+    end
+    do linux.close(writer)
+    l.server = pid
+    let got = linux.bytes(16)
+    let poll = linux.bytes(8)
+    let clock = linux.bytes(16)
+    let started = linux.clock_ms(clock)
+    let used = 0
+    while used == 0 or buffer_get(got, used - 1) != '\n':
+        let left = 20000 - (linux.clock_ms(clock) - started)
+        if left <= 0 or used == 16: do learn_lost(l, "the display server did not say which display it is") end
+        let ready = linux.poll(reader, poll, 1, left)
+        if ready != 0 and ready != 0 - 4:
+            let r = linux.read(reader, got, used, 16 - used)
+            if r == 0 or (linux.is_error(r) and r != 0 - 4): do learn_lost(l, "the display server could not be started") end
+            if not linux.is_error(r): used = used + r end
+        end
+    end
+    do linux.close(reader)
+    let number = text.of(got, 0, used - 1)
+    if count(number) == 0 or not text.is_whole(number): do learn_lost(l, "the display server gave no display number") end
+    l.display = concat("DISPLAY=:", number)
+end
+
+func learn_indent(line):
+    let n = 0
+    while n < count(line) and index(line, n) == ' ': n = n + 1 end
+    return n
+end
+
+func learn_fence_open(rest):
+    if count(rest) < 3: return (false, 0, 0, "") end
+    let mark = index(rest, 0)
+    if mark != '`' and mark != '~': return (false, 0, 0, "") end
+    let run = 0
+    while run < count(rest) and index(rest, run) == mark: run = run + 1 end
+    if run < 3: return (false, 0, 0, "") end
+    let info = text.trim(slice(rest, run, count(rest)))
+    if mark == '`' and has(info, "`"): return (false, 0, 0, "") end
+    return (true, mark, run, info)
+end
+
+func learn_fence_close(line, mark, run):
+    let ci = learn_indent(line)
+    if ci > 3: return false end
+    let crun = 0
+    while ci + crun < count(line) and index(line, ci + crun) == mark: crun = crun + 1 end
+    if crun < run: return false end
+    return count(text.trim(slice(line, ci + crun, count(line)))) == 0
+end
+
+-- All fenced boxes in book (CommonMark 0..3 leading spaces, backtick or tilde
+-- fences), each paired with a preceding **`NAME`** line when nothing else stood
+-- between them.
+func learn_fences(l, book):
+    let lines = text.split_lines(book)
+    let out = new_array(Fence)
+    let bold = ""
+    let i = 0
+    while i < count(lines):
+        let line = get(lines, i)
+        let indent = learn_indent(line)
+        let rest = slice(line, indent, count(line))
+        let trimmed = text.trim_end(rest)
+        let opened = (false, 0, 0, "")
+        if indent <= 3: opened = learn_fence_open(rest) end
+        if indent <= 3 and text.begins(trimmed, "**`") and text.ends(trimmed, "`**") and count(trimmed) > 6:
+            let inner = slice(trimmed, 3, count(trimmed) - 3)
+            if not has(inner, "`"): bold = inner end
+            i = i + 1
+        elif opened.0:
+            let start = i + 1
+            let j = start
+            while j < count(lines) and not learn_fence_close(get(lines, j), opened.1, opened.2): j = j + 1 end
+            if j == count(lines): do learn_lost(l, concat("unclosed fence at line ", start)) end
+            let body = new_buffer()
+            for k in start until j:
+                let raw_line = get(lines, k)
+                let strip = min(indent, learn_indent(raw_line))
+                do extend(body, slice(raw_line, strip, count(raw_line)), "\n")
+            end
+            do add(out, Fence(start, opened.3, bold, freeze(body)))
+            bold = ""
+            i = j + 1
+        else:
+            if count(text.trim(line)) > 0: bold = "" end
+            i = i + 1
+        end
+    end
+    return out
+end
+
+-- A plain command (text or error box), run without a terminal through /usr/bin/env.
+func learn_plain(l, where, words, status, want, is_error):
+    let given = ["env", "-i", "PATH=/usr/bin:/bin", concat("HOME=", l.work, "/home"), concat("TMPDIR=", l.work, "/tmp")]
+    if count(words) >= 2 and get(words, 1) == "lamp.herb":
+        do learn_display(l)
+        do add(given, l.display)
+    end
+    do add(given, l.herbert)
+    for w in words: do add(given, w) end
+    let argv = child.new_arguments(count(given))
+    for i, w in given: do child.put_argument(argv, i, linux.cstring(w)) end
+    let out_path = concat(l.work, "/out")
+    let err_path = concat(l.work, "/err")
+    let ran = child.run(l.child, linux.cstring(where), linux.cstring("/usr/bin/env"), argv, l.child.none, linux.cstring(out_path), linux.cstring(err_path), 30)
+    if ran.0 == 1: return concat("it was stopped by signal ", ran.1) end
+    if ran.0 != 0: return "it could not be started" end
+    let out = files.read(out_path)
+    let err = files.read(err_path)
+    if is_error or count(out) == 0: l.got = err else: l.got = out end
+    if count(files.names(concat(l.work, "/tmp"))) != 0: return "it left something in TMPDIR" end
+    if ran.1 != status: return "its status is wrong" end
+    if is_error and count(out) != 0: return "its output is wrong" end
+    if is_error and err != want: return "its error output is wrong" end
+    if not is_error and count(err) != 0: return "its error output is wrong" end
+    if not is_error and out != want: return "its output is wrong" end
+    return ""
+end
+
+-- Non-blank lines currently standing on s.cells, trailing spaces trimmed.
+func learn_page(s):
+    let kept = new_array(string)
+    for row in 0 until s.high:
+        do add(kept, text.trim_end(stage.line(s, row)))
+    end
+    while count(kept) > 0 and count(get(kept, count(kept) - 1)) == 0:
+        do shorten(kept, count(kept) - 1)
+    end
+    return join(kept, "\n")
+end
+
+func learn_ends_prompt(raw, mark):
+    let n = buffer_length(raw)
+    return n - mark >= 2 and buffer_get(raw, n - 2) == '>' and buffer_get(raw, n - 1) == ' '
+end
+
+func learn_feed(s, raw, frames, as_screen, c):
+    do append(raw, c)
+    if not as_screen: return end
+    let was = s.halfway
+    do stage.see(s, c)
+    if was and not s.halfway and s.beside:
+        let page = learn_page(s)
+        if count(frames) == 0 or get(frames, count(frames) - 1) != page:
+            do add(frames, page)
+        end
+    end
+end
+
+-- A terminal command (console or screen box), run on a private PTY (lib/stage.herb).
+func learn_terminal(l, where, words, want, as_screen):
+    let typed = new_array(string)
+    if not as_screen:
+        for line in text.split_lines(want):
+            if text.begins(line, "> "): do add(typed, slice(line, 2, count(line))) end
+        end
+    end
+    let argv = child.new_arguments(1 + count(words))
+    let program = linux.cstring(l.herbert)
+    do child.put_argument(argv, 0, program)
+    for i, w in words: do child.put_argument(argv, i + 1, linux.cstring(w)) end
+    let env_words = ["PATH=/usr/bin:/bin", concat("HOME=", l.work, "/home"), concat("TMPDIR=", l.work, "/tmp"), "TERM=xterm-256color"]
+    let envp = child.new_arguments(count(env_words))
+    for i, e in env_words: do child.put_argument(envp, i, linux.cstring(e)) end
+    let place = linux.cstring(where)
+    let wide = 200
+    let high = 40
+    if as_screen:
+        wide = 24
+        high = 4
+    end
+    let s = stage.new(wide, high)
+    if s.on:
+        if linux.is_error(linux_syscall6(80, buffer_address(place), 0, 0, 0, 0, 0)): do process_exit(126) end
+        do linux_syscall6(160, 4, buffer_address(l.child.core), 0, 0, 0, 0)
+        do linux_syscall6(436, 3, 4294967295, 0, 0, 0, 0)
+        do linux_syscall6(37, 30, 0, 0, 0, 0, 0)
+        do linux_syscall6(59, buffer_address(program), buffer_address(argv), buffer_address(envp), 0, 0, 0)
+        do process_exit(127)
+    end
+    let raw = new_buffer()
+    let frames = new_array(string)
+    let sent = 0
+    let mark = 0
+    let clock = linux.bytes(16)
+    let stop = linux.clock_ms(clock) + 30000
+    let status = linux.bytes(8)
+    let done = false
+    while not done:
+        let ready = linux.poll(s.ours, s.room, 1, 20)
+        if ready > 0:
+            let got = linux.read(s.ours, s.room, 0, 4096)
+            if got > 0:
+                for i in 0 until got: do learn_feed(s, raw, frames, as_screen, buffer_get(s.room, i)) end
+                if not as_screen and sent < count(typed) and learn_ends_prompt(raw, mark):
+                    mark = buffer_length(raw)
+                    do stage.press(s, concat(get(typed, sent), "\n"))
+                    sent = sent + 1
+                end
+            end
+        end
+        let w = linux_syscall6(61, s.program, buffer_address(status), 1, 0, 0, 0)
+        if w > 0:
+            done = true
+        elif linux.clock_ms(clock) >= stop:
+            do linux_syscall6(62, s.program, 9, 0, 0, 0, 0)
+            do linux_syscall6(61, s.program, buffer_address(status), 0, 0, 0, 0)
+            do linux.close(s.ours)
+            do linux.close(s.theirs)
+            return "it did not end within 30 seconds"
+        end
+    end
+    let draining = true
+    while draining:
+        let ready = linux.poll(s.ours, s.room, 1, 10)
+        if ready > 0:
+            let got = linux.read(s.ours, s.room, 0, 4096)
+            if got > 0:
+                for i in 0 until got: do learn_feed(s, raw, frames, as_screen, buffer_get(s.room, i)) end
+            else:
+                draining = false
+            end
+        else:
+            draining = false
+        end
+    end
+    let after = linux.bytes(60)
+    do stage.control(s.theirs, 21505, after)
+    do linux.close(s.ours)
+    do linux.close(s.theirs)
+    l.got = text.replace(freeze(raw), "\r\n", "\n")
+    let st = linux.u32(status, 0)
+    if (st & 127) != 0: return concat("it was stopped by signal ", st & 127) end
+    if ((st >> 8) & 255) != 0: return "its status is wrong" end
+    if count(files.names(concat(l.work, "/tmp"))) != 0: return "it left something in TMPDIR" end
+    if text.of(after, 0, 60) != text.of(s.before, 0, 60): return "it left the terminal settings changed" end
+    if as_screen:
+        if s.beside or s.hidden or s.unwrapped or s.coloured or s.halfway or buffer_length(s.odd) > 0:
+            return "it did not give the terminal window back cleanly"
+        end
+        let tail = learn_page(s)
+        if count(tail) > 0: do add(frames, tail) end
+        l.got = join(frames, " | ")
+        if count(want) == 0 or not text.ends(want, "\n"): return "its drawn pages are wrong" end
+        let parts = text.split(slice(want, 0, count(want) - 1), "\n\n")
+        if count(frames) != count(parts): return "its drawn pages are wrong" end
+        for i in 0 until count(parts):
+            if get(frames, i) != get(parts, i): return "its drawn pages are wrong" end
+        end
+        return ""
+    end
+    if sent != count(typed): return "it did not ask for every typed line" end
+    if l.got != want: return "its conversation is wrong" end
+    return ""
+end
+
+func learn_tally(l, label, why, planted):
+    if why == planted:
+        l.passed = l.passed + 1
+        return
+    end
+    l.failed = l.failed + 1
+    do print("FAIL ", label, ": ", why)
+    if count(l.got) > 0: do print("  got: ", linux.one_line(l.got)) end
+end
+
+-- Run every box in book inside folder where; when planted is true, stop at the
+-- first finding and return it ("" when every box passed).
+func learn_run_book(l, book, where, prefix, stop_first):
+    let fences = learn_fences(l, book)
+    let notes = new_array(string)
+    let k = 0
+    while k < count(fences):
+        let f = get(fences, k)
+        l.got = ""
+        if f.kind == "sh":
+            let cmd_lines = text.split_lines(f.body)
+            let words = text.words(f.body)
+            let cmd = join(words, " ")
+            let label = concat(prefix, "line ", f.line, ": ", cmd)
+            if k + 1 >= count(fences):
+                if stop_first: return "a command has no result box" end
+                do learn_tally(l, label, "a command has no result box", "")
+                return ""
+            end
+            let want = get(fences, k + 1)
+            let valid_kind = want.kind == "text" or want.kind == "error" or want.kind == "console" or want.kind == "screen"
+            if count(want.name) != 0 or not valid_kind:
+                if stop_first: return "a command has no result box" end
+                do learn_tally(l, label, "a command has no result box", "")
+                return ""
+            end
+            if count(cmd_lines) != 1 or count(words) < 3 or get(words, 0) != "herbert":
+                if stop_first: return "unexpected shell command in book" end
+                do learn_tally(l, label, "unexpected shell command in book", "")
+                return ""
+            end
+            let args = slice(words, 1, count(words))
+            let why = ""
+            if want.kind == "text":
+                why = learn_plain(l, where, args, 0, want.body, false)
+            elif want.kind == "error":
+                why = learn_plain(l, where, args, 1, want.body, true)
+            elif want.kind == "console":
+                why = learn_terminal(l, where, args, want.body, false)
+                if count(args) == 2 and get(args, 0) == "run" and get(args, 1) == "handoff.herb":
+                    for line in text.split_lines(want.body):
+                        if text.begins(line, "> "):
+                            let entry = slice(line, 2, count(line))
+                            if count(text.trim(entry)) > 0: do add(notes, entry) end
+                        end
+                    end
+                    let notes_path = concat(where, "/shift_notes.txt")
+                    if count(why) == 0 and count(notes) > 0:
+                        if not files.there(notes_path) or files.read(notes_path) != concat(join(notes, "\n"), "\n"):
+                            why = "shift_notes.txt does not hold every saved note"
+                        end
+                    end
+                end
+            else:
+                why = learn_terminal(l, where, args, want.body, true)
+            end
+            if stop_first:
+                if count(why) > 0: return why end
+            else:
+                do learn_tally(l, label, why, "")
+            end
+            k = k + 2
+        else:
+            if count(f.name) == 0:
+                if stop_first: return "a box has no file name" end
+                do learn_tally(l, concat(prefix, "line ", f.line), "a box has no file name", "")
+                return ""
+            end
+            do files.save(concat(where, "/", f.name), f.body)
+            k = k + 1
+        end
+    end
+    return ""
+end
+
+func learn_planted_one(l, n, book, label, expected):
+    let p = concat(l.work, "/planted-", n)
+    do learn_make_folder(l, p)
+    let found = learn_run_book(l, book, p, "", true)
+    do learn_tally(l, label, found, expected)
+end
+
+func learn_planted(l):
+    do learn_planted_one(l, 1, "```herbert\nfunc main():\nend\n```\n", "planted: loose box", "a box has no file name")
+    do learn_planted_one(l, 2, "**`a.herb`**\n\n```herbert\nfunc main():\n    do print(\"hi\")\nend\n```\n\n```sh\nherbert run a.herb\n```\n", "planted: missing result", "a command has no result box")
+    do learn_planted_one(l, 3, "**`a.herb`**\n\n```herbert\nfunc main():\n    do print(\"hi\")\nend\n```\n\n```sh\nherbert run a.herb\n```\n\n```text\nbye\n```\n", "planted: wrong text", "its output is wrong")
+    do learn_planted_one(l, 4, "**`a.herb`**\n\n```herbert\nfunc main():\n    do print(\"hi\")\nend\n```\n\n```sh\nherbert run a.herb\n```\n\n```error\nbad\n```\n", "planted: wrong status", "its status is wrong")
+    do learn_planted_one(l, 5, "**`bad.herb`**\n\n```herbert\nfunc main()\n    do print(\"hi\")\nend\n```\n\n```sh\nherbert check bad.herb\n```\n\n```error\nwrong refusal\n```\n", "planted: wrong error", "its error output is wrong")
+    do learn_planted_one(l, 6, "**`ask1.herb`**\n\n```herbert\nuse program\nfunc main():\n    let more, s = program.ask(\"> \")\n    if more: do print(s) end\nend\n```\n\n```sh\nherbert run ask1.herb\n```\n\n```console\n> ok\nnope\n```\n", "planted: wrong console", "its conversation is wrong")
+    do learn_planted_one(l, 7, "**`pan1.herb`**\n\n```herbert\nuse terminal\nfunc main():\n    let s = terminal.open()\n    do terminal.draw(s, \"ONE\")\n    do terminal.close(s)\nend\n```\n\n```sh\nherbert run pan1.herb\n```\n\n```screen\nTWO\n```\n", "planted: wrong screen", "its drawn pages are wrong")
+    do learn_planted_one(l, 8, " **`a.herb`**\n\n ```herbert\n func main():\n     do print(\"hi\")\n end\n ```\n\n ```sh\n herbert run a.herb\n ```\n\n ```text\n bye\n ```\n", "planted: indented fence", "its output is wrong")
+    do learn_planted_one(l, 9, "**`a.herb`**\n\n~~~herbert\nfunc main():\n    do print(\"hi\")\nend\n~~~\n\n~~~sh\nherbert run a.herb\n~~~\n\n~~~text\nbye\n~~~\n", "planted: tilde fence", "its output is wrong")
+    do learn_planted_one(l, 10, "**`a.herb`**\n\n```herbert\nfunc main():\n    do print(\"hi\")\nend\n```\n\n```sh\nherbert run a.herb\nherbert run a.herb\n```\n\n```text\nhi\n```\n", "planted: two commands", "unexpected shell command in book")
+    do learn_planted_one(l, 11, "**`pan2.herb`**\n\n```herbert\nuse terminal\nfunc main():\n    let s = terminal.open()\n    do terminal.draw(s, \"ONE\\n\\nTWO\")\n    do terminal.close(s)\nend\n```\n\n```sh\nherbert run pan2.herb\n```\n\n```screen\nONE\n\nTWO\n```\n", "planted: merged screen", "its drawn pages are wrong")
+    do learn_planted_one(l, 12, "**`handoff.herb`**\n\n```herbert\nuse files, program\nfunc main():\n    let more, s = program.ask(\"> \")\n    if more: do files.save(\"shift_notes.txt\", concat(s, \"\\n\")) end\nend\n```\n\n```sh\nherbert run handoff.herb\n```\n\n```console\n> first\n```\n\n```sh\nherbert run handoff.herb\n```\n\n```console\n> second\n```\n", "planted: lost note", "shift_notes.txt does not hold every saved note")
+end
+
+func main():
+    let args = linux.arguments()
+    let argc = linux.argument_count(args)
+    if argc != 5 and argc != 6:
+        do learn_die("usage: learn HERBERT COMPILER ROOT UNDER [XVFB] (absolute paths)")
+    end
+    let xvfb = "/usr/bin/Xvfb"
+    if argc == 6: xvfb = linux.argument(args, 5) end
+    let own = folder.own(linux.argument(args, 4), "herbert-learn")
+    if own.0 != 0: do learn_die("cannot make a folder to work in") end
+    let work = own.1
+    let root = linux.argument(args, 3)
+    let l = Learn(child.new(), work, concat(work, "/bin/herbert"), xvfb, 0, "", "", 0, 0)
+    for sub in ["/home", "/tmp", "/bin", "/bin/lib", "/practice"]:
+        do learn_make_folder(l, concat(work, sub))
+    end
+    do learn_copy_program(linux.argument(args, 1), concat(work, "/bin/herbert"))
+    do learn_copy_program(linux.argument(args, 2), concat(work, "/bin/compiler"))
+    for name in files.names(concat(root, "/lib")):
+        if text.ends(name, ".herb"):
+            do files.save(concat(work, "/bin/lib/", name), files.read(concat(root, "/lib/", name)))
+        end
+    end
+    let book = files.read(concat(root, "/docs/LEARN.md"))
+    do learn_run_book(l, book, concat(work, "/practice"), "docs/LEARN.md ", false)
+    do learn_planted(l)
+    do learn_stop_display(l)
+    do print(l.passed + l.failed, " book checks, ", l.passed, " gave their answers")
+    if l.failed != 0:
+        do print("what they left is in ", work)
+        do process_exit(1)
+    end
+    if folder.delete(own.3, linux.cstring(own.2)) != 0:
+        do learn_lost(l, "cannot remove the check's folder")
+    end
+end

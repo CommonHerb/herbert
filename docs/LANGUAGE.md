@@ -1,5 +1,7 @@
 # Herbert language guide
 
+New to programming? [Learn Herbert](LEARN.md) takes you from your first line to a working TV timing sheet.
+
 This is the practical guide to ordinary hosted Herbert on Linux/x86-64: what the compiler accepts, what it refuses and
 with which error, how a program reads and writes, and the known limits. Use the source and committed seed from this
 same checkout; the seed integrity pin lives in `bootstrap/seed/gen1.seed.sha256`. This guide is not a guarantee that

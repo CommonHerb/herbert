@@ -1,5 +1,7 @@
 # Herbert
 
+New to programming? [Learn Herbert](docs/LEARN.md) takes you from your first line to a working TV timing sheet.
+
 Herbert is a programming language that is fully its own. Its compiler is written in Herbert, rebuilds itself byte for
 byte from the committed seed (`bootstrap/seed/gen1.seed`), and writes finished x86-64 Linux programs by itself, with no
 assembler, linker, C library or foreign runtime. It is built to make programs that get used.

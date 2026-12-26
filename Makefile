@@ -200,6 +200,14 @@ uninstall:
 command: herbert $(BUILD)/command
 	@$(BUILD)/command "$(CURDIR)/$(BUILD)/herbert" "$(CURDIR)/$(BUILD)/compiler" "$(CURDIR)" "$$(command -v $(MAKE_COMMAND))" "$${TMPDIR:-/tmp}"
 
+# The beginner's book's checks, written in Herbert (checks/learn.herb): every
+# named box, command, result, refusal, conversation and drawn page in
+# docs/LEARN.md, run in order on a private terminal and a hidden display (Xvfb),
+# in a folder it makes under the one given here and removes when every check passes.
+.PHONY: learn
+learn: herbert $(BUILD)/learn
+	@$(BUILD)/learn "$(CURDIR)/$(BUILD)/herbert" "$(CURDIR)/$(BUILD)/compiler" "$(CURDIR)" "$${TMPDIR:-/tmp}"
+
 # The compiler's command-line checks, written in Herbert (checks/cli.herb).
 # The committed seed builds the check and the runner. The check starts the
 # compiler (a copy of the seed, or COMPILER=/absolute/path) itself, in each
@@ -326,6 +334,7 @@ seed-stand-in_SOURCES := lib/linux.herb lib/text.herb checks/seed_stand_in.herb
 cli_SOURCES := lib/linux.herb lib/text.herb lib/folder.herb checks/cli.herb
 herbert_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb tools/herbert.herb
 command_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb lib/fault.herb checks/herbert.herb
+learn_SOURCES := lib/linux.herb lib/text.herb lib/sha256.herb lib/files.herb lib/folder.herb lib/child.herb lib/stage.herb checks/learn.herb
 helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb lib/fault.herb checks/helper.herb
 .PHONY: first-steps maze notes scope scope-helper knock $(EVERYDAY_APPS) hosted-apps
 first-steps: $(BUILD)/first-steps
@@ -355,10 +364,11 @@ $(BUILD)/cli: $(cli_SOURCES)
 $(BUILD)/helper: $(helper_SOURCES)
 $(BUILD)/herbert: $(herbert_SOURCES)
 $(BUILD)/command: $(command_SOURCES)
+$(BUILD)/learn: $(learn_SOURCES)
 $(BUILD)/scans: $(scans_SOURCES)
 $(BUILD)/core-text: $(core-text_SOURCES)
 $(SCANNER): $(scan_SOURCES)
-$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/herbert $(BUILD)/command $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
+$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/herbert $(BUILD)/command $(BUILD)/learn $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
 	@cd bootstrap/seed && sha256sum -c gen1.seed.sha256
 	@set -eu; \
 	  mkdir -p $@-work; \
@@ -457,7 +467,7 @@ reseed: compiler-source-check $(BUILD)/reseed $(BUILD)/run
 	@$(BUILD)/reseed "$(CURDIR)" "$(CURDIR)/$(BUILD)/run" "$${TMPDIR:-/tmp}" $(addprefix $(CURDIR)/,$(filter-out checks/rebuild.cases,$(ANSWERS)))
 
 # Every check but make stress, all written in Herbert; VERIFYING.md says what each holds.
-verify-local: check answers stress-part cli command hands seeds helper player
+verify-local: check answers stress-part cli command learn hands seeds helper player
 
 clean:
 	rm -rf $(BUILD)
