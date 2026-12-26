@@ -1,0 +1,423 @@
+-- Pictures in memory. The first four bytes are the red, green, blue and
+-- alpha of the top left pixel. Rows follow one another with no gap.
+
+use linux, text
+
+record Canvas:
+    width: int
+    height: int
+    pixels: buffer
+end
+
+func channel(n):
+    if n < 0: return 0 end
+    if n > 255: return 255 end
+    return n
+end
+
+func rgba(r, g, b, a):
+    return (channel(r) << 24) | (channel(g) << 16) | (channel(b) << 8) | channel(a)
+end
+
+func rgb(r, g, b): return rgba(r, g, b, 255) end
+func red(color): return (color >> 24) & 255 end
+func green(color): return (color >> 16) & 255 end
+func blue(color): return (color >> 8) & 255 end
+func alpha(color): return color & 255 end
+
+-- Source over, with straight (unmultiplied) channels. Weight both colors
+-- before rounding, and divide by the alpha that will actually be stored.
+func mixed(u, o, back, front, total):
+    return floor((o * front + u * back + floor(total / 2)) / total)
+end
+
+func blend(under, over):
+    let a = alpha(over)
+    if a == 255: return over & 4294967295 end
+    if a == 0: return under & 4294967295 end
+    let back = alpha(under) * (255 - a)
+    let front = a * 255
+    let opacity = a + floor((back + 127) / 255)
+    let total = opacity * 255
+    return rgba(mixed(red(under), red(over), back, front, total),
+                mixed(green(under), green(over), back, front, total),
+                mixed(blue(under), blue(over), back, front, total), opacity)
+end
+
+func dimensions(width, height):
+    if width < 1 or height < 1: do stop("canvas.new: width and height must be at least 1") end
+    if width > 16384 or height > 16384 or width * height > 67108864: do stop("canvas.new: picture is too large") end
+end
+
+func new(width, height, bg):
+    do dimensions(width, height)
+    let c = Canvas(width, height, linux.bytes(width * height * 4))
+    if bg != 0: do clear(c, bg) end
+    return c
+end
+
+func inside(c, x, y): return x >= 0 and x < c.width and y >= 0 and y < c.height end
+
+func at(c, x, y):
+    if not inside(c, x, y): return 0 end
+    let i = (y * c.width + x) * 4
+    let b = c.pixels
+    return (buffer_get(b, i) << 24) | (buffer_get(b, i + 1) << 16) | (buffer_get(b, i + 2) << 8) | buffer_get(b, i + 3)
+end
+
+func put(c, x, y, color):
+    if not inside(c, x, y): return end
+    let i = (y * c.width + x) * 4
+    do buffer_set(c.pixels, i, red(color))
+    do buffer_set(c.pixels, i + 1, green(color))
+    do buffer_set(c.pixels, i + 2, blue(color))
+    do buffer_set(c.pixels, i + 3, alpha(color))
+end
+
+func paint(c, x, y, color):
+    if alpha(color) == 0: return end
+    if alpha(color) != 255: color = blend(at(c, x, y), color) end
+    do put(c, x, y, color)
+end
+
+func clear(c, color):
+    do put(c, 0, 0, color)
+    let filled = 4
+    let size = buffer_length(c.pixels)
+    while filled < size:
+        let take = min(filled, size - filled)
+        do buffer_copy(c.pixels, filled, c.pixels, 0, take)
+        filled = filled + take
+    end
+end
+
+-- Clip before adding a span to its start, even for a very large span.
+func clipped(start, size, limit):
+    if size <= 0 or start >= limit or start <= -size: return (0, 0) end
+    if start < 0: return (0, min(start + size, limit)) end
+    return (start, start + min(size, limit - start))
+end
+
+func rect(c, x, y, w, h, color):
+    let left, right = clipped(x, w, c.width)
+    let top, bottom = clipped(y, h, c.height)
+    for row in top until bottom:
+        for col in left until right: do paint(c, col, row, color) end
+    end
+end
+
+func frame(c, x, y, w, h, thickness, color):
+    if thickness <= 0 or w <= 0 or h <= 0: return end
+    if thickness >= w - thickness or thickness >= h - thickness:
+        do rect(c, x, y, w, h, color)
+        return
+    end
+    do rect(c, x, y, w, thickness, color)
+    do rect(c, x, y + h - thickness, w, thickness, color)
+    let middle = h - 2 * thickness
+    do rect(c, x, y + thickness, thickness, middle, color)
+    do rect(c, x + w - thickness, y + thickness, thickness, middle, color)
+end
+
+-- Bresenham. Step along the longer side. Start with the error that would
+-- have accumulated in the part before the picture, so clipping keeps ties.
+func line(c, x0, y0, x1, y1, color):
+    if x0 == x1 and y0 == y1:
+        do paint(c, x0, y0, color)
+        return
+    end
+    if abs(x1 - x0) >= abs(y1 - y0):
+        do stroke(c, x0, y0, x1, y1, c.width, false, color)
+    else:
+        do stroke(c, y0, x0, y1, x1, c.height, true, color)
+    end
+end
+
+func stroke(c, x, y, end_x, end_y, limit, steep, color):
+    let run = abs(end_x - x)
+    let rise = abs(end_y - y)
+    let step = 1
+    let across = 1
+    if end_y < y: across = -1 end
+    let first = max(0, -x)
+    let last = min(run, limit - 1 - x)
+    if end_x < x:
+        step = -1
+        first = max(0, x - limit + 1)
+        last = min(run, x)
+    end
+    if first > last: return end
+    let q = 0
+    let error = 0
+    for k in 0 until 62:
+        q = q * 2
+        error = error * 2
+        if ((first >> (61 - k)) & 1) == 1: error = error + rise end
+        while error >= run:
+            error = error - run
+            q = q + 1
+        end
+    end
+    error = error + floor(run / 2)
+    if error >= run:
+        error = error - run
+        q = q + 1
+    end
+    y = y + across * q
+    x = x + step * first
+    for i in first until last + 1:
+        if steep: do paint(c, y, x, color) else: do paint(c, x, y, color) end
+        x = x + step
+        error = error + rise
+        if error >= run:
+            error = error - run
+            y = y + across
+        end
+    end
+end
+
+func circle(c, cx, cy, radius, color):
+    if radius < 0 or cx < -radius or cy < -radius: return end
+    if (cx >= c.width and cx - c.width >= radius) or (cy >= c.height and cy - c.height >= radius): return end
+    let top = 0
+    if cy > radius: top = cy - radius end
+    let bottom = c.height
+    if c.height - 1 - cy > radius: bottom = cy + radius + 1 end
+    let left = 0
+    if cx > radius: left = cx - radius end
+    let right = c.width
+    if c.width - 1 - cx > radius: right = cx + radius + 1 end
+    for y in top until bottom:
+        let dy = abs(y - cy)
+        for x in left until right:
+            let dx = abs(x - cx)
+            let hit = true
+            if radius <= 2147483647:
+                hit = dx * dx + dy * dy <= radius * radius
+            else:
+                let p = radius - dy
+                if dx > p:
+                    let q = radius + dy
+                    let x1 = dx >> 30
+                    let x0 = dx & 1073741823
+                    let mx = 2 * x1 * x0
+                    let lx = x0 * x0 + ((mx & 1073741823) << 30)
+                    let hx = x1 * x1 + (mx >> 30) + (lx >> 60)
+                    lx = lx & 1152921504606846975
+                    let p1 = p >> 30
+                    let p0 = p & 1073741823
+                    let q1 = q >> 30
+                    let q0 = q & 1073741823
+                    let mw = p1 * q0 + p0 * q1
+                    let lw = p0 * q0 + ((mw & 1073741823) << 30)
+                    let hw = p1 * q1 + (mw >> 30) + (lw >> 60)
+                    lw = lw & 1152921504606846975
+                    hit = hx < hw or (hx == hw and lx <= lw)
+                end
+            end
+            if hit: do paint(c, x, y, color) end
+        end
+    end
+end
+
+func blit(dst, dx, dy, src):
+    let left, right = clipped(dx, src.width, dst.width)
+    let top, bottom = clipped(dy, src.height, dst.height)
+    if left == right or top == bottom: return end
+    if buffer_address(dst.pixels) == buffer_address(src.pixels):
+        let copy = new_buffer()
+        do text.add_span(copy, src.pixels, 0, buffer_length(src.pixels))
+        src = Canvas(src.width, src.height, copy)
+    end
+    for y in top until bottom:
+        for x in left until right: do paint(dst, x, y, at(src, x - dx, y - dy)) end
+    end
+end
+
+func crop(c, x, y, w, h):
+    let piece = new(w, h, 0)
+    let left, right = clipped(x, w, c.width)
+    let top, bottom = clipped(y, h, c.height)
+    if left == right: return piece end
+    for row in top until bottom:
+        let to = ((row - y) * w + left - x) * 4
+        do buffer_copy(piece.pixels, to, c.pixels, (row * c.width + left) * 4, (right - left) * 4)
+    end
+    return piece
+end
+
+func scale(c, width, height):
+    let result = new(width, height, 0)
+    for y in 0 until height:
+        let row = floor(y * c.height / height)
+        for x in 0 until width:
+            let col = floor(x * c.width / width)
+            do buffer_copy(result.pixels, (y * width + x) * 4, c.pixels, (row * c.width + col) * 4, 4)
+        end
+    end
+    return result
+end
+
+-- X11 ZPixmap on a little-endian display. Keep the red byte aside so the
+-- exchange works even with the same buffer on both sides.
+func exchange(out, pixels, size, spare):
+    let i = 0
+    while i < size:
+        let first = buffer_get(pixels, i)
+        do buffer_set(out, i, buffer_get(pixels, i + 2))
+        do buffer_set(out, i + 1, buffer_get(pixels, i + 1))
+        do buffer_set(out, i + 2, first)
+        do buffer_set(out, i + 3, spare)
+        i = i + 4
+    end
+end
+
+func to_x11(c, out):
+    let size = c.width * c.height * 4
+    if buffer_length(out) > size: do shorten(out, size) end
+    do buffer_fill(out, size - buffer_length(out), 0)
+    do exchange(out, c.pixels, size, 0)
+end
+
+func from_x11(pixels, width, height):
+    do dimensions(width, height)
+    let size = width * height * 4
+    if buffer_length(pixels) < size: do stop("canvas.from_x11: need four bytes per pixel") end
+    let c = new(width, height, 0)
+    do exchange(c.pixels, pixels, size, 255)
+    return c
+end
+
+func draw_text(c, s, x, y, scale, color):
+    if false: do stderr_write(s) end
+    if scale <= 0: return end
+    let pen = x
+    for ch in s:
+        if ch == '\r': continue end
+        if ch == '\n':
+            y = y + 9 * scale
+            pen = x
+            continue
+        end
+        let bits = glyph(ch)
+        for i in 0 until 35:
+            if get(bits, i) == '1':
+                do rect(c, pen + (i % 5) * scale, y + floor(i / 5) * scale, scale, scale, color)
+            end
+        end
+        pen = pen + 6 * scale
+    end
+end
+
+func text_width(s, scale):
+    if false: do stderr_write(s) end
+    if scale <= 0: return 0 end
+    let wide = 0
+    let n = 0
+    for ch in s:
+        if ch == '\r': continue end
+        if ch == '\n': n = 0 else: n = n + 1 end
+        wide = max(wide, n)
+    end
+    return max(0, wide * 6 - 1) * scale
+end
+
+-- The same five by seven dots as pixel_text, without needing X11.
+func glyph(ch):
+    if ch == 65: return "01110100011000111111100011000110001" end
+    if ch == 66: return "11110100011000111110100011000111110" end
+    if ch == 67: return "01111100001000010000100001000001111" end
+    if ch == 68: return "11110100011000110001100011000111110" end
+    if ch == 69: return "11111100001000011110100001000011111" end
+    if ch == 70: return "11111100001000011110100001000010000" end
+    if ch == 71: return "01111100001000010111100011000101111" end
+    if ch == 72: return "10001100011000111111100011000110001" end
+    if ch == 73: return "11111001000010000100001000010011111" end
+    if ch == 74: return "00111000100001000010100101001001100" end
+    if ch == 75: return "10001100101010011000101001001010001" end
+    if ch == 76: return "10000100001000010000100001000011111" end
+    if ch == 77: return "10001110111010110101100011000110001" end
+    if ch == 78: return "10001110011010110011100011000110001" end
+    if ch == 79: return "01110100011000110001100011000101110" end
+    if ch == 80: return "11110100011000111110100001000010000" end
+    if ch == 81: return "01110100011000110001101011001001101" end
+    if ch == 82: return "11110100011000111110101001001010001" end
+    if ch == 83: return "01111100001000001110000010000111110" end
+    if ch == 84: return "11111001000010000100001000010000100" end
+    if ch == 85: return "10001100011000110001100011000101110" end
+    if ch == 86: return "10001100011000110001100010101000100" end
+    if ch == 87: return "10001100011000110101101011101110001" end
+    if ch == 88: return "10001100010101000100010101000110001" end
+    if ch == 89: return "10001100010101000100001000010000100" end
+    if ch == 90: return "11111000010001000100010001000011111" end
+    if ch == 47: return "00001000100001000100010000100010000" end
+    if ch == 45: return "00000000000000011111000000000000000" end
+    if ch == 32: return "00000000000000000000000000000000000" end
+    if ch == 33: return "00100001000010000100001000000000100" end
+    if ch == 34: return "01010010100101000000000000000000000" end
+    if ch == 35: return "01010111110101001010111110101000000" end
+    if ch == 36: return "00100011111010001110001011111000100" end
+    if ch == 37: return "11001110100010001000101100011000000" end
+    if ch == 38: return "01100100101010001000101011001001101" end
+    if ch == 39: return "00100001000100000000000000000000000" end
+    if ch == 40: return "00010001000100001000010000010000010" end
+    if ch == 41: return "01000001000001000010000100010001000" end
+    if ch == 42: return "00000101010111011111011101010100000" end
+    if ch == 43: return "00000001000010011111001000010000000" end
+    if ch == 44: return "00000000000000000000001000010001000" end
+    if ch == 46: return "00000000000000000000000000011000110" end
+    if ch == 48: return "01110100011001110101110011000101110" end
+    if ch == 49: return "00100011000010000100001000010001110" end
+    if ch == 50: return "01110100010000100010001000100011111" end
+    if ch == 51: return "11110000010000101110000010000111110" end
+    if ch == 52: return "00010001100101010010111110001000010" end
+    if ch == 53: return "11111100001000011110000010000111110" end
+    if ch == 54: return "00110010001000011110100011000101110" end
+    if ch == 55: return "11111000010001000100010000100001000" end
+    if ch == 56: return "01110100011000101110100011000101110" end
+    if ch == 57: return "01110100011000101111000010001001100" end
+    if ch == 58: return "00000001100011000000001100011000000" end
+    if ch == 59: return "00000001100011000000001000010001000" end
+    if ch == 60: return "00010001000100010000010000010000010" end
+    if ch == 61: return "00000000001111100000111110000000000" end
+    if ch == 62: return "01000001000001000001000100010001000" end
+    if ch == 63: return "01110100010000100010001000000000100" end
+    if ch == 64: return "01110100011011110101101111000001110" end
+    if ch == 91: return "01110010000100001000010000100001110" end
+    if ch == 92: return "10000010000010000010000010000000000" end
+    if ch == 93: return "01110000100001000010000100001001110" end
+    if ch == 94: return "00100010101000100000000000000000000" end
+    if ch == 95: return "00000000000000000000000000000011111" end
+    if ch == 96: return "01000001000000000000000000000000000" end
+    if ch == 97: return "00000000000111000001011111000101111" end
+    if ch == 98: return "10000100001111010001100011000111110" end
+    if ch == 99: return "00000000000111110000100001000001111" end
+    if ch == 100: return "00001000010111110001100011000101111" end
+    if ch == 101: return "00000000000111010001111111000001111" end
+    if ch == 102: return "00110010010100011100010000100001000" end
+    if ch == 103: return "00000011111000110001011110000101110" end
+    if ch == 104: return "10000100001111010001100011000110001" end
+    if ch == 105: return "00100000000110000100001000010001110" end
+    if ch == 106: return "00010000000011000010000101001001100" end
+    if ch == 107: return "10000100001001010100110001010010010" end
+    if ch == 108: return "01100001000010000100001000010001110" end
+    if ch == 109: return "00000000001101010101101011010110101" end
+    if ch == 110: return "00000000001111010001100011000110001" end
+    if ch == 111: return "00000000000111010001100011000101110" end
+    if ch == 112: return "00000111101000110001111101000010000" end
+    if ch == 113: return "00000011111000110001011110000100001" end
+    if ch == 114: return "00000000001011011001100001000010000" end
+    if ch == 115: return "00000000000111110000011100000111110" end
+    if ch == 116: return "01000010001110001000010000100100110" end
+    if ch == 117: return "00000000001000110001100011000101111" end
+    if ch == 118: return "00000000001000110001100010101000100" end
+    if ch == 119: return "00000000001000110001101011010101010" end
+    if ch == 120: return "00000000001000101010001000101010001" end
+    if ch == 121: return "00000100011000110001011110000101110" end
+    if ch == 122: return "00000000001111100010001000100011111" end
+    if ch == 123: return "00010001000010001000001000010000010" end
+    if ch == 124: return "00100001000010000100001000010000100" end
+    if ch == 125: return "01000001000010000010001000010001000" end
+    if ch == 126: return "00000000000100110110000000000000000" end
+    return "11111100011010110101101011000111111"
+end
