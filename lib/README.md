@@ -47,6 +47,11 @@ chance, in calls that stop by themselves and say why.
 - `json.herb`: JSON, the format feeds and web services speak, [tabled below](#jsonherb): a file or a text read whole and
   asked by paths (`"items.0.title"`), put into, and written. For bad input `json.try` gives a
   reason and lets the program go on. Requires `linux.herb`, `text.herb` and `files.herb`. Used by feedsheet and weather.
+- [`canvas.herb`](#canvasherb) draws pixels, shapes and letters, cuts out or resizes a picture, and
+  exchanges pixels with X11. It needs `linux.herb` and `text.herb`.
+- [`png.herb`](#pngherb) reads and saves PNG pictures using `canvas`, `files` and `inflate`.
+  See [chart](../examples/chart.md) for a spreadsheet turned into a picture.
+  `make program SOURCE=examples/chart.herb SUPPORT=pictures` includes the everyday and picture libraries.
 - [`web.herb`](#webherb) fetches pages and JSON over HTTPS or HTTP. Use `web.page` and `web.page_json`
   for a single request, or keep a `web.new()` client to reuse its buffers. See [weather](../examples/weather.md)
   and [feedsheet](../examples/feedsheet.md).
@@ -1522,6 +1527,89 @@ Linux gives them.
 
 The other functions (`figures.stat_byte`, `figures.mem_byte`, `figures.feed`, `figures.read`, ...) are the
 scanner's internal steps.
+
+### canvas.herb
+
+Draw in memory, without opening a window. Coordinates are whole pixels from the top left.
+`x` grows to the right, `y` down. A `canvas.Canvas` has `width` and `height` and a `pixels`
+buffer. Each row follows the one above it. At `(y * c.width + x) * 4` are four bytes,
+red, green, blue and alpha. Keep the channels as they are even when the pixel is clear.
+
+Each side must be from 1 to 16,384 pixels, with at most 67,108,864 pixels in all.
+Making, cutting out, resizing or importing a picture of any other size stops the program.
+Drawing outside the picture does nothing. Drawing a color over another lets the one
+underneath show through according to the new one's alpha. A color with alpha 255
+covers it entirely. One with alpha 0 leaves it as it was.
+
+```herbert
+use canvas, png
+
+func main():
+    let paper = canvas.new(240, 80, canvas.rgb(248, 250, 252))
+    let ink = canvas.rgb(24, 43, 67)
+    do canvas.circle(paper, 40, 40, 24, canvas.rgb(24, 159, 154))
+    do canvas.draw_text(paper, "Ready", 84, 26, 4, ink)
+    do png.save("ready.png", paper)
+end
+```
+
+| Function | Gives |
+| --- | --- |
+| `canvas.rgba(r, g, b, a)` | one whole number with red in the high byte and alpha in the low byte. A channel below 0 becomes 0 and one above 255 becomes 255 |
+| `canvas.rgb(r, g, b)` | the same with alpha 255 |
+| `canvas.red(color)`, `canvas.green(color)`, `canvas.blue(color)`, `canvas.alpha(color)` | the named channel, 0 to 255 |
+| `canvas.blend(under, over)` | the color of `over` drawn over `under`, including the resulting alpha |
+| `canvas.new(width, height, bg)` | a new picture filled with `bg`. Use 0 for clear black |
+| `canvas.at(c, x, y)` | the color there, or 0 outside |
+| `canvas.put(c, x, y, color)` | nothing. Replaces the pixel, alpha and all |
+| `canvas.paint(c, x, y, color)` | nothing. Draws over the pixel |
+| `canvas.clear(c, color)` | nothing. Replaces every pixel with `color` |
+| `canvas.rect(c, x, y, w, h, color)` | nothing. Fills a rectangle `w` across and `h` down, starting at `(x, y)` |
+| `canvas.frame(c, x, y, w, h, thickness, color)` | nothing. Draws the border inside the rectangle, the corners once. When the sides meet, fills the rectangle. A width, height or thickness of 0 or less draws nothing |
+| `canvas.line(c, x0, y0, x1, y1, color)` | nothing. Draws a line one pixel wide, including both ends |
+| `canvas.circle(c, cx, cy, radius, color)` | nothing. Fills the disc about `(cx, cy)`, one pixel at radius 0 and none below 0 |
+| `canvas.blit(dst, dx, dy, src)` | nothing. Draws `src` over `dst` starting at `(dx, dy)`. A picture drawn over itself is copied first |
+| `canvas.crop(c, x, y, w, h)` | a new picture of that rectangle, clear black where it runs off the edge |
+| `canvas.scale(c, width, height)` | a new picture of this size, taking the nearest pixel with no mixing |
+| `canvas.to_x11(c, out)` | nothing. Resizes the buffer `out` for a 32-bit little-endian X11 `ZPixmap` and fills it with blue, green, red and a zero for each pixel. Alpha is dropped. Use a separate buffer to keep the original |
+| `canvas.from_x11(pixels, width, height)` | a new opaque picture from those bytes. Stops if the buffer is short |
+| `canvas.draw_text(c, s, x, y, scale, color)` | nothing. Draws five by seven dots per printed ASCII byte, a box for other bytes. Each dot is a square of `scale` pixels to a side, each advance six dots. A newline starts nine dots down at the original `x`. A carriage return does nothing |
+| `canvas.text_width(s, scale)` | the widest line in pixels, leaving off the final gap. Empty lines take 0. A scale of 0 or less gives 0 and draws nothing |
+
+### png.herb
+
+Read and write PNG files as [pictures](#canvasherb). A path here is a text. For a program
+that must keep going on a bad file, take the two answers apart and check `why` first.
+
+```herbert
+let picture, why = png.read("map.png")
+if why != "":
+    do print(why)
+    return
+end
+do print(picture.width, " by ", picture.height)
+```
+
+| Function | Gives |
+| --- | --- |
+| `png.encode(c)` | a new buffer holding a complete PNG. Opaque pictures use eight bits each of red, green and blue. Others keep eight bits of alpha too |
+| `png.decode(bytes)` | a picture and `""` from a complete PNG buffer, or a clear 1 by 1 picture and a one-line reason |
+| `png.read(path)` | the same pair from a regular file of at most 256 MiB. A reason for failure names the file |
+| `png.must_read(path)` | the picture alone. Stops with the reason on failure |
+| `png.save(path, c)` | nothing. Writes the PNG in one step as `files.save` does and stops on trouble |
+| `png.try_save(path, c)` | `""` on success, or the reason the save failed, as with `files.try_save` |
+
+The reader takes all the gray, palette, RGB and alpha layouts of RFC 2083, including
+packed samples, 16-bit samples, transparency keys and Adam7 interlacing. It checks
+chunk order and checksums, unpacks exactly the rows the header calls for, and
+refuses bytes after the end. The [canvas limits](#canvasherb) apply, with at most
+256 MiB of sample bytes before conversion, apart from the filter bytes. Each chunk
+can hold at most 256 MiB too. The picture keeps the colors and transparency at eight
+bits per channel. Other information such as comments and color profiles is skipped.
+
+The writer tries five ways to filter each row, then packs the rows with a 32 KiB
+window and fixed Huffman codes. Leave room in memory for the picture, the rows
+and the packed file together. Saving also makes a text of the file's bytes.
 
 ### web.herb
 
