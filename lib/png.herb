@@ -1,0 +1,312 @@
+-- PNG (RFC 2083). A file is a row of chunks. All the IDAT chunks together
+-- hold one zlib stream, with one predictor byte before each row of pixels.
+
+use canvas, files, inflate, linux, text
+
+constant signature = "\x89PNG\x0d\n\x1a\n"
+constant most_bytes = 268435456
+
+func big16(b, i): return buffer_get(b, i) * 256 + buffer_get(b, i + 1) end
+func big32(b, i): return big16(b, i) * 65536 + big16(b, i + 2) end
+
+-- Each pass is a smaller picture with its own row boundaries and filters.
+record Pass:
+    x: int
+    y: int
+    dx: int
+    dy: int
+    width: int
+    height: int
+    row_bytes: int
+end
+
+record Picture:
+    width: int
+    height: int
+    kind: int
+    depth: int
+    bits: int
+    passes: array(Pass)
+    expected: int
+    palette: array(int)
+    key_r: int
+    key_g: int
+    key_b: int
+    data: buffer
+end
+
+func pass(p, x, y, dx, dy):
+    if p.width <= x or p.height <= y: return end
+    let w = floor((p.width - x + dx - 1) / dx)
+    let h = floor((p.height - y + dy - 1) / dy)
+    let bytes = floor((w * p.bits + 7) / 8)
+    do add(p.passes, Pass(x, y, dx, dy, w, h, bytes))
+    p.expected = p.expected + h * (bytes + 1)
+end
+
+-- Bits per pixel, or zero for a combination the standard does not allow.
+func pixel_bits(kind, depth):
+    if depth != 1 and depth != 2 and depth != 4 and depth != 8 and depth != 16: return 0 end
+    if kind == 0 or (kind == 3 and depth <= 8): return depth end
+    if depth < 8: return 0 end
+    if kind == 2: return 3 * depth end
+    if kind == 4: return 2 * depth end
+    if kind == 6: return 4 * depth end
+    return 0
+end
+
+func header(p, b, at, size):
+    if size != 13: return "IHDR must hold 13 bytes" end
+    p.width = big32(b, at)
+    p.height = big32(b, at + 4)
+    if p.width == 0 or p.height == 0: return "width and height must be at least 1" end
+    if p.width > 16384 or p.height > 16384 or p.width * p.height > 67108864: return "picture is too large" end
+    p.depth = buffer_get(b, at + 8)
+    p.kind = buffer_get(b, at + 9)
+    p.bits = pixel_bits(p.kind, p.depth)
+    if p.bits == 0: return "invalid PNG color type or bit depth" end
+    if buffer_get(b, at + 10) != 0: return "unknown PNG compression method" end
+    if buffer_get(b, at + 11) != 0: return "unknown PNG filter method" end
+    let method = buffer_get(b, at + 12)
+    if method == 0:
+        do pass(p, 0, 0, 1, 1)
+    elif method == 1:
+        do pass(p, 0, 0, 8, 8)
+        do pass(p, 4, 0, 8, 8)
+        do pass(p, 0, 4, 4, 8)
+        do pass(p, 2, 0, 4, 4)
+        do pass(p, 0, 2, 2, 4)
+        do pass(p, 1, 0, 2, 2)
+        do pass(p, 0, 1, 1, 2)
+    else:
+        return "unknown PNG interlace method"
+    end
+    -- The limit counts the samples. Allow one extra filter byte per row.
+    let samples = 0
+    for part in p.passes: samples = samples + part.height * part.row_bytes end
+    if samples > most_bytes: return "picture is too large" end
+    return ""
+end
+
+func palette(p, b, at, size):
+    if p.kind == 0 or p.kind == 4: return "a gray picture cannot have PLTE" end
+    if size < 3 or size > 768 or size % 3 != 0: return "invalid PLTE size" end
+    if p.kind == 3 and size > 3 * (1 << p.depth): return "too many colors in PLTE" end
+    let i = at
+    while i < at + size:
+        do add(p.palette, canvas.rgb(buffer_get(b, i), buffer_get(b, i + 1), buffer_get(b, i + 2)))
+        i = i + 3
+    end
+    return ""
+end
+
+func transparency(p, b, at, size):
+    if p.kind == 3:
+        if count(p.palette) == 0: return "tRNS must follow PLTE" end
+        if size > count(p.palette): return "more entries in tRNS than in PLTE" end
+        for i in 0 until size: do set(p.palette, i, get(p.palette, i) - 255 + buffer_get(b, at + i)) end
+    elif p.kind == 0:
+        if size != 2: return "tRNS needs one gray sample" end
+        p.key_r = big16(b, at) & ((1 << p.depth) - 1)
+    elif p.kind == 2:
+        if size != 6: return "tRNS needs three color samples" end
+        let mask = (1 << p.depth) - 1
+        p.key_r = big16(b, at) & mask
+        p.key_g = big16(b, at + 2) & mask
+        p.key_b = big16(b, at + 4) & mask
+    else:
+        return "a picture with alpha cannot have tRNS"
+    end
+    return ""
+end
+
+func chunks(p, z, b):
+    let total = buffer_length(b)
+    if not text.starts(b, 0, total, signature): return "not a PNG file" end
+    let pos = 8
+    let keyed = false
+    let started = false
+    let ended = false
+    while pos < total:
+        if total - pos < 12: return "incomplete PNG chunk" end
+        let size = big32(b, pos)
+        if size > most_bytes or size > total - pos - 12: return "invalid PNG chunk size" end
+        let name = pos + 4
+        let at = pos + 8
+        let next = at + size
+        for i in name until at:
+            let ch = buffer_get(b, i) | 32
+            if ch < 'a' or ch > 'z': return "invalid PNG chunk name" end
+        end
+        if inflate.crc(z, b, name, next) != big32(b, next): return "chunk CRC does not match" end
+        if text.starts(b, name, at, "IHDR"):
+            if pos != 8: return "more than one IHDR" end
+            let why = header(p, b, at, size)
+            if why != "": return why end
+        elif pos == 8:
+            return "IHDR must come first"
+        elif text.starts(b, name, at, "IDAT"):
+            if ended: return "IDAT chunks must stay together" end
+            if p.kind == 3 and count(p.palette) == 0: return "missing PLTE before IDAT" end
+            started = true
+            do text.add_span(p.data, b, at, size)
+        elif text.starts(b, name, at, "IEND"):
+            if size != 0: return "IEND must be empty" end
+            if not started: return "missing IDAT" end
+            if next + 4 != total: return "bytes follow IEND" end
+            return ""
+        elif text.starts(b, name, at, "PLTE"):
+            if count(p.palette) != 0 or started or keyed: return "duplicate or misplaced PLTE" end
+            let why = palette(p, b, at, size)
+            if why != "": return why end
+        elif text.starts(b, name, at, "tRNS"):
+            if keyed or started: return "duplicate or misplaced tRNS" end
+            let why = transparency(p, b, at, size)
+            if why != "": return why end
+            keyed = true
+        elif (buffer_get(b, name) & 32) == 0:
+            return "unknown critical PNG chunk"
+        elif started:
+            ended = true
+        end
+        pos = next + 4
+    end
+    return "missing IEND"
+end
+
+-- Both directions predict a byte from the one to its left, the one above
+-- it, and the one above and to the left. Ties in Paeth go to the first.
+func predict(filter, a, b, c):
+    if filter == 0: return 0 end
+    if filter == 1: return a end
+    if filter == 2: return b end
+    if filter == 3: return floor((a + b) / 2) end
+    let pa = abs(b - c)
+    let pb = abs(a - c)
+    let pc = abs(a + b - 2 * c)
+    if pa <= pb and pa <= pc: return a end
+    if pb <= pc: return b end
+    return c
+end
+
+-- Undo a row in place. The row above, if any, has already been restored.
+func restore(raw, at, size, stride, first, filter):
+    let a = 0
+    let b = 0
+    let c = 0
+    for i in at until at + size:
+        if i >= at + stride: a = buffer_get(raw, i - stride) end
+        if not first:
+            let above = i - size - 1
+            b = buffer_get(raw, above)
+            if i >= at + stride: c = buffer_get(raw, above - stride) end
+        end
+        do buffer_set(raw, i, (buffer_get(raw, i) + predict(filter, a, b, c)) & 255)
+    end
+end
+
+func sample(raw, row, n, depth):
+    if depth == 8: return buffer_get(raw, row + n) end
+    if depth == 16: return big16(raw, row + 2 * n) end
+    let bit = n * depth
+    let byte = buffer_get(raw, row + floor(bit / 8))
+    return (byte >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
+end
+
+func eight(v, depth):
+    if depth == 8: return v end
+    if depth == 16: return floor((v * 255 + 32895) / 65535) end
+    return v * floor(255 / ((1 << depth) - 1))
+end
+
+-- Compare the transparency key before reducing samples to eight bits.
+-- A missing palette entry gives -1, outside the range of packed colors.
+func pixel(p, raw, row, col):
+    let d = p.depth
+    let n = col * floor(p.bits / d)
+    let r = sample(raw, row, n, d)
+    if p.kind == 3:
+        if r >= count(p.palette): return -1 end
+        return get(p.palette, r)
+    end
+    let a = 255
+    if p.kind == 0 or p.kind == 4:
+        if r == p.key_r: a = 0 end
+        if p.kind == 4: a = eight(sample(raw, row, n + 1, d), d) end
+        let gray = eight(r, d)
+        return canvas.rgba(gray, gray, gray, a)
+    end
+    let g = sample(raw, row, n + 1, d)
+    let b = sample(raw, row, n + 2, d)
+    if r == p.key_r and g == p.key_g and b == p.key_b: a = 0 end
+    if p.kind == 6: a = eight(sample(raw, row, n + 3, d), d) end
+    return canvas.rgba(eight(r, d), eight(g, d), eight(b, d), a)
+end
+
+func failure(why): return (canvas.new(1, 1, 0), why) end
+
+func decode(bytes):
+    let p = Picture(0, 0, 0, 0, 0, new_array(Pass), 0, new_array(int), -1, -1, -1, new_buffer())
+    let z = inflate.new()
+    let why = chunks(p, z, bytes)
+    if why != "": return failure(why) end
+    let raw = new_buffer()
+    let code = inflate.zlib(z, p.data, 0, buffer_length(p.data), raw, p.expected)
+    if code != 0: return failure(inflate.why(z, code)) end
+    if buffer_length(raw) != p.expected: return failure("incomplete PNG scanlines") end
+    let c = canvas.new(p.width, p.height, 0)
+    let stride = max(1, floor(p.bits / 8))
+    let at = 0
+    for part in p.passes:
+        for y in 0 until part.height:
+            let filter = buffer_get(raw, at)
+            at = at + 1
+            if filter > 4: return failure("unknown PNG scanline filter") end
+            if filter != 0: do restore(raw, at, part.row_bytes, stride, y == 0, filter) end
+            for x in 0 until part.width:
+                let color = pixel(p, raw, at, x)
+                if color < 0: return failure("palette entry out of range") end
+                do canvas.put(c, part.x + x * part.dx, part.y + y * part.dy, color)
+            end
+            at = at + part.row_bytes
+        end
+    end
+    return (c, "")
+end
+
+-- The spare byte lets read_file_loop notice a file growing under it.
+func take(fd):
+    let facts = linux.bytes(144)
+    let status = linux.fstat(fd, facts)
+    if status != 0: return (new_buffer(), files.reason(status)) end
+    if files.facts_kind(facts) != linux.s_ifreg(): return (new_buffer(), "it is not a regular file") end
+    let size = files.size(facts)
+    if size < 0 or size > most_bytes: return (new_buffer(), "the file is too large") end
+    let b = linux.bytes(size + 1)
+    let error, used = linux.read_file_loop(fd, b, 0, size)
+    if error != 0: return (b, files.reason(error)) end
+    do shorten(b, used)
+    return (b, "")
+end
+
+func read(path):
+    if false: do stderr_write(path) end
+    let trouble = files.unfit("read", path)
+    if trouble != "": return failure(trouble) end
+    let fd = linux.open(linux.cstring(path), linux.o_cloexec() + linux.o_nonblock(), 0)
+    if linux.is_error(fd): return failure(files.cannot("read", path, files.reason(fd))) end
+    let b, why = take(fd)
+    let closed = linux.close(fd)
+    if why != "": return failure(files.cannot("read", path, why)) end
+    if closed != 0: return failure(files.cannot("read", path, files.reason(closed))) end
+    let c, damage = decode(b)
+    if damage != "": return (c, files.cannot("read", path, damage)) end
+    return (c, "")
+end
+
+func must_read(path):
+    if false: do stderr_write(path) end
+    let c, why = read(path)
+    if why != "": do linux.fail(why) end
+    return c
+end
