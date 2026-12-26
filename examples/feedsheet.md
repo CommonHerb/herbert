@@ -5,6 +5,7 @@ how many words it has, and its address.
 
 ```sh
 make feedsheet
+./build/feedsheet https://www.jsonfeed.org/feed.json > live.csv
 ./build/feedsheet examples/feed.json > stories.csv
 ```
 
@@ -17,11 +18,18 @@ date,time,title,words,address
 ,,"The zoo's new cub, now in its second week, is “doing fine”",,https://news.example/1043
 ```
 
-It reads a file in the form of JSON Feed ([jsonfeed.org](https://www.jsonfeed.org/)), saved from the web beforehand:
-Herbert does not fetch pages yet. The feed says `2026-12-23T03:30:00+00:00`, and the table 10:30 in the evening before.
+Give it a [JSON Feed](https://www.jsonfeed.org/) address beginning with `https://` or `http://`, or the name
+of a saved file. For RSS or Atom, see [headlines](headlines.md) and [feeds.page](../lib/README.md#feedsherb).
+A download has 30 seconds, including time to read the JSON. A failure names the address and says why.
+Only HTTPS checks the site's identity and encrypts the connection.
+
+The feed says `2026-12-23T03:30:00+00:00`, and the table 10:30 in the evening before.
 In a title or an address, a line break or a control is written out, as `\n` or `\x1b`.
 What a story leaves out, or gives as `null`, is an empty cell. A feed that is not JSON ends the program with the line and
 the column, and one without `items` with what it has instead.
 
-`feedsheet.herb` is 23 lines of code on [the everyday library](../lib/README.md#the-everyday-library). `make player` holds
-it to the table above.
+The titles and addresses come from the feed. Import these columns as text in a spreadsheet so that a
+title cannot be treated as a formula.
+
+See [web.page_json](../lib/README.md#webherb) for how the program fetches the feed.
+`make player` holds the saved example to the table above.

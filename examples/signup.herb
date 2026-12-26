@@ -1,0 +1,89 @@
+use csv, files, linux, program, server, text
+
+-- signup: a sign-up sheet that people fill in on their phones, and that a spreadsheet opens.
+--   signup SIGNUPS.csv PORT DAY [DAY ...]
+--   signup christmas.csv 8080 Thursday Friday Saturday
+-- Who signs up gives a name, ticks the days and may leave a note; each day ticked is a row of the file.
+-- examples/signup.md is the guide.
+
+-- Anybody on the network can send a form, with anything in it: so a name, a note and the sheet have their limits, only the
+-- days that were asked for count, and each once.
+func most_rows(): return 500 end
+
+-- s as a cell of the sheet: on one line, its first `most` letters. A spreadsheet works out what begins with = + - or @,
+-- and a stranger's words are not for it to work out: with a ' in front they are only words.
+func cell(s, most):
+    let b = new_buffer()
+    for c in s:
+        if c < 32 or c == 127: do append(b, ' ') else: do append(b, c) end
+    end
+    s = text.first(text.trim(freeze(b)), most)
+    if s != "" and has("=+-@", slice(s, 0, 1)): return concat("'", s) end
+    return s
+end
+
+func make_page(b, days, table, wrong):
+    do shorten(b, 0)
+    do extend(b, "<title>Sign up</title><style>body{font:18px sans-serif}input,button{font-size:18px}</style><h1>Sign up</h1>\n<p>", wrong, "</p>\n<form method=\"post\" action=\"/sign\"><p>Name <input name=\"name\"></p>\n")
+    for day in days:
+        do extend(b, "<p><label><input type=\"checkbox\" name=\"day\" value=\"")
+        do server.add_shown(b, day)
+        do extend(b, "\"> ")
+        do server.add_shown(b, day)
+        do extend(b, "</label></p>\n")
+    end
+    do extend(b, "<p>Note <input name=\"note\"></p><button>Sign up</button></form>\n<table>")
+    for row in table.rows:
+        do extend(b, "<tr>")
+        for cell in row:
+            do extend(b, "<td>")
+            do server.add_shown(b, cell)
+            do extend(b, "</td>")
+        end
+        do extend(b, "</tr>\n")
+    end
+    do extend(b, "</table>\n")
+end
+
+func main():
+    let given = program.arguments()
+    if count(given) < 3: do program.usage("SIGNUPS.csv PORT DAY [DAY ...]") end
+    let path = get(given, 0)
+    let port = text.whole(get(given, 1))
+    let days = slice(given, 2, count(given))
+    let table = csv.of("day,name,note")
+    if files.there(path): table = csv.read(path) end
+    let s = server.open(port)
+    port = s.port
+    do print("open http://", server.address(s), ":", port, " on your phone")
+    do print("if it finds nothing: this computer's firewall must let port ", port, " in from the home network")
+    let b = linux.bytes(65536)
+    while true:
+        let visit = server.wait(s)
+        if visit.path == "/" and visit.method == "GET":
+            do make_page(b, days, table, server.shown(server.word(visit, "wrong")))
+            do server.page(s, b)
+        elif visit.path == "/sign" and visit.method == "POST":
+            let name = cell(server.word(visit, "name"), 80)
+            let note = cell(server.word(visit, "note"), 200)
+            let sent = server.words(visit, "day")
+            let ticked = new_array(string)
+            for day in days:
+                if has(sent, day): do add(ticked, day) end
+            end
+            if name == "" or count(ticked) == 0:
+                do server.go(s, "/?wrong=A+name+and+at+least+one+day,+please.")
+                continue
+            end
+            if count(table.rows) + count(ticked) > most_rows():
+                do server.go(s, "/?wrong=The+sheet+is+full.")
+                continue
+            end
+            for day in ticked: do add(table.rows, [day, name, note]) end
+            do csv.save(path, table)
+            do server.go(s, "/")
+        else:
+            do server.refuse(s, 404)
+        end
+    end
+end

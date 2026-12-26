@@ -1,0 +1,95 @@
+use clock, feeds, linux, program, server, text, web
+
+-- headlines: the newest stories of news feeds on a phone at home or in the newsroom, each to be tapped and read.
+--   headlines PORT ADDRESS [ADDRESS ...]
+--   headlines 8080 https://feeds.npr.org/1001/rss.xml https://feeds.bbci.co.uk/news/rss.xml
+-- Each feed (RSS, Atom or JSON Feed) is read anew every five minutes. When one cannot be had, the page says why and goes
+-- on showing the stories it had last. The page looks again by itself once a minute.
+-- One fetch may take five seconds and each feed up to 4 MiB. The collector can
+-- reclaim old stories after a successful refresh.
+-- examples/headlines.md is the guide.
+
+record Source:
+    address: string
+    title: string
+    stories: array(feeds.Story)
+    trouble: string
+end
+
+-- Reads one feed anew. What it had stays when that goes wrong.
+func look(w, source):
+    let ok, feed = feeds.fetch(w, source.address)
+    source.trouble = w.why
+    if not ok: return end
+    source.title = feed.title
+    source.stories = feed.stories
+end
+
+-- s cut to so many letters. A feed may have a title of a million, and one feed must not take the page from the others.
+func cut(s, most):
+    if text.letter_count(s) <= most: return s end
+    return concat(text.first(s, most), "...")
+end
+
+-- The page, into a buffer that is used again and again. What the feeds say is a stranger's word: it goes in by
+-- server.add_shown, and an address by server.add_link, which makes a link only of one that is on the web.
+func make_page(b, sources):
+    do shorten(b, 0)
+    do extend(b, "<title>Headlines</title><meta http-equiv=\"refresh\" content=\"60\"><style>body{font:18px sans-serif;overflow-wrap:anywhere}li{margin:.6em 0}</style>\n")
+    for source in sources:
+        do extend(b, "<h2>")
+        do server.add_shown(b, cut(source.title, 100))
+        do extend(b, "</h2>\n")
+        if source.trouble != "":
+            do extend(b, "<p>Not up to date: ")
+            do server.add_shown(b, cut(source.trouble, 300))
+            do extend(b, "</p>\n")
+        end
+        do extend(b, "<ul>")
+        for i, story in source.stories:
+            if i == 10: break end
+            do extend(b, "<li>")
+            let link = story.link
+            if count(link) > 2000: link = "" end
+            do server.add_link(b, link, cut(story.title, 200))
+            do extend(b, "</li>\n")
+        end
+        do extend(b, "</ul>\n")
+    end
+end
+
+func main():
+    let given = program.arguments()
+    if count(given) < 2: do program.usage("PORT ADDRESS [ADDRESS ...]") end
+    let sources = new_array(Source)
+    for i, address in given:
+        if i > 0: do add(sources, Source(address, address, new_array(feeds.Story), "not read yet")) end
+    end
+    let port = text.whole(get(given, 0))
+    let w = web.new()
+    -- A visitor waits while a feed is fetched. Limit the time and size of each fetch.
+    w.seconds = 5
+    w.most = 4194304
+    let s = server.open(port)
+    port = s.port
+    do print("open http://", server.address(s), ":", port, " on your phone")
+    do print("if it finds nothing: this computer's firewall must let port ", port, " in from the home network")
+    let b = linux.bytes(65536)
+    let turn = 0
+    let next = clock.milliseconds()
+    while true:
+        let visit = server.wait_until(s, next)
+        if visit.method == "":
+            -- one feed at a time, so that a phone can come in between
+            do look(w, get(sources, turn % count(sources)))
+            turn = turn + 1
+            next = clock.milliseconds() + 100
+            if turn >= count(sources): next = clock.milliseconds() + floor(300000 / count(sources)) end
+        elif visit.path == "/":
+            do make_page(b, sources)
+            do server.page(s, b)
+        else:
+            do server.refuse(s, 404)
+        end
+    end
+end

@@ -22,7 +22,9 @@ parted = for file in $(1); do printf '%s\n' "-- part: $$file"; cat "$$file"; don
 
 # The everyday library (lib/README.md), and the examples written on it.
 EVERYDAY := linux text sha256 files program random csv clock terminal json
-EVERYDAY_APPS := election snake countdown prompter overdue feedsheet weather
+WEB := net hash aead curves certs dns inflate wire tls http web feeds server
+EVERYDAY_APPS := election snake countdown prompter overdue
+WEB_APPS := feedsheet weather headlines signup
 
 all: $(SCANNER)
 
@@ -112,7 +114,7 @@ helper: $(BUILD)/scope-helper $(BUILD)/helper
 # the terminal. Scope is here for the sizes it prints, which need no window. It
 # writes nothing on the disk. VERIFYING.md says what it holds them to.
 .PHONY: player
-player: $(EVERYDAY_APPS) scope $(BUILD)/player
+player: $(EVERYDAY_APPS) $(WEB_APPS) scope $(BUILD)/player
 	@$(BUILD)/player "$(CURDIR)/$(BUILD)" "$(CURDIR)/examples"
 
 # The seed maker's checks, written in Herbert (checks/seeds.herb). The committed
@@ -239,6 +241,7 @@ unexport SOURCE SUPPORT OUTPUT
 program: export PROGRAM_SOURCE = $(value SOURCE)
 program: export PROGRAM_SUPPORT = $(value SUPPORT)
 program: export PROGRAM_EVERYDAY = $(EVERYDAY)
+program: export PROGRAM_WEB = $(EVERYDAY) $(WEB)
 program: export PROGRAM_OUTPUT = $(if $(value OUTPUT),$(value OUTPUT),build/program)
 program:
 	@set -euo pipefail; set -f; \
@@ -272,6 +275,7 @@ program:
 	    else status=$$?; [[ "$$status" -eq 1 ]] || die 'cannot establish tracked-file protection'; fi; \
 	  fi; \
 	  units=(); support=" $$PROGRAM_SUPPORT "; \
+	  if [[ "$$PROGRAM_SUPPORT" == web ]]; then support=" $$PROGRAM_WEB "; fi; \
 	  for alias in $${support/ everyday / $$PROGRAM_EVERYDAY }; do \
 	    [[ "$$alias" =~ ^[a-zA-Z0-9_]+$$ && -f "$$root/lib/$$alias.herb" ]] || die "unknown support alias: $$alias"; \
 	    units+=("$$root/lib/$$alias.herb"); \
@@ -323,7 +327,9 @@ scope_SOURCES := $(DESKTOP_LIBS) lib/text.herb lib/net.herb lib/figures.herb exa
 scope-helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb examples/scope_helper.herb
 knock_SOURCES := lib/linux.herb lib/text.herb lib/net.herb examples/knock.herb
 EVERYDAY_LIBS := $(EVERYDAY:%=lib/%.herb)
+WEB_LIBS := $(EVERYDAY_LIBS) $(WEB:%=lib/%.herb)
 $(foreach app,$(EVERYDAY_APPS),$(eval $(app)_SOURCES := $(EVERYDAY_LIBS) examples/$(app).herb))
+$(foreach app,$(WEB_APPS),$(eval $(app)_SOURCES := $(WEB_LIBS) examples/$(app).herb))
 player_SOURCES := $(EVERYDAY_LIBS) checks/player.herb
 hands_SOURCES := lib/linux.herb lib/text.herb lib/x11.herb checks/hands.herb
 stand-in_SOURCES := lib/linux.herb lib/x11.herb checks/stand_in.herb
@@ -337,7 +343,7 @@ herbert_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb tools/herbert
 command_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb lib/fault.herb checks/herbert.herb
 learn_SOURCES := lib/linux.herb lib/text.herb lib/sha256.herb lib/files.herb lib/folder.herb lib/child.herb lib/stage.herb checks/learn.herb
 helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb lib/fault.herb checks/helper.herb
-.PHONY: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS) hosted-apps
+.PHONY: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS) $(WEB_APPS) hosted-apps
 first-steps: $(BUILD)/first-steps
 maze: $(BUILD)/maze
 notes: $(BUILD)/notes
@@ -345,8 +351,8 @@ rundown: $(BUILD)/rundown
 scope: $(BUILD)/scope
 scope-helper: $(BUILD)/scope-helper
 knock: $(BUILD)/knock
-$(EVERYDAY_APPS): %: $(BUILD)/%
-hosted-apps: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS)
+$(EVERYDAY_APPS) $(WEB_APPS): %: $(BUILD)/%
+hosted-apps: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS) $(WEB_APPS)
 
 $(BUILD)/first-steps: $(first-steps_SOURCES)
 $(BUILD)/maze: $(maze_SOURCES)
@@ -356,6 +362,7 @@ $(BUILD)/scope: $(scope_SOURCES)
 $(BUILD)/scope-helper: $(scope-helper_SOURCES)
 $(BUILD)/knock: $(knock_SOURCES)
 $(EVERYDAY_APPS:%=$(BUILD)/%): $(BUILD)/%: $(EVERYDAY_LIBS) examples/%.herb
+$(WEB_APPS:%=$(BUILD)/%): $(BUILD)/%: $(WEB_LIBS) examples/%.herb
 $(BUILD)/player: $(player_SOURCES)
 $(BUILD)/hands: $(hands_SOURCES)
 $(BUILD)/stand-in: $(stand-in_SOURCES)
@@ -371,7 +378,7 @@ $(BUILD)/learn: $(learn_SOURCES)
 $(BUILD)/scans: $(scans_SOURCES)
 $(BUILD)/core-text: $(core-text_SOURCES)
 $(SCANNER): $(scan_SOURCES)
-$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/rundown $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/herbert $(BUILD)/command $(BUILD)/learn $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
+$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/rundown $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(WEB_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/herbert $(BUILD)/command $(BUILD)/learn $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
 	@cd bootstrap/seed && sha256sum -c gen1.seed.sha256
 	@set -eu; \
 	  mkdir -p $@-work; \
@@ -402,7 +409,7 @@ COMPILER_SOURCES := stack/compiler/frontend_vm.herb \
 .PHONY: compiler-source compiler-source-check compiler-source-membership
 compiler-source-membership:
 	@set -eu; \
-	  work=$$(mktemp -d /tmp/herbert-source-check.XXXXXXXX); \
+	  work=$$(mktemp -d "$${TMPDIR:-/tmp}/herbert-source-check.XXXXXXXX"); \
 	  printf '%s\n' $(COMPILER_SOURCES) | LC_ALL=C sort > "$$work/declared"; \
 	  if ! find stack/compiler \( -name '*.herb' -o -type l \) > "$$work/present.raw"; then \
 	    printf 'Cannot list compiler stages; evidence retained: %s\n' "$$work" >&2; exit 1; \
@@ -424,7 +431,7 @@ compiler-source-check: compiler-source-membership $(BUILD)/core-text
 	@cat stack/heap.herb stack/heap_pace.herb | $(BUILD)/core-text > $(BUILD)/heap_text.herb
 	@cmp $(BUILD)/heap_text.herb stack/compiler/heap_text.herb || { echo "stack/compiler/heap_text.herb is not what stack/heap.herb and stack/heap_pace.herb make: run make compiler-source" >&2; exit 1; }
 	@set -eu; \
-	  combined=$$(mktemp /tmp/herbert-source-check.XXXXXXXX); \
+	  combined=$$(mktemp "$${TMPDIR:-/tmp}/herbert-source-check.XXXXXXXX"); \
 	  if ! cat $(COMPILER_SOURCES) > "$$combined"; then \
 	    printf 'Cannot compose compiler source; candidate retained: %s\n' "$$combined" >&2; exit 1; \
 	  fi; \
