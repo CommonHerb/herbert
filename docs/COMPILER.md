@@ -145,7 +145,7 @@ gives every name in it its meaning. After that no stage knows of files:
   constant's name behind the number for the refusals. The nodes of an expression stand behind what they are made of, so one
   pass over them gives each its value (`const_work_out`); and a constant waits for those it needs in an array
   (`const_settle`). So neither a long row of constants nor a deep one takes the compiler's stack. The compiler's own
-  numbers are the language's: `/` in `const_operator` is the `/` it stands for.
+  numbers are the language's: `floor(a / b)` in `const_operator` is the one it stands for.
 - What a name must not be is refused here for every function, also one that nothing calls.
 
 **In the running program** a line is one number of 31 bits (`run_line`), which a fault's site loads and the core is given:

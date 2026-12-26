@@ -365,11 +365,11 @@ instead, with `use files` as well:
   ```
 - **Money and shares.** There are no numbers with a point yet, so money is counted in cents and a share in tenths of a
   percent. `text_rounded("$1,249.50", 2)` is 124950, with or without the `$` and the comma; `text_dollars(124950)` is
-  `$1,249.50` and `text_with_point(124950, 2)` is `1249.50`. Cents parted by hand, with `/ 100` and `% 100`, go wrong
-  below zero, where `/` rounds down.
+  `$1,249.50` and `text_with_point(124950, 2)` is `1249.50`. Cents parted by hand, with `floor(n / 100)` and `n % 100`, go
+  wrong below zero, where `floor` rounds down.
   `csv_rounded` and `json_rounded` read a cell and a value so.
   The share that `part` has of `all`, once `all` is known not to be 0, is
-  `concat(text_with_point((part * 1000 + all / 2) / all, 1), "%")`. The `+ all / 2` is what rounds it to the nearest
+  `concat(text_with_point(floor((part * 1000 + floor(all / 2)) / all), 1), "%")`. The `+ floor(all / 2)` is what rounds it to the nearest
   tenth: without it 2,249 of 4,934 is 45.5% and not 45.6%.
 - **Below zero.** 500 - 620 is -120: `< 0` asks, and `text_commas`, `clock_duration_text`, `text_add_number` and the rest
   write it with its minus sign. `text_rounded` and `csv_rounded` read one. The readers of a whole number (`text_number`,
@@ -706,7 +706,7 @@ span: here the name goes last on its row, where it needs no column. To put a nam
 `linux_one_line(text_string(input, at, bar))` to `text_add_left`.
 
 **Tenths in a column**: `votes` of `total`, in percent, right for a swing below zero too (`/ 10` and `% 10` by hand would
-make -6.8 of -5.2, for `/` rounds down). `b` is made once, `let b = linux_buffer(24)` before the loop:
+make -6.8 of -5.2, for `floor` rounds down). `b` is made once, `let b = linux_buffer(24)` before the loop:
 
 ```
     let stop = text_put_tenths(b, 0, votes * 100, total)
@@ -1099,8 +1099,8 @@ use terminal, text
 
 func main():
     let screen = terminal_open()
-    let x = screen.wide / 2
-    let y = screen.high / 2
+    let x = floor(screen.wide / 2)
+    let y = floor(screen.high / 2)
     let key = ""
     while key != "q":
         do terminal_draw(screen, concat(text_repeat("\n", y), text_repeat(" ", x), terminal_paint("@", "bold yellow")))
