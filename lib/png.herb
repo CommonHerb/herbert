@@ -310,3 +310,201 @@ func must_read(path):
     if why != "": do linux.fail(why) end
     return c
 end
+
+-- Writing. Try each predictor against the same two unfiltered rows. Keep
+-- the residuals whose signed bytes have the smallest sum of magnitudes.
+func channels(c):
+    let i = 3
+    while i < buffer_length(c.pixels):
+        if buffer_get(c.pixels, i) != 255: return 4 end
+        i = i + 4
+    end
+    return 3
+end
+
+func filter_row(raw, at, row, above, trial, stride):
+    let size = buffer_length(row)
+    let best = size * 128 + 1
+    for f in 0 until 5:
+        let score = 0
+        let a = 0
+        let c = 0
+        for i in 0 until size:
+            if i >= stride:
+                a = buffer_get(row, i - stride)
+                c = buffer_get(above, i - stride)
+            end
+            let guess = predict(f, a, buffer_get(above, i), c)
+            let v = (buffer_get(row, i) - guess) & 255
+            do buffer_set(trial, i, v)
+            score = score + min(v, 256 - v)
+        end
+        if score < best:
+            do buffer_set(raw, at, f)
+            do buffer_copy(raw, at + 1, trial, 0, size)
+            best = score
+        end
+    end
+end
+
+func filtered(c, stride):
+    let size = c.width * stride
+    let raw = linux.bytes((size + 1) * c.height)
+    let row = linux.bytes(size)
+    let above = linux.bytes(size)
+    let trial = linux.bytes(size)
+    for y in 0 until c.height:
+        let start = y * c.width * 4
+        if stride == 4:
+            do buffer_copy(row, 0, c.pixels, start, size)
+        else:
+            for x in 0 until c.width: do buffer_copy(row, x * 3, c.pixels, start + x * 4, 3) end
+        end
+        do filter_row(raw, y * (size + 1), row, above, trial, stride)
+        let swap = row
+        row = above
+        above = swap
+    end
+    return raw
+end
+
+-- RFC 1951, 3.1.1. Numbers go out low bit first. Only the Huffman
+-- codewords are turned round, including the five-bit distance codes.
+record Bits:
+    out: buffer
+    hold: int
+    used: int
+end
+
+func put_bits(w, value, n):
+    w.hold = w.hold | (value << w.used)
+    w.used = w.used + n
+    while w.used >= 8:
+        do append(w.out, w.hold & 255)
+        w.hold = w.hold >> 8
+        w.used = w.used - 8
+    end
+end
+
+func put_code(w, code, n): do put_bits(w, inflate.turned(code, n), n) end
+
+func fixed(w, symbol):
+    if symbol < 144: do put_code(w, 48 + symbol, 8)
+    elif symbol < 256: do put_code(w, 400 + symbol - 144, 9)
+    elif symbol < 280: do put_code(w, symbol - 256, 7)
+    else: do put_code(w, 192 + symbol - 280, 8) end
+end
+
+-- Use the reader's tables (3.2.5) in the other direction. In particular,
+-- a run of 258 uses symbol 285, which takes no further bits.
+func reference(w, z, size, back):
+    let n = 28
+    while get(z.length_base, n) > size: n = n - 1 end
+    do fixed(w, 257 + n)
+    do put_bits(w, size - get(z.length_base, n), get(z.length_extra, n))
+    n = 29
+    while get(z.distance_base, n) > back: n = n - 1 end
+    do put_code(w, n, 5)
+    do put_bits(w, back - get(z.distance_base, n), get(z.distance_extra, n))
+end
+
+-- A chain of positions for each three-byte hash. Keep only the last
+-- window of links. Store positions plus one, leaving zero for no link.
+func bucket(raw, at):
+    return (buffer_get(raw, at) * 251 * 251 + buffer_get(raw, at + 1) * 251 + buffer_get(raw, at + 2)) & 32767
+end
+
+func match(raw, at, heads, links):
+    let limit = min(258, buffer_length(raw) - at)
+    if limit < 3: return (1, 0) end
+    let from = get(heads, bucket(raw, at)) - 1
+    let best = 1
+    let back = 0
+    for step in 0 until 24:
+        if from < 0 or at - from > 32768: break end
+        let n = 0
+        while n < limit and buffer_get(raw, from + n) == buffer_get(raw, at + n): n = n + 1 end
+        if n >= 3 and n > best:
+            best = n
+            back = at - from
+            if best == limit: break end
+        end
+        from = get(links, from & 32767) - 1
+    end
+    return (best, back)
+end
+
+func put_big(b, n):
+    do append(b, n >> 24)
+    do append(b, (n >> 16) & 255)
+    do append(b, (n >> 8) & 255)
+    do append(b, n & 255)
+end
+
+func compress(z, raw):
+    let heads = inflate.zero_span(32768)
+    let links = inflate.zero_span(32768)
+    let w = Bits(new_buffer(), 0, 0)
+    do extend(w.out, "\x78\x9c")
+    do put_bits(w, 3, 3)
+    let at = 0
+    while at < buffer_length(raw):
+        let size, back = match(raw, at, heads, links)
+        if back == 0:
+            do fixed(w, buffer_get(raw, at))
+        else:
+            do reference(w, z, size, back)
+        end
+        for i in at until min(at + size, buffer_length(raw) - 2):
+            let h = bucket(raw, i)
+            do set(links, i & 32767, get(heads, h))
+            do set(heads, h, i + 1)
+        end
+        at = at + size
+    end
+    do fixed(w, 256)
+    if w.used > 0: do append(w.out, w.hold) end
+    do put_big(w.out, inflate.adler(z, raw, 0, buffer_length(raw)))
+    return w.out
+end
+
+func chunk(out, z, name, b, start, size):
+    do put_big(out, size)
+    let at = buffer_length(out)
+    do extend(out, name)
+    do text.add_span(out, b, start, size)
+    do put_big(out, inflate.crc(z, out, at, buffer_length(out)))
+end
+
+func encode(c):
+    let stride = channels(c)
+    let head = new_buffer()
+    do put_big(head, c.width)
+    do put_big(head, c.height)
+    do append(head, 8)
+    if stride == 3: do append(head, 2) else: do append(head, 6) end
+    do buffer_fill(head, 3, 0)
+    let out = new_buffer()
+    let z = inflate.new()
+    do extend(out, signature)
+    do chunk(out, z, "IHDR", head, 0, 13)
+    let data = compress(z, filtered(c, stride))
+    let at = 0
+    while at < buffer_length(data):
+        let size = min(most_bytes, buffer_length(data) - at)
+        do chunk(out, z, "IDAT", data, at, size)
+        at = at + size
+    end
+    do chunk(out, z, "IEND", head, 0, 0)
+    return out
+end
+
+func save(path, c):
+    if false: do stderr_write(path) end
+    do files.save(path, freeze(encode(c)))
+end
+
+func try_save(path, c):
+    if false: do stderr_write(path) end
+    return files.try_save(path, freeze(encode(c)))
+end
