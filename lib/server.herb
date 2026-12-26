@@ -1,0 +1,1364 @@
+use linux, net, text
+
+-- server.herb: a small web server for the home network. A program gives a page for each
+-- request, and a phone, a tablet or another computer at home shows it:
+--
+--   func main():
+--       let s = server.open(8080)
+--       let names = new_array(string)
+--       do print("open http://", server.address(s), ":8080 on your phone")
+--       do print("if it finds nothing: this computer's firewall must let port 8080 in from the home network")
+--       while true:
+--           let visit = server.wait(s)
+--           if visit.path == "/":
+--               do server.page(s, concat("<h1>Who comes?</h1><form method=post action=/sign><input name=name><button>Me</button></form><p>", server.shown(join(names, ", "))))
+--           elif visit.path == "/sign" and visit.method == "POST":
+--               do add(names, server.word(visit, "name"))
+--               do server.go(s, "/")
+--           else:
+--               do server.refuse(s, 404)
+--           end
+--       end
+--   end
+--
+-- server.word(visit, "name") is what was typed or picked under that name, "" when nothing was: a browser says nothing
+-- at all of a box that is not ticked. server.words(visit, "day") is an array of all that came under one name, as when
+-- several boxes called day are ticked. A page that does not begin with <!DOCTYPE or <html gets a beginning that
+-- makes its letters readable on a phone.
+--
+-- Requires lib/linux.herb, lib/text.herb and lib/net.herb; no main. The standards are
+-- RFC 9112 (HTTP/1.1) and RFC 9110 (what its words mean), RFC 3986 (addresses), RFC 3629
+-- (UTF-8), and for forms the WHATWG's URL standard, 5.1, but for two things that it lets
+-- pass and this unit refuses: a % that stands for no letter, and letters that are not UTF-8.
+-- Each step names its section.
+--
+-- What a visitor can reach is what the program answers, and nothing else: this unit opens
+-- no file. The program sees whole, well-formed requests only, and never waits for a slow
+-- visitor: all who are here are looked after together, inside server.wait. Answered are
+-- visitors from addresses at home (server.home) who call this computer by its address or
+-- its name (server.is_ours). Nothing is sealed: whoever is on the way can read it. And in a
+-- hotel or a cafe, everybody on the same network has an address like those at home.
+--
+-- What a visitor wrote goes into a page through server.shown or server.add_shown, always: else
+-- it is taken for parts of the page, and can take it over. They hold in the text of a page
+-- and between the quotes of a value="..." or a title="..."; no way holds in what a browser
+-- obeys: an address (href, src), a script, a style, an onclick. Put no stranger's word there,
+-- and what came from the web, a feed's headlines and addresses, is a stranger's word too. For
+-- a headline to tap there is server.link(address, words): a link only when the address is one
+-- of the web, http:// or https://, and else the words alone.
+--
+-- Limits: 16 visitors at once, 5 seconds to send a request, 10 to take the answer and one
+-- more for each 32,000 bytes taken; 8 KiB for a request's head, 2 KiB for the address in it
+-- and 32 words there, 64 KiB for a form, 100 words in all, 16 MiB for an answer. A larger
+-- answer is not sent: that visitor is told so, a line on standard error says which it was,
+-- and the server goes on. So it does for a visit that the program gives no answer to.
+--
+-- The program does one thing at a time: while it works, or fetches a page from the web
+-- (web.herb), no visitor gets an answer. One that does both sets w.seconds = 5 in its Web.
+--
+-- server.open takes about 1.3 MiB. Each of 16 places keeps room for the largest answer it
+-- has had to hold. The first 64 known paths cost nothing on later bare GETs. New paths,
+-- words and forms cost memory even when the collector can reclaim it later. The server
+-- allows a burst of 64 MiB and 4 KiB more per second for them. Past that pace it answers
+-- 503, while visits that need no new space still get their pages. This does not count
+-- what the caller makes. A program can reuse a buffer to build its pages.
+
+-- One request. method is "GET" or "POST"; path is what stands behind the computer's name,
+-- "/" at least, each %XX in it undone; sent holds the words behind a ? in the address and
+-- those of a form, for server.word, server.words and server.names. These can be asked until the
+-- next server.wait; the texts they gave, and the path, are good for ever. turn is which
+-- request it is. A visit is there to be read: all looks at one page share one (server.known).
+record Visit:
+    method: string
+    path: string
+    sent: Words
+    turn: int
+end
+
+-- The words of the request the program has: their bytes in room, one word behind the other
+-- with every %XX undone, and in marks where each part ends: the path, the first word's name,
+-- its value, and on. turn is which request that is. text is room for one text on its way.
+-- spare is how many bytes of texts may still be made, and since when that was so.
+record Words:
+    room: buffer
+    marks: array(int)
+    turn: int
+    text: buffer
+    spare: int
+    since: int
+end
+
+-- One of the 16 places. stage says how far its visitor has come (server.empty and the four
+-- behind it). until is when its time is up; from spared on it may be put out sooner, when
+-- every place is taken and somebody else is at the door; both move on as the visitor takes
+-- its answer, and taken is how much of it that was reckoned for. turn counts whole requests, the
+-- first the lowest. inward holds the first got bytes that came: the request's first line
+-- begins at first; line and seen are how far the search for the head's end has come; the
+-- form begins at form (0 until the head is whole) and has size bytes. path and query are
+-- where these lie in it. post is a POST; bare a HEAD, which wants no body. outward is what
+-- is left to send, from sent on.
+record Place:
+    stage: int
+    fd: int
+    spared: int
+    until: int
+    turn: int
+    inward: buffer
+    got: int
+    first: int
+    line: int
+    seen: int
+    form: int
+    size: int
+    path: (int, int)
+    query: (int, int)
+    post: bool
+    bare: bool
+    outward: buffer
+    sent: int
+    taken: int
+end
+
+-- Where the parts of a request's head lie in inward, each from its first byte up to the one
+-- behind its last: of the first line, and the values of the six headers this server goes by,
+-- (-1, -1) for one that is not there. version is where the version begins.
+record Head:
+    method: (int, int)
+    target: (int, int)
+    version: int
+    host: (int, int)
+    length: (int, int)
+    kind: (int, int)
+    origin: (int, int)
+    coding: (int, int)
+    expect: (int, int)
+end
+
+-- The server. place is that of the visit the program has now, -1 for none; path is that
+-- visit's, and known the visits to the first 64 that the program had an answer for. left is when
+-- the program was last given something, late whether that was a visit after its moment. rest
+-- is until when nobody is let in; told how many lines went to standard error. What stands
+-- behind is room for one thing at a time: head for the head that is being read, plain and
+-- marks for a request with its %XX undone (words has the same two), extra for headers that
+-- one answer has and others not, note for a short page, page for a whole answer; and nobody
+-- is the visit that is none (server.nobody).
+record Server:
+    port: int
+    fd: int
+    names: array(string)
+    places: array(Place)
+    place: int
+    path: string
+    known: array(Visit)
+    turns: int
+    opened: int
+    left: int
+    late: bool
+    rest: int
+    told: int
+    poll: buffer
+    clock: buffer
+    peer: buffer
+    peer_size: buffer
+    head: Head
+    plain: buffer
+    marks: array(int)
+    words: Words
+    extra: buffer
+    note: buffer
+    page: buffer
+    nobody: Visit
+end
+
+func empty(): return 0 end
+func coming(): return 1 end
+func whole(): return 2 end
+func going(): return 3 end
+func goodbye(): return 4 end
+
+func head_most(): return 8192 end
+func address_most(): return 2048 end
+func address_words_most(): return 32 end
+func form_most(): return 65536 end
+func words_most(): return 100 end
+func answer_most(): return 16777216 end
+func known_most(): return 64 end
+func spare_most(): return 67108864 end
+func spare_second(): return 4096 end
+func told_most(): return 20 end
+
+-- Opening and closing.
+
+-- With port 0, Linux chooses a free port. s.port says which.
+func open(port):
+    if port != 0 and (port < 1024 or port > 65535): do linux.fail(concat("a home web server takes 0 or a port from 1024 to 65535, not ", port)) end
+    let room = linux.bytes(16)
+    let fd = linux.socket(linux.af_inet(), linux.sock_stream() | linux.sock_nonblock() | linux.sock_cloexec(), linux.ipproto_tcp())
+    if linux.is_error(fd): do cannot(port, fd) end
+    do linux.set_option(fd, linux.sol_socket(), linux.so_reuseaddr(), room, 1)
+    -- TCP_DEFER_ACCEPT (9), for 5 seconds: Linux itself keeps a visitor who has not sent a
+    -- byte yet, for some 7 seconds as it counts, so a browser that connects ahead of time and
+    -- is silent takes no place here until then, and one that is easily had after.
+    do linux.set_option(fd, linux.ipproto_tcp(), 9, room, 5)
+    do net.sockaddr(room, 0, port)
+    let bound = linux.bind(fd, room, 16)
+    if linux.is_error(bound): do cannot(port, bound) end
+    if port == 0:
+        -- getsockname on the bound socket keeps the port ours all the way to listen.
+        let size = linux.bytes(4)
+        do linux.put32(size, 0, 16)
+        let code = linux_syscall6(51, fd, buffer_address(room), buffer_address(size), 0, 0, 0)
+        if linux.is_error(code): do cannot(port, code) end
+        port = buffer_get(room, 2) * 256 + buffer_get(room, 3)
+    end
+    let listening = linux.listen(fd, 128)
+    if linux.is_error(listening): do cannot(port, listening) end
+    -- Linux waits for 17 things at once only when a program may have 17 files open.
+    let poll = linux.bytes(17 * 8)
+    for i in 0 until 17: do linux.poll_entry(poll, i, -1, 0) end
+    if linux.is_error(linux.poll_many(poll, 17, 0)): do linux.fail(concat("cannot open port ", port, ": this program may have fewer than 17 files open at once (ulimit -n), and a server needs that many")) end
+    let places = new_array(Place)
+    for i in 0 until 16:
+        let inward = linux.bytes(head_most() + form_most())
+        do add(places, Place(empty(), -1, -1, 0, i, inward, 0, 0, 0, 0, 0, 0, (0, 0), (0, 0), false, false, new_buffer(), 0, 0))
+    end
+    let name = text.lower(linux.hostname())
+    let short = text.nth(name, 0, '.')
+    let names = ["localhost", name, short, concat(short, ".local"), concat(short, ".lan"), concat(short, ".home.arpa")]
+    let none = (-1, -1)
+    let head = Head(none, none, 0, none, none, none, none, none, none)
+    let plain = room(head_most() + form_most())
+    let marks = new_array(int)
+    let words = Words(plain, marks, 0, room(1024), spare_most(), 0)
+    let nothing = Words(new_buffer(), new_array(int), 0, new_buffer(), 0, 0)
+    let s = Server(port, fd, names, places, -1, "", new_array(Visit), 0, 0, 0, false, 0, 0, poll, linux.bytes(16), linux.bytes(16), linux.bytes(4), head, plain, marks, words, room(1024), room(1024), room(66560), Visit("", "", nothing, 0))
+    s.opened = now(s)
+    s.left = s.opened
+    words.since = s.opened
+    return s
+end
+
+func cannot(port, error):
+    if error == 0 - 98: do linux.fail(concat("cannot open port ", port, ": a program on this computer has it already; stop that one, or take another port")) end
+    do linux.fail(concat("cannot open port ", port, ": Linux gave error ", 0 - error))
+end
+
+-- A buffer with nothing in it and room for size bytes.
+func room(size):
+    let b = linux.bytes(size)
+    do shorten(b, 0)
+    return b
+end
+
+-- The answers already given go out, and whoever has one is given 2 seconds to say goodbye:
+-- 12 seconds at most, also for one who is still taking. Then all is shut.
+func close(s):
+    if s.port == 0: return end
+    if s.place >= 0: do refuse(s, 500) end
+    do linux.close(s.fd)
+    s.fd = -1
+    s.port = 0
+    do make_up(s)
+    for p in s.places:
+        if p.stage == coming() or p.stage == whole(): do let_go(p) end
+    end
+    let last = now(s) + 12000
+    while now(s) < last and (any_in_stage(s, going()) or any_in_stage(s, goodbye())): do look(s, last - now(s)) end
+    for p in s.places:
+        if p.stage != empty(): do let_go(p) end
+    end
+end
+
+func any_in_stage(s, stage):
+    for p in s.places:
+        if p.stage == stage: return true end
+    end
+    return false
+end
+
+-- This computer's address at home: the one it would speak from to somewhere outside.
+-- Connecting a UDP socket (2) sends nothing, and getsockname (51) then tells it. The
+-- address asked about is one that RFC 5737 keeps for examples.
+func address(s):
+    let fd = linux.socket(linux.af_inet(), 2 | linux.sock_cloexec(), 0)
+    if linux.is_error(fd): return "127.0.0.1" end
+    do net.sockaddr(s.peer, 3221225985, 9)
+    let told = linux.connect(fd, s.peer, 16)
+    do linux.put32(s.peer_size, 0, 16)
+    if told == 0: told = linux_syscall6(51, fd, buffer_address(s.peer), buffer_address(s.peer_size), 0, 0, 0) end
+    do linux.close(fd)
+    if told != 0: return "127.0.0.1" end
+    let b = new_buffer()
+    do net.add_address(b, peer(s))
+    return freeze(b)
+end
+
+-- The address in s.peer, a sockaddr_in, as one number.
+func peer(s):
+    let b = s.peer
+    return (buffer_get(b, 4) << 24) | (buffer_get(b, 5) << 16) | (buffer_get(b, 6) << 8) | buffer_get(b, 7)
+end
+
+-- Waiting for a visit.
+
+-- The next whole request, however long it takes. The one before it must have its answer;
+-- a visitor the program gave none is told so, with a 500.
+func wait(s):
+    while true:
+        let visit = next(s, now(s) + 3600000)
+        if visit.method != "": return visit end
+    end
+end
+
+-- The same, or a visit with method "" once it is that moment, as clock.milliseconds()
+-- counts: for a program that has something of its own to do now and then. A moment of 0 is
+-- a look at who is there, without waiting. A length of time given by mistake would be long
+-- past and the program never rest, so that stops it.
+func wait_until(s, moment):
+    if moment != 0 and moment < floor(s.opened / 2): do linux.die(concat("server.wait_until wants a moment as clock.milliseconds() counts, clock.milliseconds() + 1000 for a second from now, and not ", moment, "\n")) end
+    return next(s, moment)
+end
+
+-- When the moment has come and somebody is there as well, the visit goes first, but not
+-- twice in a row: so neither a crowd nor a program that never waits can starve the other.
+func next(s, moment):
+    if s.port == 0: do linux.die("server.wait: this server was closed\n") end
+    if s.place >= 0:
+        do tell(s, "the program gave no answer to a visit to ", ", so the visitor was told that it has none")
+        do refuse(s, 500)
+    end
+    s.words.turn = s.words.turn + 1
+    do make_up(s)
+    do look(s, 0)
+    while true:
+        let now = now(s)
+        s.left = now
+        let i = foremost(s)
+        if i >= 0 and (now < moment or not s.late):
+            let p = get(s.places, i)
+            do spell(s, p)
+            let known = known(s)
+            let free = known >= 0 and count(s.marks) == 1 and not p.post
+            if not free and not may_spend(s, now):
+                do deny(s, p, 503, "Too much is being asked of this server just now. Try again in a minute.")
+                continue
+            end
+            s.late = now >= moment
+            s.place = i
+            if known >= 0: s.path = get(s.known, known).path else: s.path = cut(s.words, 0, get(s.marks, 0)) end
+            if free: return get(s.known, known) end
+            return visit(s, p)
+        end
+        if now >= moment:
+            s.late = false
+            return nobody(s)
+        end
+        do look(s, moment - now)
+    end
+end
+
+-- The visit that is none. A new one at every look would take of the heap, so it is always
+-- the same, unless the program wrote into it.
+func nobody(s):
+    if s.nobody.method != "" or s.nobody.path != "": s.nobody = Visit("", "", s.nobody.sent, 0) end
+    return s.nobody
+end
+
+-- Which of s.known is a look at the path in s.plain, -1 when none is. One that the program
+-- wrote into is no longer that.
+func known(s):
+    for i, visit in s.known:
+        if visit.method == "GET" and text.is_exactly(s.plain, 0, get(s.marks, 0), visit.path): return i end
+    end
+    return -1
+end
+
+-- Whether something may be made for a visitor now. What that may cost comes back at a pace,
+-- up to where it began.
+func may_spend(s, now):
+    let w = s.words
+    let more = floor((now - w.since) * spare_second() / 1000)
+    if more > 0:
+        w.spare = less(w.spare + more, spare_most())
+        w.since = now
+    end
+    return w.spare > 0
+end
+
+-- Says on standard error what went wrong with the visit the program has, 20 times at most.
+func tell(s, before, behind):
+    if s.told == told_most(): return end
+    s.told = s.told + 1
+    let b = new_buffer()
+    do extend(b, linux.program_name(), ": ", before)
+    do add_path(b, s.path)
+    do extend(b, behind)
+    if s.told == told_most(): do extend(b, " (more such lines are left out)") end
+    do extend(b, "\n")
+    do stderr_write(freeze(b))
+end
+
+-- The time the program took for itself is not held against anybody.
+func make_up(s):
+    let now = now(s)
+    for p in s.places:
+        if p.stage == coming() or p.stage == going():
+            p.spared = p.spared + now - s.left
+            p.until = p.until + now - s.left
+        end
+    end
+    s.left = now
+end
+
+-- The place whose request was whole first, or -1.
+func foremost(s):
+    let best = -1
+    for i, p in s.places:
+        if p.stage == whole() and (best < 0 or p.turn < get(s.places, best).turn): best = i end
+    end
+    return best
+end
+
+-- Thousandths of a second on the clock that clock.milliseconds() shows (7, which runs on
+-- while the computer sleeps); linux.clock_ms shows another.
+func now(s):
+    do now_clock(s, 7)
+    return linux.u64(s.clock, 0) * 1000 + floor(linux.u64(s.clock, 8) / 1000000)
+end
+
+func now_clock(s, which):
+    if linux_syscall6(228, which, buffer_address(s.clock), 0, 0, 0, 0) != 0: do linux.die("serve: Linux does not say what time it is\n") end
+end
+
+func less(a, b):
+    if a < b: return a end
+    return b
+end
+
+-- One look at everybody, waiting up to wait thousandths until somebody can go on: what has
+-- come is read, what can go is sent, whose time is up is let go, and who is at the door
+-- comes in. Nothing in here waits for one visitor.
+func look(s, wait):
+    let now = now(s)
+    for i, p in s.places:
+        let fd = -1
+        let events = 1
+        if p.stage != empty() and p.stage != whole():
+            fd = p.fd
+            wait = less(wait, p.until - now)
+        end
+        if p.stage == going(): events = 4 end
+        do linux.poll_entry(s.poll, i, fd, events)
+    end
+    let door = -1
+    let free = get(s.places, next_free(s, now)).spared
+    if s.rest > now:
+        wait = less(wait, s.rest - now)
+    elif free <= now:
+        door = s.fd
+    else:
+        wait = less(wait, free - now)
+    end
+    do linux.poll_entry(s.poll, 16, door, 1)
+    if wait < 0: wait = 0 end
+    do linux.poll_many(s.poll, 17, wait)
+    for i, p in s.places:
+        if linux.u16(s.poll, i * 8 + 6) != 0:
+            if p.stage == coming():
+                do receive(s, p)
+            elif p.stage == going():
+                do send_on(s, p)
+            else:
+                do drain(p)
+            end
+        end
+    end
+    now = now(s)
+    for p in s.places:
+        if p.stage == going() and p.until <= now: do reckon(s, p) end
+        if p.stage != empty() and p.stage != whole() and p.until <= now:
+            if p.stage == coming() and p.got > 0:
+                do deny(s, p, 408, "The rest of the request did not come in time.")
+            else:
+                do let_go(p)
+            end
+        end
+    end
+    if linux.u16(s.poll, 128 + 6) != 0: do door(s) end
+end
+
+-- The place that is to be had first, by its spared: an empty one (-1); one whose visitor
+-- has the answer and only says goodbye (0); one whose visitor has not sent a byte yet, or
+-- not all of the request a quarter of a second after its first, or is a second behind in
+-- taking the answer; never one with a whole request. So when slow visitors have all 16,
+-- whoever is at the door still comes in soon. An honest request is there in a few thousandths.
+func next_free(s, now):
+    let best = 0
+    for i, p in s.places:
+        if p.stage == going() and p.spared <= now: do reckon(s, p) end
+        if p.spared < get(s.places, best).spared: best = i end
+    end
+    return best
+end
+
+-- Gives a visitor who takes its answer a thousandth of a second more for each 32 bytes it has
+-- taken: so one who takes 32,000 a second (0.26 Mbit/s) or more is never cut off, however
+-- large the answer, and one who takes a byte now and then does not keep a place for long.
+-- How much is on its way and not taken yet only Linux knows (16, ioctl; 21521, SIOCOUTQ).
+func reckon(s, p):
+    do linux.put32(s.peer_size, 0, 0)
+    do linux_syscall6(16, p.fd, 21521, buffer_address(s.peer_size), 0, 0, 0)
+    let more = floor((p.sent - linux.u32(s.peer_size, 0) - p.taken) / 32)
+    if more <= 0: return end
+    p.taken = p.taken + more * 32
+    p.spared = p.spared + more
+    p.until = p.until + more
+end
+
+-- Lets in who is at the door, 64 at most before the others are looked after again. When
+-- Linux cannot (too many files are open, say), the door rests for a tenth of a second.
+func door(s):
+    let now = now(s)
+    for n in 0 until 64:
+        let p = get(s.places, next_free(s, now))
+        if p.spared > now: return end
+        do linux.put32(s.peer_size, 0, 16)
+        let fd = linux.accept(s.fd, s.peer, s.peer_size, linux.sock_nonblock() | linux.sock_cloexec())
+        if fd == 0 - 11: return end
+        if linux.is_error(fd):
+            s.rest = now + 100
+            return
+        end
+        if not home(peer(s)):
+            do linux.close(fd)
+            continue
+        end
+        if p.stage != empty(): do let_go(p) end
+        p.stage = coming()
+        p.fd = fd
+        p.spared = now
+        p.until = now + 5000
+        p.got = 0
+        p.first = 0
+        p.line = 0
+        p.seen = 0
+        p.form = 0
+        p.size = 0
+        p.post = false
+        p.bare = false
+        do receive(s, p)
+    end
+end
+
+-- Whether an address is one that only a home, an office or this computer itself has: RFC
+-- 1918 (10/8, 172.16/12, 192.168/16), RFC 6598 (100.64/10, which private networks over the
+-- internet use), RFC 3927 (169.254/16) and RFC 1122 (127/8). Which home, it cannot tell.
+func home(address):
+    let a = (address >> 24)
+    let b = ((address >> 16) & 255)
+    return a == 10 or a == 127 or (a == 172 and b >= 16 and b < 32) or (a == 192 and b == 168) or (a == 100 and b >= 64 and b < 128) or (a == 169 and b == 254)
+end
+
+func let_go(p):
+    do linux.close(p.fd)
+    p.stage = empty()
+    p.fd = -1
+    p.spared = -1
+end
+
+-- Reading a request.
+
+-- What has come from a visitor is read, and looked at. One who ends or breaks off before
+-- the request is whole is let go (RFC 9112 8).
+func receive(s, p):
+    let n = linux.receive(p.fd, p.inward, p.got, buffer_length(p.inward) - p.got, linux.msg_dontwait())
+    if n == 0 - 11 or n == 0 - 4: return end
+    if n <= 0:
+        do let_go(p)
+        return
+    end
+    if p.got == 0: p.spared = now(s) + 250 end
+    p.got = p.got + n
+    let status, why = judge(s, p)
+    if status != 0: do deny(s, p, status, why) end
+end
+
+-- Everything that finds a request wanting gives (status, why); (0, "") is that all is well.
+-- why is a sentence for the visitor, and becomes part of a page as it stands.
+func fine(): return (0, "") end
+
+func judge(s, p):
+    if p.form == 0:
+        let ended = find_form(p)
+        if ended.0 != 0 or p.form == 0: return ended end
+        let read = read_head(s, p)
+        if read.0 != 0: return read end
+    end
+    if p.got - p.form < p.size: return fine() end
+    let spelled = spell(s, p)
+    if spelled.0 != 0: return spelled end
+    p.stage = whole()
+    p.spared = linux.largest()
+    s.turns = s.turns + 1
+    p.turn = s.turns
+    return fine()
+end
+
+-- Looks for the empty line that ends the head (RFC 9112 2.1), from where the last look
+-- stopped, and sets p.form behind it. A line ends with CR LF, and neither stands alone
+-- (2.2); no other control byte but a tab may be in a head (RFC 9110 5.5). Empty lines in
+-- front of the first line are passed over (2.2).
+func find_form(p):
+    let b = p.inward
+    let before = 0
+    if p.seen > 0: before = buffer_get(b, p.seen - 1) end
+    while p.seen < p.got:
+        if p.seen == head_most():
+            -- RFC 9112 3 for an address that is too long, RFC 6585 5 for the headers.
+            if p.line == p.first: return long_address() end
+            return (431, "The head of the request is too long: 8,192 bytes at most.")
+        end
+        let c = buffer_get(b, p.seen)
+        if (c == '\n') != (before == '\r'): return (400, "A line of the request does not end as it should.") end
+        if (c < 32 and c != '\n' and c != '\r' and c != '\t') or c == 127: return (400, "The request has a control byte in its head.") end
+        p.seen = p.seen + 1
+        before = c
+        if c == '\n':
+            let empty = p.seen - 2 == p.line
+            if empty and p.line != p.first:
+                p.form = p.seen
+                return fine()
+            end
+            if empty: p.first = p.seen end
+            p.line = p.seen
+        end
+    end
+    return fine()
+end
+
+func long_address(): return (414, "That address is too long: 2,048 bytes at most.") end
+
+-- The head, once it is whole: one thing after the other, up to the first that is wrong.
+func read_head(s, p):
+    let h = s.head
+    let line = read_line(p, h)
+    if line.0 != 0: return line end
+    let headers = read_headers(p, h)
+    if headers.0 != 0: return headers end
+    let target = read_target(s, p, h)
+    if target.0 != 0: return target end
+    let length = read_length(p, h)
+    if length.0 != 0: return length end
+    let form = read_form(p, h)
+    if form.0 != 0: return form end
+    return read_expect(s, p, h)
+end
+
+-- RFC 9112 3: request-line = method SP request-target SP HTTP-version.
+func read_line(p, h):
+    let b = p.inward
+    let stop = text.up_to(b, p.first, p.form, '\r')
+    h.method = (p.first, text.up_to(b, p.first, stop, ' '))
+    h.target = (h.method.1 + 1, text.up_to(b, h.method.1 + 1, stop, ' '))
+    let version = h.target.1 + 1
+    h.version = version
+    if h.target.1 >= stop: return (400, "The first line of the request is not a method, an address and a version.") end
+    -- 2.3: HTTP/ and a digit, a point and a digit. RFC 9110 2.5: any 1 is as good as 1.1.
+    if stop - version != 8 or not text.starts(b, version, stop, "HTTP/") or not text.is_digit(buffer_get(b, version + 5)) or buffer_get(b, version + 6) != '.' or not text.is_digit(buffer_get(b, version + 7)):
+        return (400, "The first line of the request does not end with a version of HTTP.")
+    end
+    if buffer_get(b, version + 5) != '1': return (505, "This server speaks HTTP/1.1.") end
+    -- 3.1, RFC 9110 9.1: a method is a token, capitals and all; an unknown one is a 501.
+    if not token(b, h.method.0, h.method.1): return (400, "The request begins with no method.") end
+    p.post = text.is_exactly(b, h.method.0, h.method.1, "POST")
+    p.bare = text.is_exactly(b, h.method.0, h.method.1, "HEAD")
+    if not p.post and not p.bare and not text.is_exactly(b, h.method.0, h.method.1, "GET"): return (501, "This server takes GET, HEAD and POST.") end
+    return fine()
+end
+
+-- RFC 9112 5: field-line = field-name ":" OWS field-value OWS. The six in Head may come
+-- once each; all others are held to the grammar, and say nothing that this server goes by.
+func read_headers(p, h):
+    let b = p.inward
+    let none = (-1, -1)
+    h.host = none
+    h.length = none
+    h.kind = none
+    h.origin = none
+    h.coding = none
+    h.expect = none
+    let line = text.up_to(b, p.first, p.form, '\r') + 2
+    while line < p.form - 2:
+        let stop = text.up_to(b, line, p.form, '\r')
+        -- 5.1: the name is a token right up to its colon. That refuses a blank between the
+        -- two, and a line that begins with one, which went on with the line above once (5.2).
+        let colon = text.up_to(b, line, stop, ':')
+        if colon == stop or not token(b, line, colon): return (400, "A header of the request is not a name, a colon and a value.") end
+        let value = trimmed(b, colon + 1, stop)
+        let before = none
+        if is(b, line, colon, "host"):
+            before = h.host
+            h.host = value
+        elif is(b, line, colon, "content-length"):
+            before = h.length
+            h.length = value
+        elif is(b, line, colon, "content-type"):
+            before = h.kind
+            h.kind = value
+        elif is(b, line, colon, "origin"):
+            before = h.origin
+            h.origin = value
+        elif is(b, line, colon, "transfer-encoding"):
+            before = h.coding
+            h.coding = value
+        elif is(b, line, colon, "expect"):
+            before = h.expect
+            h.expect = value
+        end
+        if before != none: return (400, "A header that may come once came twice.") end
+        line = stop + 2
+    end
+    return fine()
+end
+
+-- RFC 9112 3.2: what is asked for, and of whom. h.host is afterwards the host that counts.
+func read_target(s, p, h):
+    let b = p.inward
+    if h.host.0 < 0: return (400, "The request does not say which host it is for.") end
+    if not can_be_host(b, h.host.0, h.host.1): return (400, "The request names a host that cannot be one.") end
+    let path, stop = h.target
+    if stop - path > address_most(): return long_address() end
+    for i in path until stop:
+        let c = buffer_get(b, i)
+        if c < 33 or c > 126 or c == '#': return (400, "The address has a letter in it that must be written with a %.") end
+    end
+    -- 3.2.1: a path. 3.2.2: or a whole address, and then its host counts and not Host.
+    if buffer_get(b, path) != '/':
+        if stop - path < 7 or not is(b, path, path + 7, "http://"): return (400, "The address is neither a path nor a whole http address.") end
+        path = path + 7
+        let from = path
+        while path < stop and buffer_get(b, path) != '/' and buffer_get(b, path) != '?': path = path + 1 end
+        h.host = (from, path)
+    end
+    -- RFC 9110 4.2.1: an address without a host is none; 7.4: one of another computer is not ours.
+    if h.host.0 == h.host.1: return (400, "The request does not say which host it is for.") end
+    if not is_ours(s, b, h.host.0, h.host.1): return (421, "Ask for this page by the address or the name of the computer it is on.") end
+    let mark = text.up_to(b, path, stop, '?')
+    p.path = (path, mark)
+    p.query = (less(mark + 1, stop), stop)
+    return fine()
+end
+
+-- RFC 9112 6.3: how long the body is. One in chunks is not taken, which 6.3 allows with a
+-- 411; one that says its length in two ways, or in no number, is an attempt at something.
+func read_length(p, h):
+    let b = p.inward
+    let from, stop = h.length
+    if h.coding.0 >= 0:
+        if from >= 0 or not is(b, h.coding.0, h.coding.1, "chunked"): return (400, "The request does not say how long it is.") end
+        return (411, "This server takes a form with a Content-Length only.")
+    end
+    if from < 0:
+        if p.post: return (411, "This server takes a form with a Content-Length only.") end
+        return fine()
+    end
+    for i in from until stop:
+        if not text.is_digit(buffer_get(b, i)): return (400, "The request does not say how long it is.") end
+    end
+    if from == stop: return (400, "The request does not say how long it is.") end
+    let fits, size, after = text.read_whole_at(b, from, stop)
+    if not p.post and (size != 0 or not fits): return (400, "Only a POST has a form with it.") end
+    if not fits or size > form_most(): return (413, "That is too much for one form: 65,536 bytes at most.") end
+    p.size = size
+    return fine()
+end
+
+-- What a form must be. A browser says in Origin which page a form was sent from (RFC 6454
+-- 7), and only our own may: else any page on the internet could press the buttons in ours.
+func read_form(p, h):
+    if not p.post: return fine() end
+    let b = p.inward
+    if h.origin.0 >= 0 and not is_from(b, h.origin, h.host): return (403, "That form was sent from another place.") end
+    -- A script in a page that sends a POST with nothing in it names no kind.
+    if p.size == 0 and h.kind.0 < 0: return fine() end
+    -- RFC 9110 8.3.1: a kind, and perhaps a ; and more about it.
+    let kind = trimmed(b, h.kind.0, text.up_to(b, h.kind.0, h.kind.1, ';'))
+    if h.kind.0 < 0 or not is(b, kind.0, kind.1, "application/x-www-form-urlencoded"): return (415, "This server takes a plain form only, without files.") end
+    return fine()
+end
+
+-- RFC 9110 10.1.1: a visitor who asks whether to go on is told to, unless it has already.
+-- One who speaks HTTP/1.0 cannot have meant it.
+func read_expect(s, p, h):
+    if h.expect.0 < 0 or buffer_get(p.inward, h.version + 7) == '0': return fine() end
+    if not is(p.inward, h.expect.0, h.expect.1, "100-continue"): return (417, "The request expects what this server cannot do.") end
+    if p.size > 0 and p.got == p.form:
+        do shorten(s.note, 0)
+        do extend(s.note, "HTTP/1.1 100 Continue\r\n\r\n")
+        do push(p.fd, s.note, 0)
+    end
+    return fine()
+end
+
+-- The span without the blanks at its ends (RFC 9110 5.6.3).
+func trimmed(b, from, stop):
+    from = text.skip(b, from, stop)
+    while stop > from and text.is_blank(buffer_get(b, stop - 1)): stop = stop - 1 end
+    return (from, stop)
+end
+
+-- Whether the span is a token (RFC 9110 5.6.2): one or more of these.
+func token(b, from, stop):
+    for i in from until stop:
+        let c = buffer_get(b, i)
+        if not hex_byte(c) and not among(c, "!#$%&'*+-.^_`|~"): return false end
+    end
+    return stop > from
+end
+
+func hex_byte(c): return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or text.is_digit(c) end
+
+func among(c, signs):
+    for sign in signs:
+        if sign == c: return true end
+    end
+    return false
+end
+
+-- Whether the span is word, which is in small letters, capitals in the span aside.
+func is(b, from, stop, word):
+    if stop - from != count(word): return false end
+    for i, c in word:
+        if small(buffer_get(b, from + i)) != c: return false end
+    end
+    return true
+end
+
+func small(c):
+    if c >= 'A' and c <= 'Z': return c + 32 end
+    return c
+end
+
+-- Whether the span has only what a host and its port are written with (RFC 3986 3.2.2).
+func can_be_host(b, from, stop):
+    for i in from until stop:
+        let c = buffer_get(b, i)
+        if not hex_byte(c) and not among(c, "-._~%!$&'()*+,;=:[]"): return false end
+    end
+    return true
+end
+
+-- Whether a host is this computer (RFC 9110 7.4): an address of four numbers, or one of
+-- its names; and then perhaps a colon and a port. It matters: a page from anywhere on the
+-- internet can give its own name the address of this computer, and a browser in this home
+-- would then let that page read ours. The Host it sends is all that gives it away.
+func is_ours(s, b, from, stop):
+    let colon = text.up_to(b, from, stop, ':')
+    if colon == from: return false end
+    for i in colon + 1 until stop:
+        if not text.is_digit(buffer_get(b, i)): return false end
+    end
+    for name in s.names:
+        if is(b, from, colon, name): return true end
+    end
+    let at = from
+    for part in 0 until 4:
+        if part > 0:
+            if at >= colon or buffer_get(b, at) != '.': return false end
+            at = at + 1
+        end
+        let good, n, after = text.read_whole_at_strict(b, at, colon)
+        if not good or n > 255: return false end
+        at = after
+    end
+    return at == colon
+end
+
+-- Whether the Origin is this Host's: http:// and the same letters.
+func is_from(b, origin, host):
+    let from = origin.0 + 7
+    if origin.1 - from != host.1 - host.0 or not is(b, origin.0, from, "http://"): return false end
+    for i in 0 until host.1 - host.0:
+        if small(buffer_get(b, from + i)) != small(buffer_get(b, host.0 + i)): return false end
+    end
+    return true
+end
+
+-- The request's path and words with every %XX undone, one behind the other in s.plain. In
+-- s.marks is where each of them ends: the path, the first word's name, its value, and on.
+func spell(s, p):
+    do shorten(s.plain, 0)
+    do shorten(s.marks, 0)
+    -- RFC 9110 4.2.3: no path at all is /.
+    if p.path.0 == p.path.1: do extend(s.plain, "/") end
+    if not undo(s, p.inward, p.path, false): return misspelled() end
+    if climbs(s.plain): return (400, "There is no such address here.") end
+    let query = spell_words(s, p.inward, p.query, address_words_most())
+    if query.0 != 0: return query end
+    return spell_words(s, p.inward, (p.form, p.form + p.size), words_most())
+end
+
+func misspelled(): return (400, "A % in the request stands for no letter, or its letters are not UTF-8.") end
+
+-- The words of a query or a form (WHATWG URL 5.1): parts between &, each a name and behind
+-- the first = its value. A part with nothing in it is none. most is how many there may be then,
+-- those before counted in: any page open in this home can make its browser ask for an address
+-- of ours (only a form is held to its Origin), and each word takes of the heap.
+func spell_words(s, b, span, most):
+    let from, stop = span
+    while from < stop:
+        let after = text.up_to(b, from, stop, '&')
+        if after > from:
+            if count(s.marks) > 2 * most: return (400, "Those are too many words: 32 at most in an address, 100 with those of a form.") end
+            let middle = text.up_to(b, from, after, '=')
+            if not undo(s, b, (from, middle), true) or not undo(s, b, (middle + 1, after), true): return misspelled() end
+        end
+        from = after + 1
+    end
+    return fine()
+end
+
+-- Adds a span to s.plain, each %XX as the byte it stands for (RFC 3986 2.1) and in a word
+-- + as a blank, and marks its end. False when a % has no two hex digits behind it, or when
+-- what comes out is not UTF-8.
+func undo(s, b, span, word):
+    let at, stop = span
+    let from = buffer_length(s.plain)
+    while at < stop:
+        let c = buffer_get(b, at) + 0
+        if c == '%':
+            if stop - at < 3: return false end
+            let high = hex(buffer_get(b, at + 1))
+            let low = hex(buffer_get(b, at + 2))
+            if high < 0 or low < 0: return false end
+            c = high * 16 + low
+            at = at + 2
+        elif c == '+' and word:
+            c = 32
+        end
+        do append(s.plain, c)
+        at = at + 1
+    end
+    do add(s.marks, buffer_length(s.plain))
+    return is_utf8(s.plain, from, buffer_length(s.plain))
+end
+
+func hex(c):
+    if text.is_digit(c): return c - '0' end
+    c = small(c)
+    if c >= 'a' and c <= 'f': return c - 'a' + 10 end
+    return -1
+end
+
+-- RFC 3629 4: how many bytes go on with a letter its first byte says; they are 128 to 191,
+-- and the second of them is held closer behind four of the firsts.
+func is_utf8(b, at, stop):
+    while at < stop:
+        let a = buffer_get(b, at)
+        let more = 0
+        if a >= 128: more = 1 end
+        if a >= 224: more = 2 end
+        if a >= 240: more = 3 end
+        if (a >= 128 and a < 194) or a > 244 or at + more >= stop: return false end
+        for i in 1 until more + 1:
+            let c = buffer_get(b, at + i)
+            if c < 128 or c > 191: return false end
+            if i == 1 and ((a == 224 and c < 160) or (a == 237 and c > 159) or (a == 240 and c < 144) or (a == 244 and c > 143)): return false end
+        end
+        at = at + more + 1
+    end
+    return true
+end
+
+-- Whether a path, its %XX undone, has a control byte in it or a part that is . or .. (RFC
+-- 3986 3.3). Browsers work these out before they ask (5.2.4), so whoever sends one tries to
+-- climb out of a folder. A program that goes by the path to a file is safe from that.
+func climbs(b):
+    for c in b:
+        if c < 32 or c == 127: return true end
+    end
+    let from = 0
+    while from < buffer_length(b):
+        let after = text.up_to(b, from, buffer_length(b), '/')
+        if text.is_exactly(b, from, after, ".") or text.is_exactly(b, from, after, ".."): return true end
+        from = after + 1
+    end
+    return false
+end
+
+-- The visit made of a whole request, which lies in s.plain and s.marks and has its path in s.path, for the program.
+func visit(s, p):
+    s.words.spare = s.words.spare - 72
+    let method = "GET"
+    if p.post: method = "POST" end
+    return Visit(method, s.path, s.words, s.words.turn)
+end
+
+-- What was sent under name, by a form or behind the ? of the address: "" when nothing was. Of several the last, and
+-- the form's come last. Makes a text, as the next two do.
+func word(visit, name):
+    let w = still(visit)
+    let i = count(w.marks) - 2
+    while i > 0:
+        if text.is_exactly(w.room, get(w.marks, i - 1), get(w.marks, i), name): return cut(w, get(w.marks, i), get(w.marks, i + 1)) end
+        i = i - 2
+    end
+    return ""
+end
+
+-- All that was sent under name, in the order it came: an array, with nothing in it when nothing was.
+func words(visit, name):
+    let w = still(visit)
+    let found = new_array(string)
+    let i = 1
+    while i < count(w.marks):
+        if text.is_exactly(w.room, get(w.marks, i - 1), get(w.marks, i), name): do add(found, cut(w, get(w.marks, i), get(w.marks, i + 1))) end
+        i = i + 2
+    end
+    return found
+end
+
+-- The names that something was sent under, each once, in the order they came: an array.
+func names(visit):
+    let w = still(visit)
+    let found = new_array(string)
+    let i = 1
+    while i < count(w.marks):
+        let from = get(w.marks, i - 1)
+        let stop = get(w.marks, i)
+        let new = true
+        for name in found:
+            if text.is_exactly(w.room, from, stop, name): new = false end
+        end
+        if new: do add(found, cut(w, from, stop)) end
+        i = i + 2
+    end
+    return found
+end
+
+-- The words of a visit, which are here until the next server.wait.
+func still(visit):
+    if visit.turn != visit.sent.turn: do linux.die("serve: the words of a visit were asked for after the next server.wait; ask before it, and keep the texts\n") end
+    return visit.sent
+end
+
+-- The bytes of w.room from from to stop as a text. What it takes of the heap is taken off w.spare: the text, and
+-- for an array the place in it.
+func cut(w, from, stop):
+    w.spare = w.spare - (stop - from) - 48
+    if from == stop: return "" end
+    do shorten(w.text, 0)
+    do text.add_span(w.text, w.room, from, stop - from)
+    return freeze(w.text)
+end
+
+-- Answering.
+
+-- The page html, a text or a buffer, for the visit the program has. One that does not begin as a whole page does
+-- gets that beginning here: without it a phone shows a page 980 points wide, too small to read.
+func page(s, html):
+    let front = "<!DOCTYPE html>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+    if begins(html, "<!doctype") or begins(html, "<html"): front = "" end
+    do remember(s)
+    do answer(s, taken(s), 200, "text/html; charset=utf-8", front, html)
+end
+
+-- Whether what is in s, a text or a buffer, begins with word, blanks and line ends in front and capitals aside. word is
+-- in small letters.
+func begins(s, word):
+    let at = 0
+    for c in s:
+        if at == 0 and text.gap(c): continue end
+        if small(c) != get(word, at): return false end
+        at = at + 1
+        if at == count(word): return true end
+    end
+    return false
+end
+
+-- The program has an answer for the path of the visit it has: from now on a look at it is always the same visit, one
+-- without words.
+func remember(s):
+    if s.place < 0 or count(s.known) >= known_most(): return end
+    for visit in s.known:
+        if visit.path == s.path: return end
+    end
+    do add(s.known, Visit("GET", s.path, s.nobody.sent, 0))
+end
+
+func plain(s, body): do send(s, 200, "text/plain; charset=utf-8", body) end
+
+-- Any answer: its status (RFC 9110 15), what kind of thing the body is (8.3), and that.
+func send(s, status, kind, body):
+    if status < 200 or status > 599: do linux.die(concat("server.send wants a status from 200 to 599, not ", status, "\n")) end
+    for c in kind:
+        if c < 32 or c > 126: do linux.die("server.send wants a kind such as text/plain, with no line end or other control byte in it\n") end
+    end
+    if status < 400: do remember(s) end
+    do answer(s, taken(s), status, kind, "", body)
+end
+
+-- Sends the visitor on to a path of this server, with a 303 (15.4.4): what to do after a
+-- form, so that the page can be loaded again without sending the form twice. path is as it
+-- stands in an address, "/", or "/show?day=2".
+func go(s, path):
+    do remember(s)
+    let p = taken(s)
+    let b = s.extra
+    do extend(b, "Location: ")
+    let from = buffer_length(b)
+    do add_path(b, path)
+    let stop = buffer_length(b)
+    do extend(b, "\r\n")
+    let note = s.note
+    do shorten(note, 0)
+    do extend(note, "<!DOCTYPE html>\n<meta charset=\"utf-8\">\n<title>See Other</title>\n<p><a href=\"")
+    for i in from until stop: do add_letter(note, buffer_get(b, i)) end
+    do extend(note, "\">Go on</a></p>\n")
+    do answer(s, p, 303, "text/html; charset=utf-8", "", note)
+end
+
+-- A short plain page that says no: 404 when there is no such page.
+func refuse(s, status):
+    if status < 400 or status > 599: do linux.die(concat("server.refuse wants a status from 400 to 599, not ", status, "\n")) end
+    let why = "This server will not do that."
+    if status == 404: why = "There is no such page here." end
+    if status == 405: why = "This page cannot be asked for in that way." end
+    if status >= 500: why = "The program here has no answer to that." end
+    do deny(s, taken(s), status, why)
+end
+
+-- The place whose visit the program has, which is having its answer now.
+func taken(s):
+    if s.place < 0: do linux.die("serve: an answer was given, but there is no visit waiting for one; each visit gets one answer\n") end
+    let p = get(s.places, s.place)
+    s.place = -1
+    return p
+end
+
+func deny(s, p, status, why):
+    let b = s.note
+    do shorten(b, 0)
+    do extend(b, "<!DOCTYPE html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>", status, " ", reason(status), "</title>\n<p>", why, "</p>\n")
+    -- 15.5.6 wants to be told what the page does take: what this visit was not.
+    if status == 405 and p.post: do extend(s.extra, "Allow: GET, HEAD\r\n") end
+    if status == 405 and not p.post: do extend(s.extra, "Allow: POST\r\n") end
+    do answer(s, p, status, "text/html; charset=utf-8", "", b)
+end
+
+-- The answer as it goes out (RFC 9112 2.1, 4): the status line, headers, an empty line and
+-- the body. A HEAD gets all but the body (RFC 9110 9.3.2); 204, 205 and 304 have none, nor
+-- a word about it (8.6, 15.3.6). As much as Linux takes goes at once, and the rest is kept. front goes before body.
+func answer(s, p, status, kind, front, body):
+    let size = count(front)
+    for c in body: size = size + 1 end
+    if size > answer_most():
+        do shorten(s.extra, 0)
+        do tell(s, "the answer to a visit to ", concat(" has ", text.commas(size), " bytes, and ", text.commas(answer_most()), " are the most that can be sent; the visitor was told so"))
+        do deny(s, p, 500, "The answer to that is larger than this server can send.")
+        return
+    end
+    let b = s.page
+    do shorten(b, 0)
+    do extend(b, "HTTP/1.1 ", status, " ", reason(status), "\r\nDate: ")
+    do now_clock(s, 0)
+    do add_date(b, linux.u64(s.clock, 0))
+    -- One request a connection (RFC 9112 9.6). Nobody keeps the page: the next look must
+    -- show what is so then. No other site may show it in a frame of its own, to have its
+    -- buttons pressed there, or guess at its kind; and none is told an address in it.
+    do extend(b, "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Frame-Options: SAMEORIGIN\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\n")
+    do text.add_span(b, s.extra, 0, buffer_length(s.extra))
+    do shorten(s.extra, 0)
+    let silent = status == 204 or status == 205 or status == 304
+    if not silent: do extend(b, "Content-Type: ", kind, "\r\nContent-Length: ", size, "\r\n") end
+    do extend(b, "\r\n")
+    if not silent and not p.bare:
+        do extend(b, front)
+        for c in body: do append(b, c) end
+    end
+    let sent = push(p.fd, b, 0)
+    if sent == buffer_length(b) or sent < 0:
+        do part(s, p, sent)
+        return
+    end
+    do shorten(p.outward, 0)
+    do text.add_span(p.outward, b, sent, buffer_length(b) - sent)
+    p.sent = 0
+    p.taken = 0 - sent
+    p.stage = going()
+    let now = now(s)
+    p.spared = now + 1000
+    p.until = now + 10000
+end
+
+-- The words behind a status (RFC 9110 15). They mean nothing to a browser, so a status
+-- that is not here goes without.
+func reason(status):
+    if status == 200: return "OK" end
+    if status == 204: return "No Content" end
+    if status == 303: return "See Other" end
+    if status == 400: return "Bad Request" end
+    if status == 403: return "Forbidden" end
+    if status == 404: return "Not Found" end
+    if status == 405: return "Method Not Allowed" end
+    if status == 408: return "Request Timeout" end
+    if status == 411: return "Length Required" end
+    if status == 413: return "Content Too Large" end
+    if status == 414: return "URI Too Long" end
+    if status == 415: return "Unsupported Media Type" end
+    if status == 417: return "Expectation Failed" end
+    if status == 421: return "Misdirected Request" end
+    if status == 431: return "Request Header Fields Too Large" end
+    if status == 500: return "Internal Server Error" end
+    if status == 501: return "Not Implemented" end
+    if status == 503: return "Service Unavailable" end
+    if status == 505: return "HTTP Version Not Supported" end
+    return ""
+end
+
+-- Sends what Linux will take of b from at on, without waiting: where that ended, or -1 when
+-- the visitor is gone.
+func push(fd, b, at):
+    while at < buffer_length(b):
+        let n = linux.send(fd, b, at, buffer_length(b) - at, linux.msg_dontwait() | linux.msg_nosignal())
+        if n == 0 - 11: return at end
+        if n != 0 - 4:
+            if n <= 0: return -1 end
+            at = at + n
+        end
+    end
+    return at
+end
+
+func send_on(s, p):
+    let sent = push(p.fd, p.outward, p.sent)
+    if sent == buffer_length(p.outward) or sent < 0:
+        do part(s, p, sent)
+        return
+    end
+    p.sent = sent
+end
+
+-- The last byte has gone, or the visitor has (sent below 0). A connection is closed in
+-- steps (RFC 9112 9.6): this side first (48, shutdown, 1), then what may still come is
+-- read, until the other side has closed too or 2 seconds are over. Closed at once, the end
+-- of the answer could be lost to a visitor who was still sending.
+func part(s, p, sent):
+    if sent < 0:
+        do let_go(p)
+        return
+    end
+    do linux_syscall6(48, p.fd, 1, 0, 0, 0, 0)
+    p.stage = goodbye()
+    p.spared = 0
+    p.until = now(s) + 2000
+end
+
+func drain(p):
+    let n = linux.receive(p.fd, p.inward, 0, buffer_length(p.inward), linux.msg_dontwait())
+    if n <= 0 and n != 0 - 11 and n != 0 - 4: do let_go(p) end
+end
+
+-- A moment, in seconds since 1970, as HTTP writes it (RFC 9110 5.6.7):
+-- Sun, 06 Nov 1994 08:49:37 GMT.
+func add_date(b, moment):
+    let day = floor(moment / 86400)
+    let time = moment % 86400
+    -- The first of 1970 was a Thursday.
+    let weekday = (day + 4) % 7
+    let year = 1970
+    while day >= days(year, 12):
+        day = day - days(year, 12)
+        year = year + 1
+    end
+    let month = 0
+    while day >= days(year, month + 1): month = month + 1 end
+    day = day - days(year, month)
+    do extend(b, slice("SunMonTueWedThuFriSat", weekday * 3, weekday * 3 + 3), ", ", zeros(day + 1, 2), " ", slice("JanFebMarAprMayJunJulAugSepOctNovDec", month * 3, month * 3 + 3), " ", zeros(year, 4), " ", zeros(floor(time / 3600), 2), ":", zeros(floor(time / 60) % 60, 2), ":", zeros(time % 60, 2), " GMT")
+end
+
+-- How many days the first months of a year have together.
+func days(year, months):
+    let days = 0
+    for month in 1 until months + 1:
+        days = days + 31
+        if month == 4 or month == 6 or month == 9 or month == 11: days = days - 1 end
+        if month == 2: days = days - 3 end
+        if month == 2 and year % 4 == 0 and (year % 100 != 0 or year % 400 == 0): days = days + 1 end
+    end
+    return days
+end
+
+-- Texts for a page.
+
+-- text as it must stand in a page to be shown letter for letter, whatever is in it, also
+-- between the quotes of a value="...": < is &lt;, and so on. Not in an address, a script or a
+-- style (see the head). A new text, every time. Two things no page can show: a NUL, and a
+-- line end right behind <textarea>, unless the page puts one of its own in front.
+func shown(body):
+    let b = new_buffer()
+    do add_shown(b, body)
+    return freeze(b)
+end
+
+-- The same added to the end of a buffer that a page is being made in, which takes no heap
+-- while there is room.
+func add_shown(b, body):
+    for c in body: do add_letter(b, c) end
+end
+
+-- words as a link to address, for a page: both are shown letter for letter, and when address does not begin with
+-- http:// or https:// it is no link but the words alone. An address of another kind, "javascript:...", would make the
+-- browser do what whoever wrote it wants. A new text, every time.
+func link(address, words):
+    let b = new_buffer()
+    do add_link(b, address, words)
+    return freeze(b)
+end
+
+-- The same added to the end of a buffer that a page is being made in.
+func add_link(b, address, words):
+    let web = begins(address, "http://") or begins(address, "https://")
+    if web:
+        do extend(b, "<a href=\"")
+        do add_shown(b, address)
+        do extend(b, "\">")
+    end
+    do add_shown(b, words)
+    if web: do extend(b, "</a>") end
+end
+
+func add_letter(b, c):
+    if c == '&':
+        do extend(b, "&amp;")
+    elif c == '<':
+        do extend(b, "&lt;")
+    elif c == '>':
+        do extend(b, "&gt;")
+    elif c == '"':
+        do extend(b, "&quot;")
+    elif c == '\'':
+        do extend(b, "&#39;")
+    elif c == '\r':
+        do extend(b, "&#13;")
+    else:
+        do append(b, c)
+    end
+end
+
+-- A path for an address (RFC 3986 2.1): a blank, a control byte, a byte above 126 and the
+-- signs no address may have go as %XX, and so does a % that is not one of those already. It
+-- stays on this server whatever is in it: it begins with one /, for what begins with two is
+-- another computer's name (4.2), and /. in front of these keeps them a path (5.2.4).
+func add_path(b, path):
+    if not text.begins(path, "/"): do extend(b, "/") end
+    if text.begins(path, "//"): do extend(b, "/.") end
+    for i, c in path:
+        let written = c == '%' and i + 2 < count(path) and hex(get(path, i + 1)) >= 0 and hex(get(path, i + 2)) >= 0
+        if c < 33 or c > 126 or among(c, "\"<>\\^`{|}") or (c == '%' and not written):
+            do extend(b, "%", slice("0123456789ABCDEF", floor(c / 16), floor(c / 16) + 1), slice("0123456789ABCDEF", c % 16, c % 16 + 1))
+        else:
+            do append(b, c)
+        end
+    end
+end

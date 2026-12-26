@@ -1,0 +1,595 @@
+use certs, dns, http, inflate, json, linux, text, wire
+
+-- web.herb: a page fetched from the web, with a time limit and a size limit.
+--
+--   let page = web.page("https://example.com/news.txt")       the page as text, or the program stops and says why
+--   let feed = web.page_json("https://example.com/feed.json") the same for JSON, ready to be asked (json.herb)
+--
+-- Each makes a Web of its own and reads the list of authorities. Make one Web and keep it for a program
+-- that fetches again and again or that goes on when a page cannot be had:
+--
+--   let w = web.new()                                        once, in front of the loop
+--   if web.fetch(w, "https://example.com/news.txt"):         true: a whole answer of status 200 is in w.body
+--       let page = web.as_text(w)
+--   else:
+--       do print("no news today: ", w.why)                   false: w.why says why, w.status what the site said
+--   end
+--   let ok, feed = web.fetch_json(w, "https://example.com/feed.json")     the same for JSON: not ok when it is none
+--
+-- An address begins with http:// or https://. What stands in it for a word that somebody typed goes in by web.word,
+-- or an & or a # in it would cut the address short:
+--
+--   web.page(concat("https://example.com/search?q=", web.word("AT&T")))
+--
+-- Over https a page comes back only when the site showed a certificate for the very name in the address, in date by
+-- this computer's clock and signed link by link up to an authority in this computer's own list
+-- (/etc/ssl/certs/ca-certificates.crt); when the site proved, in this very conversation, that it holds that
+-- certificate's key; and when every byte came under a seal that held. No setting turns one of these checks off. One
+-- thing is not looked at: whether the authority took the certificate back before its time (it was revoked, because its
+-- key was stolen, say). Such a site's pages are given until the certificate runs out, as curl gives them here too. Over
+-- http nothing is checked and nothing is hidden.
+--
+-- What a fetch does: reads the address (http.herb), looks the name up (dns.herb), connects to the first of its
+-- addresses that takes the connection (wire.herb), agrees the encryption for https (tls.herb, certs.herb), asks for
+-- the page and reads the answer by its own framing (http.herb), and unpacks it when the site packed it with gzip or
+-- deflate (inflate.herb). A site that sends on to another address is followed, 8 times at most, never from https to
+-- http. Any status but 200 at the end is a reason and no page; what the site wrote to it is in w.said, when that is
+-- plain text or JSON and comes within 2 seconds (over http without a length, w.said adds that nobody can tell whether
+-- all of it came).
+--
+-- A page is whole or it is none. One place needs a rule for that: over http a site may leave out how long its page is,
+-- and just close the connection behind it. When such a site breaks down in the middle, that looks the same. So such
+-- a page is refused, with a sentence that says so. For a site that knows no better, a gadget at home, set
+-- w.open_ended = true: then it is taken, and may be cut short without a word. Over https nobody on the way can cut a
+-- page: the site's sealed word that it is done must have come. But that word is believed. A site that does not say how
+-- long its page is, breaks down in the middle and still says that it is done has given half a page, and nobody can tell.
+--
+-- To set before a fetch, in a Web: seconds, all the time one fetch may take with everything in it, 30 unless set,
+-- 1 to 600; most, the bytes a page may have, packed and unpacked each, 33,554,432 unless set, at most 268,435,456;
+-- agent, the name this program gives itself to the site; open_ended, above. To read after it: status, body, why, said.
+-- A number outside these limits is a slip of the calling program and stops it. Of the time a name has 10 seconds, an
+-- address with others behind it 4 or its share when that is less, and the last one 10.
+--
+-- Reading the page as text (web.page), as JSON (web.fetch_json, web.page_json) or as a feed (feeds.herb) is under the
+-- time of the fetch too, unpacking and checksums and older-letter conversion included, and under a limit for what a
+-- site can make it cost: a name or a value of JSON for each 16 bytes of `most`, 2,097,152 of them unless set. For a
+-- program that others wait for, a smaller `most` limits memory as well: 4,194,304 is more than any feed needs.
+--
+-- While a page is fetched the program does nothing else. One that serves pages too (server.herb) lets every visitor
+-- wait meanwhile, so it sets w.seconds = 5.
+--
+-- A Web keeps its buffers for the next fetch. They grow to fit the largest page so far.
+-- w.most limits both the packed and the unpacked page. Text, JSON and feeds take more
+-- room while in use. The collector reclaims them when the program lets them go.
+
+-- trust: what certs.load said of this computer's list of authorities, 0 when it was read. hops: how often the
+-- last fetch was sent on. packed: the page as it came, when it came packed; and room for w.said while it is made.
+-- until: the moment, as linux.clock_ms counts, when the time of the last fetch is over, for what reads its page.
+record Web:
+    status: int
+    body: buffer
+    why: string
+    said: string
+    seconds: int
+    most: int
+    agent: string
+    open_ended: bool
+    url: http.Url
+    next: http.Url
+    http: http.Http
+    wire: wire.Line
+    names: dns.Book
+    inflate: inflate.Inflate
+    certs: certs.Certs
+    packed: buffer
+    clock: buffer
+    trust: int
+    hops: int
+    until: int
+end
+
+-- Never stops the program: when this computer's list of authorities cannot be read, a fetch over https says so
+-- and one over http still works.
+func new():
+    let line = wire.new()
+    let roots = line.tls.certs
+    let trust = certs.load(roots, "/etc/ssl/certs/ca-certificates.crt")
+    return Web(0, new_buffer(), "", "", 30, 33554432, "web-client/1", false, http.new_url(), http.new_url(), http.new(), line, dns.new(), inflate.new(), roots, new_buffer(), linux.bytes(16), trust, 0, 0)
+end
+
+-- The page at address as a text. The program stops, saying why, unless a whole answer of status 200 came in time.
+func page(address):
+    let w = new()
+    if not fetch(w, address): do fail(w, address) end
+    let ok, body = text_within(w, w.until)
+    if not ok:
+        do tell(w, "the time limit came while the page was being read")
+        do fail(w, address)
+    end
+    return body
+end
+
+func fail(w, address): do linux.fail(concat("cannot get ", shown(address, 200), ": ", w.why)) end
+
+-- Fetches address. True: a whole answer of status 200 came and its body, unpacked, is in w.body. False: there is
+-- no page (w.body is empty), w.why says why in a sentence fit behind "cannot get ADDRESS: ", and w.status is what
+-- the site answered last, 0 when no whole answer came.
+func fetch(w, address):
+    if w.seconds < 1 or w.seconds > 600: do linux.die("web.fetch: seconds, the time one fetch may take, is from 1 to 600\n") end
+    if w.most < 0 or w.most > 268435456: do linux.die("web.fetch: most, the bytes a page may have, is from 0 to 268,435,456\n") end
+    w.status = 0
+    w.hops = 0
+    w.why = ""
+    w.said = ""
+    do shorten(w.body, 0)
+    do http.forget(w.http)
+    let started = linux.clock_ms(w.clock)
+    let why = "this computer's clock cannot be read"
+    w.until = started + w.seconds * 1000
+    if not linux.is_error(started): why = follow(w, address, w.until) end
+    if why == "": return true end
+    do shorten(w.body, 0)
+    do tell(w, why)
+    return false
+end
+
+-- Why there is no page, into w.why. A site's own words stand in many of these sentences, so what a screen would obey
+-- is taken out of them all in this one place.
+func tell(w, why): w.why = shown(why, 1000) end
+
+-- w.body as a text. Makes it. A page that the site says is in the letters of Western Europe before UTF-8 (iso-8859-1,
+-- windows-1252) comes in UTF-8, as every text here is; any other is given byte for byte. w.body stays as it came.
+func as_text(w): return text_within(w, 0).1 end
+
+-- The same, given up at until (as linux.clock_ms counts; 0 is none): (true, the text) or (false, "").
+func text_within(w, until):
+    if over(until, w.clock): return (false, "") end
+    let letters = letters(w)
+    if letters == "iso-8859-1" or letters == "latin1" or letters == "windows-1252" or letters == "cp1252":
+        return from_latin_within(w.body, until, w.clock)
+    end
+    return (true, freeze(w.body))
+end
+
+func over(until, clock):
+    if until == 0: return false end
+    let now = linux.clock_ms(clock)
+    return linux.is_error(now) or now >= until
+end
+
+-- A header of the last answer, whatever letters name is written in: its value, "" when there is none, as after a
+-- fetch that no answer came to. Makes it.
+func header(w, name):
+    let found, at, size = http.header(w.http, text.lower(name))
+    if not found: return "" end
+    return text.of(w.http.head, at, at + size)
+end
+
+-- text as one word in an address, behind a "?q=" or between two "/": letters, figures and - . _ ~ as they are, and
+-- every other byte as % and two hex digits (RFC 3986 2.1 and 2.3). Makes it.
+func word(body):
+    let b = new_buffer()
+    for c in body:
+        let small = http.small(c)
+        if (small >= 'a' and small <= 'z') or text.is_digit(c) or c == '-' or c == '.' or c == '_' or c == '~':
+            do append(b, c)
+        else:
+            do extend(b, "%", slice("0123456789ABCDEF", floor(c / 16), floor(c / 16) + 1), slice("0123456789ABCDEF", c % 16, c % 16 + 1))
+        end
+    end
+    return freeze(b)
+end
+
+-- JSON. ----------------------------------------------------------------------------------------------------------
+
+-- The JSON at address, for json.as_text and its like, which name the address when they stop. Stops as web.page does,
+-- and when the page is no JSON, saying where it is not.
+func page_json(address):
+    let w = new()
+    let ok, value = fetch_json(w, address)
+    if not ok: do fail(w, address) end
+    return value
+end
+
+-- (true, the JSON at address), or false when there is no page or it is no JSON: w.why says which, as after web.fetch,
+-- and what came is still in w.body. The value beside a false is an empty one: json.there finds nothing in it.
+-- Reading it is under the fetch's time too, and it may have a name or a value for each 16 bytes of w.most: a page of a
+-- few bytes for each would cost many times its size to keep, and a site could use a program's memory up with it.
+func fetch_json(w, address):
+    let called = shown(address, 200)
+    if not fetch(w, address): return (false, json.named(called, "null")) end
+    let got, body = text_within(w, w.until)
+    if not got:
+        do tell(w, "the page there cannot be read as JSON: the time limit came while it was being read")
+        return (false, json.named(called, "null"))
+    end
+    let most = floor(w.most / 16)
+    if most == 0: most = 1 end
+    let ok, value, why = json.try_within(called, body, most, w.until)
+    if not ok: do tell(w, concat("the page there cannot be read as JSON: ", why)) end
+    return (ok, value)
+end
+
+-- The steps. -----------------------------------------------------------------------------------------------------
+
+-- The whole fetch, with every address the site sends on to: "" when the page is in w.body, or why not.
+func follow(w, address, until):
+    let code = http.url(w.url, address)
+    if code != 0: return http.why(w.http, code) end
+    while true:
+        let u = w.url
+        let why = ask(w, u, until)
+        if why != "": return on_the_way(w, why) end
+        let status = w.http.status
+        w.status = status
+        if status == 200 and open(w) and not w.open_ended:
+            return on_the_way(w, "the site does not say how long its page is, and without https nobody can tell then whether all of it came (a program that wants it all the same sets open_ended in its Web)")
+        end
+        if status == 200: return on_the_way(w, unpack(w, w.most, until)) end
+        if not sends_on(status): return on_the_way(w, status(w, status)) end
+        if w.hops == 8: return on_the_way(w, "the site sends it on and on, more than 8 times") end
+        code = http.moved(w.http, u, w.next)
+        if code != 0: return on_the_way(w, http.why(w.http, code)) end
+        w.url = w.next
+        w.next = u
+        w.hops = w.hops + 1
+    end
+end
+
+func sends_on(status): return status == 301 or status == 302 or status == 303 or status == 307 or status == 308 end
+
+-- Whether the page ended only because a plain connection did.
+func open(w): return w.http.loose and not w.url.secure end
+
+-- A reason, with the address it is about in front when that is not the one the program asked for.
+func on_the_way(w, why):
+    if why == "" or w.hops == 0: return why end
+    return concat("the site sends it on to ", text.first(w.url.text, 200), ", and there: ", why)
+end
+
+-- The sentence for a fetch that ran out of its time between two steps.
+func late(w): return concat("it took longer than the ", seconds(w.seconds * 1000), " allowed") end
+
+-- A length of time given in milliseconds, for a sentence.
+func seconds(time):
+    let n = floor((time + 500) / 1000)
+    if n <= 1: return "1 second" end
+    return concat(n, " seconds")
+end
+
+-- The sooner of two moments, the shorter of two times.
+func sooner(a, b):
+    if a < b: return a end
+    return b
+end
+
+-- How long an address has to take the connection, with so many still to be tried, itself among them: the last one all
+-- the time left, 10 seconds at most; one before it its share, with a share kept back for what comes after the
+-- connection, 4 seconds at most. So one dead computer in front of a good one does not cost the page.
+func share(left, many):
+    if many == 1: return sooner(left, 10000) end
+    return sooner(floor(left / (many + 1)), 4000)
+end
+
+-- One request, to the address in u: "" when an answer came, whole if it is a page (w.http has its status and head,
+-- w.body its body as it was sent), or why not.
+func ask(w, u, until):
+    -- what the page before left, its headers too, is nobody's answer now (http.herb leaves that to its caller)
+    w.status = 0
+    do shorten(w.body, 0)
+    do http.forget(w.http)
+    if u.secure and w.trust != 0: return certs.why(w.certs, w.trust) end
+    let now = linux.clock_ms(w.clock)
+    if linux.is_error(now) or now >= until: return late(w) end
+    -- the name: 10 seconds of the time there is
+    let last = sooner(until, now + 10000)
+    let code = dns.lookup(w.names, u.host, last)
+    if code == 1 and last < until: return concat("looking up ", u.host, " took longer than the 10 seconds a name has") end
+    if code != 0: return dns.why(w.names, code) end
+    let took = linux.clock_ms(w.clock) - now
+    let late, why = visit(w, u, until)
+    -- when most of the time went by before the site was asked at all, it is not the site that was slow
+    if late and took > w.seconds * 500:
+        return concat(why, "; looking up ", u.host, " had taken ", text.with_point(floor((took + 50) / 100), 1), " of the ", seconds(w.seconds * 1000))
+    end
+    return why
+end
+
+-- The same once the addresses of the name are known: (whether time ran out, why there is no answer), or (false, "").
+func visit(w, u, until):
+    let h = w.http
+    let line = w.wire
+    -- the first of the name's addresses that takes the connection
+    let many = dns.found(w.names)
+    let share = 0
+    let code = 4
+    let alike = true
+    for i in 0 until many:
+        let now = linux.clock_ms(w.clock)
+        if linux.is_error(now) or now >= until: return (true, late(w)) end
+        share = share(until - now, many - i)
+        let before = code
+        code = wire.open(line, dns.address(w.names, i), u.port, now + share)
+        if code == 0: break end
+        if i > 0 and code != before: alike = false end
+    end
+    if code != 0: return (code == 1, untaken(w, code, many, alike, share)) end
+    -- the encryption, with every check of it, before a byte of the request goes out
+    if u.secure:
+        code = wire.secure(line, u.host, until)
+        if code != 0:
+            let said = wire.why(line, code)
+            do wire.close(line)
+            return (code == 1, said)
+        end
+    end
+    -- the head of the answer, and behind it the page when it is one. The body of a sending-on nobody wants.
+    code = http.start(h, line, u, w.agent, until)
+    if code == 0 and h.status == 200:
+        code = http.page(h, line, w.body, w.most, until)
+    elif code == 0 and not sends_on(h.status):
+        do listen(w, until)
+    end
+    do wire.close(line)
+    if code == 0: return (false, "") end
+    -- http.herb's own codes, and its 1 and 2, which say how far the page had come; the rest are the wire's
+    if code == 1 or code == 2 or (code >= 150 and code < 200): return (code == 1, http.why(h, code)) end
+    return (false, wire.why(line, code))
+end
+
+-- Why none of the many addresses of a name took the connection: code is what the last of them came to, alike whether
+-- all came to the same, share how long the last had.
+func untaken(w, code, many, alike, share):
+    if many > 1 and code == 1: return concat("none of the ", many, " computers of that name took the connection in time") end
+    if many > 1 and not alike: return concat("none of the ", many, " computers of that name took the connection") end
+    if code != 1: return wire.why(w.wire, code) end
+    if share < 1000: return "the computer there did not take the connection in the time that was left" end
+    return concat("the computer there did not take the connection within ", seconds(share))
+end
+
+-- What is put behind w.said when it came over plain http without a length, and open_ended is not set.
+func said_open(): return " (the site gave no length, so nobody can tell whether this is all)" end
+
+-- What the site has to say to a status that is no page, such as {"error":"there is no station KXYZ"}: its first 500
+-- letters into w.said, on one line, when it is plain text or JSON of 65,536 bytes at most and comes within 2 seconds.
+-- Over plain http without a length (and without open_ended), w.said adds that nobody can tell whether it is all.
+-- Whatever is wrong with it, the status stands.
+func listen(w, until):
+    let now = linux.clock_ms(w.clock)
+    if linux.is_error(now): return end
+    let kind = text.lower(header(w, "content-type"))
+    if not text.begins(kind, "text/plain") and not has(text.piece_at(kind, 0, ';').0, "json"): return end
+    do http.words(w.http, w.wire, w.body, 65536, sooner(until, now + 2000))
+    if unpack(w, 65536, until) == "":
+        let open = open(w) and not w.open_ended
+        let note = said_open()
+        let cap = 500
+        if open: cap = cap - count(note) end
+        let line = line(w, cap)
+        if open and line != "": w.said = concat(line, note) else: w.said = line end
+    end
+    do shorten(w.body, 0)
+end
+
+-- The first `most` letters of w.body on one line, the blanks counted: each row of blanks, line ends and other letters
+-- that a screen obeys (web.sly) is one blank. "" when they are not UTF-8. Makes only that text.
+func line(w, most):
+    let b = w.packed
+    let gap = false
+    let at = 0
+    do shorten(b, 0)
+    while at < buffer_length(w.body):
+        let c = buffer_get(w.body, at)
+        let sly = sly(w.body, at)
+        if c == 32 or sly > 0:
+            gap = buffer_length(b) > 0
+            at = at + 1
+            if sly > 1: at = at + sly - 1 end
+            continue
+        end
+        if gap: most = most - 1 end
+        -- 128 to 191 go on with a letter, every other byte begins one
+        if c < 128 or c > 191: most = most - 1 end
+        if most < 0: break end
+        if gap: do append(b, 32) end
+        gap = false
+        do append(b, c)
+        at = at + 1
+    end
+    let s = freeze(b)
+    if not text.is_utf8(s): return "" end
+    return s
+end
+
+-- What a Content-Encoding says, the count bytes of b at at: 0 not packed, 1 gzip, 2 deflate (zlib), -1 anything
+-- else, a list of several among it. Letters count the same large or small (RFC 9110 8.4.1).
+func packing(b, at, count):
+    if says(b, at, count, "gzip") or says(b, at, count, "x-gzip"): return 1 end
+    if says(b, at, count, "deflate"): return 2 end
+    if says(b, at, count, "identity"): return 0 end
+    return -1
+end
+
+func says(b, at, count, word):
+    if count != count(word): return false end
+    for i, c in word:
+        let have = buffer_get(b, at + i)
+        if have >= 'A' and have <= 'Z': have = have + 32 end
+        if have != c: return false end
+    end
+    return true
+end
+
+-- The body of an answer, unpacked as its Content-Encoding says, `most` bytes at most: "" when it is in w.body, or
+-- why not.
+func unpack(w, most, until):
+    let found, at, size = http.header(w.http, "content-encoding")
+    if not found: return "" end
+    let packing = packing(w.http.head, at, size)
+    if packing < 0: return "the site sent the page packed in a way that was not asked for" end
+    let n = buffer_length(w.body)
+    -- nothing packed is nothing, when the site itself said that it is done: an empty page (inflate.herb would call it
+    -- one that ends too early, and so it is where only the connection ended)
+    if packing == 0 or (n == 0 and not open(w)): return "" end
+    do shorten(w.packed, 0)
+    do buffer_fill(w.packed, n, 0)
+    do buffer_copy(w.packed, 0, w.body, 0, n)
+    do shorten(w.body, 0)
+    -- unpacking can be made to cost time, so it has the fetch's limit too
+    w.inflate.until = until
+    let code = 0
+    if packing == 1:
+        code = inflate.gzip(w.inflate, w.packed, 0, n, w.body, most)
+    else:
+        code = inflate.zlib(w.inflate, w.packed, 0, n, w.body, most)
+    end
+    if code != 0: return concat("the page came packed, and ", inflate.why(w.inflate, code)) end
+    return ""
+end
+
+-- What a status that is neither 200 nor one that sends on means, and what the site wrote to it.
+func status(w, status):
+    let said = "it has another answer than the page"
+    if status == 400: said = "it does not understand the request" end
+    if status == 401: said = "it wants a name and a password, and there is no way to give them here" end
+    if status == 403: said = "it does not let this program have the page (some sites want to know who asks: agent in a Web is the name they are told)" end
+    if status == 404: said = "there is no such page there" end
+    if status == 406: said = "it has the page only in a form that was not asked for" end
+    if status == 410: said = "the page is gone for good" end
+    if status == 429: said = "it was asked too often and wants to be left alone for a while" end
+    if status >= 500 and status < 600: said = "it has a fault of its own, or is out of order for now" end
+    let more = ""
+    if w.said != "":
+        let words = w.said
+        let tail = ""
+        let note = said_open()
+        if open(w) and not w.open_ended and text.ends(words, note):
+            words = slice(words, 0, count(words) - count(note))
+            tail = note
+        end
+        more = concat("; it says: ", text.first(words, 200))
+        if text.letter_count(words) > 200: more = concat(more, "...") end
+        more = concat(more, tail)
+    end
+    return concat("the site answered ", status, ": ", said, more)
+end
+
+-- Letters. ------------------------------------------------------------------------------------------------------
+
+-- What the last answer's Content-Type calls the letters its page is written in (RFC 9110 8.3.2): in small letters,
+-- "" when it does not say.
+func letters(w):
+    let kind = text.lower(header(w, "content-type"))
+    let at = find(kind, "charset=")
+    if at < 0: return "" end
+    let called = text.trim(text.piece_at(slice(kind, at + 8, count(kind)), 0, ';').0)
+    if count(called) > 1 and text.begins(called, "\"") and text.ends(called, "\""): called = slice(called, 1, count(called) - 1) end
+    return called
+end
+
+-- The bytes of b, a text or a buffer, each a letter of windows-1252 (which is iso-8859-1 with signs where that has
+-- none, and is what sites mean by both names), as a text in UTF-8.
+func from_latin(b): return from_latin_within(b, 0, new_buffer()).1 end
+
+-- The same, given up at until (as linux.clock_ms counts; 0 is none): (true, the text) or (false, "").
+func from_latin_within(b, until, clock):
+    let signs = "\x20\xac\xff\xfd\x20\x1a\x01\x92\x20\x1e\x20\x26\x20\x20\x20\x21\x02\xc6\x20\x30\x01\x60\x20\x39\x01\x52\xff\xfd\x01\x7d\xff\xfd\xff\xfd\x20\x18\x20\x19\x20\x1c\x20\x1d\x20\x22\x20\x13\x20\x14\x02\xdc\x21\x22\x01\x61\x20\x3a\x01\x53\xff\xfd\x01\x7e\x01\x78"
+    -- exact room for all of it at once: a buffer that grows leaves its old rooms behind
+    let size = 0
+    let seen = 0
+    for c in b:
+        if (seen & 262143) == 0 and over(until, clock): return (false, "") end
+        seen = seen + 1
+        size = size + 1
+        if c >= 128: size = size + 1 end
+        if c >= 128 and c < 160:
+            let n = get(signs, (c - 128) * 2) * 256 + get(signs, (c - 128) * 2 + 1)
+            if n >= 2048: size = size + 1 end
+        end
+    end
+    let out = linux.bytes(size)
+    let to = 0
+    seen = 0
+    for c in b:
+        if (seen & 262143) == 0 and over(until, clock): return (false, "") end
+        seen = seen + 1
+        if c < 128:
+            do buffer_set(out, to, c)
+            to = to + 1
+        elif c < 160:
+            let n = get(signs, (c - 128) * 2) * 256 + get(signs, (c - 128) * 2 + 1)
+            if n < 2048:
+                do buffer_set(out, to, 192 + (n >> 6))
+                do buffer_set(out, to + 1, 128 + (n & 63))
+                to = to + 2
+            else:
+                do buffer_set(out, to, 224 + (n >> 12))
+                do buffer_set(out, to + 1, 128 + ((n >> 6) & 63))
+                do buffer_set(out, to + 2, 128 + (n & 63))
+                to = to + 3
+            end
+        else:
+            let n = c + 0
+            do buffer_set(out, to, 192 + (n >> 6))
+            do buffer_set(out, to + 1, 128 + (n & 63))
+            to = to + 2
+        end
+    end
+    return (true, freeze(out))
+end
+
+-- The number of the letter that byte c is in windows-1252; 65533 stands for one that is none.
+func sign(c):
+    if c < 128 or c > 159: return c end
+    -- its number in two bytes for each, the higher first: 128 is U+20AC, 129 none, 130 U+201A and on
+    let signs = "\x20\xac\xff\xfd\x20\x1a\x01\x92\x20\x1e\x20\x26\x20\x20\x20\x21\x02\xc6\x20\x30\x01\x60\x20\x39\x01\x52\xff\xfd\x01\x7d\xff\xfd\xff\xfd\x20\x18\x20\x19\x20\x1c\x20\x1d\x20\x22\x20\x13\x20\x14\x02\xdc\x21\x22\x01\x61\x20\x3a\x01\x53\xff\xfd\x01\x7e\x01\x78"
+    return get(signs, (c - 128) * 2) * 256 + get(signs, (c - 128) * 2 + 1)
+end
+
+-- s fit to be shown, whatever a stranger wrote into it: its first `most` letters, and ... when it has more. A ? stands
+-- for a byte that is no letter of UTF-8, and for what a screen obeys and does not show (web.sly). Makes it, but that
+-- plain letters which are no more than that are s itself.
+func shown(s, most):
+    let plain = count(s) <= most
+    for c in s:
+        if c < 32 or c > 126: plain = false end
+    end
+    if plain: return s end
+    let from = new_buffer()
+    let b = new_buffer()
+    let at = 0
+    -- a letter has 4 bytes at most, so more than these cannot be wanted
+    let size = sooner(count(s), most * 4 + 4)
+    do extend(from, slice(s, 0, size))
+    while at < size and most > 0:
+        let next = text.letter_end(s, at)
+        let sly = sly(from, at)
+        if next == at or sly > 0:
+            do append(b, '?')
+            at = at + 1
+            if sly > 1: at = at + sly - 1 end
+        else:
+            do extend(b, slice(s, at, next))
+            at = next
+        end
+        most = most - 1
+    end
+    if at < count(s): do extend(b, "...") end
+    return freeze(b)
+end
+
+-- Whether a letter that a screen or a window obeys, and does not show, begins at at in b: how many bytes it has, 0 when
+-- none does. These are the control letters, below 32, 127, and 128 to 159 (194 and that byte), and the nine that turn
+-- the direction of writing round, U+202A to 202E and 2066 to 2069, with which a line can be made to read as another.
+func sly(b, at):
+    let c = buffer_get(b, at)
+    if c < 32 or c == 127: return 1 end
+    if (c != 194 and c != 226) or at + 1 >= buffer_length(b): return 0 end
+    let second = buffer_get(b, at + 1)
+    if c == 194 and second >= 128 and second < 160: return 2 end
+    if c == 194 or at + 2 >= buffer_length(b): return 0 end
+    let third = buffer_get(b, at + 2)
+    if second == 128 and third >= 170 and third <= 174: return 3 end
+    if second == 129 and third >= 166 and third <= 169: return 3 end
+    return 0
+end

@@ -1,0 +1,790 @@
+use clock, files, json, linux, text, web
+
+-- feeds.herb: the stories of a news feed, in whichever of the three ways in use it is written: RSS (2.0, 0.9 and 1.0),
+-- Atom (RFC 4287) or JSON Feed (1 and 1.1). Requires web.herb with all that it requires, text, clock and json; no main.
+--
+--   let feed = feeds.page("https://feeds.npr.org/1001/rss.xml")         or the program stops and says why
+--   for story in feed.stories:
+--       do print(story.title, "  ", story.link)
+--   end
+--
+--   let ok, feed = feeds.fetch(w, address)                             for a program that goes on: w.why says why not
+--   let feed = feeds.of(files.read("saved.xml"))                       from a text
+--
+-- A story has a title, a link, a text and a moment, each "" or 0 when the feed does not say. title and text are plain
+-- text on one line: marks of a web page in them (<b>, &#8220;) are taken out or read. They are still a stranger's words,
+-- and as long as he likes: into a page they go by server.shown, and the link by server.link, cut with text.first when they
+-- share it with others. moment is when the story went out, in seconds since 1970: clock.at(story.moment) is the date and
+-- the time of day here, and clock.moment_now() - story.moment how old it is. The stories come as the feed has them, the
+-- newest first in most.
+--
+-- A feed is read to its end before a story is given: one that ends in the middle, or is not put together as XML has
+-- it, is refused, with what is wrong. Nothing in it is followed or fetched. An entity that the feed itself defines is
+-- not expanded and stands as it is written.
+--
+-- Limits: 10,000 stories; 1,000 elements in one another; 400,000 names and values of a JSON Feed. Reading what feeds.page
+-- and feeds.fetch fetched is under the time of the fetch (w.seconds), so a feed made to cost time ends with a sentence.
+-- feeds.of and feeds.try have no such time: 32 MiB made to be slow take them some 10 seconds, and 4 MiB one or two.
+--
+-- Heap: the feed itself as a text, the texts of its stories, and some 300 bytes for each story, most of them for
+-- reading its date; of a JSON Feed also up to 48 for each name and value in it. That is up to 2 times the size of the
+-- six RSS and Atom feeds it was tried on, 3 times one of stories of a few words each, and 5 to 6 times a JSON Feed.
+
+record Story:
+    title: string
+    link: string
+    text: string
+    moment: int
+end
+
+record Feed:
+    title: string
+    stories: array(Story)
+end
+
+func most_stories(): return 10000 end
+func most_deep(): return 1000 end
+func most_values(): return 400000 end
+
+func page(address):
+    let w = web.new()
+    let ok, feed = fetch(w, address)
+    if not ok: do web.fail(w, address) end
+    return feed
+end
+
+-- (true, the feed at address), or false with a feed that has no stories, and w.why.
+func fetch(w, address):
+    if not web.fetch(w, address): return (false, none()) end
+    let got, body = web.text_within(w, w.until)
+    if not got:
+        do web.tell(w, "the page there cannot be read as a news feed: the time limit came while it was being read")
+        return (false, none())
+    end
+    let ok, feed, why = try_within(body, w.until)
+    if not ok: do web.tell(w, concat("the page there cannot be read as a news feed: ", why)) end
+    return (ok, feed)
+end
+
+func of(s):
+    let ok, feed, why = try(s)
+    if not ok: do linux.fail(concat("this cannot be read as a news feed: ", why)) end
+    return feed
+end
+
+func none(): return Feed("", new_array(Story)) end
+
+-- (true, the feed in the text s, ""), or (false, one without stories, what is wrong).
+func try(s): return try_within(s, 0) end
+
+-- The same, given up at the moment until, as linux.clock_ms counts; 0 is none.
+func try_within(s, until):
+    let feed = none()
+    s = files.unmarked(s)
+    let first = text.word_at(front(s, 200), 0).0
+    let r = FeedReader(s, 0, 0, 0, 0, 0, false, "", new_buffer(), until, linux.bytes(16), 0, false)
+    let why = "it is empty"
+    if text.begins(first, "{"):
+        why = from_json(r, feed)
+    elif text.begins(first, "<"):
+        why = from_xml(r, feed)
+    elif first != "":
+        why = concat("it begins with \"", told(first), "\"")
+    end
+    if r.late: why = "the time limit came while it was being read" end
+    if why != "": return (false, none(), web.shown(why, 400)) end
+    return (true, feed, "")
+end
+
+-- The first `most` letters of s: a cut, and never more bytes than so many letters can have. text.first alone goes on
+-- through what is no UTF-8 for as long as there is such.
+func front(s, most): return text.first(slice(s, 0, less(count(s), most * 4)), most) end
+
+-- A piece of the feed for a sentence.
+func told(s): return web.shown(s, 40) end
+
+-- The feed being read, and the limit of time. s is all of it, read from at on (XML 1.0, by its sections). What was read
+-- last: from and stop are where a tag's name lies, or a text; more is where the rest of an opening tag lies, up to
+-- behind; alone, whether that tag closes itself. why: what is wrong. b: the text of the element in hand, while it is
+-- being put together, or of an attribute; one room for all, so that a story costs the heap only what is kept of it.
+-- until: the moment when the reading is given up, 0 for none; clock: room for Linux to write the time in; work: the bytes
+-- gone through since the clock was looked at; late: whether that moment has come.
+record FeedReader:
+    s: string
+    at: int
+    from: int
+    stop: int
+    more: int
+    behind: int
+    alone: bool
+    why: string
+    b: buffer
+    until: int
+    clock: buffer
+    work: int
+    late: bool
+end
+
+-- Whether the time is up, asked after some n bytes more: the clock is looked at once for each 256 KiB of them. Whoever
+-- gets a yes leaves what it does as it is, for nothing of it will be used.
+func late(r, n):
+    r.work = r.work + n
+    if r.work < 262144 or r.until == 0 or r.late: return r.late end
+    r.work = 0
+    let now = linux.clock_ms(r.clock)
+    r.late = now >= r.until or linux.is_error(now)
+    return r.late
+end
+
+-- JSON Feed. -----------------------------------------------------------------------------------------------------
+
+func from_json(r, feed):
+    let ok, all, why = json.try_within("the feed", r.s, most_values(), r.until)
+    if not ok and late(r, 262144): return "" end
+    if not ok and text.begins(why, "it has "): return concat("it is JSON, and ", why) end
+    if not ok: return concat("it is no whole JSON: ", why) end
+    if not json.there(all, "items") or json.kind(all, "items") != "list": return "it is JSON, but has no list called items" end
+    let items = json.items(all, "items")
+    if count(items) > most_stories(): return too_many() end
+    feed.title = line(r, said(all, "title"))
+    for item in items:
+        if late(r, 4096): break end
+        if json.kind(item, "") != "object": return "one of its items is no story" end
+        let link = said(item, "url")
+        if link == "": link = said(item, "external_url") end
+        let body = line(r, said(item, "summary"))
+        if body == "": body = line(r, said(item, "content_text")) end
+        if body == "": body = plain(r, said(item, "content_html")) end
+        let moment = moment(line(r, said(item, "date_published")))
+        if moment == 0: moment = moment(line(r, said(item, "date_modified"))) end
+        do add(feed.stories, Story(line(r, said(item, "title")), line(r, link), body, moment))
+    end
+    return ""
+end
+
+func too_many(): return concat("it has more than ", text.commas(most_stories()), " stories, the most that are read here") end
+
+-- The text called name in v, "" when there is none.
+func said(v, name):
+    if not json.there(v, name) or json.kind(v, name) != "text": return "" end
+    return json.as_text(v, name)
+end
+
+-- When s, which is on one line, is a moment, that, or else 0: also for one whose date clock.at would not give, since it
+-- may lie in the year 999 or 10000 where the program runs. A moment has some 30 letters.
+func moment(s):
+    if count(s) > 60: return 0 end
+    let kind, moment = clock.read_moment(s)
+    -- the first moments of the years 1001 and 9999
+    if kind != 2 or moment < -30578688000 or moment >= 253370764800: return 0 end
+    return moment
+end
+
+-- RSS and Atom. --------------------------------------------------------------------------------------------------
+
+func tag_end(): return 0 end
+func opens(): return 1 end
+func closes(): return 2 end
+func letters(): return 3 end      -- a text with & and what is behind it in it
+func verbatim(): return 4 end     -- one from a CDATA section, letter for letter
+func broken(): return 5 end
+
+func wrong(r, why):
+    r.why = why
+    return broken()
+end
+
+func here(s, at, word): return at + count(word) <= count(s) and slice(s, at, at + count(word)) == word end
+
+-- Where mark first stands in r.s from at on, or count(r.s) when it does not (or when r.until came).
+func seek(r, mark, at):
+    let s = r.s
+    let size = count(s)
+    let mlen = count(mark)
+    let first = get(mark, 0)
+    let look = at + 262144
+    while at + mlen <= size:
+        if at >= look:
+            if late(r, 262144): return size end
+            look = at + 262144
+        end
+        if get(s, at) == first and here(s, at, mark): return at end
+        at = at + 1
+    end
+    return size
+end
+
+-- Whether all of r.s is UTF-8, checking r.until along the way.
+func is_utf8(r):
+    let s = r.s
+    let size = count(s)
+    let at = 0
+    let look = 262144
+    while at < size:
+        if at >= look:
+            if late(r, 262144): return false end
+            look = at + 262144
+        end
+        let next = text.letter_end(s, at)
+        if next == at: return false end
+        at = next
+    end
+    return true
+end
+
+-- The next tag or text. Remarks (2.5), instructions (2.6) and the document type (2.8) are passed over.
+func next(r):
+    let s = r.s
+    let size = count(s)
+    while true:
+        if r.at == size: return tag_end() end
+        if get(s, r.at) != '<':
+            let at = r.at
+            let look = at + 262144
+            while at < size and get(s, at) != '<':
+                if at >= look:
+                    if late(r, 262144): return tag_end() end
+                    look = at + 262144
+                end
+                at = at + 1
+            end
+            r.from = r.at
+            r.stop = at
+            r.at = at
+            return letters()
+        end
+        if here(s, r.at, "<![CDATA["):
+            r.from = r.at + 9
+            r.stop = seek(r, "]]>", r.from)
+            if r.late: return tag_end() end
+            if r.stop == size: return wrong(r, "a text in it has no end: the feed was cut short") end
+            r.at = r.stop + 3
+            return verbatim()
+        end
+        if here(s, r.at, "<!--"):
+            r.at = seek(r, "-->", r.at + 4) + 3
+        elif here(s, r.at, "<?"):
+            r.at = seek(r, "?>", r.at + 2) + 2
+        elif here(s, r.at, "<!"):
+            r.at = past_type(r, r.at)
+        else:
+            return tag(r)
+        end
+        if r.late: return tag_end() end
+        if r.at > size: return wrong(r, "a remark in it has no end: the feed was cut short") end
+        if late(r, 64): return tag_end() end
+    end
+end
+
+-- Behind a document type, which may have declarations between [ and ]; past the end of s when it has no end.
+func past_type(r, at):
+    let s = r.s
+    let inside = 0
+    let look = at + 262144
+    while at < count(s):
+        if at >= look:
+            if late(r, 262144): return count(s) + 1 end
+            look = at + 262144
+        end
+        let c = get(s, at)
+        if c == '[': inside = inside + 1 end
+        if c == ']': inside = inside - 1 end
+        at = at + 1
+        if c == '>' and inside <= 0: return at end
+    end
+    return count(s) + 1
+end
+
+-- The tag at r.at (3.1).
+func tag(r):
+    let s = r.s
+    let size = count(s)
+    let kind = opens()
+    let at = r.at + 1
+    if at < size and get(s, at) == '/':
+        kind = closes()
+        at = at + 1
+    end
+    r.from = at
+    let look = at + 262144
+    while at < size and not text.gap(get(s, at)) and get(s, at) != '>' and get(s, at) != '/' and get(s, at) != '<':
+        if at >= look:
+            if late(r, 262144): return tag_end() end
+            look = at + 262144
+        end
+        at = at + 1
+    end
+    r.stop = at
+    r.more = at
+    let quote = 0
+    look = at + 262144
+    while at < size and (quote != 0 or get(s, at) != '>'):
+        if at >= look:
+            if late(r, 262144): return tag_end() end
+            look = at + 262144
+        end
+        let c = get(s, at)
+        if quote == 0 and c == '<': return wrong(r, concat("the tag <", told(slice(s, r.from, r.stop)), " has no end")) end
+        if quote == 0 and (c == '"' or c == '\''):
+            quote = c + 0
+        elif c == quote:
+            quote = 0
+        end
+        at = at + 1
+    end
+    if at == size: return wrong(r, "it ends in the middle of a tag: the feed was cut short") end
+    if r.stop == r.from: return wrong(r, "there is a < in it that begins no tag") end
+    r.behind = at
+    r.alone = kind == opens() and get(s, at - 1) == '/'
+    if r.alone: r.behind = at - 1 end
+    r.at = at + 1
+    return kind
+end
+
+-- The value of the attribute called name in the opening tag read last, "" when there is none. It is made in r.b.
+func attribute(r, name):
+    let s = r.s
+    let at = r.more
+    let look = at + 262144
+    while at < r.behind:
+        if at >= look:
+            if late(r, 262144): return "" end
+            look = at + 262144
+        end
+        while at < r.behind and text.gap(get(s, at)): at = at + 1 end
+        let from = at
+        while at < r.behind and get(s, at) != '=' and not text.gap(get(s, at)): at = at + 1 end
+        let called = slice(s, from, at)
+        while at < r.behind and text.gap(get(s, at)): at = at + 1 end
+        if at == r.behind or get(s, at) != '=': return "" end
+        at = at + 1
+        while at < r.behind and text.gap(get(s, at)): at = at + 1 end
+        if at == r.behind: return "" end
+        let quote = get(s, at) + 0
+        if quote != '"' and quote != '\'': return "" end
+        from = at + 1
+        at = from
+        while at < r.behind and get(s, at) != quote: at = at + 1 end
+        if called == name:
+            do shorten(r.b, 0)
+            do extend(r.b, slice(s, from, at))
+            do read(r, 0, false)
+            do flatten(r)
+            return freeze(r.b)
+        end
+        at = at + 1
+    end
+    return ""
+end
+
+-- What an element right inside a story is good for: 1 the title, 2 the link, 3 its text, 4 more of it, 5 a mark that
+-- may be a link, 6 when it went out, 7 when it was changed; 0 nothing.
+func part(name, atom):
+    if name == "title": return 1 end
+    if name == "link": return 2 end
+    if atom:
+        if name == "summary": return 3 end
+        if name == "content": return 4 end
+        if name == "published": return 6 end
+        if name == "updated": return 7 end
+        return 0
+    end
+    if name == "description": return 3 end
+    if name == "content:encoded": return 4 end
+    if name == "guid": return 5 end
+    if name == "pubDate" or name == "dc:date": return 6 end
+    return 0
+end
+
+-- The whole of it into feed: "" or what is wrong. open has the names of the elements that are open; item is how many
+-- were when the story in hand began, 0 for none; part is what is being collected into b, from the element that was
+-- the deep-th; web, whether that is a piece of a web page.
+func from_xml(r, feed):
+    if not is_utf8(r):
+        if r.late: return "" end
+        let head = text.lower(text.before(concat(front(r.s, 200), "?>"), "?>"))
+        if not has(head, "iso-8859-1") and not has(head, "windows-1252"): return "its letters are not UTF-8, and it does not say what else they are" end
+        let ok, latin = web.from_latin_within(r.s, r.until, r.clock)
+        if not ok:
+            r.late = true
+            return ""
+        end
+        r.s = latin
+    end
+    let s = r.s
+    let b = r.b
+    let open = new_array(string)
+    let root = ""
+    let atom = false
+    let front = ""
+    let item = 0
+    let part = 0
+    let deep = 0
+    let html = false
+    let permanent = false
+    let parts = new_array(string)
+    for i in 0 until 8: do add(parts, "") end
+    while true:
+        let start = r.at
+        let kind = next(r)
+        if late(r, r.at - start): break end
+        if kind == broken(): return r.why end
+        if kind == tag_end(): break end
+        if kind == letters() or kind == verbatim():
+            let body = slice(s, r.from, r.stop)
+            if count(open) == 0 and line(r, body) != "": return "there are letters in it outside of everything" end
+            if part != 0:
+                let from = buffer_length(b)
+                do extend(b, body)
+                if kind == letters(): do read(r, from, false) end
+            end
+            continue
+        end
+        let name = slice(s, r.from, r.stop)
+        if front != "" and text.begins(name, front): name = slice(name, count(front), count(name)) end
+        if kind == opens():
+            if count(open) == 0:
+                if root != "": return "it goes on after its end" end
+                root = name
+                front = slice(name, 0, find(name, ":") + 1)
+                if front == "rdf:": front = "" end
+                name = slice(name, count(front), count(name))
+                if text.lower(name) == "html": return "it is a web page" end
+                if name != "rss" and name != "rdf:RDF" and name != "feed": return concat("it is of a kind that is not known here, <", told(name), ">") end
+                atom = name == "feed"
+                if not atom: front = "" end
+            end
+            do add(open, name)
+            let level = count(open)
+            if level > most_deep(): return concat("more than ", text.commas(most_deep()), " of its elements lie in one another") end
+            if part != 0:
+                -- marks inside a text that were not written as letters: Atom's xhtml, and a slip in RSS
+                do add_mark(r, name)
+            elif item == 0 and level > 1 and ((atom and name == "entry" and level == 2) or (not atom and name == "item")):
+                if count(feed.stories) == most_stories(): return too_many() end
+                item = level
+                for i in 0 until 8: do set(parts, i, "") end
+            elif (item > 0 and level == item + 1) or (item == 0 and name == "title" and feed.title == "" and ((atom and level == 2) or (not atom and get(open, level - 2) == "channel"))):
+                part = part(name, atom)
+                deep = level
+                let form = ""
+                if atom and part != 0: form = attribute(r, "type") end
+                html = not atom or form == "html" or form == "text/html"
+                permanent = part != 5 or attribute(r, "isPermaLink") != "false"
+                if atom and part == 2:
+                    -- the story itself, and not its comments or its sound (4.2.7.2)
+                    let role = attribute(r, "rel")
+                    if (role == "" or role == "alternate") and get(parts, 2) == "": do set(parts, 2, attribute(r, "href")) end
+                    part = 0
+                end
+                -- the attributes were made there
+                do shorten(b, 0)
+            end
+            if not r.alone: continue end
+        elif count(open) == 0 or get(open, count(open) - 1) != name:
+            let due = "nothing is open"
+            if count(open) > 0: due = concat("<", told(get(open, count(open) - 1)), "> is") end
+            return concat("</", told(name), "> closes what is not open: ", due)
+        end
+        -- an element ends here
+        let level = count(open)
+        do remove(open, level - 1)
+        if part != 0 and level == deep:
+            -- a second text of the kind is not looked at, nor the long one of a story that has a short one
+            if item == 0 or (get(parts, part) == "" and (part != 4 or get(parts, 3) == "")):
+                if html and (part == 1 or part == 3 or part == 4): do strip(r) else: do flatten(r) end
+                let body = freeze(b)
+                if part == 5 and not (permanent and (text.begins(body, "http://") or text.begins(body, "https://"))): body = "" end
+                if item == 0: feed.title = body else: do set(parts, part, body) end
+            end
+            part = 0
+        elif part != 0:
+            do add_mark(r, name)
+        elif level == item:
+            let link = get(parts, 2)
+            if link == "": link = get(parts, 5) end
+            let body = get(parts, 3)
+            if body == "": body = get(parts, 4) end
+            let moment = moment(get(parts, 6))
+            if moment == 0: moment = moment(get(parts, 7)) end
+            do add(feed.stories, Story(get(parts, 1), link, body, moment))
+            item = 0
+        end
+    end
+    if root == "": return "there is nothing in it" end
+    if count(open) > 0: return concat("it ends before <", told(get(open, count(open) - 1)), "> does: the feed was cut short") end
+    return ""
+end
+
+-- Letters. -------------------------------------------------------------------------------------------------------
+
+-- What follows works in place, on what is in r.b: each step leaves no more bytes than it found, never writes past the
+-- place that it reads, and takes nothing from the heap.
+
+-- s on one line, by itself; and s, a piece of a web page, as plain text on one line. Both make it.
+func line(r, s):
+    if s == "": return "" end
+    do shorten(r.b, 0)
+    do extend(r.b, s)
+    do flatten(r)
+    return freeze(r.b)
+end
+
+func plain(r, s):
+    if s == "": return "" end
+    do shorten(r.b, 0)
+    do extend(r.b, s)
+    do strip(r)
+    return freeze(r.b)
+end
+
+-- The piece of a web page in r.b as plain text on one line: first its marks go and then its &...; are read, or the
+-- &lt;b> that somebody writes about would go for a mark.
+func strip(r):
+    do unmark(r)
+    do read(r, 0, true)
+    do flatten(r)
+end
+
+-- Every &...; from from on, read: &#8220; and &#x201c; by number, and the five names that XML has (4.6); with html, the
+-- names in use on web pages too. What is no such thing stays as it is written.
+func read(r, from, html):
+    let b = r.b
+    let size = buffer_length(b)
+    let at = text.up_to(b, from, size, '&')
+    let to = at
+    while at < size:
+        let n, next = entity_letter(b, at, size, html)
+        if n < 0: n = '&' end
+        to = put(b, to, n)
+        let stop = text.up_to(b, next, size, '&')
+        do buffer_copy(b, to, b, next, stop - next)
+        to = to + stop - next
+        if late(r, stop - at): break end
+        at = stop
+    end
+    do shorten(b, to)
+end
+
+-- What the & at at in b stands for, with what is behind it, before size: (the letter's number, the place behind the ;),
+-- or -1 and the place behind the & when it is no such thing.
+func entity_letter(b, at, size, html):
+    let stop = at + 1
+    while stop < size and stop < at + 12 and buffer_get(b, stop) != ';': stop = stop + 1 end
+    if stop == size or buffer_get(b, stop) != ';' or stop == at + 1: return (-1, at + 1) end
+    let n = -1
+    if buffer_get(b, at + 1) == '#': n = number(b, at + 2, stop) else: n = name(b, at + 1, stop, html) end
+    if n < 0: return (-1, at + 1) end
+    return (n, stop + 1)
+end
+
+-- Entity numbers and the names of HTML tags use ASCII letters.
+func small(c):
+    if c >= 'A' and c <= 'Z': return c + 32 end
+    return c
+end
+
+func hex_digit(c):
+    if text.is_digit(c): return c - '0' end
+    let low = small(c)
+    if low >= 'a' and low <= 'f': return low - 'a' + 10 end
+    return -1
+end
+
+-- The letter whose number stands from from to stop, in hex behind an x; -1 when no number does.
+func number(b, from, stop):
+    let hex = from < stop and small(buffer_get(b, from)) == 'x'
+    if hex: from = from + 1 end
+    if from == stop: return -1 end
+    let n = 0
+    while from < stop:
+        let digit = hex_digit(buffer_get(b, from))
+        if digit < 0 or (digit > 9 and not hex): return -1 end
+        if hex: n = n * 16 + digit else: n = n * 10 + digit end
+        from = from + 1
+    end
+    if n < 32: return 32 end
+    if n > 1114111 or (n >= 55296 and n < 57344): return 65533 end
+    -- a slip that all browsers read in this way: 128 to 159 are the numbers of windows-1252
+    return web.sign(n)
+end
+
+-- The letter whose name stands from from to stop, or -1. The names stand 13 bytes apart, the five of XML first, with
+-- blanks behind the short ones: so a name that ends in a blank is none.
+func name(b, from, stop, html):
+    let known = "amp    00038 lt     00060 gt     00062 quot   00034 apos   00039 nbsp   00160 iexcl  00161 cent   00162 pound  00163 yen    00165 sect   00167 copy   00169 laquo  00171 reg    00174 deg    00176 plusmn 00177 frac14 00188 frac12 00189 frac34 00190 raquo  00187 iquest 00191 middot 00183 times  00215 divide 00247 Agrave 00192 Aacute 00193 Acirc  00194 Atilde 00195 Auml   00196 Aring  00197 AElig  00198 Ccedil 00199 Egrave 00200 Eacute 00201 Ecirc  00202 Euml   00203 Igrave 00204 Iacute 00205 Icirc  00206 Iuml   00207 Ntilde 00209 Ograve 00210 Oacute 00211 Ocirc  00212 Otilde 00213 Ouml   00214 Oslash 00216 Ugrave 00217 Uacute 00218 Ucirc  00219 Uuml   00220 szlig  00223 agrave 00224 aacute 00225 acirc  00226 atilde 00227 auml   00228 aring  00229 aelig  00230 ccedil 00231 egrave 00232 eacute 00233 ecirc  00234 euml   00235 igrave 00236 iacute 00237 icirc  00238 iuml   00239 ntilde 00241 ograve 00242 oacute 00243 ocirc  00244 otilde 00245 ouml   00246 oslash 00248 ugrave 00249 uacute 00250 ucirc  00251 uuml   00252 ndash  08211 mdash  08212 lsquo  08216 rsquo  08217 sbquo  08218 ldquo  08220 rdquo  08221 bdquo  08222 bull   08226 hellip 08230 prime  08242 lsaquo 08249 rsaquo 08250 euro   08364 trade  08482 "
+    if stop - from > 6 or buffer_get(b, stop - 1) == ' ': return -1 end
+    let first = buffer_get(b, from)
+    let last = 65
+    if html: last = count(known) end
+    let i = 0
+    while i < last:
+        if get(known, i) == first and get(known, i + stop - from) == ' ' and text.is_exactly(b, from, stop, slice(known, i, i + stop - from)):
+            return text.read_whole_in(known, i + 7, i + 12).1
+        end
+        i = i + 13
+    end
+    return -1
+end
+
+-- The letter numbered n, below 1,114,112, into b at to in UTF-8 (RFC 3629 3): the place behind it.
+func put(b, to, n):
+    if n < 128:
+        do buffer_set(b, to, n)
+        return to + 1
+    end
+    let first = 192
+    let more = 1
+    if n >= 2048:
+        first = 224
+        more = 2
+    end
+    if n >= 65536:
+        first = 240
+        more = 3
+    end
+    for i in 0 until more:
+        do buffer_set(b, to + more - i, 128 + (n & 63))
+        n = n >> 6
+    end
+    do buffer_set(b, to, first + n)
+    return to + more + 1
+end
+
+-- The marks of a web page taken out of r.b, a script or a style with all that is in it. A < that begins no mark is a
+-- letter.
+func unmark(r):
+    let b = r.b
+    let size = buffer_length(b)
+    let at = 0
+    let to = 0
+    -- whether there still is a > from here on; asked once, or a text of many < would be gone through for each
+    let closed = true
+    while at < size:
+        let start = at
+        if buffer_get(b, at) != '<' or at + 1 == size or not closed or not begins_mark(buffer_get(b, at + 1)):
+            let next = text.up_to(b, at + 1, size, '<')
+            do buffer_copy(b, to, b, at, next - at)
+            to = to + next - at
+            at = next
+        elif text.starts(b, at, size, "<!--"):
+            -- a remark, to its end or that of all
+            at = at + 4
+            let look = at + 262144
+            while at < size and not (buffer_get(b, at) == '-' and text.starts(b, at, size, "-->")):
+                if at >= look:
+                    if late(r, 262144): break end
+                    look = at + 262144
+                end
+                at = at + 1
+            end
+            at = less(at + 3, size)
+        else:
+            let stop = text.up_to(b, at, size, '>')
+            if stop == size:
+                closed = false
+                continue
+            end
+            let from = at + 1
+            let ends = buffer_get(b, from) == '/'
+            if ends: from = from + 1 end
+            let behind = from
+            while behind < stop and in_name(buffer_get(b, behind)): behind = behind + 1 end
+            if apart(b, from, behind):
+                do buffer_set(b, to, ' ')
+                to = to + 1
+            end
+            at = stop + 1
+            if not ends and (is(b, from, behind, "script") or is(b, from, behind, "style")):
+                let name = "</style"
+                if is(b, from, behind, "script"): name = "</script" end
+                let look = at + 262144
+                while at < size and not (buffer_get(b, at) == '<' and is(b, at, less(at + count(name), size), name)):
+                    if at >= look:
+                        if late(r, 262144): break end
+                        look = at + 262144
+                    end
+                    at = at + 1
+                end
+            end
+        end
+        if late(r, at - start): break end
+    end
+    do shorten(b, to)
+end
+
+func begins_mark(c): return (in_name(c) and not text.is_digit(c)) or c == '/' or c == '!' or c == '?' end
+
+func in_name(c):
+    let small = small(c)
+    return (small >= 'a' and small <= 'z') or text.is_digit(c)
+end
+
+-- Whether the bytes of b from from to stop are word, which is in small letters, whatever letters they have.
+func is(b, from, stop, word):
+    if stop - from != count(word): return false end
+    for i, c in word:
+        if small(buffer_get(b, from + i)) != c: return false end
+    end
+    return true
+end
+
+-- Whether a mark whose name stands from from to stop parts two words: between two paragraphs, two lines or two cells
+-- there is a blank, and none where a word goes on in another kind of letters.
+func apart(b, from, stop):
+    let list = "a abbr b cite code em font i mark q s small span strong sub sup u"
+    let at = 0
+    while at < count(list):
+        let word, next = text.piece_at(list, at, ' ')
+        if is(b, from, stop, word): return false end
+        at = next
+    end
+    return true
+end
+
+-- An element called name stands inside the text that is being collected in r.b.
+func add_mark(r, name):
+    let from = buffer_length(r.b)
+    do extend(r.b, name)
+    let apart = apart(r.b, from, buffer_length(r.b))
+    do shorten(r.b, from)
+    if apart: do append(r.b, ' ') end
+end
+
+func less(a, b):
+    if a < b: return a end
+    return b
+end
+
+-- r.b on one line: each row of blanks, line ends and control letters is one blank, and none stands at either end. 194
+-- with 128 to 160 behind it are the control letters above 127, and the blank that does not break.
+func flatten(r):
+    let b = r.b
+    let size = buffer_length(b)
+    let at = 0
+    let to = 0
+    let gap = false
+    let look = 262144
+    while at < size:
+        if at >= look:
+            if late(r, 262144): break end
+            look = at + 262144
+        end
+        let c = buffer_get(b, at)
+        let hard = c == 194 and at + 1 < size and buffer_get(b, at + 1) >= 128 and buffer_get(b, at + 1) <= 160
+        at = at + 1
+        if hard: at = at + 1 end
+        if c <= 32 or c == 127 or hard:
+            gap = to > 0
+        else:
+            if gap:
+                do buffer_set(b, to, ' ')
+                to = to + 1
+                gap = false
+            end
+            do buffer_set(b, to, c)
+            to = to + 1
+        end
+    end
+    do shorten(b, to)
+end

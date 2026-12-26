@@ -1,0 +1,842 @@
+use linux, net, text, wire
+
+-- http.herb: one page asked for, and its answer read, over a connection that is already open.
+-- Requires lib/linux.herb, lib/text.herb, lib/net.herb, and a wire.herb: its wire.read and wire.send are all that is
+-- used of the connection, so it is the same here whether they encrypt or not. No main.
+--
+--   let h = http.new()                                      once, and as many Url as are wanted
+--   let u = http.new_url()
+--   let code = http.url(u, "http://example.com/a?b")        0, and u.secure, u.host, u.port, u.target; or why not
+--   code = http.fetch(h, w, u, "web-client/1", body, most, until)
+--                                                           0: h.status, h.head and body are the whole answer
+--   let found, at, size = http.header(h, "content-type")    where that header's value stands in h.head
+--   code = http.moved(h, u, next)                           0: next is the address that the site sends u on to
+--   http.why(h, code)                                       the sentence for a code that is not 0
+--
+-- http.fetch is two steps, for a caller who wants to look at the status in between: http.start asks and reads the head,
+-- and http.page reads the body by the same rules. http.words is for the body of an answer that is no page: it takes
+-- what the site has to say about it, if that comes whole, and whatever is wrong with it changes nothing.
+--
+-- w is a wire.Line that the caller has opened to u.host at u.port and closes afterwards, whatever came: one request a
+-- connection. until is a moment in milliseconds as linux.clock_ms counts them. body is the caller's buffer: emptied
+-- first, filled with the page as it was sent (un-chunked, still packed when a Content-Encoding says so), never longer
+-- than most, and empty again when the code is not 0, so that a part of a page is never taken for one. h.status is then
+-- 0 and h.head empty as well: http.header finds nothing in it, and http.moved gives 170.
+--
+-- h.loose says that the page ended only because the connection did, its length told by nobody (9112 6.3 rule 8). Under
+-- encryption that end is the site's own word. On a plain connection a site that broke down in the middle looks just the
+-- same, so whoever hands the page on must not call it whole without a word about it.
+--
+-- Heap. http.new takes it once. http.fetch and http.header take none, but that body grows. http.url takes none for an
+-- address that can be sent as it stands; capitals in the name, a byte that must go as %XX, or a "?" right behind the
+-- name make it write the name or the target anew, some three times as long. http.moved makes one text, the new
+-- address, as long as it is, unless it is one of the last 16 that it made; and what http.url takes when that has capitals
+-- in its name or a "?" right behind it. The first very long one may make the rooms of h grow, once. http.why makes its
+-- sentence.
+--
+-- The standards, by the number of their RFC:
+--   3986 how an address is written (3), and one read against another (5)
+--   9110 what HTTP means: 4.2 http and https, 5 headers, 10.2.2 Location, 15 status codes
+--   9112 HTTP/1.1 on the wire: 2.2 lines, 3 the request, 4 the status line, 5 headers, 6 the body, 7.1 chunks
+-- What a site sends is believed in nothing: every line, number and count of lines has its limit, the clock is looked
+-- at before each reading, and the end of the connection is the end of the page only where 9112 6.3 has it so.
+--
+-- Codes: 0 done; 1 until came; 2 the connection ended too early; 3 and up, below 150 or above 199, whatever wire.read
+-- or wire.send gave (wire.why has their sentences); and
+--   150 not http:// or https://           160 what answers does not speak HTTP      170 sent on, but not where to
+--   151 longer than 4,096 bytes           161 a head of more than 64 KiB            171 sent on to several places
+--   152 a user in front of an @           162 more than 100 header lines            172 from https on to http
+--   153 no name in it                     163 a line of the head that is wrong
+--   154 a sign no name has, or too long   164 no length, or several                 180 to 188: what 150 to 158 say,
+--   155 IPv6                              165 coded otherwise than was asked for        of the address the site sends
+--   156 no such port                      166 a chunk that is none                      this one on to
+--   157 https to a bare number            167 more than most bytes
+--   158 no four numbers from 0 to 255     168 more than four answers before the answer
+--   159 a blank at its end                169 it would go on in another protocol
+
+record Url:
+    secure: bool       -- https
+    host: string       -- in small letters, or four numbers with dots; "" until http.url has given 0
+    port: int
+    target: string     -- what is asked for there: from the first "/", without a "#" and what is behind it
+    text: string       -- the address as it was given
+end
+
+record Http:
+    status: int        -- of the last whole answer, 0 when it was not whole
+    head: buffer       -- the status line and header lines, an LF behind each, the headers' names in small letters
+    room: buffer       -- what came from the wire and is not looked at yet: the bytes at from, up to stop
+    from: int
+    stop: int
+    line: buffer       -- a chunk's line or a trailer's, 8,192 bytes at most; in http.moved, a path
+    bare: bool         -- whether the line that was read last ended in an LF alone
+    sent: buffer       -- the request; in http.moved, the new address
+    clock: buffer
+    part: int          -- for http.why: 0 nothing has come, 1 in the head, 2 in the body
+    got: int           --   the bytes of the body that had come
+    whole: int         --   the bytes it was to have, -1 when the site did not say
+    most: int          --   the bytes that were allowed
+    ended: bool        --   whether the connection had a proper end where more had to come, or was cut
+    place: string      --   the address the site sends on to
+    places: array(string)      -- the last 16 such addresses, kept so that the same one again takes no heap
+    placed: int                --   how many there have been
+    loose: bool        -- whether the page ended only because the connection did, and nobody had said how long it is
+end
+
+func new():
+    let head = linux.bytes(65536)
+    let line = linux.bytes(8192)
+    let sent = linux.bytes(16384)
+    do shorten(head, 0)
+    do shorten(line, 0)
+    do shorten(sent, 0)
+    return Http(0, head, linux.bytes(32768), 0, 0, line, false, sent, linux.bytes(16), 0, 0, -1, 0, false, "", new_array(string), 0, false)
+end
+
+func new_url(): return Url(false, "", 0, "/", "") end
+
+-- Letters. ---------------------------------------------------------------------------------------------------------
+
+func small(c):
+    if c >= 'A' and c <= 'Z': return c + 32 end
+    return c
+end
+
+-- 9110 5.6.2: whether c may stand in the name of a header (tchar).
+func token(c):
+    let low = small(c)
+    return (low >= 'a' and low <= 'z') or text.is_digit(c) or (c > 32 and c < 127 and has("!#$%&'*+-.^_`|~", letter(c)))
+end
+
+-- What the digit c is worth, a to f as 10 to 15; -1 when it is none.
+func hex(c):
+    if text.is_digit(c): return c - '0' end
+    let low = small(c)
+    if low >= 'a' and low <= 'f': return low - 'a' + 10 end
+    return -1
+end
+
+-- Whether c goes into a request as it is. Blanks, control bytes, all above 126 and the nine signs that 3986 2 has no
+-- place for do not: they go as %XX, and mean the same to the site.
+func plain(c): return c > 32 and c < 127 and not has("\"<>\\^`{|}", letter(c)) end
+
+-- The bytes of b from from to stop, added to out, those that are not plain as % and two hex digits (3986 2.1).
+func add_plain(out, b, from, stop):
+    let digits = "0123456789ABCDEF"
+    while from < stop:
+        let c = buffer_get(b, from)
+        if plain(c):
+            do append(out, c)
+        else:
+            do append(out, '%')
+            do append(out, get(digits, floor(c / 16)))
+            do append(out, get(digits, c % 16))
+        end
+        from = from + 1
+    end
+end
+
+-- Whether the bytes of b from from to stop are the same as those from other to end_other.
+func alike(b, from, stop, other, end_other):
+    if stop - from != end_other - other: return false end
+    while from < stop:
+        if buffer_get(b, from) != buffer_get(b, other): return false end
+        from = from + 1
+        other = other + 1
+    end
+    return true
+end
+
+-- Addresses. -------------------------------------------------------------------------------------------------------
+
+-- Whether s begins with start, which is in small letters, whatever letters s has.
+func begins(s, start):
+    if count(s) < count(start): return false end
+    for i, c in start:
+        if small(get(s, i)) != c: return false end
+    end
+    return true
+end
+
+-- The code for a host, in small letters or not: 0, 153, 154, 155 or 158 (3986 3.2.2; 1035 2.3.4 has the lengths). An
+-- underscore is let through: names in use have it, and the name servers do not mind.
+func host_code(host):
+    if count(host) == 0: return 153 end
+    if get(host, 0) == '[': return 155 end
+    if count(host) > 253: return 154 end
+    let part = 0            -- where the part between two dots begins
+    for i, c in host:
+        let low = small(c)
+        if c == '.':
+            if i == part: return 154 end
+            part = i + 1
+        elif not (low >= 'a' and low <= 'z') and not text.is_digit(c) and c != '-' and c != '_':
+            return 154
+        end
+        if i + 1 - part > 63: return 154 end
+    end
+    if part == count(host): return 154 end
+    -- With a number as its last part it is an address in numbers, and programs differ on what one means that is not
+    -- four plain ones ("127.1", "010.0.0.1", "0x7f000001": 3986 7.4).
+    if number(slice(host, part, count(host))) and not net.ipv4(host).0: return 158 end
+    return 0
+end
+
+-- Whether s is digits and nothing else, or 0x and hex digits, if any.
+func number(s):
+    let hex = begins(s, "0x")
+    for i, c in s:
+        if hex and i > 1 and hex(c) < 0: return false end
+        if not hex and not text.is_digit(c): return false end
+    end
+    return true
+end
+
+-- text from from on up to stop, itself when all of it is plain, and else written anew.
+func plain_text(body, from, stop):
+    let i = from
+    while i < stop and plain(get(body, i)): i = i + 1 end
+    if i == stop: return slice(body, from, stop) end
+    let b = new_buffer()
+    let out = new_buffer()
+    do extend(b, slice(body, from, stop))
+    do add_plain(out, b, 0, buffer_length(b))
+    return freeze(out)
+end
+
+-- Reads the address text into u: 0, or a code from 150 to 159, and then u.host is "" and u is good for nothing.
+-- 3986 3:   scheme "://" authority path [ "?" query ] [ "#" fragment ]      9110 4.2 has it for http and https
+func url(u, body):
+    u.text = body
+    u.host = ""
+    let size = count(body)
+    if size > 4096: return 151 end
+    -- 3.1, the scheme, in letters of any size. 9110 4.2.1, 4.2.2: the port that goes without saying.
+    let at = 7
+    let secure = begins(body, "https://")
+    let port = 80
+    if secure:
+        at = 8
+        port = 443
+    elif not begins(body, "http://"):
+        return 150
+    end
+    -- A line's end that came along with the address would be asked for as %0A, and nobody would see what is wrong.
+    if get(body, size - 1) <= 32: return 159 end
+    -- 3.2, the authority, up to the first "/", "?" or "#".
+    let stop = at
+    while stop < size and not has("/?#", letter(get(body, stop))): stop = stop + 1 end
+    let authority = slice(body, at, stop)
+    -- 3.2.1, a user in front of an "@": 9110 4.2.4 wants it taken for an error.
+    if find(authority, "@") >= 0: return 152 end
+    if count(authority) > 0 and get(authority, 0) == '[': return 155 end
+    -- 3.2.3, a port behind a ":"; none behind it is the one that goes without saying.
+    let host, after = text.piece_at(authority, 0, ':')
+    if after < count(authority):
+        let given = text.read_whole_in(authority, after, count(authority))
+        if not given.0 or given.2 != count(authority) or given.1 < 1 or given.1 > 65535: return 156 end
+        port = given.1
+    end
+    -- 3.2.2, the host. A dot at its end says that the name is whole. A name with other dots is taken for whole anyway,
+    -- and goes without it; a single word keeps it, or it would be looked for among the names of the house.
+    let name = host
+    if text.ends(host, "."): name = slice(host, 0, count(host) - 1) end
+    let code = host_code(name)
+    if code != 0: return code end
+    if find(name, ".") >= 0: host = name end
+    if secure and net.ipv4(host).0: return 157 end
+    for c in host:
+        if c >= 'A' and c <= 'Z':
+            host = text.lower(host)
+            break
+        end
+    end
+    -- 9112 3.2.1, the target: the path and the query. 3.5, the fragment is never sent. 6.2.3, no path is "/".
+    let end_target = stop
+    while end_target < size and get(body, end_target) != '#': end_target = end_target + 1 end
+    let target = "/"
+    if end_target > stop:
+        target = plain_text(body, stop, end_target)
+        if get(target, 0) == '?': target = concat("/", target) end
+    end
+    u.secure = secure
+    u.port = port
+    u.target = target
+    u.host = host
+    return 0
+end
+
+-- Reading from the wire. -------------------------------------------------------------------------------------------
+
+-- Fills the room, when all of it was looked at. As wire.read: how many bytes came, 0 at a proper end, or 0 - code.
+-- The clock is looked at here too, since a site that never makes the wire wait would never be told that it is time.
+func more(h, w, until):
+    if linux.clock_ms(h.clock) >= until: return -1 end
+    let n = wire.read(w, h.room, 0, buffer_length(h.room), until)
+    h.from = 0
+    h.stop = 0
+    h.ended = n == 0
+    if n > 0:
+        h.stop = n
+        if h.part == 0: h.part = 1 end
+    end
+    return n
+end
+
+-- The next byte, or 0 - code. More has to come, so an end is code 2 here.
+func byte(h, w, until):
+    if h.from == h.stop:
+        let n = more(h, w, until)
+        if n == 0: return -2 end
+        if n < 0: return n end
+    end
+    h.from = h.from + 1
+    return buffer_get(h.room, h.from - 1)
+end
+
+-- 9112 2.2: one line, added to the end of b without its CR LF. lone: an LF alone ends it as well, which that section
+-- allows for the status line and the headers. 0; 161 when it would make b longer than most; 163 for a CR with no LF
+-- behind it, a NUL (9110 5.5), or an LF alone where it is not allowed; or a code of the wire.
+func line(h, w, b, most, lone, until):
+    let returned = false        -- whether the byte before was a CR
+    while true:
+        let c = byte(h, w, until)
+        if c < 0: return -c end
+        if c == '\n':
+            h.bare = not returned
+            if returned or lone: return 0 end
+            return 163
+        end
+        if returned or c == 0: return 163 end
+        if c == '\r':
+            returned = true
+        elif buffer_length(b) >= most:
+            return 161
+        else:
+            do append(b, c)
+        end
+    end
+end
+
+-- count bytes more, added to body: 0, or a code. An end before them is code 2 (9112 6.3 rule 6, and 8).
+func take(h, w, body, count, until):
+    while count > 0:
+        if h.from == h.stop:
+            let came = more(h, w, until)
+            if came == 0: return 2 end
+            if came < 0: return -came end
+        end
+        let n = h.stop - h.from
+        if n > count: n = count end
+        do text.add_span(body, h.room, h.from, n)
+        h.from = h.from + n
+        count = count - n
+    end
+    return 0
+end
+
+-- The head. --------------------------------------------------------------------------------------------------------
+
+-- 9112 5 and 5.1: whether the line of b from at to its end is a header, a name and a ":" right behind it. The name is
+-- put in small letters. A blank in front or before the ":" is in no name, so neither passes, and 5.2 (a line that goes
+-- on with the one above) does not either: that section would have a blank in its place, and this library refuses it.
+func field(b, at):
+    let i = at
+    while i < buffer_length(b):
+        let c = buffer_get(b, i)
+        if c == ':': return i > at end
+        if not token(c): return false end
+        do buffer_set(b, i, small(c))
+        i = i + 1
+    end
+    return false
+end
+
+-- 9112 4: the status in a line `HTTP/1.1 200 OK`, or -1 when it is no such line. What is behind the three digits is
+-- for people and may be missing, and so may the blank before it. 9110 15: there is none below 100. One above 599 is
+-- none either, but some sites send such a thing to say no, so it is handed on as it came.
+func status(b):
+    let size = buffer_length(b)
+    if not text.starts(b, 0, size, "HTTP/1.1 ") and not text.starts(b, 0, size, "HTTP/1.0 "): return -1 end
+    let n = text.read_whole_at(b, 9, size)
+    if not n.0 or n.1 < 100 or n.2 != 12 or (size > 12 and buffer_get(b, 12) != ' '): return -1 end
+    return n.1
+end
+
+-- 9112 2.1: one head into h.head, a status line, header lines and an empty line: (code, status). All its lines end as
+-- the first does, in CR LF or in an LF alone. One LF among CR LFs may be a visitor's, whose words the site wrote into
+-- a header as they came: believed, it could end the head early, and the headers behind it would be taken for the page.
+func head(h, w, until):
+    let b = h.head
+    do shorten(b, 0)
+    let code = line(h, w, b, 65535, true, until)
+    if code == 161 or code == 163: code = 160 end
+    if code != 0: return (code, 0) end
+    let status = status(b)
+    if status < 0: return (160, 0) end
+    let bare = h.bare
+    do append(b, '\n')
+    let lines = 0
+    while true:
+        let at = buffer_length(b)
+        code = line(h, w, b, 65535, true, until)
+        if code != 0: return (code, 0) end
+        if h.bare != bare: return (163, 0) end
+        if buffer_length(b) == at: return (0, status) end
+        lines = lines + 1
+        if lines > 100: return (162, 0) end
+        if not field(b, at): return (163, 0) end
+        do append(b, '\n')
+    end
+end
+
+-- The head of the answer itself. 9110 15.2: any number of answers 1xx may come before it, a head and nothing more; four
+-- are passed over. 15.2.2: 101 goes on in a protocol that was never asked for.
+func answer(h, w, until):
+    let before = 0
+    while true:
+        let code, status = head(h, w, until)
+        if code != 0: return code end
+        if status > 199:
+            h.status = status
+            return 0
+        end
+        if status == 101: return 169 end
+        before = before + 1
+        if before > 4: return 168 end
+    end
+end
+
+-- The first header called name in the lines of h.head behind the one that has the byte at in it: (found, where its
+-- value begins, how long it is), without the blanks around the value (9112 5.1).
+func find_header(h, name, at):
+    let b = h.head
+    let size = buffer_length(b)
+    at = text.up_to(b, at, size, '\n') + 1
+    while at < size:
+        let stop = text.up_to(b, at, size, '\n')
+        let colon = text.up_to(b, at, stop, ':')
+        if colon - at == count(name):
+            let i = 0
+            while i < count(name) and buffer_get(b, at + i) == small(get(name, i)): i = i + 1 end
+            if i == count(name):
+                let from = text.skip(b, colon + 1, stop)
+                while stop > from and text.is_blank(buffer_get(b, stop - 1)): stop = stop - 1 end
+                return (true, from, stop - from)
+            end
+        end
+        at = stop + 1
+    end
+    return (false, 0, 0)
+end
+
+-- The first header called name in the last answer: (found, at, count), its value being count bytes of h.head from at.
+func header(h, name): return find_header(h, name, 0) end
+
+-- The body. --------------------------------------------------------------------------------------------------------
+
+-- 9112 6.3 rule 5: what the Content-Length headers say; -1 when there is none, -2 when they are wrong. One header may
+-- have several numbers with commas between, and there may be several headers, if all are the same, digit for digit.
+-- A number too large for an int is the largest there is, which is more than anybody allows.
+func body_length(h):
+    let b = h.head
+    let value = -1
+    let first = 0           -- where the first number stands
+    let first_stop = 0
+    let field = find_header(h, "content-length", 0)
+    while field.0:
+        let at = field.1
+        let stop = field.1 + field.2
+        while at <= stop:
+            let comma = text.up_to(b, at, stop, ',')
+            let from = text.skip(b, at, comma)
+            let to = from
+            while to < comma and text.is_digit(buffer_get(b, to)): to = to + 1 end
+            if to == from or text.skip(b, to, comma) != comma: return -2 end
+            if value == -1:
+                let number = text.read_whole_at(b, from, to)
+                value = number.1
+                if not number.0: value = linux.largest() end
+                first = from
+                first_stop = to
+            elif not alike(b, first, first_stop, from, to):
+                return -2
+            end
+            at = comma + 1
+        end
+        field = find_header(h, "content-length", stop)
+    end
+    return value
+end
+
+-- 9112 7.1: the size in a chunk's line, hex digits, and behind them nothing or a ";" and what may be ignored (7.1.1),
+-- with blanks before it; -1 when it is no such line. One larger than most comes as most + 1, however many its digits.
+func chunk_size(b, most):
+    let stop = buffer_length(b)
+    let size = 0
+    let i = 0
+    while i < stop and hex(buffer_get(b, i)) >= 0:
+        size = size * 16 + hex(buffer_get(b, i))
+        if size > most: size = most + 1 end
+        i = i + 1
+    end
+    if i == 0: return -1 end
+    i = text.skip(b, i, stop)
+    if i < stop and buffer_get(b, i) != ';': return -1 end
+    return size
+end
+
+-- A line of its own of the chunked coding, into h.line: 0, or a code, 166 for whatever is wrong with the line.
+func chunk_line(h, w, lone, until):
+    do shorten(h.line, 0)
+    let code = line(h, w, h.line, 8192, lone, until)
+    if code == 161 or code == 163: return 166 end
+    return code
+end
+
+-- 9112 7.1.3, as its steps go: a chunk's size, that many bytes and a CR LF, over and over until a size of 0; then the
+-- trailer (7.1.2), lines like those of a head, held to the same rules and dropped, and an empty line.
+func chunks(h, w, body, most, until):
+    while true:
+        let code = chunk_line(h, w, false, until)
+        if code != 0: return code end
+        let size = chunk_size(h.line, most)
+        if size < 0: return 166 end
+        if size == 0: break end
+        if size > most - buffer_length(body): return 167 end
+        code = take(h, w, body, size, until)
+        if code != 0: return code end
+        for wanted in "\r\n":
+            let c = byte(h, w, until)
+            if c < 0: return -c end
+            if c != wanted: return 166 end
+        end
+    end
+    for lines in 0 until 101:
+        let code = chunk_line(h, w, true, until)
+        if code != 0: return code end
+        if buffer_length(h.line) == 0: return 0 end
+        if not field(h.line, 0): return 166 end
+    end
+    return 166
+end
+
+-- 9112 6.3 rule 8: everything up to a proper end of the connection.
+func rest(h, w, body, most, until):
+    while true:
+        if h.from == h.stop:
+            let came = more(h, w, until)
+            if came == 0:
+                h.loose = true
+                return 0
+            end
+            if came < 0: return -came end
+        end
+        let n = h.stop - h.from
+        if n > most - buffer_length(body): return 167 end
+        do text.add_span(body, h.room, h.from, n)
+        h.from = h.stop
+    end
+end
+
+-- 9112 6.3: how long the body is, by its rules in their order, and the body itself.
+func body(h, w, body, most, until):
+    h.part = 2
+    -- 1. These have none, whatever their headers say (1xx never comes here, and HEAD is never asked).
+    if h.status == 204 or h.status == 304: return 0 end
+    -- 9110 8.4 and 5.3: Content-Encoding twice is one coding over the other, and only gzip was asked for. http.header
+    -- shows the first alone, so a page unpacked as that says would still be packed, and nobody would be told.
+    let packed = header(h, "content-encoding")
+    if packed.0 and find_header(h, "content-encoding", packed.1).0: return 165 end
+    -- 2. is about CONNECT, which is never asked.
+    -- 3. A Transfer-Encoding goes before a Content-Length, which is then not looked at.
+    -- 4. The one coding there is here is chunked. From HTTP/1.0 none can be believed (6.1).
+    let coded, at, size = header(h, "transfer-encoding")
+    if coded:
+        let again = find_header(h, "transfer-encoding", at + size)
+        if again.0 or size != 7 or buffer_get(h.head, 7) == '0': return 165 end
+        for i, c in "chunked":
+            if small(buffer_get(h.head, at + i)) != c: return 165 end
+        end
+        return chunks(h, w, body, most, until)
+    end
+    -- 5. A Content-Length that is wrong is the end of it.
+    let length = body_length(h)
+    if length == -2: return 164 end
+    -- 6. So many bytes, and what comes behind them is not looked at.
+    if length >= 0:
+        h.whole = length
+        if length > most: return 167 end
+        return take(h, w, body, length, until)
+    end
+    -- 7. is about requests.
+    -- 8. Nothing said: up to the end.
+    return rest(h, w, body, most, until)
+end
+
+-- The request. -----------------------------------------------------------------------------------------------------
+
+-- 9112 3 and 3.2.1, 9110 7.2: GET for u, all of it in h.sent, and off it goes.
+func ask(h, w, u, agent, until):
+    let b = h.sent
+    do shorten(b, 0)
+    do extend(b, "GET ", u.target, " HTTP/1.1\r\nHost: ", u.host)
+    do add_port(b, u)
+    do extend(b, "\r\nUser-Agent: ", agent, "\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+    return wire.send(w, b, 0, buffer_length(b), until)
+end
+
+-- 9110 4.2.1 and 4.2.2: ":" and u's port, unless it goes without saying.
+func add_port(b, u):
+    if (u.secure and u.port != 443) or (not u.secure and u.port != 80): do extend(b, ":", u.port) end
+end
+
+-- Asks for u over w and reads the answer: 0 when all of it came, whatever its status is, or a code.
+func fetch(h, w, u, agent, body, most, until):
+    if most < 0: do linux.die("http.fetch: most cannot be below zero\n") end
+    do shorten(body, 0)
+    let code = start(h, w, u, agent, until)
+    if code != 0: return code end
+    return page(h, w, body, most, until)
+end
+
+-- The first step: asks for u over w and reads the head of the answer: 0 when all of that came, and h.status and h.head
+-- are it; or a code.
+func start(h, w, u, agent, until):
+    if count(u.host) == 0: do linux.die("http.fetch: this HttpUrl holds no address; http.url gave no 0 for it\n") end
+    if count(agent) == 0 or count(agent) > 200: do linux.die("http.fetch: the agent is a name of 1 to 200 bytes\n") end
+    for c in agent:
+        if c < 32 or c > 126: do linux.die("http.fetch: the agent has a byte in it that is no letter or sign\n") end
+    end
+    do forget(h)
+    h.from = 0
+    h.stop = 0
+    h.part = 0
+    h.got = 0
+    h.whole = -1
+    h.most = 0
+    h.ended = false
+    h.loose = false
+    let code = ask(h, w, u, agent, until)
+    if code == 0: code = answer(h, w, until) end
+    return so(h, code)
+end
+
+-- The second, once http.start has given 0: the body, into the caller's buffer: 0 when all of it came, or a code.
+func page(h, w, body, most, until):
+    if most < 0: do linux.die("http.page: most cannot be below zero\n") end
+    -- More than the heap holds is as good as no limit, and this one can be taken times 16 (http.chunk_size).
+    if most > 4294967296: most = 4294967296 end
+    h.most = most
+    do shorten(body, 0)
+    let code = body(h, w, body, most, until)
+    if code != 0:
+        h.got = buffer_length(body)
+        do shorten(body, 0)
+    end
+    return so(h, code)
+end
+
+-- Instead of the second, for an answer that is no page: what the site wrote behind it goes into body when all of it
+-- comes, most bytes at most, by the moment until, and else body is empty. The status and the head stay as they are.
+func words(h, w, body, most, until):
+    do shorten(body, 0)
+    if body(h, w, body, most, until) != 0: do shorten(body, 0) end
+    h.part = 0
+end
+
+-- The answer that was here is gone: no status, and no header to be found.
+func forget(h):
+    h.status = 0
+    do shorten(h.head, 0)
+end
+
+-- What a step gives. How far the answer came belongs to a 1 or a 2 of this answer, not to one that wire.open gives before
+-- the next.
+func so(h, code):
+    if code != 0: do forget(h) end
+    if code != 1 and code != 2: h.part = 0 end
+    return code
+end
+
+-- Sent on. ---------------------------------------------------------------------------------------------------------
+
+-- 3986 5.2.4: the path in b, which begins with "/", added to out without its "." and "..". Each part goes over with
+-- the "/" in front of it; "." does not, and ".." takes the part before it away. Either as the last leaves a "/".
+func add_path(out, b):
+    let start = buffer_length(out)
+    let size = buffer_length(b)
+    let at = 0
+    while at < size:
+        let stop = text.up_to(b, at + 1, size, '/')
+        let here = text.is_exactly(b, at, stop, "/.")
+        let up = text.is_exactly(b, at, stop, "/..")
+        if up:
+            let back = buffer_length(out)
+            while back > start and buffer_get(out, back - 1) != '/': back = back - 1 end
+            if back > start: back = back - 1 end
+            do shorten(out, back)
+        elif not here:
+            do add_plain(out, b, at, stop)
+        end
+        if (here or up) and stop == size: do append(out, '/') end
+        at = stop
+    end
+end
+
+-- 3986 5.2.2, step by step: the reference b[at, stop) read against u, added to out. path is room for a path. No "#" and
+-- what is behind it: it is for the reader of a page (9110 10.2.2) and never sent.
+func resolve(out, path, u, b, at, stop):
+    stop = text.up_to(b, at, stop, '#')
+    let query = text.up_to(b, at, stop, '?')        -- where the "?" is; stop when there is none
+    let part = text.up_to(b, at, query, '/')
+    let colon = text.up_to(b, at, part, ':')
+    do shorten(path, 0)
+    if colon < part:
+        -- "if defined(R.scheme)". Without "//" behind it, it is no address of ours: all of it, for http.url to refuse.
+        do add_plain(out, b, at, colon + 1)
+        at = colon + 1
+        if not text.starts(b, at, query, "//"):
+            do add_plain(out, b, at, stop)
+            return
+        end
+    elif u.secure:
+        do extend(out, "https:")
+    else:
+        do extend(out, "http:")
+    end
+    if text.starts(b, at, query, "//"):
+        -- "if defined(R.authority)"
+        let slash = text.up_to(b, at + 2, query, '/')
+        do add_plain(out, b, at, slash)
+        do text.add_span(path, b, slash, query - slash)
+    else:
+        do extend(out, "//", u.host)
+        do add_port(out, u)
+        let base = text.piece_at(u.target, 0, '?').0
+        if at == query:
+            -- "if (R.path == "")": u's own path, and its query unless there is another.
+            if query == stop: base = u.target end
+            do extend(out, base)
+        elif buffer_get(b, at) != '/':
+            -- 5.2.3: behind the last "/" of u's path.
+            let last = count(base)
+            while get(base, last - 1) != '/': last = last - 1 end
+            do extend(path, slice(base, 0, last))
+        end
+        do text.add_span(path, b, at, query - at)
+    end
+    do add_path(out, path)
+    do add_plain(out, b, query, stop)
+end
+
+-- Where the last answer, which was the one for u, sends on to (9110 10.2.2, 15.4): fills next, which may be u itself.
+-- When the code is not 0, next is good for nothing, as after http.url. Whether an answer sends on at all is for the
+-- caller to see by h.status: 301, 302, 303, 307 and 308 do.
+func moved(h, u, next):
+    let code = follow(h, u, next)
+    if code != 0: next.host = "" end
+    return code
+end
+
+func follow(h, u, next):
+    let found, at, size = header(h, "location")
+    if not found or size == 0: return 170 end
+    -- It is one address (9110 10.2.2): a second one that differs is somebody's trick or mistake.
+    let more = find_header(h, "location", at)
+    while more.0:
+        if not alike(h.head, at, at + size, more.1, more.1 + more.2): return 171 end
+        more = find_header(h, "location", more.1)
+    end
+    h.place = ""
+    if size > 4096: return 181 end
+    let secure = u.secure
+    do shorten(h.sent, 0)
+    do resolve(h.sent, h.line, u, h.head, at, at + size)
+    let code = url(next, placed(h))
+    h.place = next.text
+    if code != 0: return code + 30 end
+    if secure and not next.secure: return 172 end
+    return 0
+end
+
+-- The new address, which is in h.sent, as a text: the one that was made of it before, if it is one of the last 16. So a
+-- program that asks for the same pages all day takes no heap for where they are sent on to.
+func placed(h):
+    for place in h.places:
+        if text.is_exactly(h.sent, 0, buffer_length(h.sent), place): return place end
+    end
+    let place = freeze(h.sent)
+    if count(h.places) < 16: do add(h.places, place) else: do set(h.places, h.placed % 16, place) end
+    h.placed = h.placed + 1
+    return place
+end
+
+-- In words. --------------------------------------------------------------------------------------------------------
+
+-- What is wrong with an address, for the codes 150 to 159.
+func url_why(code):
+    if code == 150: return "a web address begins with http:// or https://" end
+    if code == 151: return "that address is longer than 4,096 bytes" end
+    if code == 152: return "there is an @ in front of the site's name, and nobody is signed in with an address here" end
+    if code == 153: return "there is no name of a site in that address" end
+    if code == 154:
+        return "only a name of plain letters (a to z), figures and hyphens can be looked up here, with 1 to 63 of them between two dots"
+    end
+    if code == 155: return "that is an IPv6 address, and only names and IPv4 addresses can be reached" end
+    if code == 156: return "a port behind the site's name is a number from 1 to 65535" end
+    if code == 157: return "https needs the site's name, and that is only its number" end
+    if code == 158: return "an address in numbers is four of them, from 0 to 255, with dots, as in 192.168.1.20" end
+    return "there is a blank or a line's end behind the address"
+end
+
+-- How much of the page there was: "1,200 of 5,000 bytes".
+func so_far(h):
+    if h.whole >= 0: return concat(text.commas(h.got), " of ", text.commas(h.whole), " bytes") end
+    return concat(text.commas(h.got), " bytes")
+end
+
+-- The sentence for a code of this unit. For 1 and 2 it says how far the answer had come, so it is asked for those that
+-- http.fetch gave; for those of wire.open, and for the codes of the wire that are not in the list above, wire.why is.
+func why(h, code):
+    if code >= 150 and code < 160: return url_why(code) end
+    if code == 181 and count(h.place) == 0: return "the site sends it on to an address longer than 4,096 bytes" end
+    let place = text.first(h.place, 200)
+    if code == 172: return concat("the site sends it on to ", place, ", which is not encrypted") end
+    if code >= 180 and code < 190:
+        return concat("the site sends it on to ", place, ", and that cannot be followed: ", url_why(code - 30))
+    end
+    if code == 1:
+        if h.part == 0: return "the site gave no answer within the time limit" end
+        if h.part == 1: return "the time limit came in the middle of the site's answer" end
+        return concat("the time limit came when ", so_far(h), " of the page were here")
+    end
+    if code == 2 and h.ended and h.part > 0:
+        if h.part == 1: return "the site ended the connection in the middle of its answer" end
+        return concat("the site ended the connection when ", so_far(h), " of the page were here")
+    end
+    if code == 2:
+        if h.part == 0: return "the site closed the connection without an answer" end
+        if h.part == 1: return "the connection was cut in the middle of the site's answer" end
+        return concat("the connection was cut when ", so_far(h), " of the page were here")
+    end
+    if code == 160: return "something answers there, but not as a web site does" end
+    if code == 161: return "the head of the site's answer is longer than 65,536 bytes" end
+    if code == 162: return "the site's answer has more than 100 header lines" end
+    if code == 163: return "the head of the site's answer has a line that is not written as it should be" end
+    if code == 164: return "the site gives the page a length that is no number, or several that differ" end
+    if code == 165: return "the site sends the page in a coding that was not asked for" end
+    if code == 166: return "the site sends the page in pieces, and one of them is not as it should be" end
+    if code == 167:
+        if h.whole > h.most and h.whole < linux.largest():
+            let whole = text.commas(h.whole)
+            return concat("the page is ", whole, " bytes long, and at most ", text.commas(h.most), " are allowed")
+        end
+        return concat("the page is longer than the ", text.commas(h.most), " bytes that are allowed")
+    end
+    if code == 168: return "the site says over and over that its answer is coming, and it does not come" end
+    if code == 169: return "the site wants to go on in another protocol than was asked for" end
+    if code == 170: return "the site sends it on to another address, but does not say which" end
+    if code == 171: return "the site sends it on to several addresses at once" end
+    return concat("the connection failed with code ", code)
+end

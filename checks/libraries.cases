@@ -27701,4 +27701,370 @@ ok     this side's word that it is done, sealed (24 bytes)
 0 of the checks against RFC 8448 did not hold
 ----
 end
-cases 637
+case web: a page by its length, in pieces, cut short, without a length, sent on, sent on for ever, refused with a word, in older letters, as JSON and as a feed, from a site in a child; addresses that are none; a list of authorities that is not there; and web.page stops with a sentence
+libs linux text files clock json net sha256 hash aead curves certs dns inflate wire tls http web feeds
+source until ----
+use certs, feeds, files, json, linux, net, text, web
+
+-- A plain site of the case's own, in a child: for the path /N it sends answer N, waits until the visitor is gone, and takes
+-- the next one; at /end it ends, and with the program that made it. Gives its port and process number.
+func site(answers):
+    let fd = linux.socket(linux.af_inet(), linux.sock_stream(), 0)
+    let a = linux.bytes(16)
+    do net.sockaddr(a, 2130706433, 0)
+    if fd < 0 or linux.bind(fd, a, 16) != 0 or linux.listen(fd, 8) != 0: do stop("no port for the site") end
+    let size = linux.bytes(4)
+    do linux.put32(size, 0, 16)
+    do linux_syscall6(51, fd, buffer_address(a), buffer_address(size), 0, 0, 0)
+    let port = buffer_get(a, 2) * 256 + buffer_get(a, 3)
+    let child = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if child < 0: do stop("could not start the child") end
+    if child != 0:
+        do linux.close(fd)
+        return (port, child)
+    end
+    -- 157, 1: Linux ends this child (9) when its parent has ended
+    do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+    let b = linux.bytes(4096)
+    while true:
+        let c = linux_syscall6(43, fd, 0, 0, 0, 0, 0)
+        if c < 0: do process_exit(1) end
+        let got = linux.read(c, b, 0, 4096)
+        let path = text.nth(text.of(b, 0, text_or_none(got)), 1, ' ')
+        if path == "/end": do process_exit(0) end
+        let answer = linux.cstring(get(answers, text.whole(slice(path, 1, count(path)))))
+        do linux.write_all(c, answer, 0, buffer_length(answer) - 1)
+        do linux_syscall6(48, c, 1, 0, 0, 0, 0)
+        while linux.read(c, b, 0, 4096) > 0: got = 0 end
+        do linux.close(c)
+    end
+end
+
+-- An answer with its body and how long that is.
+func sized(head, body): return concat(head, "Content-Length: ", count(body), "\r\n\r\n", body) end
+
+func text_or_none(n):
+    if n < 0: return 0 end
+    return n
+end
+
+func ask(w, address, port):
+    if web.fetch(w, address):
+        do print(w.status, " ", w.hops, " ", show(web.as_text(w)))
+    else:
+        do print(w.status, " ", replaced(w.why, show(port)))
+    end
+end
+
+-- s with PORT where the port stands, which is another one at each run.
+func replaced(s, port):
+    let b = new_buffer()
+    let at = 0
+    while text.place(s, port, at) < count(s):
+        do extend(b, slice(s, at, text.place(s, port, at)), "PORT")
+        at = text.place(s, port, at) + count(port)
+    end
+    do extend(b, slice(s, at, count(s)))
+    return freeze(b)
+end
+
+func main():
+    let h = "HTTP/1.1 200 OK\r\n"
+    let port, child = site([
+        sized(concat(h, "X-Kind: One\r\n"), "hello"),
+        concat(h, "Transfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2;x=y\r\nlo\r\n0\r\n\r\n"),
+        concat(h, "Content-Length: 50\r\n\r\nhello"),
+        concat(h, "\r\nhello"),
+        sized("HTTP/1.1 302 Found\r\nLocation: /0\r\n", ""),
+        sized("HTTP/1.1 302 Found\r\nLocation: /5\r\n", ""),
+        sized("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n", "{\"error\":\n \"no KXYZ\x1b[31m\"}"),
+        sized(concat(h, "Content-Type: text/plain; charset=windows-1252\r\n"), "\x93caf\xe9\x94\x80"),
+        sized(h, "{\"title\": \"Snow by morning\"}"),
+        sized(h, "<html>down\x1b[2J"),
+        sized(concat(h, "Content-Encoding: br\r\n"), "x"),
+        sized(h, "<rss><channel><title>News</title><item><title>Snow &amp; ice</title></item></channel></rss>"),
+        "SSH-2.0-OpenSSH_9.9\r\n",
+        concat(h, "Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello"),
+        sized("HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/\r\n", "")])
+    do files.save("hosts", "127.0.0.1 site.example\n")
+    let w = web.new()
+    w.names.hosts = linux.cstring("hosts")
+    let front = concat("http://site.example:", port, "/")
+    for i in 0 until 8: do ask(w, concat(front, i), port) end
+    for i in [10, 12, 13, 14]: do ask(w, concat(front, i), port) end
+    w.open_ended = true
+    do ask(w, concat(front, 3), port)
+    w.most = 4
+    do ask(w, concat(front, 0), port)
+    w.most = 1000
+    let same = web.fetch(w, concat(front, 0))
+    do print(same, " ", web.header(w, "x-kind"), " [", web.header(w, "x-other"), "]")
+    let ok, v = web.fetch_json(w, concat(front, 8))
+    do print(ok, " ", json.as_text(v, "title"))
+    let bad, none = web.fetch_json(w, concat(front, 9))
+    do print(bad, " ", json.there(none, "title"), " ", w.why)
+    let fine, feed = feeds.fetch(w, concat(front, 11))
+    do print(fine, " ", feed.title, ": ", get(feed.stories, 0).title)
+    let sad, empty = feeds.fetch(w, concat(front, 9))
+    do print(sad, " ", count(empty.stories), " ", w.why)
+    for address in ["site.example", "ftp://site.example/", "http://", "http://me@site.example/", "http://site.example:0/", "https://10.0.0.1/", "http://[::1]/", "http://caf\xc3\xa9.example/", "http://site.example/ "]: do ask(w, address, port) end
+    -- with a list of authorities that is not there no https goes out, and http still does
+    w.trust = certs.load(w.certs, "no-list.pem")
+    do ask(w, concat("https://site.example:", port, "/0"), port)
+    do ask(w, concat(front, 0), port)
+    do print(web.word("AT&T, 50% \xc3\xa9~"), " ", web.shown("a\x1b[2J\xc2\x9b\xe2\x80\xaeb\xff", 20), " ", web.shown("abcdef", 3))
+    do web.fetch(w, concat(front, "end"))
+    let status = linux.bytes(4)
+    let got = linux_syscall6(61, child, buffer_address(status), 0, 0, 0, 0)
+    while got == -4: got = linux_syscall6(61, child, buffer_address(status), 0, 0, 0, 0) end
+    if got != child or linux.u32(status, 0) != 0: do stop("the child did not finish cleanly") end
+    let page = web.page("https://10.0.0.1/news.txt")
+end
+----
+stdout until ----
+200 0 hello
+200 0 hello
+0 the site ended the connection when 5 of 50 bytes of the page were here
+200 the site does not say how long its page is, and without https nobody can tell then whether all of it came (a program that wants it all the same sets open_ended in its Web)
+200 1 hello
+302 the site sends it on to http://site.example:PORT/5, and there: the site sends it on and on, more than 8 times
+404 the site answered 404: there is no such page there; it says: {"error": "no KXYZ [31m"}
+200 0 “café”€
+200 the site sent the page packed in a way that was not asked for
+0 something answers there, but not as a web site does
+0 the site gives the page a length that is no number, or several that differ
+302 the site sends it on to https://127.0.0.1/, and that cannot be followed: https needs the site's name, and that is only its number
+200 0 hello
+0 the page is 5 bytes long, and at most 4 are allowed
+true One []
+true Snow by morning
+false false the page there cannot be read as JSON: column 1: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted here, not <html>down\x1b[2J
+true News: Snow & ice
+false 0 the page there cannot be read as a news feed: it is a web page
+0 a web address begins with http:// or https://
+0 a web address begins with http:// or https://
+0 there is no name of a site in that address
+0 there is an @ in front of the site's name, and nobody is signed in with an address here
+0 a port behind the site's name is a number from 1 to 65535
+0 https needs the site's name, and that is only its number
+0 that is an IPv6 address, and only names and IPv4 addresses can be reached
+0 only a name of plain letters (a to z), figures and hyphens can be looked up here, with 1 to 63 of them between two dots
+0 there is a blank or a line's end behind the address
+0 the list of trusted authorities no-list.pem cannot be read: there is no such file
+200 0 hello
+AT%26T%2C%2050%25%20%C3%A9~ a?[2J??b? abc...
+----
+stderr until ----
+a.out: cannot get https://10.0.0.1/news.txt: https needs the site's name, and that is only its number
+----
+status 1
+end
+case feeds: RSS, Atom, JSON Feed and older letters read to their stories; what is no feed, is cut short, has 10,001 stories or 1,001 elements in one another, or takes too long, says so
+libs linux text files clock json net sha256 hash aead curves certs dns inflate wire tls http web feeds
+source until ----
+use feeds, text
+
+func show_feed(s):
+    let ok, feed, why = feeds.try(s)
+    if not ok:
+        do print("no: ", why)
+        return
+    end
+    do print(feed.title)
+    for story in feed.stories: do print("  ", story.moment, " [", story.title, "] [", story.link, "] [", story.text, "]") end
+end
+
+func main():
+    do show_feed("<?xml version=\"1.0\"?>\n<!DOCTYPE rss [<!ENTITY a \"b>\">]>\n<rss version=\"2.0\"><channel><title>Two &amp; Rivers</title><image><title>no</title></image>\n<item><title><![CDATA[Bridge &#8220;safe&#x201D; <b>a</b>gain]]></title><link>https://n.example/1?a=1&amp;b=2</link><pubDate>Thu, 24 Dec 2026 09:40:34 -0500</pubDate><description>&lt;p&gt;One.&lt;/p&gt;&lt;p&gt;Two&amp;nbsp;&amp;eacute;.&lt;/p&gt;&lt;script&gt;x&lt;/script&gt;</description><media:title>no</media:title></item><item><guid>https://n.example/2</guid><content:encoded>AT&amp;amp;T &amp;zz; &#1114112;</content:encoded></item><item><guid isPermaLink=\"false\">https://n.example/3</guid><pubDate>soon</pubDate></item></channel></rss>\n")
+    do show_feed("<a:feed xmlns:a=\"http://www.w3.org/2005/Atom\"><a:title type=\"html\">N&lt;i>e&lt;/i>ws</a:title><a:entry><a:title>x &lt; y</a:title><a:link rel=\"replies\" href=\"http://no\"/><a:link href='https://n.example/4'/><a:updated>2026-12-24T14:40:34Z</a:updated><a:content type=\"xhtml\"><div><p>One.</p><p>Two.</p></div></a:content></a:entry></a:feed>")
+    do show_feed("{\"title\": \"J\", \"items\": [{\"title\": \"a\\nb\", \"external_url\": \"https://n.example/5\", \"content_html\": \"<b>x</b>&mdash;y\", \"date_modified\": \"2026-12-24T09:40:34-05:00\"}, {}]}")
+    do show_feed("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><rss><channel><title>Caf\xe9</title></channel></rss>")
+    for s in ["", "news", "<html><body>", "<svg/>", "<rss><channel><title>a", "<rss><channel></rss>", "<rss><channel>caf\xe9</channel></rss>", "<rss></rss><rss></rss>", "<rss><item><title x=\"1></title>", "{\"items\": 5}", "{\"items\": [1]}", "{\"items\": [", "<rss><\x1b[2J>"]: do show_feed(s) end
+    let b = new_buffer()
+    do extend(b, "<rss>")
+    for i in 0 until 10001: do extend(b, "<item/>") end
+    do show_feed(freeze(b))
+    do shorten(b, 0)
+    for i in 0 until 1001: do extend(b, "<rss>") end
+    do show_feed(freeze(b))
+    -- a time that is over before it begins
+    let ok, feed, why = feeds.try_within(concat("<rss>", text.repeat("<a/>", 100000), "</rss>"), 1)
+    do print(ok, " ", why)
+    -- the one that stops
+    do print(count(feeds.of("<rss></rss>").stories))
+    do feeds.of("no feed")
+end
+----
+stdout until ----
+Two & Rivers
+  1798123234 [Bridge “safe” again] [https://n.example/1?a=1&b=2] [One. Two é.]
+  0 [] [https://n.example/2] [AT&T &zz; �]
+  0 [] [] []
+News
+  1798123234 [x < y] [https://n.example/4] [One. Two.]
+J
+  1798123234 [a b] [https://n.example/5] [x—y]
+  0 [] [] []
+Café
+no: it is empty
+no: it begins with "news"
+no: it is a web page
+no: it is of a kind that is not known here, <svg>
+no: it ends before <title> does: the feed was cut short
+no: </rss> closes what is not open: <channel> is
+no: its letters are not UTF-8, and it does not say what else they are
+no: it goes on after its end
+no: it ends in the middle of a tag: the feed was cut short
+no: it is JSON, but has no list called items
+no: one of its items is no story
+no: it is no whole JSON: column 12: a value (a text in double quotes, a number, true, false, null, [ or {) is wanted, and the text ends here
+no: it ends before <?[2J> does: the feed was cut short
+no: it has more than 10,000 stories, the most that are read here
+no: more than 1,000 of its elements lie in one another
+false the time limit came while it was being read
+0
+----
+stderr until ----
+a.out: this cannot be read as a news feed: it begins with "no"
+----
+status 1
+end
+case server: a page, a look with words, a form and a page that is not there, to a visitor in a child; another computer's name, a form from another page, another method, letters that are none and nonsense are refused; and a link only to the web
+libs linux text net server
+source until ----
+use linux, net, server, text
+
+-- What a visitor in a child of this program asks, one after another, and what it is told, without the date.
+func visitor(port, asked):
+    let b = linux.bytes(8192)
+    for request in asked:
+        let fd = linux.socket(linux.af_inet(), linux.sock_stream(), 0)
+        let a = linux.bytes(16)
+        do net.sockaddr(a, 2130706433, port)
+        if linux.connect(fd, a, 16) != 0: do process_exit(1) end
+        let r = linux.cstring(request)
+        do linux.write_all(fd, r, 0, buffer_length(r) - 1)
+        let have = 0
+        while true:
+            let n = linux.read(fd, b, have, 8192 - have)
+            if n <= 0: break end
+            have = have + n
+        end
+        do linux.close(fd)
+        let answer = text.split(text.of(b, 0, have), "\r\n\r\n")
+        do write(text.line_at(get(answer, 0), 0).0)
+        for line in text.split_lines(get(answer, 0)):
+            if text.begins(line, "Location") or text.begins(line, "Content-Type"): do write(" | ", line) end
+        end
+        if count(answer) > 1: do write(" | [", show(get(answer, 1)), "]") end
+        do print()
+    end
+    do process_exit(0)
+end
+
+func main():
+    let s = server.open(0)
+    let port = s.port
+    let h = concat("\r\nHost: localhost:", port, "\r\n")
+    let form = "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: "
+    let child = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if child < 0: do stop("could not start the child") end
+    if child == 0:
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+        do linux.close(s.fd)
+        do visitor(port, [
+            concat("GET / HTTP/1.1", h, "\r\n"),
+            concat("HEAD / HTTP/1.1", h, "\r\n"),
+            concat("GET /look?q=AT%26T+news&q=2&e= HTTP/1.1", h, "\r\n"),
+            concat("POST /sign HTTP/1.1", h, form, "37\r\n\r\nname=Di&day=Thu&day=Sat&note=R%26D%21"),
+            concat("GET /../etc/passwd HTTP/1.1", h, "\r\n"),
+            "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            concat("POST /sign HTTP/1.1", h, "Origin: http://evil.example\r\n", form, "7\r\n\r\nname=Di"),
+            concat("DELETE / HTTP/1.1", h, "\r\n"),
+            concat("GET /%ff HTTP/1.1", h, "\r\n"),
+            "nonsense\r\n\r\n",
+            concat("GET /end HTTP/1.1", h, "\r\n")])
+    end
+    while true:
+        let visit = server.wait(s)
+        if visit.path == "/": do server.page(s, concat("<p>", server.shown("Tom & <b>\"Di\"</b>"), "</p>")) end
+        if visit.path == "/look": do server.plain(s, concat(show(server.words(visit, "q")), " ", show(server.word(visit, "q")), " ", show(server.word(visit, "none")), " ", show(server.names(visit)))) end
+        if visit.path == "/sign" and visit.method == "POST": do server.go(s, concat("/thanks?for=", server.word(visit, "note"), show(count(server.words(visit, "day"))))) end
+        if visit.path == "/end":
+            do server.refuse(s, 404)
+            break
+        end
+    end
+    do server.close(s)
+    let status = linux.bytes(4)
+    let got = linux_syscall6(61, child, buffer_address(status), 0, 0, 0, 0)
+    while got == -4: got = linux_syscall6(61, child, buffer_address(status), 0, 0, 0, 0) end
+    if got != child or linux.u32(status, 0) != 0: do stop("the child did not finish cleanly") end
+    do print(server.link("https://n.example/?a=1&b=\"2\"", "Snow & ice"), " ", server.link("javascript:alert(1)", "<tap>"))
+end
+----
+stdout until ----
+HTTP/1.1 200 OK | Content-Type: text/html; charset=utf-8 | [<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<p>Tom &amp; &lt;b&gt;&quot;Di&quot;&lt;/b&gt;</p>]
+HTTP/1.1 200 OK | Content-Type: text/html; charset=utf-8 | []
+HTTP/1.1 200 OK | Content-Type: text/plain; charset=utf-8 | [["AT&T news", "2"] 2  ["q", "e"]]
+HTTP/1.1 303 See Other | Location: /thanks?for=R&D!2 | Content-Type: text/html; charset=utf-8 | [<!DOCTYPE html>
+<meta charset="utf-8">
+<title>See Other</title>
+<p><a href="/thanks?for=R&amp;D!2">Go on</a></p>
+]
+HTTP/1.1 400 Bad Request | Content-Type: text/html; charset=utf-8 | [<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>400 Bad Request</title>
+<p>There is no such address here.</p>
+]
+HTTP/1.1 421 Misdirected Request | Content-Type: text/html; charset=utf-8 | [<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>421 Misdirected Request</title>
+<p>Ask for this page by the address or the name of the computer it is on.</p>
+]
+HTTP/1.1 403 Forbidden | Content-Type: text/html; charset=utf-8 | [<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>403 Forbidden</title>
+<p>That form was sent from another place.</p>
+]
+HTTP/1.1 501 Not Implemented | Content-Type: text/html; charset=utf-8 | [<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>501 Not Implemented</title>
+<p>This server takes GET, HEAD and POST.</p>
+]
+HTTP/1.1 400 Bad Request | Content-Type: text/html; charset=utf-8 | [<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>400 Bad Request</title>
+<p>A % in the request stands for no letter, or its letters are not UTF-8.</p>
+]
+HTTP/1.1 400 Bad Request | Content-Type: text/html; charset=utf-8 | [<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>400 Bad Request</title>
+<p>The first line of the request is not a method, an address and a version.</p>
+]
+HTTP/1.1 404 Not Found | Content-Type: text/html; charset=utf-8 | [<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>404 Not Found</title>
+<p>There is no such page here.</p>
+]
+<a href="https://n.example/?a=1&amp;b=&quot;2&quot;">Snow &amp; ice</a> &lt;tap&gt;
+----
+end
+cases 640
