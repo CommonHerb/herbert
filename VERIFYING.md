@@ -34,7 +34,7 @@ none of them would notice.
 - **A compiler change that should leave other programs alone:** also `SAME`, below.
 - **A file that is not `.herb`, added, renamed or removed:** its allowlist row in the same commit, and `make check`.
 - **A file of `lib/` added, renamed or removed:** its name in `say_library` (`stack/compiler/explain.herb`), from which the
-  compiler says what to `use`, with a reseed; `make command` holds that list to the folder.
+  compiler says what to `use`, with a reseed; `make command` holds that list to the folder, and `say_pages` to the tables in `lib/README.md`.
 
 ## SAME: two compilers, the same bytes
 

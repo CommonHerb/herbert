@@ -346,8 +346,8 @@ instead, with `use files` as well:
   or a mark is written the other way: a text, `","`, for `text.split`, `text.replace`, `text.before` and `text.after`;
   one byte, `','`, for `text.how_many`, `text.piece_at` and `text.nth`. Or a place, a count or a width was worked out with `/`,
   which gives a decimal: `floor(wide / 2)`.
-- **When the compiler asks `did you mean`,** the name it gives may be an internal step of the library. The functions to
-  call are the ones in the tables below.
+- **What there is to call** is what the tables below list. What a file makes besides is a step of its own, which may change
+  or go: the compiler never offers one, and says so when a call of one does not fit.
 - **When it stops at a line,** `herbert: raffle.herb line 6: division by zero`, the file is named: it is yours, or one of the
   library's that was given something it cannot work with.
 - **What a program prints** goes out with `print`, a line at a time; a long page goes out faster when it is built in a

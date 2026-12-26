@@ -962,6 +962,8 @@ func check_library(c, root):
     let why = ""
     if join(names, "|") != known: why = concat("lib/ has ", join(names, "|"), ", and say_library in stack/compiler/explain.herb ", known) end
     do check_tally(c, "the compiler knows the files of the library", why, "")
+    do check_tally(c, "the compiler knows what their pages list, and what else they make", check_pages(root, names), "")
+    do check_tally(c, "no function of the library is called as a word of the language or a file of the library", check_words_free(root, names), "")
     for name in rising(files.names(concat(root, "/examples"))):
         if text.ends(name, ".herb"):
             do check_stage(c, [name, files.read(concat(root, "/examples/", name))])
@@ -979,6 +981,63 @@ func check_library(c, root):
     end
     do check_start(c, ["run", "raffle.herb"])
     do check_tally(c, "the first program that lib/README.md shows prints what the page says", check_judge(c, 0, text.before(text.after(given, "```\n"), "```\n"), "", none), "")
+end
+
+-- The functions that a file of the library makes, in the order of the alphabet.
+func check_functions(root, name):
+    let made = new_array(string)
+    for line in files.lines(concat(root, "/lib/", name, ".herb")):
+        let s = text.trim(line)
+        if text.begins(s, "func ") and has(s, "("): do add(made, text.trim(text.before(text.after(s, "func "), "("))) end
+    end
+    return rising(made)
+end
+
+-- say_pages has a row for each file with a table in lib/README.md: the functions of that file
+-- that the table lists, and behind the ; those that it does not. The first row that is not
+-- there as it should be, or "".
+func check_pages(root, names):
+    let page = text.after(files.read(concat(root, "/lib/README.md")), "\n## Function tables\n")
+    let known = files.read(concat(root, "/stack/compiler/explain.herb"))
+    for name in names:
+        if not has(page, concat("\n### ", name, ".herb\n")):
+            if has(known, concat("\"", name, " ")): return concat("say_pages in stack/compiler/explain.herb has ", name, ", which has no table in lib/README.md") end
+            continue
+        end
+        let listed = new_array(string)
+        for line in text.split_lines(text.after(page, concat("\n### ", name, ".herb\n"))):
+            if text.begins(line, "## ") or text.begins(line, "### "): break end
+            if not text.begins(line, "| `"): continue end
+            for piece in text.split(text.before(slice(line, 2, count(line)), " | "), "`"):
+                if text.begins(piece, concat(name, ".")) and has(piece, "("): do add(listed, text.before(text.after(piece, "."), "(")) end
+            end
+        end
+        let steps = new_array(string)
+        let made = check_functions(root, name)
+        for word in listed:
+            if not has(made, word): return concat("lib/README.md lists ", name, ".", word, ", which lib/", name, ".herb does not make") end
+        end
+        for word in made:
+            if not has(listed, word): do add(steps, word) end
+        end
+        let row = concat("\"", name, " ", join(rising(listed), "|"), " ; ", join(steps, "|"), "\\n\"")
+        if not has(known, row): return concat("say_pages in stack/compiler/explain.herb needs this row: ", row) end
+    end
+    return ""
+end
+
+-- The first function of the library that a program could not tell from a word of the language
+-- once its file's name is forgotten, or from a file; or "".
+func check_words_free(root, names):
+    let taken = text.split("func|let|return|do|if|elif|else|end|while|for|break|continue|and|or|not|true|false|int|bool|string|buffer|array|use|from|in|until|constant|record|map|main|nothing|decimal", "|")
+    let words = text.after(files.read(concat(root, "/stack/compiler/explain.herb")), "func say_builtins():\n    return \"")
+    for word in text.split(text.before(words, "\"\n"), "|"): do add(taken, text.before(word, "(")) end
+    for name in names:
+        for word in check_functions(root, name):
+            if has(taken, word) or has(names, word): return concat("lib/", name, ".herb makes ", word) end
+        end
+    end
+    return ""
 end
 
 -- The command with the library of this checkout.
