@@ -1,0 +1,382 @@
+-- Generate or check the Unicode 18 grapheme table from local files, and
+-- run GraphemeBreakTest.txt against the libraries built into this program.
+-- Status 0 on success, 1 for bad data or a failed comparison (including
+-- an unreadable --check target), 2 for usage, input or save errors.
+-- When both actions are requested, test before saving and say nothing on
+-- standard output until both have succeeded.
+
+use files, linux, sha256, text, text_buffer, unicode_grapheme, utf8
+
+func usage():
+    return concat("usage: unicode-tables --source-dir DIR --output PATH [--check] [--unpinned]\n",
+        "       unicode-tables --grapheme-test FILE\n",
+        "Both may be given together. --check compares without writing.\n",
+        "Use --unpinned only to try data other than Unicode 18.0.0.\n")
+end
+
+func misuse(why):
+    do stderr_write(concat(linux.one_line(why), "\n", usage()))
+    do process_exit(2)
+end
+
+func options():
+    let args = linux.arguments()
+    let n = linux.argument_count(args)
+    if n == 2 and linux.argument(args, 1) == "--help":
+        do write(usage())
+        do process_exit(0)
+    end
+    let given = new_map(string, string)
+    let i = 1
+    while i < n:
+        let flag = linux.argument(args, i)
+        i = i + 1
+        if has(given, flag): do misuse(concat("give ", flag, " only once")) end
+        if flag == "--check" or flag == "--unpinned":
+            do set(given, flag, "")
+        elif flag == "--source-dir" or flag == "--output" or flag == "--grapheme-test":
+            let path = linux.argument(args, i)
+            if path == "" or text.begins(path, "-"): do misuse(concat("give a path after ", flag, " (use ./ for a name starting with -)")) end
+            do set(given, flag, path)
+            i = i + 1
+        else:
+            do misuse(concat("unknown argument ", show(flag), " (use --help on its own)"))
+        end
+    end
+    if has(given, "--source-dir"):
+        if not has(given, "--output"): do misuse("give --output PATH with --source-dir") end
+    elif not has(given, "--grapheme-test") or count(given) != 1:
+        do misuse("give --source-dir DIR and --output PATH to make or check a table, or --grapheme-test FILE on its own")
+    end
+    return given
+end
+
+func refuse(status, why):
+    do stderr_write(concat(linux.one_line(why), "\n"))
+    do process_exit(status)
+end
+
+-- Inspect the open file itself. Nonblocking open lets us refuse a pipe
+-- even when it has no writer. The extra byte detects growth during read.
+func read(path, status):
+    let fd = linux.open(linux.cstring(path), linux.o_cloexec() | linux.o_nonblock(), 0)
+    if linux.is_error(fd): do refuse(status, files.cannot("read", path, files.reason(fd))) end
+    let facts = linux.bytes(144)
+    if linux.fstat(fd, facts) != 0 or files.facts_kind(facts) != linux.s_ifreg():
+        do refuse(status, files.cannot("read", path, "give a regular file"))
+    end
+    let size = files.size(facts)
+    if size > 1878000000: do refuse(status, files.cannot("read", path, "too large to hold in memory")) end
+    let bytes = linux.bytes(size + 1)
+    let error, used = linux.read_file_loop(fd, bytes, 0, size)
+    let closed = linux.close(fd)
+    if error == 0: error = closed end
+    if error == -27: do refuse(status, files.cannot("read", path, "its size changed, try again")) end
+    if error != 0: do refuse(status, files.cannot("read", path, files.reason(error))) end
+    if used != size: do refuse(status, files.cannot("read", path, "its size changed, try again")) end
+    do shorten(bytes, used)
+    return bytes
+end
+
+func digest(bytes):
+    let sum = sha256.new()
+    do sha256.of(sum, bytes, 0, buffer_length(bytes))
+    return sha256.hex(sum)
+end
+
+func bad(where, why): do refuse(1, concat(where, ": ", why)) end
+
+func codepoint(s, where):
+    if count(s) < 1 or count(s) > 6: do bad(where, "hex code points need one to six digits") end
+    let n = 0
+    for c in s:
+        n = n * 16
+        if c >= '0' and c <= '9': n = n + c - '0'
+        elif c >= 'A' and c <= 'F': n = n + c - 'A' + 10
+        elif c >= 'a' and c <= 'f': n = n + c - 'a' + 10
+        else: do bad(where, concat("hex digit expected in ", show(s)))
+        end
+    end
+    if n > 1114111: do bad(where, "10FFFF is the largest Unicode code point") end
+    return n
+end
+
+func span(field, where):
+    let ends = text.split(field, "..")
+    if count(ends) > 2: do bad(where, "range needs just two ends, LOW..HIGH") end
+    let low = codepoint(get(ends, 0), where)
+    if count(ends) == 1: return (low, low) end
+    let high = codepoint(get(ends, 1), where)
+    if high < low: do bad(where, "backwards range, put the smaller code point first") end
+    return (low, high)
+end
+
+func hex(n, width):
+    let out = linux.bytes(width)
+    for i in 0 until width:
+        do buffer_set(out, width - i - 1, get("0123456789abcdef", n & 15))
+        n = n >> 4
+    end
+    return freeze(out)
+end
+
+constant gcb = "GraphemeBreakProperty.txt"
+constant emoji = "emoji-data.txt"
+constant core = "DerivedCoreProperties.txt"
+constant license = "LICENSE.txt"
+constant limit = 1114112
+
+func pins():
+    return [gcb: "0839dcb79e4ac639ecd538b1abf7c9d22e3f9dd265b7e182d33627aa4d75b45a",
+        emoji: "80d00f8e616a0ef27fd6b8de3b758c06383b5d917e2977709578e68baf733bf1",
+        core: "09c928886a178fcafd93c29e4bd59073a058e5a100b716d425cb563ab50f68c9",
+        license: "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"]
+end
+
+func hangul(cp):
+    if (cp - 44032) % 28 == 0: return 12 end
+    return 13
+end
+
+func mismatch(where, cp):
+    do bad(where, concat("Hangul mismatch at U+", hex(cp, 6), ", check the LV and LVT ranges and remove other properties there"))
+end
+
+-- split_lines takes off CR only in CRLF. A bare CR, NUL or invalid UTF-8 byte
+-- must never hide a following row behind # or corrupt an output line.
+func check_line(where, line):
+    if has(line, "\0"): do bad(where, "NUL byte in input, remove the zero byte") end
+    if has(line, "\r"): do bad(where, "CR without LF, use LF or CRLF line endings") end
+    if not text.is_utf8(line): do bad(where, "UTF-8 expected, check the file encoding") end
+end
+
+func content(where, line):
+    do check_line(where, line)
+    return text.trim(text.piece_at(line, 0, '#').0)
+end
+
+-- Read even the spans whose properties we do not use. Each file owns
+-- separate bits. GCB comes first, when the whole byte must still be zero.
+func properties(props, name, data):
+    let classes = ["CR": 1, "LF": 2, "Control": 3, "Extend": 4, "ZWJ": 5,
+        "Regional_Indicator": 6, "Prepend": 7, "SpacingMark": 8,
+        "L": 9, "V": 10, "T": 11, "LV": 12, "LVT": 13]
+    let indic = ["Consonant": 64, "Extend": 128, "Linker": 192]
+    let lines = text.split_lines(data)
+    for i, line in lines:
+        let where = concat(name, " line ", i + 1)
+        let row = content(where, line)
+        if row == "": continue end
+        let fields = text.split(row, ";")
+        if count(fields) < 2: do bad(where, "expected a code point or range and a property separated by ;") end
+        let low, high = span(text.trim(get(fields, 0)), where)
+        let property = text.trim(get(fields, 1))
+        let kind = "GCB"
+        let mask = 255
+        let value = 0
+        if name == gcb:
+            if count(fields) != 2: do bad(where, "expected two fields separated by ;") end
+            value = get(classes, property, 0)
+            if value == 0: do bad(where, concat("unknown GCB class ", show(property), ", check the property name")) end
+        elif name == emoji:
+            if count(fields) != 2: do bad(where, "expected two fields separated by ;") end
+            if property != "Extended_Pictographic": continue end
+            kind = property
+            mask = 16
+            value = 16
+        else:
+            if property != "InCB":
+                if count(fields) > 3: do bad(where, "expected two or three fields separated by ;") end
+                continue
+            end
+            if count(fields) != 3: do bad(where, "InCB needs three fields: code point or range ; InCB ; Consonant, Extend or Linker") end
+            let class = text.trim(get(fields, 2))
+            value = get(indic, class, 0)
+            if value == 0: do bad(where, concat("unknown InCB class ", show(class), ", use Consonant, Extend or Linker")) end
+            kind = property
+            mask = 192
+        end
+        for cp in low until high + 1:
+            let old = buffer_get(props, cp)
+            if (old & mask) != 0:
+                do bad(where, concat("duplicate ", kind, " at U+", hex(cp, 6), ", remove the overlap"))
+            end
+            -- Report a wrong assignment at its own line. The sweep below
+            -- also finds missing syllables, for which there is no such line.
+            if cp >= 44032 and cp < 55204 and value != hangul(cp): do mismatch(where, cp) end
+            do buffer_set(props, cp, old | value)
+        end
+    end
+    return count(lines)
+end
+
+func encode(props, last):
+    for cp in 44032 until 55204:
+        if buffer_get(props, cp) != hangul(cp): do mismatch(concat(gcb, " line ", max(1, last), " (end of file)"), cp) end
+        do buffer_set(props, cp, 0)
+    end
+    let out = new_buffer()
+    let low = 0
+    while low < limit:
+        let value = buffer_get(props, low)
+        let next = low + 1
+        while next < limit and buffer_get(props, next) == value: next = next + 1 end
+        if value != 0: do extend(out, hex(low, 6), hex(next - 1, 6), hex(value, 2)) end
+        low = next
+    end
+    return freeze(out)
+end
+
+func header():
+    return concat("-- Unicode 18.0.0 default extended grapheme boundaries, UAX #29 rev49.\n",
+        "-- Property data is mechanically merged from GraphemeBreakProperty.txt,\n",
+        "-- emoji-data.txt (Extended_Pictographic), DerivedCoreProperties.txt (InCB).\n",
+        "-- Each 14-character lowercase hexadecimal record: low6, high6, flags2.\n",
+        "-- Low nibble: Other0 CR1 LF2 Control3 Extend4 ZWJ5 RI6 Prepend7\n",
+        "-- SpacingMark8 L9 V10 T11 LV12 LVT13. Bit4: Extended_Pictographic.\n",
+        "-- Bits6..7: InCB None0 Consonant1 Extend2 Linker3.\n",
+        "-- Sorted disjoint nonzero ranges; Hangul syllables use exact arithmetic.\n",
+        "-- Generated asset, not foreign implementation code. See docs/UNICODE.md.\n")
+end
+
+func notice(out, data):
+    let non_blank = false
+    for i, line in text.split_lines(data):
+        let where = concat(license, " line ", i + 1)
+        do check_line(where, line)
+        if text.trim(line) != "": non_blank = true end
+        do extend(out, "-- ", line, "\n")
+    end
+    if not non_blank: do bad(concat(license, " line 1"), "empty license file, include the Unicode license text") end
+end
+
+func table(dir, path, check, unpinned):
+    let props = linux.bytes(limit)
+    let out = new_buffer()
+    do extend(out, header())
+    let last = 0
+    for name, pin in pins():
+        let bytes = read(concat(dir, "/", name), 2)
+        let actual = digest(bytes)
+        if not unpinned and actual != pin:
+            do bad(name, concat("pinned SHA-256 mismatch (got ", actual, ", expected ", pin, ")"))
+        end
+        if name == license:
+            do notice(out, freeze(bytes))
+        else:
+            do extend(out, "-- ", name, " SHA256 ", actual, "\n")
+            let lines = properties(props, name, freeze(bytes))
+            if name == gcb: last = lines end
+        end
+    end
+    let encoded = encode(props, last)
+    do extend(out, "\nfunc grapheme_ranges():\n    return \"", encoded, "\"\nend\n")
+    let generated = freeze(out)
+    if check:
+        if freeze(read(path, 1)) != generated: do bad(path, "generated table differs, check the inputs and regenerate it") end
+    else:
+        let why = files.try_save(path, generated)
+        if why != "": do refuse(2, why) end
+    end
+    return concat(floor(count(encoded) / 14), " ranges, ", count(encoded), " encoded bytes, SHA-256 ", digest(out), "\n")
+end
+
+-- The test file supplies the answers. Walk from one expected break to
+-- the next, asking the library at every byte, including inside a scalar.
+func compare(where, pos, operation, want, got):
+    if got != want:
+        do bad(where, concat("byte ", pos, ": expected ", want, ", got ", got, " from ", operation))
+    end
+end
+
+func verify(where, bytes, size, breaks, marks, tb, editor):
+    -- Report a misplaced marker at the byte it marks before checking
+    -- the jumps to it from earlier positions.
+    for pos in 0 until size + 1:
+        let expected = buffer_get(breaks, pos) != 0
+        if editor:
+            do compare(where, pos, "text_buffer.boundary", expected, text_buffer.boundary(tb, pos))
+        else:
+            do compare(where, pos, "unicode_grapheme.mark", expected, buffer_get(marks, pos) != 0)
+        end
+    end
+    let previous = 0
+    let next = 0
+    for pos in 0 until size + 1:
+        let boundary = buffer_get(breaks, pos) != 0
+        if pos == next and pos < size:
+            next = pos + 1
+            while buffer_get(breaks, next) == 0: next = next + 1 end
+        end
+        if editor:
+            do compare(where, pos, "text_buffer.next", next, text_buffer.next(tb, pos))
+            do compare(where, pos, "text_buffer.previous", previous, text_buffer.previous(tb, pos))
+        else:
+            do compare(where, pos, "unicode_grapheme.next", next, unicode_grapheme.next(bytes, size, pos))
+            do compare(where, pos, "unicode_grapheme.previous", previous, unicode_grapheme.previous(bytes, size, pos))
+        end
+        if boundary: previous = pos end
+    end
+end
+
+func test_line(where, row):
+    let words = text.words(row)
+    if get(words, 0, "") != "÷": do bad(where, "start the test with ÷") end
+    if count(words) == 1: do bad(where, "scalar missing between two ÷ marks") end
+    if get(words, count(words) - 1) != "÷": do bad(where, "end the test with ÷") end
+    -- The spelling of each scalar with its mark takes more room than its UTF-8.
+    let bytes = linux.bytes(count(row))
+    let breaks = linux.bytes(count(row) + 1)
+    let size = 0
+    for i, word in words:
+        if i % 2 == 0:
+            if word == "÷": do buffer_set(breaks, size, 1)
+            elif word != "×": do bad(where, "marker expected, use ÷ or × between scalars")
+            end
+        else:
+            let cp = codepoint(word, where)
+            size = utf8.store(bytes, size, cp)
+            if size < 0: do bad(where, concat("scalar expected, ", word, " is a surrogate")) end
+        end
+    end
+    let marks = linux.bytes(size + 1)
+    do compare(where, 0, "unicode_grapheme.mark status", 0, unicode_grapheme.mark(bytes, size, marks))
+    let tb = text_buffer.new(size)
+    do verify(where, bytes, size, breaks, marks, tb, false)
+    if text_buffer.load(tb, bytes, size) == 0:
+        -- The editor holds CRLF as LF. Keep the break before the pair
+        -- and drop its interior position from the expected offsets.
+        let logical = 0
+        for pos in 0 until size + 1:
+            if pos > 0 and buffer_get(bytes, pos - 1) == 13: continue end
+            do buffer_set(breaks, logical, buffer_get(breaks, pos))
+            logical = logical + 1
+        end
+        do compare(where, 0, "text_buffer.size", logical - 1, text_buffer.size(tb))
+        do verify(where, bytes, logical - 1, breaks, marks, tb, true)
+    end
+end
+
+func grapheme_tests(path):
+    let lines = text.split_lines(freeze(read(path, 2)))
+    let cases = 0
+    for i, line in lines:
+        let where = concat(path, " line ", i + 1)
+        let row = content(where, line)
+        if row == "": continue end
+        do test_line(where, row)
+        cases = cases + 1
+    end
+    if cases == 0: do bad(concat(path, " line 1"), "no grapheme test cases, give a file with marked breaks") end
+    return concat(cases, " grapheme test cases passed\n")
+end
+
+func main():
+    let flags = options()
+    let tests = ""
+    if has(flags, "--grapheme-test"): tests = grapheme_tests(get(flags, "--grapheme-test")) end
+    if has(flags, "--source-dir"):
+        do write(table(get(flags, "--source-dir"), get(flags, "--output"), has(flags, "--check"), has(flags, "--unpinned")))
+    end
+    do write(tests)
+end
