@@ -1,0 +1,363 @@
+-- unicode TOOL ROOT UNDER (three absolute paths)
+--
+-- Run the table maker on small property files, and the boundary reader on
+-- examples with the breaks marked by hand. No download or copy of the UCD
+-- is needed. Check the table in ROOT separately against the guide and its
+-- record format. Plant wrong answers in the judge as well as in the inputs.
+-- Numbered folders hold the inputs. Each run captures both output streams.
+-- On failure (1) keep the work under UNDER. Bad arguments give status 2.
+
+use child, files, folder, linux, sha256, text
+
+record Checks:
+    tool: buffer
+    work: string
+    total: int
+    failed: int
+end
+
+func lost(k, why):
+    do stderr_write(concat(why, "\nwhat the run left is in ", k.work, "\n"))
+    do process_exit(1)
+end
+
+func tally(k, name, why, planted):
+    k.total = k.total + 1
+    if why != planted:
+        k.failed = k.failed + 1
+        if why == "": why = concat("missed the planted fault: ", planted) end
+        do print("FAIL ", k.total, " ", name, ": ", why)
+    end
+end
+
+func make_folder(k, path):
+    if linux_syscall6(83, buffer_address(linux.cstring(path)), 448, 0, 0, 0, 0) != 0:
+        do lost(k, concat("cannot make ", path))
+    end
+end
+
+func stage(k):
+    let dir = concat(k.work, "/", k.total + 1)
+    do make_folder(k, dir)
+    return dir
+end
+
+func put(k, dir, name, contents):
+    let why = files.try_save(concat(dir, "/", name), contents)
+    if why != "": do lost(k, why) end
+end
+
+func read(k, path):
+    let got = linux.read_file(path, 1048576)
+    if got.0 != 0: do lost(k, files.cannot("read", path, files.reason(got.0))) end
+    return freeze(got.1)
+end
+
+-- A refusal has a status, a reason on stderr and nothing on stdout.
+func judge(status, out, err, wanted, answer, reason):
+    if status != wanted: return concat("expected status ", wanted, ", got ", status) end
+    if out != answer: return "wrong output bytes" end
+    if wanted == 0 and err != "": return "unexpected standard error" end
+    if wanted != 0 and err == "": return "missing refusal" end
+    if reason != "" and not has(err, reason): return concat("expected ", reason, " in ", show(err)) end
+    return ""
+end
+
+func planted(k):
+    do tally(k, "planted status", judge(1, "", "", 0, "", ""), "expected status 0, got 1")
+    do tally(k, "planted warning", judge(0, "", "warning", 0, "", ""), "unexpected standard error")
+    do tally(k, "planted silence", judge(1, "", "", 1, "", "bad data"), "missing refusal")
+    do tally(k, "planted byte", judge(0, "yes!", "", 0, "yes.", ""), "wrong output bytes")
+end
+
+-- An empty expected table means that even an empty file would be wrong.
+func run(k, dir, name, args, status, answer, reason, table):
+    let argv = child.new_arguments(count(args) + 1)
+    do child.put_argument(argv, 0, k.tool)
+    for i, arg in args: do child.put_argument(argv, i + 1, linux.cstring(arg)) end
+    let c = child.new()
+    let out = concat(k.work, "/out-", k.total + 1)
+    let err = concat(k.work, "/err-", k.total + 1)
+    let before = rising(files.names(dir))
+    let ran = child.run(c, linux.cstring(dir), k.tool, argv, c.none, linux.cstring(out), linux.cstring(err), 30)
+    let why = "the tool did not finish normally"
+    if ran.0 == 0:
+        why = judge(ran.1, read(k, out), read(k, err), status, answer, reason)
+    end
+    if status != 0 and show(rising(files.names(dir))) != show(before):
+        why = "a refusal left different files in the folder"
+    end
+    let path = concat(dir, "/table")
+    if table == "":
+        if files.look(6, linux.cstring(path), linux.bytes(144)) != -2: why = "left an output file" end
+    elif files.kind(path) != "file" or read(k, path) != table:
+        why = "wrong table on disk"
+    end
+    do tally(k, name, why, "")
+end
+
+func commands(k):
+    let help = concat("usage: unicode-tables --source-dir DIR --output PATH [--check] [--unpinned]\n",
+        "       unicode-tables --grapheme-test FILE\n",
+        "Both may be given together. --check compares without writing.\n",
+        "Use --unpinned only to try data other than Unicode 18.0.0.\n")
+    do run(k, stage(k), "help", ["--help"], 0, help, "", "")
+    for args in [new_array(string), ["--bad"], ["--help", "--bad"], ["--check"], ["--unpinned"],
+                 ["--source-dir"], ["--source-dir", "."], ["--output", "table"],
+                 ["--grapheme-test", ""], ["--source-dir", "--output", "table"],
+                 ["--source-dir", ".", "--output", ""], ["--grapheme-test", "a", "--grapheme-test", "b"],
+                 ["--output", "table", "--output", "other", "--source-dir", "."],
+                 ["--check", "--check", "--source-dir", ".", "--output", "table"],
+                 ["--grapheme-test", "a", "--unpinned"]]:
+        do run(k, stage(k), concat("bad arguments ", args), args, 2, "", "usage:", "")
+    end
+    do run(k, stage(k), "missing test file", ["--grapheme-test", "missing"], 2, "", "cannot read missing", "")
+end
+
+constant gcb = "GraphemeBreakProperty.txt"
+constant emoji = "emoji-data.txt"
+constant core = "DerivedCoreProperties.txt"
+constant license = "LICENSE.txt"
+constant tests = "GraphemeBreakTest.txt"
+
+func four(n):
+    let digits = "0123456789ABCDEF"
+    let out = new_buffer()
+    for shift in [12, 8, 4, 0]: do append(out, get(digits, (n >> shift) & 15)) end
+    return freeze(out)
+end
+
+-- One LV followed by 27 LVT, for each of 19 initials and 21 vowels.
+func hangul():
+    let out = new_buffer()
+    for i in 0 until 399:
+        let first = 44032 + i * 28
+        do extend(out, four(first), "; LV\n", four(first + 1), "..", four(first + 27), "; LVT\n")
+    end
+    return freeze(out)
+end
+
+func sample():
+    let classes = concat("# a comment\r\n \t\n0..1; Control\na; LF\nD; CR\n 0041..42 \t; Extend # two\r\n43;Extend\n44; Extend\n",
+        "0600; Prepend\n0903; SpacingMark\n1100; L\n1161; V\n11A8; T\n200d; ZWJ\n1f1e6; Regional_Indicator\n10fFfF;Control\n")
+    return [gcb: concat(classes, hangul()),
+        emoji: "0000; Emoji\n41..44; Extended_Pictographic\n46; Extended_Pictographic",
+        core: "0000; Other\n41..43; InCB; Consonant\n44; InCB; Extend\n45; InCB; Linker\n",
+        license: "Copyright ©\r\n\r\nLast line"]
+end
+
+func inputs(k, data):
+    let dir = stage(k)
+    for name, contents in data: do put(k, dir, name, contents) end
+    return dir
+end
+
+func digest(s):
+    let sum = sha256.new()
+    do sha256.of(sum, linux.cstring(s), 0, count(s))
+    return sha256.hex(sum)
+end
+
+func header():
+    return concat("-- Unicode 18.0.0 default extended grapheme boundaries, UAX #29 rev49.\n",
+        "-- Property data is mechanically merged from GraphemeBreakProperty.txt,\n",
+        "-- emoji-data.txt (Extended_Pictographic), DerivedCoreProperties.txt (InCB).\n",
+        "-- Each 14-character lowercase hexadecimal record: low6, high6, flags2.\n",
+        "-- Low nibble: Other0 CR1 LF2 Control3 Extend4 ZWJ5 RI6 Prepend7\n",
+        "-- SpacingMark8 L9 V10 T11 LV12 LVT13. Bit4: Extended_Pictographic.\n",
+        "-- Bits6..7: InCB None0 Consonant1 Extend2 Linker3.\n",
+        "-- Sorted disjoint nonzero ranges; Hangul syllables use exact arithmetic.\n",
+        "-- Generated asset, not foreign implementation code. See docs/UNICODE.md.\n")
+end
+
+-- 41..42 and 43 become one range (04 | 10 | 40). At 44 the last
+-- property changes to 80. The next two letters have just one property.
+func expected(data):
+    return concat(header(), "-- GraphemeBreakProperty.txt SHA256 ", digest(get(data, gcb)),
+        "\n-- emoji-data.txt SHA256 ", digest(get(data, emoji)),
+        "\n-- DerivedCoreProperties.txt SHA256 ", digest(get(data, core)),
+        "\n-- Copyright ©\n-- \n-- Last line\n\nfunc grapheme_ranges():\n    return \"",
+        "00000000000103", "00000a00000a02", "00000d00000d01",
+        "00004100004354", "00004400004494", "000045000045c0", "00004600004610",
+        "00060000060007", "00090300090308", "00110000110009", "0011610011610a",
+        "0011a80011a80b", "00200d00200d05", "01f1e601f1e606", "10ffff10ffff03", "\"\nend\n")
+end
+
+func generate(): return ["--unpinned", "--source-dir", ".", "--output", "table"] end
+
+func tables(k):
+    let data = sample()
+    let table = expected(data)
+    let summary = concat("15 ranges, 210 encoded bytes, SHA-256 ", digest(table), "\n")
+    let dir = inputs(k, data)
+    do run(k, dir, "write the hand-worked table", generate(), 0, summary, "", table)
+    let check = generate()
+    do add(check, "--check")
+    do run(k, dir, "check what was written", check, 0, summary, "", table)
+    let changed = concat("!", slice(table, 1, count(table)))
+    do put(k, dir, "table", changed)
+    do run(k, dir, "leave a one-byte difference alone", check, 1, "", "table: generated table differs", changed)
+    do run(k, inputs(k, data), "no table to check", check, 1, "", "cannot read table", "")
+    do put(k, dir, tests, "÷ 41 ÷")
+    do add(check, "--grapheme-test")
+    do add(check, tests)
+    do run(k, dir, "no success message on a later failure", check, 1, "", "table: generated table differs", changed)
+    do run(k, inputs(k, data), "no folder to save in", ["--source-dir", ".", "--unpinned", "--output", "missing/table"], 2, "", "cannot save missing/table", "")
+    -- Tamper with just one byte of a comment. Parsed properties would be identical.
+    do set(data, gcb, text.replace(get(data, gcb), "# a comment", "# b comment"))
+    let mismatch = concat(gcb, ": pinned SHA-256 mismatch (got ", digest(get(data, gcb)),
+        ", expected 0839dcb79e4ac639ecd538b1abf7c9d22e3f9dd265b7e182d33627aa4d75b45a)")
+    do run(k, inputs(k, data), "pins are on by default", ["--source-dir", ".", "--output", "table"], 1, "", mismatch, "")
+    do remove(data, license)
+    do run(k, inputs(k, data), "missing input", generate(), 2, "", "cannot read ./LICENSE.txt", "")
+    let folder_instead = inputs(k, data)
+    do make_folder(k, concat(folder_instead, "/", license))
+    do run(k, folder_instead, "a directory in place of an input", generate(), 2, "", "regular file", "")
+end
+
+func refusals(k):
+    -- Prefix two lines to catch a reader that counts only data lines.
+    for bad in [
+        (gcb, "22", "expected"), (gcb, "22; Other", "unknown GCB"),
+        (gcb, "2..1; V", "backwards"), (gcb, "0..110000; L", "10FFFF"),
+        (gcb, "0000001; V", "hex"), (gcb, "zz; V", "hex"),
+        (gcb, "2..; V", "hex"), (gcb, "..3; V", "hex"), (gcb, "1..3..5; V", "range"),
+        (gcb, "10..20; L\n20; V", "duplicate GCB"), (core, "1; InCB", "InCB"),
+        (core, "1; InCB; Other", "unknown InCB"), (core, "1; InCB; Extend\n0..1; InCB; Linker", "duplicate InCB"),
+        (emoji, "1; Extended_Pictographic\n1; Extended_Pictographic", "duplicate Extended_Pictographic"),
+        (emoji, "no; Emoji", "hex"), (core, "1..0; Other", "backwards"),
+        (gcb, "AC00; LVT", "Hangul"), (emoji, "D7A3; Extended_Pictographic", "Hangul"),
+        (gcb, "0300; Extend; Extra", "expected two fields"),
+        (emoji, "1F600; Extended_Pictographic; Extra", "expected two fields"),
+        (core, "0915; InCB; Consonant; Extra", "InCB needs three fields"),
+        (core, "0041; Other; Two; Three", "expected two or three fields"),
+        (gcb, "# comment\r0300; Extend", "CR"),
+        (emoji, "0023; Emoji\r1F600; Extended_Pictographic", "CR"),
+        (gcb, "# \0", "NUL"), (gcb, "# \xff", "UTF-8"),
+        (license, "a\0b", "NUL"), (license, "a\rb", "CR"), (license, "\xff", "UTF-8")]:
+        let data = sample()
+        do set(data, bad.0, concat("# comment\n\n", bad.1, "\n"))
+        let line = 3 + text.how_many(bad.1, '\n')
+        let reason = concat(bad.0, " line ", line, ": ", bad.2)
+        do run(k, inputs(k, data), reason, generate(), 1, "", reason, "")
+    end
+    for empty_lic in ["", " \r\n\t\n"]:
+        let data = sample()
+        do set(data, license, empty_lic)
+        do run(k, inputs(k, data), "empty license refused", generate(), 1, "", "LICENSE.txt line 1: empty license", "")
+    end
+    let data = sample()
+    do set(data, gcb, text.replace(hangul(), "D7A3", "D7A2"))
+    do run(k, inputs(k, data), "last Hangul syllable missing", generate(), 1, "", "Hangul mismatch at U+00d7a3", "")
+end
+
+func boundaries(k):
+    let good = concat("# sample\r\n\t\n ÷ 000D × 000A ÷ # CRLF\r\n",
+        "÷ 41 ÷ d × a ÷ 42 ÷ d × a ÷\n÷ 0041 ÷ 0000 ÷ 0300 ÷\n",
+        "÷ 1100 × 1161 × 11A8 ÷\n÷ AC00 × 11A8 ÷\n÷ AC01 ÷ 1161 ÷\n",
+        "÷ 0041 × 0300 × 200D ÷\n÷ 0041 × 0903 ÷\n÷ 0600 × 0041 ÷\n",
+        "÷ 0915 × 094D × 0924 ÷\n÷ 0915 × 094D × 0300 × 0924 ÷\n",
+        "÷ 1F468 × 200D × 1F469 ÷\n÷ 0041 × 200D ÷ 1F469 ÷\n",
+        "÷ 1F1FA × 1F1F8 ÷ 1F1FA × 1F1F8 ÷\n÷\t10ffff  ÷")
+    let test = ["--grapheme-test", tests]
+    let answer = "15 grapheme test cases passed\n"
+    do run(k, inputs(k, [tests: good]), "grapheme clusters and editor navigation", test, 0, answer, "", "")
+    let data = sample()
+    do set(data, tests, good)
+    let both = generate()
+    do add(both, "--grapheme-test")
+    do add(both, tests)
+    let table = expected(data)
+    do run(k, inputs(k, data), "both actions", both, 0, concat("15 ranges, 210 encoded bytes, SHA-256 ", digest(table), "\n", answer), "", table)
+    do set(data, tests, "÷ 41 ÷ 0300 ÷")
+    do run(k, inputs(k, data), "no table when a test fails", both, 1, "", "byte 1", "")
+    for empty in ["", " # no cases\n\r\n"]:
+        do run(k, inputs(k, [tests: empty]), "no tests", test, 1, "", "no grapheme test cases", "")
+    end
+    for bad in [
+        ("÷ 0041 ÷ 0300 ÷", "byte 1: expected true, got false"),
+        ("÷ 1F468 × 0041 ÷", "byte 4: expected false, got true"),
+        ("× 41 ÷", "start"), ("41 ÷", "start"), ("÷", "scalar"),
+        ("÷ 41", "end"), ("÷ 41 ×", "end"), ("÷ 41 ÷ ÷ 42 ÷", "hex"),
+        ("÷ 41 42 ÷", "marker"), ("÷ 41 x 42 ÷", "marker"),
+        ("÷ D800 ÷", "scalar"), ("÷ 110000 ÷", "10FFFF"), ("÷ 0000001 ÷", "hex"), ("÷ 0x41 ÷", "hex"),
+        ("# comment\r÷ 0041 × 0042 ÷", "CR"), ("÷ 41 ÷ # \0", "NUL"), ("÷ 41 ÷ # \xff", "UTF-8")]:
+        let contents = concat("÷ 41 ÷\n# another\n\n", bad.0, "\n")
+        do run(k, inputs(k, [tests: contents]), show(bad.0), test, 1, "", concat(tests, " line 4: ", bad.1), "")
+    end
+end
+
+-- The committed table is read as source, independently of the library's
+-- lookup. Check the alphabet before using text.from_hex.
+func records(s):
+    if count(s) == 0 or count(s) % 14 != 0: return "incomplete or missing records" end
+    for c in s:
+        if not text.is_digit(c) and (c < 'a' or c > 'f'): return "expected lowercase hex" end
+    end
+    let previous = -1
+    let value = 0
+    for i in 0 until floor(count(s) / 14):
+        let at = i * 14
+        let lo = text.from_hex(slice(s, at, at + 6))
+        let hi = text.from_hex(slice(s, at + 6, at + 12))
+        let flags = text.from_hex(slice(s, at + 12, at + 14))
+        if lo <= previous or hi < lo or hi > 1114111: return "ranges out of order or out of bounds" end
+        if lo <= 55203 and hi >= 44032: return "Hangul syllable in the table" end
+        if flags == 0 or (flags & 32) != 0 or (flags & 15) > 13: return "bad flags" end
+        if lo == previous + 1 and value == flags: return "unmerged ranges" end
+        previous = hi
+        value = flags
+    end
+    return ""
+end
+
+func committed(k, root):
+    let source = read(k, concat(root, "/lib/unicode_tables.herb"))
+    let guide = read(k, concat(root, "/docs/UNICODE.md"))
+    let notice = read(k, concat(root, "/docs/UNICODE-LICENSE.txt"))
+    let start = header()
+    for name in [gcb, emoji, core, license]:
+        let label = concat("| [", name, "](")
+        if not has(guide, label): return concat("missing ", name, " in the guide") end
+        let row = text.line_at(guide, find(guide, label)).0
+        let pin = text.nth(row, 1, '`')
+        if count(pin) != 64: return concat("no SHA-256 for ", name, " in the guide") end
+        if name == license:
+            if digest(notice) != pin: return "the license differs from its pin" end
+        else:
+            start = concat(start, "-- ", name, " SHA256 ", pin, "\n")
+        end
+    end
+    for line in text.split_lines(notice): start = concat(start, "-- ", line, "\n") end
+    start = concat(start, "\nfunc grapheme_ranges():\n    return \"")
+    let tail = "\"\nend\n"
+    if count(source) < count(start) + count(tail) or not text.begins(source, start) or not text.ends(source, tail): return "wrong header, pins, license or function" end
+    return records(slice(source, count(start), count(source) - count(tail)))
+end
+
+func main():
+    let args = linux.arguments()
+    for i in 1 until 4:
+        let arg = linux.argument(args, i)
+        if linux.argument_count(args) != 4 or not text.begins(arg, "/") or has(arg, "\n") or has(arg, "\r"):
+            do stderr_write("usage: unicode TOOL ROOT UNDER (absolute paths without line breaks)\n")
+            do process_exit(2)
+        end
+    end
+    let own = folder.own(linux.argument(args, 3), "herbert-unicode")
+    if own.0 != 0:
+        do stderr_write(concat("cannot make a private folder: ", files.reason(own.0), "\n"))
+        do process_exit(2)
+    end
+    let k = Checks(linux.cstring(linux.argument(args, 1)), own.1, 0, 0)
+    do tally(k, "committed table", committed(k, linux.argument(args, 2)), "")
+    do planted(k)
+    do commands(k)
+    do tables(k)
+    do refusals(k)
+    do boundaries(k)
+    do print(k.total, " unicode checks, ", k.total - k.failed, " gave their answers")
+    if k.failed != 0: do lost(k, concat(k.failed, " checks failed")) end
+    if folder.delete(own.3, linux.cstring(own.2)) != 0: do lost(k, "cannot remove the check's folder") end
+    do linux.close(own.3)
+end

@@ -117,6 +117,12 @@ helper: $(BUILD)/scope-helper $(BUILD)/helper
 syscalls: $(BUILD)/scope-helper $(BUILD)/syscalls
 	@$(BUILD)/syscalls "$(CURDIR)" "$(CURDIR)/$(BUILD)/scope-helper" "$${TMPDIR:-/tmp}"
 
+# Offline examples and the committed table. The official files stay local
+# to whoever runs build/unicode-tables with them (docs/UNICODE.md).
+.PHONY: unicode
+unicode: $(BUILD)/unicode-tables $(BUILD)/unicode
+	@$(BUILD)/unicode "$(CURDIR)/$(BUILD)/unicode-tables" "$(CURDIR)" "$${TMPDIR:-/tmp}"
+
 # Election, Snake and the smaller examples as a person meets them, written in
 # Herbert (checks/player.herb). The committed seed builds them and the check; the
 # check asks Linux for a terminal of its own, starts them on it with arguments,
@@ -362,6 +368,8 @@ command_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb lib/fault.her
 learn_SOURCES := lib/linux.herb lib/text.herb lib/sha256.herb lib/files.herb lib/folder.herb lib/child.herb lib/stage.herb checks/learn.herb
 helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb lib/fault.herb checks/helper.herb
 syscalls_SOURCES := lib/linux.herb lib/text.herb lib/sha256.herb lib/files.herb lib/folder.herb lib/child.herb lib/net.herb checks/syscalls.herb
+unicode-tables_SOURCES := lib/linux.herb lib/text.herb lib/sha256.herb lib/files.herb lib/utf8.herb lib/unicode_tables.herb lib/unicode_grapheme.herb lib/text_buffer.herb $(BUILD)/unicode-tables.herb
+unicode_SOURCES := lib/linux.herb lib/text.herb lib/sha256.herb lib/files.herb lib/folder.herb lib/child.herb checks/unicode.herb
 .PHONY: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS) $(WEB_APPS) $(PICTURES_APPS) $(SOUND_APPS) hosted-apps
 first-steps: $(BUILD)/first-steps
 maze: $(BUILD)/maze
@@ -394,13 +402,19 @@ $(BUILD)/seed-stand-in: $(seed-stand-in_SOURCES)
 $(BUILD)/cli: $(cli_SOURCES)
 $(BUILD)/helper: $(helper_SOURCES)
 $(BUILD)/syscalls: $(syscalls_SOURCES)
+# The main file needs a part name distinct from lib/unicode_tables.herb.
+$(BUILD)/unicode-tables.herb: tools/unicode_tables.herb
+	@mkdir -p $(BUILD)
+	@cp $< $@
+$(BUILD)/unicode-tables: $(unicode-tables_SOURCES)
+$(BUILD)/unicode: $(unicode_SOURCES)
 $(BUILD)/herbert: $(herbert_SOURCES)
 $(BUILD)/command: $(command_SOURCES)
 $(BUILD)/learn: $(learn_SOURCES)
 $(BUILD)/scans: $(scans_SOURCES)
 $(BUILD)/core-text: $(core-text_SOURCES)
 $(SCANNER): $(scan_SOURCES)
-$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/rundown $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(WEB_APPS:%=$(BUILD)/%) $(PICTURES_APPS:%=$(BUILD)/%) $(SOUND_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/syscalls $(BUILD)/herbert $(BUILD)/command $(BUILD)/learn $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
+$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/rundown $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(WEB_APPS:%=$(BUILD)/%) $(PICTURES_APPS:%=$(BUILD)/%) $(SOUND_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/syscalls $(BUILD)/unicode-tables $(BUILD)/unicode $(BUILD)/herbert $(BUILD)/command $(BUILD)/learn $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
 	@cd bootstrap/seed && sha256sum -c gen1.seed.sha256
 	@set -eu; \
 	  mkdir -p $@-work; \
@@ -499,7 +513,7 @@ reseed: compiler-source-check $(BUILD)/reseed $(BUILD)/run
 	@$(BUILD)/reseed "$(CURDIR)" "$(CURDIR)/$(BUILD)/run" "$${TMPDIR:-/tmp}" $(addprefix $(CURDIR)/,$(filter-out checks/rebuild.cases,$(ANSWERS)))
 
 # Every check but make stress, all written in Herbert; VERIFYING.md says what each holds.
-verify-local: check answers stress-part cli command learn hands seeds helper syscalls player
+verify-local: check answers stress-part cli command learn hands seeds helper syscalls unicode player
 
 clean:
 	rm -rf $(BUILD)

@@ -18,6 +18,7 @@ none of them would notice.
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
 | `make syscalls` | how `fwriter` handles short transfers, interruptions, a name taken once and a failed close, when both libraries sync a save, and which calls Scope's helper makes on each socket | `checks/syscalls.herb` |
+| `make unicode` | the Unicode table generator, its refusals and the grapheme test reader on small local examples, and the committed table's pins, license and ranges | `checks/unicode.herb` |
 | `make player` | the everyday programs' command lines; snake, countdown and prompter used at a terminal, and the terminal left as it was, with nothing running behind; the sizes Scope shows, however large | `checks/player.herb` |
 | `make learn` | every named file, command, answer, refusal, conversation and drawn page in [docs/LEARN.md](docs/LEARN.md), in order, on a terminal and a hidden display of its own | `checks/learn.herb` |
 
@@ -25,6 +26,8 @@ none of them would notice.
 
 - **A program or a library:** `make answers`, and the checks whose programs are built from it (the `_SOURCES` lines of
   the Makefile, each of which names every file that a `use` line leads to: the compiler refuses one that does not). `lib/linux.herb` and `lib/text.herb` are in nearly all: run `make verify-local`.
+- For **grapheme boundaries and their table**, run `make unicode` offline. With the official data, also [rebuild and
+  compare the table and run every case in GraphemeBreakTest.txt](docs/UNICODE.md#the-tables).
 - **The language or the compiler:** the cases first, then the change ([docs/COMPILER.md](docs/COMPILER.md)), then
   `make reseed`, `make verify-local` and `make stress`. To try a compiler before that: `make answers
   COMPILER=/absolute/path`, and `make cli` the same way. Once the compiler's source has changed, the rebuild case fails
