@@ -24,8 +24,9 @@ LF/CRLF endings, bare CR and larger files are refused before editing unchanged.
 The original bitmap font displays ASCII, printable Latin-1 letters/symbols,
 common typographic quotes, dashes, arrows and mathematical signs. Common Latin
 combining accents display like their precomposed forms while keeping their
-original bytes. A cluster the font cannot draw appears as one boxed marker;
-`Boxed glyphs unavailable` appears in the footer when such a cluster is visible.
+original bytes. A cluster the font cannot draw appears as one boxed marker.
+The footer shows `Boxed glyphs unavailable` when such a cluster is visible,
+or just `Boxed` in a narrow window.
 This includes unsupported scripts, complex emoji and unsupported accent
 combinations. Their bytes remain intact. See [the Unicode guide](../docs/UNICODE.md)
 for precise font and character-boundary scope.
@@ -39,8 +40,8 @@ implemented.
 
 Type to insert text. Left/Right move across whole grapheme clusters; Up/Down move one screen row
 (see Word wrap below); Home/End move within a screen row;
-Ctrl+Home/End move to the beginning/end of the document. Page Up/Down move
-20 screen rows. **Ctrl+G goes to a line:** type its number, then Enter (0 means the
+Ctrl+Home/End move to the beginning/end of the document.
+**Ctrl+G goes to a line:** type its number, then Enter (0 means the
 first line; a number past the last line goes to the end of the text; Escape
 cancels). The view scrolls up and down to follow the cursor,
 never past where Ctrl+End stops (the last row at the bottom).
@@ -57,11 +58,16 @@ undo drops the redo branch; the oldest edits fall off the bounded history.
 History remains available after saving. Undo/redo conservatively marks the
 document unsaved, even when it returns to the saved bytes.
 
-**Word wrap.** It is always on. A line wider than the window's 70 columns goes on
-over further screen rows: it breaks after the last space or tab that fits, the
-blank staying at the end of the row, and a word wider than the window breaks
-after the last character that fits, never inside a character's accents or a
-joined emoji. A space that starts at the right edge, or a tab whose stop lies
+**Word wrap.** The window opens at 900 by 600 pixels (70 columns by 21 rows).
+You can make it larger or shrink it to 600 by 360. Word wrap is always on
+and adjusts as you resize. Page Up and Page Down move one page, the number
+of visible rows minus one (20 screen rows at the default height).
+
+A line wider than the window goes on over further screen rows. It breaks
+after the last space or tab that fits, keeping that blank at the end of the
+row. A word wider than the window breaks after the last character that fits,
+never inside a character's accents or a joined emoji. A space that starts at
+the right edge, or a tab whose stop lies
 past it, hangs past the edge, drawn as nothing, and the row then ends: typing a
 space after a word that fills a row
 moves the cursor on to the next row instead of pulling the word down, and a line
@@ -281,7 +287,7 @@ use that opened directory. There is no multi-editor lock: another writer can
 race the final conflict check and rename. A crash can leave an owned
 `.herbert-save-*.tmp` file beside the document.
 
-Current limits: fixed-size 900x600 window, limited font and keyboard coverage,
+Current limits include gaps in font and keyboard coverage. There is
 no compose/IME, primary selection (middle-click paste), double- or triple-click
 selection, scroll bar, drag-and-drop,
 general save-as dialog, file browser or multi-file tabs. Ctrl+O replaces the open document; to edit two files at
@@ -289,9 +295,11 @@ once, launch another instance with the other path. Two windows on one file do no
 know of each other, and nothing locks the file. When one saves, the other's next
 Ctrl+S is refused, saying another program changed the file (or, for a file new in
 both, the general sentence and 17), and its Ctrl+Shift+S still saves a copy of its
-edits beside the file. The visible path is clipped
-after 130 bytes and the Open field shows a path's last 130 characters; the full
-path is used for file operations. Each edit still moves
+edits beside the file. The header shows the start of the path and the Open
+field shows its end. At the default width they show up to 130 bytes and
+130 characters respectively. Widen the window to see more of a path, a
+message or the list of shortcuts. Notes always uses the full path for file
+operations. Each edit still moves
 the text after the cursor, in one block since the block copy, and writes the
 whole recovery copy; on the development machine an insertion in the middle of
 a 4 MiB document costs under a millisecond and its checkpoint a few. A very long
