@@ -1,0 +1,358 @@
+-- Signed 16-bit samples in memory, low byte first. A frame holds one
+-- sample in mono, a left and a right sample in stereo.
+use linux, text
+
+record Clip:
+    rate: int
+    channels: int
+    frames: int
+    pcm: buffer
+end
+
+constant most_samples = 67108864
+
+func format(rate, channels):
+    if rate < 1 or rate > 384000: do stop("sound.new: sample rate must be 1 to 384000 Hz") end
+    if channels != 1 and channels != 2: do stop("sound.new: channels must be 1 or 2") end
+end
+
+func new(rate, channels, frames):
+    do format(rate, channels)
+    if frames < 0: do stop("sound.new: frame count cannot be negative") end
+    if frames > floor(most_samples / channels): do stop("sound.new: clip is too large") end
+    return Clip(rate, channels, frames, linux.bytes(frames * channels * 2))
+end
+
+func silence(rate, channels, frames): return new(rate, channels, frames) end
+func rate(clip): return clip.rate end
+func channels(clip): return clip.channels end
+func frames(clip): return clip.frames end
+func duration_ms(clip): return floor((clip.frames * 1000 + floor(clip.rate / 2)) / clip.rate) end
+
+func inside(c, frame, ch):
+    return frame >= 0 and frame < c.frames and ch >= 0 and ch < c.channels
+end
+
+func signed(c, i): return (linux.u16(c.pcm, i * 2) ^ 32768) - 32768 end
+
+func put(c, i, value):
+    do linux.put16(c.pcm, i * 2, max(-32768, min(32767, value)))
+end
+
+func sample(clip, frame, ch):
+    if not inside(clip, frame, ch): return 0 end
+    return signed(clip, frame * clip.channels + ch)
+end
+
+func set_sample(clip, frame, ch, value):
+    if inside(clip, frame, ch): do put(clip, frame * clip.channels + ch, value) end
+end
+
+func peak(clip):
+    let high = 0
+    for i in 0 until clip.frames * clip.channels: high = max(high, abs(signed(clip, i))) end
+    return high
+end
+
+func rms(clip):
+    let n = clip.frames * clip.channels
+    if n == 0: return 0 end
+    -- At most 2^26 samples, each square at most 2^30.
+    let total = 0
+    for i in 0 until n:
+        let v = signed(clip, i)
+        total = total + v * v
+    end
+    let mean = floor(total / n)
+    let low = 0
+    let high = 32769
+    while high - low > 1:
+        let mid = floor((low + high) / 2)
+        if mid * mid <= mean: low = mid else: high = mid end
+    end
+    return low
+end
+
+-- One octave, C4 to B4. An octave either way doubles or halves the pitch.
+func midi_hz(midi):
+    if midi < 0 or midi > 127: do stop("sound.midi_hz: use a MIDI number from 0 to 127") end
+    let notes = [261.6255653005986, 277.1826309768721, 293.6647679174076,
+                 311.1269837220809, 329.6275569128699, 349.2282314330039,
+                 369.9944227116344, 391.9954359817493, 415.3046975799451,
+                 440.0, 466.1637615180899, 493.8833012561241]
+    let pitch = get(notes, midi % 12)
+    let octave = floor(midi / 12) - 5
+    if octave < 0: return pitch / (1 << (-octave)) end
+    return pitch * (1 << octave)
+end
+
+func hz(note):
+    if false: do stderr_write(note) end
+    let s = text.trim(note)
+    let why = "sound.hz: give a note like C4, F#3 or Bb4"
+    if count(s) < 2: do stop(why) end
+    let name = get(s, 0) | 32
+    if name < 'a' or name > 'g': do stop(why) end
+    let key = get([9, 11, 0, 2, 4, 5, 7], name - 'a')
+    let i = 1
+    if get(s, i) == '#':
+        key = key + 1
+        i = i + 1
+    elif get(s, i) == 'b':
+        key = key - 1
+        i = i + 1
+    end
+    let sign = 1
+    if i < count(s) and (get(s, i) == '-' or get(s, i) == '+'):
+        if get(s, i) == '-': sign = -1 end
+        i = i + 1
+    end
+    if count(s) != i + 1 or not text.is_digit(get(s, i)): do stop(why) end
+    let octave = sign * (get(s, i) - '0')
+    let midi = (octave + 1) * 12 + key
+    if octave < -1 or midi < 0 or midi > 127: do stop("sound.hz: use a note from C-1 to G9") end
+    return midi_hz(midi)
+end
+
+-- Round the magnitude so a half goes away from zero on either side.
+func nearest(n, d):
+    if n < 0: return -floor((-n + floor(d / 2)) / d) end
+    return floor((n + floor(d / 2)) / d)
+end
+
+constant quarter = 1073741824
+constant half = 2147483648
+constant turn = 4294967296
+
+-- x runs from 0 to 1 in units of 2^-30. Odd degree-seven minimax
+-- polynomial for sin(pi*x/2), with the coefficients in the same units.
+-- The largest error before rounding a full-scale sample is under 0.02.
+func arc(x):
+    if x == quarter: return quarter end
+    let square = nearest(x * x, quarter)
+    let p = 85291978 - nearest(4652626 * square, quarter)
+    p = nearest(p * square, quarter) - 693522166
+    p = nearest(p * square, quarter) + 1686624005
+    return nearest(p * x, quarter)
+end
+
+func wave(shape, phase, amp):
+    if shape == "square":
+        if phase < half: return amp end
+        return -amp
+    end
+    if shape == "saw": return nearest((phase - half) * amp, half) end
+    -- Fold the four quarters onto the first, then put the sign back.
+    let x = phase % half
+    if x > quarter: x = half - x end
+    if shape == "sine": x = arc(x) end
+    let v = nearest(x * amp, quarter)
+    if phase >= half: return -v end
+    return v
+end
+
+func tone(shape, rate, frames, f, amplitude):
+    let c = new(rate, 1, frames)
+    if f < 0: do stop("sound: frequency cannot be negative") end
+    let amp = max(0, min(amplitude, 32767))
+    if f == 0 or amp == 0: return c end
+    -- Whole turns between samples leave the phase unchanged.
+    if f >= rate: f = f - floor(f / rate) * decimal(rate) end
+    let step = round(f * turn / rate) & 4294967295
+    let phase = 0
+    for i in 0 until frames:
+        do put(c, i, wave(shape, phase, amp))
+        phase = (phase + step) & 4294967295
+    end
+    return c
+end
+
+func sine(rate, frames, hz, amplitude): return tone("sine", rate, frames, hz / 1, amplitude) end
+func triangle(rate, frames, hz, amplitude): return tone("triangle", rate, frames, hz / 1, amplitude) end
+func square(rate, frames, hz, amplitude): return tone("square", rate, frames, hz / 1, amplitude) end
+func saw(rate, frames, hz, amplitude): return tone("saw", rate, frames, hz / 1, amplitude) end
+
+-- A full-period 64-bit linear congruential generator, including seed zero.
+-- Take the high half and discard the short group at the top of its range.
+func noise(rate, frames, amplitude, seed):
+    let c = new(rate, 1, frames)
+    let amp = max(0, min(amplitude, 32767))
+    let span = 2 * amp + 1
+    let limit = turn - turn % span
+    let i = 0
+    while i < frames:
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let bits = seed >> 32
+        if bits < limit:
+            do put(c, i, bits % span - amp)
+            i = i + 1
+        end
+    end
+    return c
+end
+
+-- Bound the time before multiplying, even when given the largest int.
+func span(c, ms):
+    let bounded = max(0, min(ms, c.frames * 1000))
+    return min(c.frames, nearest(bounded * c.rate, 1000))
+end
+
+func envelope(clip, attack_ms, decay_ms, sustain_pct, release_ms):
+    let n = clip.frames
+    let a = span(clip, attack_ms)
+    let d = span(clip, decay_ms)
+    let r = span(clip, release_ms)
+    let sustain = max(0, min(100, sustain_pct))
+    let total = a + d + r
+    -- Fit the three ramps into a short clip. Keep the ends silent
+    -- whenever an attack and a release have been asked for.
+    if total > n:
+        a = nearest(a * n, total)
+        r = nearest(r * n, total)
+        if attack_ms > 0: a = max(a, 1) end
+        if release_ms > 0: r = max(r, 1) end
+        d = max(0, n - a - r)
+    end
+    let out = new(clip.rate, clip.channels, n)
+    for i in 0 until n:
+        let level = sustain
+        let scale = 100
+        if i < a:
+            level = i
+            scale = a
+        elif i < a + d:
+            level = 100 * d - (100 - sustain) * (i - a)
+            scale = 100 * d
+        elif i >= n - r:
+            level = sustain * (n - 1 - i)
+            scale = 100 * r
+        end
+        for ch in 0 until clip.channels:
+            let k = i * clip.channels + ch
+            do put(out, k, nearest(signed(clip, k) * level, scale))
+        end
+    end
+    return out
+end
+
+func fade(clip, in_ms, out_ms): return envelope(clip, in_ms, 0, 100, out_ms) end
+
+func gain(clip, pct):
+    -- Beyond this, even a sample of one reaches a rail.
+    pct = max(-3276800, min(3276800, pct))
+    let out = new(clip.rate, clip.channels, clip.frames)
+    for i in 0 until clip.frames * clip.channels:
+        do put(out, i, nearest(signed(clip, i) * pct, 100))
+    end
+    return out
+end
+
+func pan(clip, pos):
+    pos = max(-100, min(100, pos))
+    let out = new(clip.rate, 2, clip.frames)
+    for i in 0 until clip.frames:
+        let left = sample(clip, i, 0)
+        let right = sample(clip, i, clip.channels - 1)
+        do put(out, i * 2, nearest(left * (100 - max(0, pos)), 100))
+        do put(out, i * 2 + 1, nearest(right * (100 + min(0, pos)), 100))
+    end
+    return out
+end
+
+func to_stereo(clip): return pan(clip, 0) end
+
+func to_mono(clip):
+    let out = new(clip.rate, 1, clip.frames)
+    for i in 0 until clip.frames:
+        let sum = sample(clip, i, 0) + sample(clip, i, clip.channels - 1)
+        do put(out, i, nearest(sum, 2))
+    end
+    return out
+end
+
+func resample(clip, new_rate):
+    do format(new_rate, clip.channels)
+    let out = new(new_rate, clip.channels, nearest(clip.frames * new_rate, clip.rate))
+    -- Keep the exact position in units of 1/new_rate of an input frame.
+    for i in 0 until out.frames:
+        let at = floor(i * clip.rate / new_rate)
+        let part = i * clip.rate % new_rate
+        for ch in 0 until clip.channels:
+            let a = sample(clip, at, ch)
+            let b = sample(clip, min(at + 1, clip.frames - 1), ch)
+            do set_sample(out, i, ch, nearest(a * (new_rate - part) + b * part, new_rate))
+        end
+    end
+    return out
+end
+
+-- The low pass follows the input. The high pass is what remains.
+-- Keep 16 fractional bits in the state as well as in the coefficient.
+func filtered(clip, cutoff, high):
+    if cutoff <= 0: do stop("sound: cutoff must be above zero") end
+    let dt = 1.0 / clip.rate
+    let rc = 1.0 / (6.283185307179586 * cutoff)
+    let alpha = round(65536 * dt / (rc + dt))
+    let out = new(clip.rate, clip.channels, clip.frames)
+    for ch in 0 until clip.channels:
+        let low = 0
+        for i in 0 until clip.frames:
+            let k = i * clip.channels + ch
+            let v = signed(clip, k) * 65536
+            low = low + nearest((v - low) * alpha, 65536)
+            let result = low
+            if high: result = v - low end
+            do put(out, k, nearest(result, 65536))
+        end
+    end
+    return out
+end
+
+func low_pass(clip, cutoff_hz): return filtered(clip, cutoff_hz / 1, false) end
+func high_pass(clip, cutoff_hz): return filtered(clip, cutoff_hz / 1, true) end
+
+func mix_at(base, overlay_clip, offset_frames):
+    if base.rate != overlay_clip.rate: do stop("sound: use resample to give both clips the same rate") end
+    if offset_frames > most_samples: do stop("sound.new: clip is too large") end
+    let n = max(base.frames, offset_frames + overlay_clip.frames)
+    let width = max(base.channels, overlay_clip.channels)
+    let out = new(base.rate, width, n)
+    if base.channels == width:
+        do buffer_copy(out.pcm, 0, base.pcm, 0, buffer_length(base.pcm))
+    else:
+        for i in 0 until base.frames:
+            let v = signed(base, i)
+            do put(out, i * 2, v)
+            do put(out, i * 2 + 1, v)
+        end
+    end
+    for i in max(0, offset_frames) until offset_frames + overlay_clip.frames:
+        for ch in 0 until width:
+            let v = sample(overlay_clip, i - offset_frames, min(ch, overlay_clip.channels - 1))
+            let k = i * width + ch
+            do put(out, k, signed(out, k) + v)
+        end
+    end
+    return out
+end
+
+func chain(a, b): return mix_at(a, b, a.frames) end
+func overlay(a, b): return mix_at(a, b, 0) end
+
+func to_s16le(clip, out):
+    let size = buffer_length(clip.pcm)
+    if buffer_length(out) > size: do shorten(out, size) end
+    do buffer_fill(out, size - buffer_length(out), 0)
+    do buffer_copy(out, 0, clip.pcm, 0, size)
+end
+
+func from_s16le(bytes, rate, channels):
+    do format(rate, channels)
+    let size = buffer_length(bytes)
+    if size % (channels * 2) != 0: do stop("sound.from_s16le: give whole frames of signed 16-bit samples") end
+    let c = new(rate, channels, floor(size / (channels * 2)))
+    do buffer_copy(c.pcm, 0, bytes, 0, size)
+    return c
+end
+
+func write_s16le(fd, clip): return linux.write_all(fd, clip.pcm, 0, buffer_length(clip.pcm)) end
