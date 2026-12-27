@@ -7,7 +7,10 @@
 --   run --stress COMPILER WORK ROOT CASES...
 --
 -- COMPILER is the compiler to check, ROOT the checkout the cases name files in
--- and each CASES a file of cases; WORK is an empty folder the runner may fill.
+-- and each CASES a file of cases. Give WORK a folder of its own: the runner
+-- empties it before each case, the first too, and leaves the last case in it.
+-- Each compiler and program starts with only standard input, output and
+-- error open and a soft stack limit of 8 MiB (less under a lower hard limit).
 -- With --same, OTHER is a second compiler: a case that is not refused, once
 -- COMPILER's program has passed the checks made before it runs, is compiled
 -- by OTHER too, and the two programs must be the same, byte for byte (below).
@@ -98,7 +101,8 @@ use linux, text
 -- to show when show is true: the last comparison failed on that file's text.
 -- usage is where Linux reports what a finished program used, and peak its
 -- peak memory in KiB; core is the core limit each program gets (one byte,
--- soft and hard) and pipe two descriptors.
+-- soft and hard), stack the two stack limits, and pipe two descriptors.
+-- work_fd keeps WORK open, work_dev is the file system it is on.
 -- stat is where Linux describes a name in WORK (its struct stat).
 -- same is true for --same, other is then OTHER, and compared and differed
 -- count the programs compared and those that differed. stress is true for
@@ -126,6 +130,9 @@ record Check:
     status: buffer
     usage: buffer
     core: buffer
+    stack: buffer
+    work_fd: int
+    work_dev: int
     pipe: buffer
     stat: buffer
     peak: int
@@ -293,6 +300,92 @@ func check_files_same(c, made, named, missing):
     return same
 end
 
+-- Keep the runner's files out of the three places used for a program's
+-- input and output. None may pass to a program the runner starts.
+func check_high(fd):
+    if linux.is_error(fd): do check_die("a descriptor the runner needs could not be opened") end
+    if fd < 3:
+        let high = linux_syscall6(72, fd, 1030, 3, 0, 0, 0)
+        do linux.close(fd)
+        if linux.is_error(high): do check_die("a descriptor could not be moved above 2") end
+        return high
+    end
+    if linux_syscall6(72, fd, 2, 1, 0, 0, 0) != 0: do check_die("a descriptor could not be kept from the program") end
+    return fd
+end
+
+func check_stat(path):
+    let st = linux.bytes(144)
+    if linux_syscall6(4, buffer_address(path), buffer_address(st), 0, 0, 0, 0) != 0: do check_die("cannot look at WORK or ROOT") end
+    return st
+end
+
+func check_same_dir(a, b):
+    return linux.u64(a, 0) == linux.u64(b, 0) and linux.u64(a, 8) == linux.u64(b, 8)
+end
+
+-- Remove one name, never following a link. Only a real folder needs to
+-- be entered. Check also for a mount of the same file system (statx's
+-- mount-root mark), before restoring rights a case may have taken away.
+func check_remove(dirfd, leaf, dev, st):
+    if linux_syscall6(263, dirfd, buffer_address(leaf), 0, 0, 0, 0) == 0: return end
+    if linux_syscall6(262, dirfd, buffer_address(leaf), buffer_address(st), 256, 0, 0) != 0: do check_die("cannot look at a name in WORK") end
+    if linux.u64(st, 0) != dev: do check_die("cannot empty WORK across a mount") end
+    let mode = linux.u32(st, 24)
+    if (mode & 61440) != 16384:
+        if linux_syscall6(91, dirfd, 448, 0, 0, 0, 0) != 0 or linux_syscall6(263, dirfd, buffer_address(leaf), 0, 0, 0, 0) != 0: do check_die("cannot remove a file in WORK") end
+        return
+    end
+    if linux_syscall6(332, dirfd, buffer_address(leaf), 256, 0, buffer_address(st), 0) != 0: do check_die("cannot check for a mount in WORK") end
+    if (linux.u64(st, 8) & 8192) != 0: do check_die("cannot empty WORK across a mount") end
+    if (mode & 448) != 448 and linux_syscall6(268, dirfd, buffer_address(leaf), 448, 0, 0, 0) != 0: do check_die("cannot restore rights to a folder in WORK") end
+    let sub = linux_syscall6(257, dirfd, buffer_address(leaf), 720896, 0, 0, 0)
+    if linux.is_error(sub): do check_die("cannot open a folder in WORK") end
+    do check_clear_dir(sub, dev, linux.bytes(4096), st)
+    if linux.close(sub) != 0 or linux_syscall6(263, dirfd, buffer_address(leaf), 512, 0, 0, 0) != 0: do check_die("cannot remove a folder in WORK") end
+end
+
+-- Reading on after removing a batch can skip a name. Start each batch
+-- at the beginning, with a separate list and leaf for each open folder.
+func check_clear_dir(dirfd, dev, dents, st):
+    if linux.fstat(dirfd, st) != 0 or linux.u64(st, 0) != dev: do check_die("cannot check the file system in WORK") end
+    if (linux.u32(st, 24) & 448) != 448 and linux_syscall6(91, dirfd, 448, 0, 0, 0, 0) != 0: do check_die("cannot restore rights to WORK") end
+    let leaf = linux.bytes(256)
+    let again = true
+    while again:
+        again = false
+        if linux_syscall6(8, dirfd, 0, 0, 0, 0, 0) != 0: do check_die("cannot rewind a folder in WORK") end
+        let n = linux_syscall6(217, dirfd, buffer_address(dents), buffer_length(dents), 0, 0, 0)
+        if linux.is_error(n): do check_die("cannot read a folder in WORK") end
+        let at = 0
+        while at < n:
+            let next = at + linux.u16(dents, at + 16)
+            let from = at + 19
+            let stop = linux.nul_end(dents, from, next)
+            if stop == next or stop == from or stop - from > 255: do check_die("bad name in WORK") end
+            if not check_is(dents, from, stop, ".") and not check_is(dents, from, stop, ".."):
+                for i in from until stop:
+                    if buffer_get(dents, i) == 47: do check_die("bad name in WORK") end
+                end
+                do buffer_copy(leaf, 0, dents, from, stop - from + 1)
+                do check_remove(dirfd, leaf, dev, st)
+                again = true
+            end
+            at = next
+        end
+    end
+end
+
+func check_clear(c):
+    do check_clear_dir(c.work_fd, c.work_dev, c.got, c.stat)
+end
+
+func check_point(fd, to):
+    if fd == to: return true end
+    if linux_syscall6(33, fd, to, 0, 0, 0, 0) != to: return false end
+    return linux.close(fd) == 0
+end
+
 -- Run the program at path inside WORK: standard input from in_path, output
 -- into out_path and error output into err_path, with a core limit of one
 -- byte (no core file, and Linux then hands a crash to no crash reporter: under
@@ -311,8 +404,8 @@ func check_spawn(c, path, in_path, out_path, err_path, limit):
     do linux_syscall6(87, buffer_address(out_path), 0, 0, 0, 0, 0)
     do linux_syscall6(87, buffer_address(err_path), 0, 0, 0, 0, 0)
     if linux.is_error(linux_syscall6(293, buffer_address(c.pipe), 524288, 0, 0, 0, 0)): do check_die("Linux gave no pipe") end
-    let reader = linux.u32(c.pipe, 0)
-    let writer = linux.u32(c.pipe, 4)
+    let reader = check_high(linux.u32(c.pipe, 0))
+    let writer = check_high(linux.u32(c.pipe, 4))
     let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
     if linux.is_error(pid): do check_die("Linux started no new process") end
     if pid == 0:
@@ -321,16 +414,17 @@ func check_spawn(c, path, in_path, out_path, err_path, limit):
         let o = linux.open(out_path, 577, 384)
         let e = linux.open(err_path, 577, 384)
         if not linux.is_error(i) and not linux.is_error(o) and not linux.is_error(e):
-            do linux_syscall6(33, i, 0, 0, 0, 0, 0)
-            do linux_syscall6(33, o, 1, 0, 0, 0, 0)
-            do linux_syscall6(33, e, 2, 0, 0, 0, 0)
-            do linux.close(i)
-            do linux.close(o)
-            do linux.close(e)
-            do linux_syscall6(160, 4, buffer_address(c.core), 0, 0, 0, 0)
-            do linux_syscall6(37, limit, 0, 0, 0, 0, 0)
-            do linux_syscall6(59, buffer_address(path), buffer_address(c.argv), 0, 0, 0, 0)
-            do buffer_set(c.pipe, 0, 2)
+            let ready = check_point(i, 0) and check_point(o, 1) and check_point(e, 2)
+            do buffer_set(c.pipe, 0, 3)
+            if ready and linux_syscall6(160, 4, buffer_address(c.core), 0, 0, 0, 0) == 0 and linux_syscall6(160, 3, buffer_address(c.stack), 0, 0, 0, 0) == 0:
+                do linux_syscall6(37, limit, 0, 0, 0, 0, 0)
+                -- Close all of them at exec (CLOSE_RANGE_CLOEXEC). Closing
+                -- the writer sooner would lose the report when exec fails.
+                if linux_syscall6(436, 3, 4294967295, 4, 0, 0, 0) == 0:
+                    do linux_syscall6(59, buffer_address(path), buffer_address(c.argv), 0, 0, 0, 0)
+                    do buffer_set(c.pipe, 0, 2)
+                end
+            end
         end
         do linux_syscall6(1, writer, buffer_address(c.pipe), 1, 0, 0, 0)
         do process_exit(127)
@@ -347,6 +441,7 @@ func check_spawn(c, path, in_path, out_path, err_path, limit):
     end
     if linux.is_error(w): do check_die("Linux lost a process the runner started") end
     if told == 1 and buffer_get(c.pipe, 0) == 2: return (2, 0) end
+    if told == 1 and buffer_get(c.pipe, 0) == 3: do check_die("cannot set limits or guard descriptors before starting a program") end
     if told != 0: do check_die("the files a program reads and writes in WORK cannot be opened") end
     c.peak = linux.u64(c.usage, 32)
     let st = linux.u32(c.status, 0)
@@ -673,6 +768,7 @@ end
 
 -- Run one case. "" when it gave its answer, or what the runner found wrong.
 func check_judge(c, libs, file, from, count, input, refused, out, err, status, builds, capped, ceiling, seconds):
+    do check_clear(c)
     c.show = false
     do check_put_source(c, libs, file, from, count)
     do linux_syscall6(87, buffer_address(c.p_aout), 0, 0, 0, 0, 0)
@@ -820,6 +916,10 @@ func check_path(args, k):
 end
 
 func main():
+    let low = linux.open(linux.cstring("/dev/null"), 2, 0)
+    while low < 3 and not linux.is_error(low): low = linux.open(linux.cstring("/dev/null"), 2, 0) end
+    if linux.is_error(low): do check_die("cannot open /dev/null to guard the standard descriptors") end
+    do linux.close(low)
     let args = linux.arguments()
     let given = linux.argument_count(args)
     -- first is where COMPILER is among the arguments: 3 after --same OTHER, and one
@@ -832,9 +932,16 @@ func main():
     let other = new_buffer()
     let same = first > 2
     if same: other = linux.cstring(check_path(args, 2)) end
+    let stack = linux.bytes(16)
+    if linux_syscall6(97, 3, buffer_address(stack), 0, 0, 0, 0) != 0: do check_die("cannot read the stack limit") end
+    let hard = linux.u64(stack, 8)
+    let soft = 8388608
+    -- A high bit, including infinity (-1), means more than eight MiB.
+    if hard >= 0 and hard < soft: soft = hard end
+    do linux.put64(stack, 0, soft)
     let c = Check(linux.cstring(check_path(args, first)), same, other, 0, 0, stress, 0, check_path(args, first + 2), new_buffer(), 0,
                   linux.bytes(65536), linux.bytes(65536), 65536, linux.bytes(400), 0, false,
-                  linux.bytes(16), linux.bytes(8), linux.bytes(144), linux.bytes(16), linux.bytes(8), linux.bytes(144), 0, 0, 0,
+                  linux.bytes(16), linux.bytes(8), linux.bytes(144), linux.bytes(16), stack, -1, 0, linux.bytes(8), linux.bytes(256), 0, 0, 0,
                   linux.cstring("in.herb"), linux.cstring("compile.out"), linux.cstring("compile.err"),
                   linux.cstring("a.out"), linux.cstring("./a.out"), linux.cstring("program.in"),
                   linux.cstring("program.out"), linux.cstring("program.err"), linux.cstring("first.out"))
@@ -849,10 +956,18 @@ func main():
         if linux.is_error(looked) or (linux.u32(c.stat, 24) & 61440) != 32768 or linux.is_error(linux_syscall6(21, buffer_address(c.other), 1, 0, 0, 0, 0)): do check_die("the other compiler cannot be started") end
     end
     let work = linux.cstring(check_path(args, first + 1))
+    let work_stat = check_stat(work)
+    if check_same_dir(work_stat, check_stat(linux.cstring("/"))) or check_same_dir(work_stat, check_stat(linux.cstring(c.root))):
+        do check_die("give WORK a folder of its own, away from / and ROOT")
+    end
     if linux.is_error(linux_syscall6(80, buffer_address(work), 0, 0, 0, 0, 0)): do check_die("cannot enter WORK") end
+    c.work_fd = check_high(linux.open(linux.cstring("."), 720896, 0))
+    if linux.fstat(c.work_fd, c.stat) != 0 or not check_same_dir(work_stat, c.stat): do check_die("WORK changed while it was being opened") end
+    c.work_dev = linux.u64(work_stat, 0)
     for k in first + 3 until given:
         do check_file(c, check_path(args, k))
     end
+    do linux.close(c.work_fd)
     let rest = "\n"
     if c.failed != 0: rest = concat(", ", c.failed, " did not\n") end
     if c.stress: rest = concat(rest, c.left, " more are marked exact and were left out\n") end

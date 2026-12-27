@@ -12,7 +12,7 @@ none of them would notice.
 | `make check` | every tracked file that is not `.herb` is in `BOOTSTRAP-ALLOWLIST`, and the reverse; the assembled compiler source is exactly its stage files | `checks/scans.herb`, the Makefile |
 | `make answers` | the compiler rebuilds the seed byte for byte; every case, a program with its right answer or its exact refusal | `checks/run.herb` |
 | `make stress` | the cases again, by two compilers whose own runs and whose programs overwrite what they free: one collects at every request for memory while little is in use; the other, over the files that make most, fills rooms as any program does. What the collector gives up too early. No part of `make verify-local`, for it takes a quarter of an hour; `make stress-part`, a minute, is, over `checks/memory.cases` alone | `checks/heap_stress.herb`, `checks/heap_tight.herb`, the Makefile |
-| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves; that `make program` builds the everyday library's first program, which names your own file and its line when it stops | `checks/cli.herb` |
+| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves and guards each case’s files, descriptors and stack; that `make program` builds the everyday library's first program, which names your own file and its line when it stops | `checks/cli.herb` |
 | `make command` | the `herbert` command: what it gives a program, what it says of each thing that is wrong, that it writes over nothing but a program of its own, also when something appears there meanwhile, and leaves nothing behind when the disk, Linux or the compiler fails it; that every example builds by its name alone, and that the compiler knows the files of the library; `make install` and `make uninstall` | `checks/herbert.herb` |
 | `make hands` | Notes, Rundown, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
@@ -62,7 +62,9 @@ first's program, which lies in the same folder, passes: this finds mistakes, not
   runner holds the line shown under them to the source, so a case has the words alone, or the whole refusal where the
   place of the mark matters. Words that name no line start `program: `, or the runner fails them.
 - Show that it fails, on a one-line fault planted in the code it holds.
-- All cases run in one folder, not emptied between them: use names of the case's own.
+- Give the runner a scratch folder of its own. It empties that folder before each case, including the first.
+  A second compile with `--same` belongs to the same case. Each compiler and program gets only standard input,
+  output and error, even when the runner started with one closed or with other files open.
 - A program whose answer depends on where in the heap things lie, the distance of two addresses, a heap that is full
   or the time it takes, says so in a last line, `exact WHAT`: `make stress` leaves it out.
 - A `memory` ceiling counts what the runner itself holds, about 16 MiB more for each file read before it, so put one
@@ -77,7 +79,7 @@ One `FAIL` line for each thing that did not give its answer, then the count. A c
 passed, 1 when something failed, and 2, with a line on standard error, when it could not do its work (never a pass).
 Make itself then ends with 2; the check's status is in its `Error` line (`make answers`: always 1). A passing run
 removes its folder, named `herbert-` and the check, under `$TMPDIR` or `/tmp`; a failing one leaves it and says where.
-There each case of `make answers` has written over the last one's source and output; `make player` has no folder.
+Only the last case run by `make answers` leaves its source and output there. `make player` has no folder.
 `make stress` works in `build/stress`, and `make stress-part` in `build/stress-part`; both stay until `make clean`,
 passed or not.
 
@@ -92,7 +94,9 @@ passed or not.
 - `make syscalls` needs `ptrace` of a child that asks for it (`PTRACE_TRACEME`), and a file system under
   `$TMPDIR` that lets it create and link an unnamed file (`O_TMPFILE`). It also makes Linux refuse that open once
   to exercise the other way of saving. A container that blocks tracing cannot run this check.
-- The usual 8 MiB stack: the cases at the compiler's nesting limit hold its use of the stack only there.
+- A hard stack limit of at least 8 MiB for the stack cases. The runner gives each compiler and program an 8 MiB
+  soft limit, even on a computer that usually gives it more, or the hard limit if lower. Linux must support
+  closing a range of descriptors at exec (`close_range` with `CLOSE_RANGE_CLOEXEC`).
 - No hard core limit of 0: every program is started with a core limit of one byte, so that a crash goes to no crash
   reporter (0 still sends it), and a plain `ulimit -c 0` makes that impossible.
 - Free ports from 47700 to 47899. All connections stay on this computer.

@@ -78,7 +78,9 @@
 --     and given a second compiler (run --same), it must find a program that
 --     differs from the first's in one byte or is one byte short, and each way
 --     the second does not build it, pass a program both write alike, and stop
---     when the second cannot be started;
+--     when the second cannot be started. Started with input closed, descriptor
+--     7 open and a larger stack where allowed, it gives each case an empty
+--     folder, just the three standard descriptors and eight MiB of stack;
 --   - make answers itself: the checkout's Makefile, run by MAKE with no
 --     environment over checks/first.cases, given a copy of the stand-in as
 --     SAME, must fail, its runner's last line counting every program it
@@ -406,6 +408,10 @@ end
 -- this program ends first. The three descriptors given are closed here once the
 -- new process has them. Its process number.
 func cli_start(k, folder, path, argv, input, output, errors, mask, fsize, space, cpu, seconds):
+    return cli_launch(k, folder, path, argv, input, output, errors, mask, fsize, space, cpu, seconds, false)
+end
+
+func cli_launch(k, folder, path, argv, input, output, errors, mask, fsize, space, cpu, seconds, unusual):
     let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
     let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
     if linux.is_error(pid): do cli_lost(k, "Linux started no new process") end
@@ -416,6 +422,16 @@ func cli_start(k, folder, path, argv, input, output, errors, mask, fsize, space,
         do cli_point(input, 0)
         do cli_point(output, 1)
         do cli_point(errors, 2)
+        if unusual:
+            -- dup2 from standard output leaves 7 open across the start.
+            if linux_syscall6(33, 1, 7, 0, 0, 0, 0) != 7: do process_exit(126) end
+            if linux_syscall6(97, 3, buffer_address(k.limit), 0, 0, 0, 0) != 0: do process_exit(126) end
+            let hard = linux.u64(k.limit, 8)
+            if hard < 0 or hard >= 16777216:
+                do linux.put64(k.limit, 0, 16777216)
+                if linux_syscall6(160, 3, buffer_address(k.limit), 0, 0, 0, 0) != 0: do process_exit(126) end
+            end
+        end
         do linux_syscall6(95, mask, 0, 0, 0, 0, 0)
         do cli_rlimit(k, 4, 1)
         if fsize != 0:
@@ -1419,6 +1435,51 @@ func cli_stand_in(input, name):
     do process_exit(0)
 end
 
+-- The first program checks the descriptors and the stack, then leaves two
+-- things behind. The second only climbs past eight MiB when both are gone.
+func cli_isolation(k):
+    let dir = concat(k.work, "/isolation")
+    let work = concat(dir, "/work")
+    let cases = concat(dir, "/two.cases")
+    do cli_folder(k, dir)
+    do cli_folder(k, work)
+    do cli_put(k, concat(work, "/earlier"), "left by another run", 384)
+    let b = new_buffer()
+    do extend(b, "case the runner gives a program its own files and stack\nlibs linux\nsource until ----\nuse linux\nfunc main():\n",
+              "    let s = linux.bytes(16)\n",
+              "    if linux_syscall6(97, 3, buffer_address(s), 0, 0, 0, 0) != 0: return 1 end\n",
+              "    if linux.u64(s, 0) != 8388608: return 2 end\n",
+              "    if linux_syscall6(72, 7, 1, 0, 0, 0, 0) != -9: return 3 end\n",
+              "    if linux.open(linux.cstring(\"earlier\"), 0, 0) != -2: return 4 end\n",
+              "    if linux.close(linux.open(linux.cstring(\"leftover\"), 193, 384)) != 0: return 5 end\n",
+              "    let dir = linux.cstring(\"locked\")\n",
+              "    if linux_syscall6(83, buffer_address(dir), 448, 0, 0, 0, 0) != 0: return 6 end\n",
+              "    if linux.close(linux.open(linux.cstring(\"locked/x\"), 193, 384)) != 0: return 7 end\n",
+              "    return linux_syscall6(90, buffer_address(dir), 320, 0, 0, 0, 0)\nend\n----\nstdout until ----\n0\n----\nend\n")
+    do extend(b, "case eleven MiB of calls\nplanted the program was stopped by a signal\nlibs linux\nsource until ----\nuse linux\n",
+              "func climb(n): if n == 0: return 0 end return climb(n - 1) + 1 end\n",
+              "func main():\n",
+              "    if linux.open(linux.cstring(\"leftover\"), 0, 0) != -2 or linux.open(linux.cstring(\"locked\"), 0, 0) != -2: return -1 end\n",
+              "    if linux_syscall6(13, 11, buffer_address(linux.bytes(32)), 0, 8, 0, 0) != 0: return -2 end\n",
+              "    return climb(280000)\nend\n----\nstdout until ----\n280000\n----\nend\ncases 2\n")
+    do cli_put(k, cases, freeze(b), 384)
+    let argv = linux.bytes(48)
+    do linux.put64(argv, 0, buffer_address(k.runner))
+    do linux.put64(argv, 8, buffer_address(k.compiler))
+    do linux.put64(argv, 16, buffer_address(cli_path(work)))
+    do linux.put64(argv, 24, buffer_address(cli_path(k.root)))
+    do linux.put64(argv, 32, buffer_address(cli_path(cases)))
+    let out = concat(dir, "/out")
+    let err = concat(dir, "/err")
+    let pid = cli_launch(k, dir, k.runner, argv, cli_none(), cli_writing(k, out), cli_writing(k, err), 18, 0, 0, 0, 120, true)
+    let ran = cli_wait(k, pid)
+    if ran.0 != 0 or ran.1 != 0 or not cli_holds(err, "") or not cli_holds(out, "2 cases, 2 gave their answers\n"):
+        return concat("the two cases did not pass: ", cli_file(out).1, cli_file(err).1)
+    end
+    if not cli_program(k, concat(work, "/a.out")): return "the last program is gone" end
+    return ""
+end
+
 -- One planted case for the stand-in asked for word: a case whose program
 -- would print nothing, or (refused true) a refusal in the stand-in's words,
 -- that the runner must fail with exactly finding.
@@ -1428,7 +1489,7 @@ func cli_planted_case(b, name, word, finding, refused):
     do extend(b, "case planted: ", name, "\nplanted ", finding, "\nsource until ----\n-- stand-in ", word, rest)
 end
 
--- The planted cases for the runner, 26 of them.
+-- The planted cases for the runner, 29 of them.
 func cli_planted_cases():
     let b = new_buffer()
     do cli_planted_case(b, "a compiler that waits past the time a compile gets", "sleep", "the compiler ran past its time limit", false)
@@ -1925,6 +1986,8 @@ func main():
     do cli_tally(k, "planted: the same program without the library, refused, and told of SUPPORT=everyday", none, "make program did not build it")
     do cli_tally(k, "a program that make program builds with the library names its own file and the line there when it stops", cli_stopped(k, maker, concat(k.work, "/fault")), "")
     do cli_tally(k, "planted: the same program, given the first of its lines alone", cli_built(k, maker, concat(k.work, "/input"), program, "everyday", text.line_at(freeze(input), 0).0, wanted), "the program does not print what it should")
+
+    do cli_tally(k, "the runner starts each case afresh with input closed, an extra file open and a larger stack at entry", cli_isolation(k), "")
 
     -- The runner's planted cases, run with the stand-in.
     let r = cli_wait(k, runner_pid)
