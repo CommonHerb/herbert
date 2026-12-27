@@ -29,6 +29,10 @@
 -- and starts the command in its own place. A file whose reading fails is a link to
 -- /proc/self/mem, which can be opened and gives error 5 at its first byte.
 --
+-- make program gets a small checkout and a second worktree in WORK. Its
+-- programs must run, its build folders must tell what went in and came out,
+-- and a refusal must say why and leave the old file alone.
+--
 -- The last checks are planted: a run is judged against an answer that is wrong on purpose,
 -- once for each thing that check_judge can find, and passes only on exactly that.
 
@@ -956,6 +960,212 @@ func check_installing(c, root, maker):
     do check_tally(c, "both ways to build chime", why, "")
 end
 
+-- Run make program in a checkout of this check's own. Each argument
+-- travels to make as one word, including spaces and make's own signs.
+func check_make_program(c, repo, maker, source, output, support):
+    c.command = maker
+    let words = ["-s", "-C", repo, "program"]
+    if source != "": do add(words, concat("SOURCE=", source)) end
+    if output != "": do add(words, concat("OUTPUT=", output)) end
+    if support != "": do add(words, concat("SUPPORT=", support)) end
+    do check_start(c, words)
+end
+
+-- The folder make named beside the image, the checksums of both programs,
+-- and the source the compiler saw, including the break between parts.
+func check_program_evidence(c, repo, path, source, support):
+    let prefix = "program build evidence: "
+    let said = files.read(concat(c.work, "/err"))
+    if not text.begins(said, prefix) or not text.ends(said, "\n"): return "it did not name the build folder" end
+    let dir = slice(said, count(prefix), count(said) - 1)
+    let start = concat(files.folder_of(path), ".herbert-build.")
+    if not text.begins(dir, start) or count(dir) != count(start) + 8 or has(slice(dir, count(start), count(dir)), "/"): return "the build folder is not beside the program" end
+    for name in ["compiler.sha256", "source.herb", "compiler.status", "image.sha256", "a.out"]:
+        if not files.there(concat(dir, "/", name)): return concat("the build folder lacks ", name) end
+    end
+    if files.read(concat(dir, "/compiler.status")) != "0\n": return "the compiler status was not kept" end
+    if files.read(concat(dir, "/compiler.sha256")) != concat(files.checksum(concat(repo, "/bootstrap/seed/gen1.seed")), "\n"): return "the compiler checksum is wrong" end
+    if files.read(concat(dir, "/image.sha256")) != concat(files.checksum(path), "  ", dir, "/a.out\n") or files.read(path) != files.read(concat(dir, "/a.out")): return "the program and its evidence differ" end
+    let part = concat("-- part: ", repo, "/", source, "\n", files.read(concat(repo, "/", source)))
+    let got = files.read(concat(dir, "/source.herb"))
+    if support == "" and got != part: return "the compiler got more than the source alone" end
+    if support == "_custom_no_nl":
+        let unit = concat(repo, "/lib/_custom_no_nl.herb")
+        if got != concat("-- part: ", unit, "\n", files.read(unit), "\n", part): return "the two parts were not put on separate lines" end
+    end
+    if not text.ends(got, part): return "the last part is not the source" end
+    return ""
+end
+
+func check_program_build(c, repo, maker, source, code, output, support, want):
+    do files.save(concat(repo, "/", source), code)
+    do check_make_program(c, repo, maker, source, output, support)
+    if output == "": output = "build/program" end
+    let path = concat(repo, "/", output)
+    let why = ""
+    if c.ran.0 != 0 or c.ran.1 != 0 or files.read(concat(c.work, "/out")) != concat("Built ", path, "\n"):
+        why = "it did not report a successful build"
+    elif not files.there(path) or not text.begins(files.read(path), "\x7fELF\x02\x01"):
+        why = "it did not leave a Linux program"
+    else:
+        why = check_program_evidence(c, repo, path, source, support)
+    end
+    if why == "":
+        c.command = path
+        do check_start(c, new_array(string))
+        why = check_judge(c, 0, want, "", new_array(string))
+    end
+    if support == "": support = "the language alone" end
+    do check_tally(c, concat("make program builds ", source, " with ", support, " and runs ", output), why, "")
+end
+
+-- Keep the file itself as well as its contents. For a link keep both
+-- where it leads and the bytes there, for a folder its one file too.
+func check_program_kept(path):
+    let st = linux.bytes(144)
+    if files.look(6, linux.cstring(path), st) != 0: return "" end
+    let mark = concat(linux.u64(st, 8), " ", linux.u32(st, 24), " ")
+    if files.facts_kind(st) == 16384:
+        if join(files.names(path), " ") != "keep": return "" end
+        return concat(mark, files.read(concat(path, "/keep")))
+    end
+    if files.facts_kind(st) == 40960: mark = concat(mark, check_leads(path), "\0") end
+    return concat(mark, files.read(path))
+end
+
+-- A refusal must leave the old output in place. Only the compiler's
+-- refusals may leave a new build folder beside it.
+func check_program_refusal(c, repo, maker, source, output, support, reason):
+    let path = concat(repo, "/", output)
+    let before = check_program_kept(path)
+    if before == "": do check_die(concat("no old output at ", path)) end
+    let names = files.names(files.folder_of(path))
+    do check_make_program(c, repo, maker, source, output, support)
+    let said = files.read(concat(c.work, "/err"))
+    let why = ""
+    if check_program_kept(path) != before:
+        why = "the old output changed"
+    elif c.ran.0 != 0 or c.ran.1 == 0 or files.read(concat(c.work, "/out")) != "":
+        why = "make did not refuse it"
+    elif reason == "compiler exited with status 1":
+        let kept = false
+        for name in files.names(files.folder_of(path)):
+            if text.begins(name, ".herbert-build.") and not has(names, name) and has(said, concat("program build evidence: ", files.folder_of(path), name, "\n")):
+                do add(names, name)
+                kept = true
+                break
+            end
+        end
+        let hint = "No library was given with it. If this program uses one, add SUPPORT=everyday.\n"
+        if not has(said, concat(repo, "/", source, " line 1: there is no 'missing' here")) or not has(said, "(ERR 404)\n") or not has(said, concat("program: ", reason, "\n")):
+            why = "it did not give the compiler's refusal"
+        elif (support == "" and not has(said, hint)) or (support != "" and has(said, "No library was given")):
+            why = "the advice about SUPPORT is wrong"
+        elif not kept:
+            why = "it did not name a new build folder beside the output"
+        end
+    elif said != concat("program: ", reason, "\n", check_stopped(said)):
+        why = "it did not say why in the expected words"
+    end
+    if why == "" and join(rising(files.names(files.folder_of(path))), "\0") != join(rising(names), "\0"):
+        why = "it changed what was beside the output"
+    end
+    let given = concat("SOURCE=", source, " OUTPUT=", output)
+    if support != "": given = concat(given, " SUPPORT=", support) end
+    do check_tally(c, concat("make program refuses ", linux.one_line(given), " (", reason, ")"), why, "")
+end
+
+func check_program_git(c, repo, words):
+    c.command = "git"
+    let given = ["-C", repo]
+    for word in words: do add(given, word) end
+    do check_start(c, given)
+    if c.ran.0 != 0 or c.ran.1 != 0: do check_die(concat("cannot make a checkout for make program: ", files.read(concat(c.work, "/err")))) end
+end
+
+func check_program_target(c, root, maker):
+    do check_stage(c, new_array(string))
+    c.more = [concat("HOME=", c.work), "GIT_CONFIG_NOSYSTEM=1"]
+    let repo = concat(c.work, "/repo")
+    for dir in ["", "/lib", "/bootstrap", "/bootstrap/seed", "/folder"]: do check_make_folder(concat(repo, dir)) end
+    for name in ["/Makefile", "/bootstrap/seed/gen1.seed", "/bootstrap/seed/gen1.seed.sha256"]:
+        do files.save(concat(repo, name), files.read(concat(root, name)))
+    end
+    for name in files.names(concat(c.work, "/real")):
+        do files.save(concat(repo, "/lib/", name), files.read(concat(c.work, "/real/", name)))
+    end
+    do files.save(concat(repo, "/tracked.herb"), hello)
+    do check_program_git(c, repo, ["init", "-q"])
+    -- The recipe reports canonical paths, also under a TMPDIR reached through a link.
+    do check_program_git(c, repo, ["rev-parse", "--show-toplevel"])
+    repo = get(files.lines(concat(c.work, "/out")), 0)
+    do check_program_git(c, repo, ["add", "Makefile", "tracked.herb"])
+    do check_program_git(c, repo, ["-c", "user.name=Herbert", "-c", "user.email=check@example.invalid", "commit", "-qm", "A file to keep"])
+    let second = concat(files.folder_of(repo), "second")
+    do check_program_git(c, repo, ["worktree", "add", "-q", "--detach", second])
+
+    let unit = "lib/_custom_no_nl.herb"
+    do files.save(concat(repo, "/", unit), "func answer(): return 42 end")
+    do check_program_build(c, repo, maker, "plain.herb", hello, "", "", "hello\n")
+    do check_program_build(c, repo, maker, "two words.herb", "use linux, text\nfunc main(): do print(text.upper(\"a\"), linux.largest()) end\n", "with spaces/my program", "linux text", "A9223372036854775807\n")
+    do check_program_build(c, repo, maker, "number.herb", "use json\nfunc main(): do print(json.whole(json.of(\"42\"), \"\")) end\n", "number", "everyday", "42\n")
+    do check_program_build(c, repo, maker, "word.herb", "use web\nfunc main(): do print(web.word(\"a b\")) end\n", "word", "web", "a%20b\n")
+    do check_program_build(c, repo, maker, "red.herb", "use canvas\nfunc main(): do print(canvas.red(canvas.rgb(42, 0, 0))) end\n", "red", "pictures", "42\n")
+    do check_program_build(c, repo, maker, "answer.herb", "use _custom_no_nl\nfunc main(): do print(_custom_no_nl.answer()) end\n", "answer", "_custom_no_nl", "42\n")
+    do check_program_build(c, repo, maker, "$(error boom).herb", hello, "$(error boom)", "", "hello\n")
+
+    let seed = "bootstrap/seed/gen1.seed"
+    for name in ["plain.herb", seed, unit]:
+        if linux_syscall6(86, buffer_address(linux.cstring(concat(repo, "/", name))), buffer_address(linux.cstring(concat(repo, "/", name, ".other"))), 0, 0, 0, 0) != 0: do check_die("cannot make a second name for an input") end
+    end
+    -- files.save itself refuses to make a name with a line break.
+    if linux_syscall6(86, buffer_address(linux.cstring(concat(repo, "/plain.herb"))), buffer_address(linux.cstring(concat(repo, "/out\nput"))), 0, 0, 0, 0) != 0: do check_die("cannot make a name with a line break") end
+    for name in ["old", "folder/keep", ".git/hooks/x", "out\tput"]: do files.save(concat(repo, "/", name), "keep\0\xff\n") end
+    do check_link("old", concat(repo, "/link"))
+    do check_link(".", concat(repo, "/here"))
+    do check_link("out\nput", concat(repo, "/line"))
+    if linux_syscall6(83, buffer_address(linux.cstring(concat(repo, "/new\nline"))), 448, 0, 0, 0, 0) != 0: do check_die("cannot make a folder with a line break") end
+    do check_link("new\nline", concat(repo, "/alias"))
+    do files.save(concat(repo, "/alias/old"), "whole")
+    do files.save(concat(repo, "/closed"), hello)
+    do check_permit(concat(repo, "/closed"), 0)
+    do check_program_refusal(c, repo, maker, "", "old", "", "use make program SOURCE=path [SUPPORT=\"linux ...\"] [OUTPUT=build/program]")
+    for name in ["absent", "closed", "folder"]:
+        do check_program_refusal(c, repo, maker, name, "old", "", concat("source is not a readable file: ", name))
+    end
+    for name in ["folder", "link"]:
+        do check_program_refusal(c, repo, maker, "plain.herb", name, "", "output must not be a symlink or directory")
+    end
+    for suffix in ["", ".other"]:
+        do check_program_refusal(c, repo, maker, "plain.herb", concat("plain.herb", suffix), "", "output would replace the source")
+        do check_program_refusal(c, repo, maker, "plain.herb", concat(seed, suffix), "", "output would replace the seed")
+        do check_program_refusal(c, repo, maker, "answer.herb", concat(unit, suffix), "_custom_no_nl", "output would replace an input source")
+    end
+    for name in ["tracked.herb", "Makefile", "here/tracked.herb"]:
+        do check_program_refusal(c, repo, maker, "plain.herb", name, "", "output would replace a tracked project file")
+    end
+    let metadata = "output would replace repository metadata"
+    do check_program_refusal(c, repo, maker, "plain.herb", ".git/hooks/x", "", metadata)
+    do files.save(concat(repo, "/.git/worktrees/second/keep"), "kept")
+    for name in ["../repo/.git/worktrees/second/keep", "../repo/.git/hooks/x"]:
+        do check_program_refusal(c, second, maker, "tracked.herb", name, "", metadata)
+    end
+    for alias in ["bad-name", "nonexistent"]:
+        do check_program_refusal(c, repo, maker, "plain.herb", "old", alias, concat("unknown support alias: ", alias))
+    end
+    let controls = "paths containing tabs/newlines are unsupported"
+    for name in ["out\tput", "out\nput"]:
+        do check_program_refusal(c, repo, maker, name, "old", "", controls)
+        do check_program_refusal(c, repo, maker, "plain.herb", name, "", controls)
+    end
+    do check_program_refusal(c, repo, maker, "line", "old", "", controls)
+    do check_program_refusal(c, repo, maker, "plain.herb", "alias/old", "", controls)
+    do files.save(concat(repo, "/broken.herb"), "func main(): return missing end\n")
+    for support in ["", "everyday"]:
+        do check_program_refusal(c, repo, maker, "broken.herb", "old", support, "compiler exited with status 1")
+    end
+end
+
 -- Each program in examples/ builds in a folder of its own, by its name alone: its use lines
 -- lead to all that it needs. So does the first program that lib/README.md shows, which prints
 -- what the page says. And the compiler, which says which file of the library to use, knows
@@ -1138,6 +1348,7 @@ func main():
     do check_building(c)
     do check_library(c, root)
     do check_installing(c, root, linux.argument(args, 4))
+    do check_program_target(c, root, linux.argument(args, 4))
     do check_planted(c)
     do print(c.passed + c.failed, " command checks, ", c.passed, " gave their answers")
     if c.failed != 0:

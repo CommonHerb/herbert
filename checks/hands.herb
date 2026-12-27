@@ -31,9 +31,10 @@
 --
 -- The keys are real ones to the programs: the display's XTEST extension takes
 -- each press as it takes a press of its own keyboard, and the program under
--- check cannot tell. Nothing is read back from the screen. What a person can
--- see with their own eyes is not checked here; what they would lose is: the
--- bytes on disk, and a program that stops, faults, hangs or will not close.
+-- check cannot tell. From the windows themselves the check reads back
+-- Notes' letters as the text changes, Scope's labels, bars, figures and
+-- light, and the character moving in First steps. It also checks the bytes
+-- on disk and finds a program that stops, faults, hangs or will not close.
 --
 -- A step's keys are kept and sent together by the hands_expect_ function that
 -- follows them, which then waits for the thing itself (a file's bytes, a
@@ -58,10 +59,10 @@
 --
 -- The stand-in keeps these checks honest, as the planted cases keep the check
 -- runner honest. It is a small window program that can fail on purpose in
--- seven ways (no window, keys unheard, a wrong save, a crash, a fault, a
+-- eight ways (no window, a blank window, keys unheard, a wrong save, a crash, a fault, a
 -- window that will not close, closing before it is asked). Each planted
 -- failure names the exact finding it must give, and one run of the stand-in
--- doing everything right must pass, so each of the seven fails for its
+-- doing everything right must pass, so each of the eight fails for its
 -- planted reason alone. The last two checks are of WORK itself: the run must
 -- have left nothing there but what it made, and a file planted there must be
 -- found.
@@ -506,6 +507,43 @@ func hands_answer(h):
         end
         do hands_event(h)
     end
+end
+
+-- Count pixels of one colour in the program's window. GetImage, ZPixmap:
+-- this display stores its 24 bits of colour in four bytes, low byte first.
+-- Use the connection's own reply space, also for the next look. A window
+-- that went away or could not be read gives -1, never an empty rectangle.
+func hands_ink(h, x, y, wide, tall, colour):
+    let c = h.c
+    if wide < 1 or tall < 1 or wide * tall > 16000: do hands_lost(h, "the rectangle to read is out of bounds") end
+    let p = x11.request(c, 73, 2, 20)
+    do linux.put32(c.requests, p + 4, h.window)
+    do linux.put16(c.requests, p + 8, x)
+    do linux.put16(c.requests, p + 10, y)
+    do linux.put16(c.requests, p + 12, wide)
+    do linux.put16(c.requests, p + 14, tall)
+    do linux.put32(c.requests, p + 16, 4294967295)
+    let answer = hands_answer(h)
+    if not answer.0: return -1 end
+    if answer.1 != wide * tall * 4 or buffer_get(c.replies, 1) != 24: do hands_lost(h, "the display gave a picture of the wrong size or depth") end
+    let found = 0
+    for k in 0 until wide * tall:
+        if (linux.u32(c.replies, 32 + k * 4) & 16777215) == colour: found = found + 1 end
+    end
+    return found
+end
+
+-- A window can be open before its first picture, and a file on disk
+-- before the edit that put it there has been drawn.
+func hands_wait_ink(h, x, y, wide, tall, colour, least, limit):
+    let started = hands_now(h)
+    while not hands_gone(h):
+        let ink = hands_ink(h, x, y, wide, tall, colour)
+        if ink >= least: return ink end
+        if hands_now(h) - started >= limit: return ink end
+        do hands_wait(h, 16)
+    end
+    return -1
 end
 
 -- Whether the display took everything sent so far. Requests that have no
@@ -1168,6 +1206,37 @@ func hands_hold(h, symbol, ms):
     return ""
 end
 
+-- Look beyond the caret in column one. Keep the first ten columns there
+-- as a mask of the letters, then look for a different line in their place
+-- when RUNDOWN goes in above them. In both pictures the last line of text
+-- must be there too.
+func hands_notes_rows(h, mask, inserted, limit):
+    let last = 122
+    if inserted: last = 142 end
+    let started = hands_now(h)
+    while not hands_gone(h):
+        if hands_ink(h, 40, last, 160, 18, 15265527) > 0 and hands_ink(h, 40, 102, 120, 18, 15265527) > 0:
+            let changed = false
+            for k in 0 until 120 * 18:
+                let mark = 0
+                if (linux.u32(h.c.replies, 32 + k * 4) & 16777215) == 15265527: mark = 1 end
+                if inserted:
+                    if buffer_get(mask, k) != mark: changed = true end
+                else:
+                    do buffer_set(mask, k, mark)
+                end
+            end
+            if not inserted or changed: return "" end
+        end
+        if hands_now(h) - started >= limit:
+            if inserted: return "the new first line and the third line did not appear" end
+            return "the two lines typed did not appear"
+        end
+        do hands_wait(h, 16)
+    end
+    return hands_how_ended(h)
+end
+
 -- Notes, on a file that is not there yet. Each sentence below is one thing
 -- its owner would lose by Notes not doing it.
 --
@@ -1212,10 +1281,15 @@ func hands_notes(h, notes, limit):
     let seventh = "RUNDOWN\nxA1 cold open 0:15\nA2 weather 2:30\nA3 sports 3:00!?.,"
     let why = hands_at("opening a new file", hands_show(h, notes, file, h.none, limit))
     if count(why) != 0: return why end
+    if hands_wait_ink(h, 28, 24, 160, 24, 15265527, 1, limit) <= 0: return "the Notes title did not appear" end
+    if hands_ink(h, 40, 102, 160, 18, 1384240) != 160 * 18: return "the new file did not show an empty editor" end
+    let row = linux.bytes(120 * 18)
     h.first = h.app
     let kept = hands_session(h, h.first, 1, "/recovery.txt")
     do hands_type(h, first)
     why = hands_at("the recovery copy of a new file not yet saved", hands_expect_file(h, kept, first, limit))
+    if count(why) != 0: return why end
+    why = hands_notes_rows(h, row, false, limit)
     if count(why) != 0: return why end
     do hands_press(h, 115, true)
     why = hands_at("after the first save", hands_expect_file(h, file, first, limit))
@@ -1224,6 +1298,8 @@ func hands_notes(h, notes, limit):
     do hands_type(h, "RUNDOWN\n")
     do hands_press(h, 115, true)
     why = hands_at("after a save over the file", hands_expect_file(h, file, second, limit))
+    if count(why) != 0: return why end
+    why = hands_notes_rows(h, row, true, limit)
     if count(why) != 0: return why end
     do hands_type(h, "xy")
     why = hands_at("the recovery copy after two characters typed", hands_expect_file(h, kept, typed, limit))
@@ -1303,6 +1379,19 @@ func hands_notes(h, notes, limit):
     return ""
 end
 
+-- The parts of the first picture that do not depend on how busy this
+-- computer is. Its processor has only one reading so far.
+func hands_scope_rows(h):
+    if hands_ink(h, 28, 27, 140, 24, 15265527) <= 0 or hands_ink(h, 192, 40, 36, 8, 8820395) <= 0: return "the Scope title is missing" end
+    if hands_ink(h, 28, 132, 16, 280, 1384240) != 16 * 280: return "the panel is missing" end
+    if hands_ink(h, 46, 146, 110, 16, 15265527) <= 0: return "the processor label is missing" end
+    if hands_ink(h, 46, 212, 90, 16, 15265527) <= 0 or hands_ink(h, 464, 238, 72, 16, 15265527) <= 0: return "the memory label or percent is missing" end
+    if hands_ink(h, 46, 300, 60, 16, 15265527) <= 0 or hands_ink(h, 464, 326, 72, 16, 15265527) <= 0: return "the disk label or percent is missing" end
+    if hands_ink(h, 46, 234, 120, 22, 7317724) <= 0 and hands_ink(h, 46, 234, 120, 22, 2767956) <= 0: return "the memory bar is missing" end
+    if hands_ink(h, 46, 322, 120, 22, 11833005) <= 0: return "the disk bar is missing" end
+    return ""
+end
+
 -- Scope, as its owner starts it: no arguments, the real figures of this
 -- machine, and one other computer in its list (this machine's own address and
 -- a port where as a rule nothing listens, so the knock stays here; Scope
@@ -1312,10 +1401,21 @@ func hands_scope(h, scope, limit):
     let why = hands_at("opening", hands_show(h, scope, h.none, h.none, limit))
     if count(why) != 0: return why end
     let started = hands_now(h)
+    if hands_wait_ink(h, 464, 172, 72, 16, 11255503, 1, 1000) <= 0: return "the processor did not start with a grey dash" end
+    why = hands_scope_rows(h)
+    if why != "": return why end
+    let dim = false
+    let bright = false
+    let digits = false
     while hands_now(h) - started < 6000:
         if hands_gone(h): return hands_at("while it ran", hands_how_ended(h)) end
+        if not dim and hands_ink(h, 600, 40, 8, 8, 3832176) > 0: dim = true end
+        if not bright and hands_ink(h, 600, 40, 8, 8, 6867876) > 0: bright = true end
+        if not digits and hands_ink(h, 464, 172, 72, 16, 15265527) > 0: digits = true end
         do hands_wait(h, 50)
     end
+    if not digits: return "no processor percent took the place of the dash" end
+    if not dim or not bright: return "the light did not show both colours" end
     do hands_press(h, 65307, false)
     return hands_at("closing", hands_expect_close(h, limit))
 end
@@ -1330,10 +1430,18 @@ func hands_stand_in(h, program, mode, show, save, close):
     do linux_syscall6(87, buffer_address(file), 0, 0, 0, 0, 0)
     let why = hands_show(h, program, linux.cstring(mode), file, show)
     if count(why) != 0: return why end
+    let ink = hands_wait_ink(h, 24, 24, 24, 24, 15265527, 24 * 24, 500)
+    if ink == 0: return "the window drew nothing" end
+    if ink != 24 * 24 or hands_ink(h, 48, 24, 12, 24, 15265527) != 0: return "the first bar is wrong" end
     do hands_type(h, "ok\n")
     do hands_press(h, 115, true)
     why = hands_expect_file(h, file, "ok\n", save)
     if count(why) != 0: return why end
+    if mode == "good":
+        if hands_wait_ink(h, 24, 24, 36, 24, 15265527, 36 * 24, 500) != 36 * 24 or hands_ink(h, 60, 24, 4, 24, 15265527) != 0:
+            return "the bar did not grow with the letters"
+        end
+    end
     do hands_press(h, 113, true)
     return hands_expect_close(h, close)
 end
@@ -2704,7 +2812,10 @@ func hands_scope_long(h, scope, limit):
     do hands_put(h, "run/hwmon/hwmon1/name", "k10temp\n", 384)
     do hands_keep(h, hands_path(w, "run/hwmon/hwmon1/temp1_input"), false)
     do hands_aim(h, "run/hwmon/hwmon1/temp1_input", hands_join(w, "run/cpu"))
-    do hands_turn(h, 0)
+    -- Start with the short files. The next reading adds 40 busy ticks
+    -- and 60 idle ones. Repeated readings of it keep that first percent.
+    do hands_put(h, "run/stat-next", "cpu  1340 0 600 8610 550 0 0 0 0 0", 384)
+    do hands_turn(h, 1)
     let one = hands_listen(h, 7, 64, 0)
     let two = hands_listen(h, 1, 64, 0)
     let silent = hands_listen(h, 6, 64, 0)
@@ -2716,6 +2827,14 @@ func hands_scope_long(h, scope, limit):
     let args = hands_words("--test", hands_join(w, "run/stat"), hands_join(w, "run/meminfo"), hands_join(w, "run/hostname"), "10", hands_join(w, "run/computers.txt"), "20", "10", hands_join(w, "run/hwmon"), hands_join(w, "run/disk"))
     let why = hands_at("opening", hands_launch(h, scope, args, h.envp, limit))
     if count(why) != 0: return why end
+    do hands_aim(h, "run/stat", hands_join(w, "run/stat-next"))
+    if hands_wait_ink(h, 46, 168, 160, 22, 6867876, 160 * 22, 500) != 160 * 22 or hands_ink(h, 206, 168, 240, 22, 2767956) != 240 * 22:
+        return "the green processor bar did not show 40 percent"
+    end
+    if hands_ink(h, 46, 234, 320, 22, 7317724) != 320 * 22 or hands_ink(h, 366, 234, 80, 22, 2767956) != 80 * 22:
+        return "the blue memory bar did not show 80 percent"
+    end
+    do hands_turn(h, 0)
     let pid = h.app
     let started = hands_now(h)
     let turned = started
@@ -2807,8 +2926,15 @@ end
 func hands_first_steps(h, first, xvfb, limit):
     let why = hands_at("opening", hands_show(h, first, h.none, h.none, limit))
     if count(why) != 0: return why end
+    let gold = hands_wait_ink(h, 306, 256, 28, 28, 16173151, 1, limit)
+    if gold <= 0 or hands_ink(h, 340, 256, 80, 28, 16173151) != 0: return "the character did not start in the middle" end
+    if hands_ink(h, 28, 27, 140, 24, 15265527) <= 0: return "the First steps title is missing" end
+    if hands_ink(h, 40, 115, 64, 48, 1384240) <= 0 or hands_ink(h, 40, 115, 64, 48, 1977151) <= 0: return "the arena or its grid is missing" end
     why = hands_at("Right held", hands_hold(h, 65363, 300))
     if count(why) != 0: return why end
+    if hands_wait_ink(h, 336, 256, 120, 28, 16173151, 1, limit) <= 0: return "the character did not move right" end
+    let left = hands_ink(h, 306, 256, 28, 28, 16173151)
+    if left < 0 or left >= gold: return "the character stayed in its starting place" end
     do hands_press(h, 65307, false)
     why = hands_at("Escape", hands_expect_close(h, 3000))
     if count(why) != 0: return why end
@@ -2978,6 +3104,7 @@ func main():
     do hands_tally(h, "Scope", hands_scope(h, scope, 20000), "")
     do hands_tally(h, "the stand-in doing everything right", hands_stand_in(h, stand_in, "good", 20000, 20000, 20000), "")
     do hands_tally(h, "planted: no window", hands_stand_in(h, stand_in, "quiet", 1000, 20000, 20000), "no window appeared")
+    do hands_tally(h, "planted: a blank window", hands_stand_in(h, stand_in, "blank", 20000, 20000, 20000), "the window drew nothing")
     do hands_tally(h, "planted: keys unheard", hands_stand_in(h, stand_in, "deaf", 20000, 1000, 20000), "the file was not written")
     do hands_tally(h, "planted: a wrong save", hands_stand_in(h, stand_in, "wrong", 20000, 1000, 20000), "the file holds something else")
     do hands_tally(h, "planted: a crash", hands_stand_in(h, stand_in, "crash", 20000, 20000, 20000), "the program was stopped by a signal")

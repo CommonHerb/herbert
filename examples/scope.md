@@ -302,6 +302,10 @@ edges, the disk, the drive's temperature and shade, the sensors found by name, t
 the reply reader's verdicts, an empty reply, and the knock library. `make player` holds the sizes it shows, by
 `--sample` and `--disk-figures`, to a tenth that is rounded once.
 
-Not checked: anything drawn (its figures, colours, rows and light), its many readings of unusual `/proc`, sensor and
-list files against hand-written answers, and its knocks' exact timing and system calls. Those were the Python checks',
-which are in git at the tag `python-checks-2026-11-25`.
+`make hands` reads pixels back from the window. It looks for the title and panel, the labels, the processor's dash
+giving way to a percent, the memory and disk figures and bars, and both colours of the light. With known readings
+it measures the green bar at 40 % and the blue one at 80 %. Look at the whole layout and the letters yourself.
+
+The checks do not compare every reading of unusual `/proc`, sensor and list files with hand-written answers or
+hold the knocks to their exact timing and system calls. The old Python checks are in git at the tag
+`python-checks-2026-11-25`.

@@ -81,4 +81,5 @@ own words, and the program. Git ignores these folders and nothing removes them.
 
 The output is replaced in one step, and only by a program the compiler wrote without complaint: a failed build leaves
 the earlier one as it was. The recipe will not write over a source, the seed, a tracked file, the repository's records,
-a link or a folder; no check holds it to that. Quote names with spaces; tabs and line breaks in a path are refused.
+a link or a folder. Quote names with spaces. Tabs and line breaks in a path are refused.
+`make command` checks the builds and refusals in a checkout of its own, including a linked worktree.

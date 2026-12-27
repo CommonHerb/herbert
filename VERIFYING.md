@@ -12,9 +12,9 @@ none of them would notice.
 | `make check` | every tracked file that is not `.herb` is in `BOOTSTRAP-ALLOWLIST`, and the reverse; the assembled compiler source is exactly its stage files | `checks/scans.herb`, the Makefile |
 | `make answers` | the compiler rebuilds the seed byte for byte; every case, a program with its right answer or its exact refusal | `checks/run.herb` |
 | `make stress` | the cases again, by two compilers whose own runs and whose programs overwrite what they free: one collects at every request for memory while little is in use; the other, over the files that make most, fills rooms as any program does. What the collector gives up too early. No part of `make verify-local`, for it takes a quarter of an hour; `make stress-part`, a minute, is, over `checks/memory.cases` alone | `checks/heap_stress.herb`, `checks/heap_tight.herb`, the Makefile |
-| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves and guards each case’s files, descriptors and stack; that `make program` builds the everyday library's first program, which names your own file and its line when it stops | `checks/cli.herb` |
-| `make command` | the `herbert` command: what it gives a program, what it says of each thing that is wrong, that it writes over nothing but a program of its own, also when something appears there meanwhile, and leaves nothing behind when the disk, Linux or the compiler fails it; that every example builds by its name alone, and that the compiler knows the files of the library; `make install` and `make uninstall` | `checks/herbert.herb` |
-| `make hands` | Notes, Rundown, Scope, Maze and First steps on a hidden display, keys pressed for real: the bytes on disk, and no crash, hang or leak | `checks/hands.herb` |
+| `make cli` | how the compiler reads its source, publishes `a.out` and fails; its memory on a few large shapes; the order of a program's functions; that the runner finds a compiler that misbehaves and guards each case's files, descriptors and stack; that `make program` builds the everyday library's first program, which names your own file and its line when it stops | `checks/cli.herb` |
+| `make command` | the `herbert` command: what it gives a program, what it says of each thing that is wrong, that it writes over nothing but a program of its own, also when something appears there meanwhile, and leaves nothing behind when the disk, Linux or the compiler fails it; that every example builds by its name alone, and that the compiler knows the files of the library. Also `make install`, `make uninstall` and the builds, evidence and refusals of [`make program`](docs/BUILDING.md) in a temporary checkout and linked worktree | `checks/herbert.herb` |
+| `make hands` | Notes, Rundown, Scope, Maze and First steps on a hidden display, keys pressed for real. The bytes on disk, Notes' changing lines, Scope's rows and light, movement in First steps, and no crash, hang or leak | `checks/hands.herb` |
 | `make seeds` | the seed maker replaces the seed only when it may, and leaves it alone otherwise | `checks/seeds.herb` |
 | `make helper` | Scope's helper answers only whom it should, never stalls, grows or dies | `checks/helper.herb` |
 | `make syscalls` | how `fwriter` handles short transfers, interruptions, a name taken once and a failed close, when both libraries sync a save, and which calls Scope's helper makes on each socket | `checks/syscalls.herb` |
@@ -114,8 +114,9 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   check every other flag or how hard a name is to guess.
 - **A fault in the language's own `==`:** `make check`, `cli`, `seeds`, `syscalls` and `player` compare with it, so they see no
   better than the seed that built them. The runner has a loop of its own, and its cases hold `==` on long strings.
-- **Anything drawn**, so look at it: where a click puts the cursor, Scope's rows, snake's colours and board, countdown's
-  figures.
+- **How it looks.** `make hands` reads pixels in parts of three windows. Look at the whole layout, the words
+  themselves and where a click puts the cursor. Look too at Maze and Rundown, snake's colours and board and
+  countdown's figures in a terminal.
 - **How wide a terminal draws a letter:** the cases hold `text.width` to Unicode's own tables, and no terminal.
 - **Saving:** a disk that is really full; whether a save reaches the disk before a power cut; in Notes, the first
   fsync of a recovery copy failing or slow; in the everyday library, a file that belongs to somebody else, rights
@@ -172,8 +173,8 @@ An indexer that opens files under `$TMPDIR` meanwhile makes `make seeds` fail on
   can still go unseen. That check cuts short `fwriter`'s random reads and writes and the writes of `files.save`
   and `file_io.save`. It sees the file sync before publication in both saves, and the folder sync afterwards in
   `file_io.save`.
-- `folder.delete` stopping at a mount; the word counter's message for input it cannot read; what `make program` refuses
-  ([docs/BUILDING.md](docs/BUILDING.md)); `make reseed` on the real checkout.
+- `folder.delete` stopping at a mount, the word counter's message for input it cannot read, and `make reseed` on the
+  real checkout.
 - **The `herbert` command:** what it leaves when it is itself stopped half way; a disk that is really full, or knows no
   exchange of two files (limits, and calls that Linux is told to fail, stand for these); somebody who puts a second file
   in the program's place while the first is looked at; the name that Linux shows for a program it started.
