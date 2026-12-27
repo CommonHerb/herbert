@@ -52,6 +52,11 @@ chance, in calls that stop by themselves and say why.
 - [`png.herb`](#pngherb) reads and saves PNG pictures using `canvas`, `files` and `inflate`.
   See [chart](../examples/chart.md) for a spreadsheet turned into a picture.
   `make program SOURCE=examples/chart.herb SUPPORT=pictures` includes the everyday and picture libraries.
+- [`sound.herb`](#soundherb) makes, shapes, filters and mixes mono and stereo samples in memory.
+  It needs `linux.herb` and `text.herb`.
+- [`wav.herb`](#wavherb) reads and saves WAVE files using `files`, `linux`, `sound` and `text`.
+  See [chime](../examples/chime.md) for a cue made from note names.
+  `make program SOURCE=examples/chime.herb SUPPORT=sound` includes the everyday and sound libraries.
 - [`web.herb`](#webherb) fetches pages and JSON over HTTPS or HTTP. Use `web.page` and `web.page_json`
   for a single request, or keep a `web.new()` client to reuse its buffers. See [weather](../examples/weather.md)
   and [feedsheet](../examples/feedsheet.md).
@@ -1610,6 +1615,98 @@ bits per channel. Other information such as comments and color profiles is skipp
 The writer tries five ways to filter each row, then packs the rows with a 32 KiB
 window and fixed Huffman codes. Leave room in memory for the picture, the rows
 and the packed file together. Saving also makes a text of the file's bytes.
+
+### sound.herb
+
+Make audio in memory. A `sound.Clip` holds a sample rate (`rate`), one or two
+`channels`, a count of `frames` and a `pcm` buffer. Each frame holds one sample
+for mono, or the left sample followed by the right for stereo. A sample takes
+two bytes, low byte first, and runs from -32768 to 32767. Frames and channels
+start at zero. The rate is 1 to 384000 frames per second. A clip holds at most
+67108864 samples across all channels (128 MiB). An invalid size or rate stops
+the program before it allocates the clip.
+
+```herbert
+use sound, wav
+
+func main():
+    let tone = sound.sine(44100, 22050, sound.hz("A4"), 16000)
+    do wav.save("signal.wav", sound.fade(tone, 5, 40))
+end
+```
+
+Only `set_sample` changes the given clip. A function that gives a clip always
+makes a fresh one. Results above or below the sample limits stay at the nearest
+limit. Use whole numbers except where a frequency may have a point.
+
+| Function | Gives |
+| --- | --- |
+| `sound.new(rate, channels, frames)`, `sound.silence(rate, channels, frames)` | a clip filled with zeros. The frame count can be zero |
+| `sound.rate(clip)`, `sound.channels(clip)`, `sound.frames(clip)` | the sample rate in Hz, channel count or frame count |
+| `sound.duration_ms(clip)` | the time in milliseconds, rounded to the nearest whole number |
+| `sound.sample(clip, frame, ch)` | the signed sample there, or 0 outside the clip |
+| `sound.set_sample(clip, frame, ch, value)` | nothing. Sets the sample within the limits and does nothing outside the clip |
+| `sound.peak(clip)` | the largest magnitude in any channel, up to 32768 |
+| `sound.rms(clip)` | the square root of the mean of all the sample squares, rounded down. Both meters give 0 for an empty clip |
+| `sound.midi_hz(midi)` | the pitch in Hz as a decimal, for MIDI numbers 0 to 127. Note 69 is 440.0 Hz |
+| `sound.hz(note)` | the same for a note such as `"A4"`, `"F#3"` or `"Bb4"`. Either case for the letter, optional sharp or flat and an octave from -1 to 9. Blanks at the ends are fine. The note must be in C-1 to G9 |
+| `sound.sine(rate, frames, hz, amplitude)` | a sine wave starting at zero and rising |
+| `sound.triangle(rate, frames, hz, amplitude)` | straight ramps from zero to the positive peak, through zero to the negative peak and back |
+| `sound.square(rate, frames, hz, amplitude)` | the positive peak for half a cycle and the negative peak for the other half |
+| `sound.saw(rate, frames, hz, amplitude)` | a rising ramp starting at the negative peak, repeated each cycle |
+| `sound.noise(rate, frames, amplitude, seed)` | uniform noise between the two peaks. The same seed, even zero, gives the same samples |
+
+These five calls make mono clips. Amplitude is limited to 0 through 32767.
+A frequency in Hz can be an int or a decimal. Zero gives silence, a negative
+frequency stops the program. The waves repeat with a 32-bit phase. Keep pitches
+well below half the sample rate to limit aliasing, especially for sharp waves.
+
+| Function | Gives |
+| --- | --- |
+| `sound.envelope(clip, attack_ms, decay_ms, sustain_pct, release_ms)` | a linear rise to full volume, a fall to the sustain level, a hold there and a fall to zero. Sustain stays within 0 to 100 percent |
+| `sound.fade(clip, in_ms, out_ms)` | a linear fade in and out with full volume in between |
+| `sound.gain(clip, pct)` | volume scaled by a percentage. 100 keeps it, 50 halves it, 200 doubles it. A negative value flips the sign |
+| `sound.pan(clip, pos)` | stereo, from -100 (left) through 0 (center) to 100 (right). Reduces the opposite side, keeping the original balance at the center. Values past either end stop there |
+| `sound.to_mono(clip)` | mono, averaging left and right and rounding a half away from zero |
+| `sound.to_stereo(clip)` | stereo, repeating a mono sample on both sides. Either conversion copies a clip already in that form |
+| `sound.resample(clip, new_rate)` | the nearest whole frame count at the new rate. Interpolates linearly in each channel and holds the last sample at the end |
+| `sound.low_pass(clip, cutoff_hz)`, `sound.high_pass(clip, cutoff_hz)` | a one-pole RC filter on each channel, keeping the lower or higher frequencies. Give a positive cutoff in Hz, with or without a point |
+| `sound.chain(a, b)` | `a` followed by `b` |
+| `sound.mix_at(base, overlay_clip, offset_frames)` | their sum, starting the second clip that many frames into the first. A gap is silent. A negative offset skips the start of the second clip. The result extends to the later end |
+| `sound.overlay(a, b)` | the same mix with both starting at frame zero |
+| `sound.to_s16le(clip, out)` | nothing. Resizes the buffer `out` and copies in the raw sample bytes without a header |
+| `sound.from_s16le(bytes, rate, channels)` | a clip copied from a buffer of raw samples. A partial frame stops the program |
+| `sound.write_s16le(fd, clip)` | 0 after writing all the raw bytes to an open descriptor, or a negative Linux error. Some bytes may already have gone out |
+
+Fade and envelope times are in milliseconds, rounded to frames. Times below
+zero count as zero. Each ramp is limited to the clip, then the ramps are
+shortened together if needed. For chaining and mixing, the rates must match.
+Use `resample` first if they differ. A mono clip beside a stereo one supplies
+both channels. The same size limit applies to every result.
+
+### wav.herb
+
+Read a RIFF WAVE file as a [clip](#soundherb), or write one as signed 16-bit
+PCM with a 44-byte header. The reader accepts mono and stereo, unsigned 8-bit
+PCM, signed 16-, 24- and 32-bit PCM, and 32- and 64-bit IEEE floating point,
+including the extensible WAVE forms. Wide samples are rounded to 16 bits.
+Floating point values at or past -1 and 1 reach the sample limits. A NaN
+becomes silence. No call opens an audio device for playback.
+
+| Function | Gives |
+| --- | --- |
+| `wav.decode(bytes)` | `(true, "", clip)` for a complete WAVE buffer. On failure, `(false, why, clip)` with a one-line reason and an empty mono clip at 44100 Hz |
+| `wav.read(path)` | the same three values from a regular file of at most 256 MiB. A reason names the file |
+| `wav.must_read(path)` | the clip alone. Stops with the reason if the read fails |
+| `wav.encode(clip)` | a new buffer containing the whole WAVE file, low byte first |
+| `wav.try_save(path, clip)` | `(true, "")` after saving, or `(false, why)` if the save failed |
+| `wav.save(path, clip)` | nothing. Replaces the file in one step as `files.save` does, stopping on failure |
+
+The reader requires one format chunk before one data chunk and a pad byte
+after each odd-sized chunk that is followed by another chunk. It skips other chunks anywhere in the file and
+refuses bytes past the declared end. The writer saves the samples and their
+format only. Allow memory for the clip, the file and, when saving, a text
+copy of the file. See [chime](../examples/chime.md) for a complete program.
 
 ### web.herb
 
