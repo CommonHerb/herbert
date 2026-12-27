@@ -1,0 +1,83 @@
+-- Make a cue in a file, or read the meters of one. See examples/chime.md.
+use files, linux, program, sound, text, wav
+
+func layout(c):
+    if c.channels == 1: return "mono" end
+    return "stereo"
+end
+
+func info(path):
+    let c = wav.must_read(path)
+    do print(linux.one_line(path), ": ", c.rate, " Hz, ", layout(c), ", ", c.frames,
+             " frames, ", sound.duration_ms(c), " ms, peak ", sound.peak(c), ", rms ", sound.rms(c))
+end
+
+func save_chime(path, c):
+    do wav.save(path, c)
+    do print("wrote ", linux.one_line(path), " (", c.rate, " Hz, ", layout(c), ", ", sound.duration_ms(c), " ms)")
+end
+
+-- Fill each slot once so even a long sequence needs only one copy of the tune.
+func tune(notes, rate, note_ms):
+    let words = text.words(notes)
+    if count(words) == 0: do linux.fail("give at least one note or rest with --notes") end
+    let slot = max(1, floor((note_ms * rate + 500) / 1000))
+    if count(words) > floor(sound.most_samples / slot): do linux.fail("give fewer or shorter notes") end
+    let result = sound.silence(rate, 1, slot * count(words))
+    for i, note in words:
+        if note == "R" or note == "-": continue end
+        let f = sound.hz(note)
+        let body = sound.sine(rate, slot, f, 20000)
+        if 4 * f < rate: body = sound.overlay(body, sound.sine(rate, slot, 2 * f, 3000)) end
+        let bell = sound.envelope(body, 6, 70, 55, 80)
+        do buffer_copy(result.pcm, i * slot * 2, bell.pcm, 0, slot * 2)
+    end
+    return result
+end
+
+func countdown(rate):
+    let pip = sound.fade(sound.sine(rate, max(1, round(rate / 10)), 440, 20000), 4, 6)
+    let mark = sound.fade(sound.sine(rate, round(rate / 2), 880, 20000), 4, 12)
+    let lead = sound.silence(rate, 1, 4 * rate)
+    for i in 0 until 4: do buffer_copy(lead.pcm, i * rate * 2, pip.pcm, 0, pip.frames * 2) end
+    return sound.chain(lead, mark)
+end
+
+func preset(name, rate, note_ms):
+    if name == "cue": return tune("G4 C5 E5", rate, note_ms) end
+    if name == "alert": return tune("A4 E5", rate, note_ms) end
+    if name == "countdown": return countdown(rate) end
+    do linux.fail("choose cue, countdown or alert with --preset")
+end
+
+func main():
+    let usage = "--info FILE.wav or [--preset NAME | --notes NOTES] [--note-ms MS] [--rate HZ] OUTPUT.wav"
+    let asked = program.options([
+        concat("chime ", usage),
+        "  --info         show the format, duration, peak and rms of a WAVE file",
+        "  --preset NAME  cue (the default), countdown or alert",
+        "  --notes NOTES  notes in quotes, like \"C4 E4 R G4\". R and - are rests",
+        "  --note-ms MS   milliseconds per note, normally 220",
+        "  --rate HZ      samples per second, normally 44100",
+        "  --help         this page"
+    ])
+    if count(asked.rest) != 1: do program.usage(usage) end
+    let path = get(asked.rest, 0)
+    if program.given(asked, "--info"):
+        for option in ["--notes", "--preset", "--note-ms", "--rate"]:
+            if program.given(asked, option): do linux.fail("use --info with just the file to inspect") end
+        end
+        do info(path)
+        return
+    end
+    let rate = program.option_whole(asked, "--rate", 44100, 1, 384000)
+    let ms = program.option_whole(asked, "--note-ms", 220, 1, 67108864000)
+    if program.given(asked, "--notes"):
+        if program.given(asked, "--preset"): do linux.fail("choose either --preset or --notes") end
+        do save_chime(path, tune(program.option(asked, "--notes", ""), rate, ms))
+    else:
+        let name = program.option(asked, "--preset", "cue")
+        if name == "countdown" and program.given(asked, "--note-ms"): do linux.fail("leave out --note-ms for the fixed countdown") end
+        do save_chime(path, preset(name, rate, ms))
+    end
+end

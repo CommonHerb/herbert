@@ -1,0 +1,968 @@
+case sound: signed samples, bounds, silence and the two ends of the meter
+libs linux text sound
+source until ----
+use sound
+func main():
+    let empty = sound.silence(384000, 2, 0)
+    do print((sound.frames(empty), sound.duration_ms(empty), sound.peak(empty), sound.rms(empty)))
+    let c = sound.new(800, 2, 2)
+    do print((sound.rate(c), sound.channels(c), sound.frames(c), sound.duration_ms(c), sound.peak(c)))
+    do sound.set_sample(c, 0, 0, -9223372036854775808)
+    do sound.set_sample(c, 0, 1, 9223372036854775807)
+    do sound.set_sample(c, 1, 0, -1)
+    do sound.set_sample(c, 1, 1, 1234)
+    for pair in [(-1, 1), (0, 2), (1, -1), (2, 0), (9223372036854775807, 0)]:
+        do sound.set_sample(c, pair.0, pair.1, 7)
+        if sound.sample(c, pair.0, pair.1) != 0: do stop("outside") end
+    end
+    do print(freeze(c.pcm) == "\0\x80\xff\x7f\xff\xff\xd2\x04")
+    do print((sound.sample(c, 0, 0), sound.sample(c, 0, 1), sound.sample(c, 1, 0), sound.sample(c, 1, 1), sound.peak(c)))
+    for i in 0 until 2:
+        do sound.set_sample(c, i, 0, -32768)
+        do sound.set_sample(c, i, 1, -32768)
+    end
+    do print(sound.rms(c))
+    do sound.set_sample(c, 1, 0, 0)
+    do sound.set_sample(c, 1, 1, 0)
+    do print(sound.rms(c))
+end
+----
+stdout until ----
+(0, 0, 0, 0)
+(800, 2, 2, 3, 0)
+true
+(-32768, 32767, -1, 1234, 32768)
+32768
+23170
+----
+end
+case sound: note names, accidentals over an octave boundary, tuning and MIDI limits
+libs linux text sound
+source until ----
+use sound
+func main():
+    do print((sound.hz("  a4\t"), sound.midi_hz(57), sound.midi_hz(81)))
+    do print((sound.hz("C-1") == sound.midi_hz(0), sound.hz("G9") == sound.midi_hz(127)))
+    do print((sound.hz("F#3") == sound.hz("gb3"), sound.hz("Bb4") == sound.hz("A#4"), sound.hz("B#3") == sound.hz("C+4")))
+    for name in ["C4", "Eb2", "G#5", "C-1", "G9"]: do print(places(sound.hz(name), 6)) end
+    for i in 0 until 116:
+        let ratio = sound.midi_hz(i + 12) / sound.midi_hz(i)
+        if ratio < 1.99999999999999 or ratio > 2.00000000000001: do stop("octave") end
+    end
+end
+----
+stdout until ----
+(440.0, 220.0, 880.0)
+(true, true)
+(true, true, true)
+261.625565
+77.781746
+830.609395
+8.175799
+12543.853951
+----
+end
+case sound: an eight frame cycle, wrapping, decimal and whole pitches, amplitude limits and zero frequency
+libs linux text sound
+source until ----
+use sound
+func points(c):
+    let a = new_array(int)
+    for i in 0 until c.frames: do add(a, sound.sample(c, i, 0)) end
+    do print(a)
+end
+func main():
+    do points(sound.sine(8, 9, 1, 10000))
+    do points(sound.triangle(4, 9, 0.5, 10000))
+    do points(sound.square(8, 9, 1, 10000))
+    do points(sound.saw(8, 9, 1.0, 10000))
+    let c = sound.sine(44100, 44100, sound.hz("A4"), 77777)
+    do print((c.rate, c.channels, c.frames, sound.peak(c)))
+    do print((sound.peak(sound.square(1, 4, 0, 999)), sound.peak(sound.saw(8, 4, 0.0, 999)), sound.peak(sound.triangle(8, 4, 1, -1))))
+end
+----
+stdout until ----
+[0, 7071, 10000, 7071, 0, -7071, -10000, -7071, 0]
+[0, 5000, 10000, 5000, 0, -5000, -10000, -5000, 0]
+[10000, 10000, 10000, 10000, -10000, -10000, -10000, -10000, 10000]
+[-10000, -7500, -5000, -2500, 0, 2500, 5000, 7500, -10000]
+(44100, 1, 44100, 32767)
+(0, 0, 0)
+----
+end
+case sound: repeatable noise from zero, a different seed and both polarities
+libs linux text sound
+source until ----
+use sound
+func main():
+    let c = sound.noise(48000, 4096, 20, 0)
+    do print((c.rate, c.channels, c.frames, sound.peak(c)))
+    do print(freeze(c.pcm) == freeze(sound.noise(48000, 4096, 20, 0).pcm))
+    do print(freeze(c.pcm) != freeze(sound.noise(48000, 4096, 20, 1).pcm))
+    let seen = new_map(int, bool)
+    for i in 0 until c.frames: do set(seen, sound.sample(c, i, 0), true) end
+    do print(count(seen))
+    do print(sound.peak(sound.noise(8000, 32, -1, 5)))
+end
+----
+stdout until ----
+(48000, 1, 4096, 20)
+true
+true
+41
+0
+----
+end
+case sound: attack, decay, sustain and release, short fades, gain at both int limits and unchanged input
+libs linux text sound
+source until ----
+use sound
+func row(c):
+    let a = new_array(int)
+    for i in 0 until c.frames: do add(a, sound.sample(c, i, 0)) end
+    do print(a)
+end
+func main():
+    let c = sound.new(1000, 1, 8)
+    for i in 0 until 8: do sound.set_sample(c, i, 0, 1000) end
+    do row(sound.envelope(c, 2, 2, 50, 2))
+    do row(sound.fade(c, 2, 2))
+    do row(sound.fade(c, 10, 10))
+    do row(sound.envelope(c, 0, 0, 150, 0))
+    do row(sound.envelope(c, 0, 0, -50, 0))
+    let tiny = sound.envelope(sound.new(384000, 1, 0), 5, 8, 40, 3)
+    do print((tiny.frames, sound.peak(sound.fade(c, 9223372036854775807, 9223372036854775807))))
+    do sound.set_sample(c, 1, 0, -18000)
+    do sound.set_sample(c, 2, 0, 0)
+    for pct in [50, 100, 200, 9223372036854775807, -9223372036854775808]:
+        let d = sound.gain(c, pct)
+        do print((sound.sample(d, 0, 0), sound.sample(d, 1, 0), sound.sample(d, 2, 0)))
+        do sound.set_sample(d, 0, 0, 1)
+    end
+    do row(c)
+end
+----
+stdout until ----
+[0, 500, 1000, 750, 500, 500, 250, 0]
+[0, 500, 1000, 1000, 1000, 1000, 500, 0]
+[0, 250, 500, 750, 750, 500, 250, 0]
+[1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]
+[0, 0, 0, 0, 0, 0, 0, 0]
+(0, 750)
+(500, -9000, 0)
+(1000, -18000, 0)
+(2000, -32768, 0)
+(32767, -32768, 0)
+(-32768, 32767, 0)
+[1000, -18000, 0, 1000, 1000, 1000, 1000, 1000]
+----
+end
+case sound: pan, stereo balance, signed halves and independent channel copies
+libs linux text sound
+source until ----
+use sound
+func pair(c): do print((c.channels, sound.sample(c, 0, 0), sound.sample(c, 0, 1))) end
+func main():
+    let a = sound.new(8000, 1, 1)
+    do sound.set_sample(a, 0, 0, 800)
+    let b = sound.to_stereo(a)
+    do pair(b)
+    do sound.set_sample(b, 0, 1, -801)
+    for p in [-101, 0, 101]: do pair(sound.pan(a, p)) end
+    do pair(sound.pan(b, -50))
+    do pair(sound.pan(b, 25))
+    do pair(sound.to_mono(b))
+    do sound.set_sample(sound.to_mono(a), 0, 0, 0)
+    do sound.set_sample(sound.to_stereo(b), 0, 1, 0)
+    do pair(a)
+    do pair(b)
+end
+----
+stdout until ----
+(2, 800, 800)
+(2, 800, 0)
+(2, 800, 800)
+(2, 0, 800)
+(2, 800, -401)
+(2, 600, -801)
+(1, -1, 0)
+(1, 800, 0)
+(2, 800, -801)
+----
+end
+case sound: interpolate both channels, hold the last frame and round a half frame up
+libs linux text sound
+source until ----
+use sound
+func main():
+    let a = sound.new(2, 2, 3)
+    do sound.set_sample(a, 1, 0, 300)
+    do sound.set_sample(a, 2, 1, -600)
+    let b = sound.resample(a, 3)
+    do print((b.rate, b.channels, b.frames))
+    for i in 0 until b.frames: do print((sound.sample(b, i, 0), sound.sample(b, i, 1))) end
+    let c = sound.resample(a, 1)
+    do print((c.frames, sound.sample(c, 1, 1)))
+    do print(sound.resample(sound.new(1, 1, 0), 384000).frames)
+    do print(freeze(sound.resample(a, 2).pcm) == freeze(a.pcm))
+end
+----
+stdout until ----
+(3, 2, 5)
+(0, 0)
+(200, 0)
+(200, -200)
+(0, -600)
+(0, -600)
+(2, -600)
+0
+true
+----
+end
+case sound: complementary RC responses to a step on the left and an impulse on the right
+libs linux text sound
+source until ----
+use sound
+func main():
+    let c = sound.new(1000, 2, 4)
+    for i in 0 until c.frames: do sound.set_sample(c, i, 0, 16000) end
+    do sound.set_sample(c, 0, 1, -8000)
+    let low = sound.low_pass(c, 159.1549430918953)
+    let high = sound.high_pass(c, 159.1549430918953)
+    for i in 0 until c.frames:
+        do print((sound.sample(low, i, 0), sound.sample(high, i, 0), sound.sample(low, i, 1), sound.sample(high, i, 1)))
+    end
+    do print(sound.peak(sound.low_pass(c, 10)) < sound.peak(c))
+    do sound.set_sample(c, 0, 0, -32768)
+    do sound.set_sample(c, 1, 0, -32768)
+    do sound.set_sample(c, 2, 0, 32767)
+    do print(sound.sample(sound.high_pass(c, 10), 2, 0))
+end
+----
+stdout until ----
+(8000, 8000, -4000, -4000)
+(12000, 4000, -2000, 2000)
+(14000, 2000, -1000, 1000)
+(15000, 1000, -500, 500)
+true
+32767
+----
+end
+case sound: saturation, channel promotion, a gap, a clipped start and an offset below every frame
+libs linux text sound
+source until ----
+use sound
+func pairs(c):
+    let a = new_array((int, int))
+    for i in 0 until c.frames: do add(a, (sound.sample(c, i, 0), sound.sample(c, i, 1))) end
+    do print(a)
+end
+func main():
+    let a = sound.square(2, 2, 1, 30000)
+    let b = sound.to_stereo(sound.square(2, 2, 1, 4000))
+    do sound.set_sample(b, 0, 1, -10000)
+    do sound.set_sample(b, 1, 1, 10000)
+    do pairs(sound.overlay(a, b))
+    do pairs(sound.mix_at(b, a, -1))
+    do pairs(sound.mix_at(a, b, 3))
+    do pairs(sound.mix_at(b, a, -9223372036854775808))
+    do pairs(sound.chain(a, b))
+    do pairs(sound.chain(b, a))
+    do print((sound.sample(a, 0, 0), sound.sample(b, 1, 0)))
+end
+----
+stdout until ----
+[(32767, 20000), (-32768, -20000)]
+[(-26000, -32768), (-4000, 10000)]
+[(30000, 30000), (-30000, -30000), (0, 0), (4000, -10000), (-4000, 10000)]
+[(4000, -10000), (-4000, 10000)]
+[(30000, 30000), (-30000, -30000), (4000, -10000), (-4000, 10000)]
+[(4000, -10000), (-4000, 10000), (30000, 30000), (-30000, -30000)]
+(30000, -4000)
+----
+end
+case sound: interleaved raw bytes, grow and shrink a separate copy, write all to a pipe and report a bad descriptor
+libs linux text sound
+source until ----
+use linux, sound
+func main():
+    let raw = "\x00\x80\xff\x7f\x34\x12\xff\xff"
+    let b = new_buffer()
+    do extend(b, raw)
+    let c = sound.from_s16le(b, 44100, 2)
+    do shorten(b, 0)
+    do print((c.frames, sound.sample(c, 1, 0), sound.sample(c, 1, 1)))
+    do sound.to_s16le(c, b)
+    do print(freeze(b) == raw)
+    do extend(b, "extra")
+    do sound.to_s16le(c, b)
+    do print(freeze(b) == raw)
+    let pipe = linux.bytes(8)
+    if linux_syscall6(22, buffer_address(pipe), 0, 0, 0, 0, 0) != 0: do stop("no pipe") end
+    let reader = linux.u32(pipe, 0)
+    let writer = linux.u32(pipe, 4)
+    do print(sound.write_s16le(writer, c))
+    do linux.close(writer)
+    let got = linux.bytes(9)
+    do print(linux.read(reader, got, 0, 9))
+    do linux.close(reader)
+    do print(freeze(got) == concat(raw, "\0"))
+    do print(sound.write_s16le(-1, c))
+end
+----
+stdout until ----
+(2, 4660, -1)
+true
+true
+0
+8
+true
+-9
+----
+end
+case sound: no rate
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.new(0, 1, 1) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: sample rate must be 1 to 384000 Hz
+----
+status 1
+end
+case sound: rate too high
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.sine(384001, 1, 1, 0) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: sample rate must be 1 to 384000 Hz
+----
+status 1
+end
+case sound: no channels
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.from_s16le(new_buffer(), 1, 0) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: channels must be 1 or 2
+----
+status 1
+end
+case sound: three channels
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.new(1, 3, 1) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: channels must be 1 or 2
+----
+status 1
+end
+case sound: negative frame count
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.silence(1, 1, -1) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: frame count cannot be negative
+----
+status 1
+end
+case sound: too many stereo frames
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.new(1, 2, 33554433) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: clip is too large
+----
+status 1
+end
+case sound: no wrapping past the cap
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.new(1, 2, 9223372036854775807) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: clip is too large
+----
+status 1
+end
+case sound: negative pitch
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.triangle(8, 8, -0.5, 4) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound: frequency cannot be negative
+----
+status 1
+end
+case sound: below MIDI
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.midi_hz(-1) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.midi_hz: use a MIDI number from 0 to 127
+----
+status 1
+end
+case sound: above MIDI
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.midi_hz(128) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.midi_hz: use a MIDI number from 0 to 127
+----
+status 1
+end
+case sound: missing octave
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.hz("F#") end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.hz: give a note like C4, F#3 or Bb4
+----
+status 1
+end
+case sound: bad note
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.hz("Q4") end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.hz: give a note like C4, F#3 or Bb4
+----
+status 1
+end
+case sound: extra digits
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.hz("A44") end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.hz: give a note like C4, F#3 or Bb4
+----
+status 1
+end
+case sound: below C minus one
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.hz("Cb-1") end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.hz: use a note from C-1 to G9
+----
+status 1
+end
+case sound: above G nine
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.hz("G#9") end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.hz: use a note from C-1 to G9
+----
+status 1
+end
+case sound: short raw frame
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.from_s16le(linux.bytes(2), 1, 2) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.from_s16le: give whole frames of signed 16-bit samples
+----
+status 1
+end
+case sound: low pass at zero
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.low_pass(sound.new(8, 1, 1), 0) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound: cutoff must be above zero
+----
+status 1
+end
+case sound: high pass below zero
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.high_pass(sound.new(8, 1, 1), -1) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound: cutoff must be above zero
+----
+status 1
+end
+case sound: resampling to zero
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.resample(sound.new(8, 1, 1), 0) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: sample rate must be 1 to 384000 Hz
+----
+status 1
+end
+case sound: resampling past the cap
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.resample(sound.new(1, 2, 100), 384000) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: clip is too large
+----
+status 1
+end
+case sound: a gap too wide to add
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.mix_at(sound.new(1, 1, 0), sound.new(1, 1, 1), 9223372036854775807) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound.new: clip is too large
+----
+status 1
+end
+case sound: chain at two rates
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.chain(sound.new(8, 1, 1), sound.new(9, 2, 1)) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound: use resample to give both clips the same rate
+----
+status 1
+end
+case sound: mix at two rates
+libs linux text sound
+source until ----
+use linux, sound
+func main(): do sound.overlay(sound.new(8, 1, 1), sound.new(9, 2, 1)) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: sound: use resample to give both clips the same rate
+----
+status 1
+end
+case wav: the stopping reader names the missing file
+libs linux text sha256 files sound wav
+source until ----
+use wav
+func main(): do wav.must_read("sound-missing.wav") end
+----
+stdout until ----
+----
+stderr until ----
+a.out: cannot read sound-missing.wav: there is no such file or folder
+----
+status 1
+end
+case chime: refuse an unknown preset
+libs linux text sha256 files sound wav program examples/chime
+source until ----
+use chime
+func main(): do chime.preset("unknown", 8000, 220) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: choose cue, countdown or alert with --preset
+----
+status 1
+end
+case chime: refuse an empty tune
+libs linux text sha256 files sound wav program examples/chime
+source until ----
+use chime
+func main(): do chime.tune("   ", 8000, 220) end
+----
+stdout until ----
+----
+stderr until ----
+a.out: give at least one note or rest with --notes
+----
+status 1
+end
+case sound: hz points to the call when given a number for note
+libs linux text sound
+source until ----
+use sound
+func main():
+    do sound.hz(7)
+end
+----
+refused until ----
+case.herb line 3: this is an int, and sound.hz(note) uses 'note' as a string (ERR 430)
+lib/sound.herb line 90: 'stderr_write' takes a string here; do print(x) writes any value, and show(x) is its text
+----
+end
+case wav: read points to the call when given a number for path
+libs linux text sha256 files sound wav
+source until ----
+use sound, wav
+func main():
+    do wav.read(7)
+end
+----
+refused until ----
+case.herb line 3: this is an int, and wav.read(path) uses 'path' as a string (ERR 430)
+lib/wav.herb line 149: 'stderr_write' takes a string here; do print(x) writes any value, and show(x) is its text
+----
+end
+case wav: must_read points to the call when given a number for path
+libs linux text sha256 files sound wav
+source until ----
+use sound, wav
+func main():
+    do wav.must_read(7)
+end
+----
+refused until ----
+case.herb line 3: this is an int, and wav.must_read(path) uses 'path' as a string (ERR 430)
+lib/wav.herb line 164: 'stderr_write' takes a string here; do print(x) writes any value, and show(x) is its text
+----
+end
+case wav: save points to the call when given a number for path
+libs linux text sha256 files sound wav
+source until ----
+use sound, wav
+func main():
+    do wav.save(7, sound.new(1, 1, 0))
+end
+----
+refused until ----
+case.herb line 3: this is an int, and wav.save(path, clip) uses 'path' as a string (ERR 430)
+lib/wav.herb line 196: 'stderr_write' takes a string here; do print(x) writes any value, and show(x) is its text
+----
+end
+case wav: try_save points to the call when given a number for path
+libs linux text sha256 files sound wav
+source until ----
+use sound, wav
+func main():
+    do wav.try_save(7, sound.new(1, 1, 0))
+end
+----
+refused until ----
+case.herb line 3: this is an int, and wav.try_save(path, clip) uses 'path' as a string (ERR 430)
+lib/wav.herb line 190: 'stderr_write' takes a string here; do print(x) writes any value, and show(x) is its text
+----
+end
+case wav: a canonical stereo header, little endian samples and independent copies
+libs linux text sha256 files sound wav
+source until ----
+use linux, sound, wav
+func main():
+    let c = sound.new(44100, 2, 1)
+    do sound.set_sample(c, 0, 0, -32768)
+    do sound.set_sample(c, 0, 1, 32767)
+    let b = wav.encode(c)
+    do print(freeze(b) == "RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xac\0\0\x10\xb1\x02\0\x04\0\x10\0data\x04\0\0\0\0\x80\xff\x7f")
+    let ok, why, d = wav.decode(b)
+    do linux.put32(b, 44, 0)
+    do print((ok, why, d.rate, d.channels, d.frames, sound.sample(d, 0, 0), sound.sample(d, 0, 1)))
+    let empty = wav.decode(wav.encode(sound.silence(1, 1, 0)))
+    do print((empty.0, empty.2.rate, empty.2.frames))
+end
+----
+stdout until ----
+true
+(true, "", 44100, 2, 1, -32768, 32767)
+(true, 1, 0)
+----
+end
+case wav: odd chunks around the audio, unsigned bytes, signed wide samples, floating point and extensible formats
+libs linux text sha256 files sound wav
+source until ----
+use linux, sound, wav
+func chunk(b, name, data):
+    do extend(b, name)
+    let at = buffer_length(b)
+    do buffer_fill(b, 4, 0)
+    do linux.put32(b, at, count(data))
+    do extend(b, data)
+    if count(data) % 2 == 1: do append(b, 77) end
+end
+func hear(tag, bits, valid, data):
+    let fmt = linux.bytes(16)
+    let step = floor(bits / 8)
+    do linux.put16(fmt, 0, tag)
+    do linux.put16(fmt, 2, 1)
+    do linux.put32(fmt, 4, 48000)
+    do linux.put32(fmt, 8, 48000 * step)
+    do linux.put16(fmt, 12, step)
+    do linux.put16(fmt, 14, bits)
+    if valid >= 0:
+        do linux.put16(fmt, 0, 65534)
+        do extend(fmt, "\x16\0\0\0\x04\0\0\0\0\0\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71")
+        do linux.put16(fmt, 18, valid)
+        do linux.put16(fmt, 24, tag)
+    end
+    let b = new_buffer()
+    do extend(b, "RIFF\0\0\0\0WAVE")
+    do chunk(b, "JUNK", "abc")
+    do chunk(b, "fmt ", freeze(fmt))
+    do chunk(b, "bext", "x")
+    do chunk(b, "data", data)
+    do chunk(b, "LIST", "after")
+    do linux.put32(b, 4, buffer_length(b) - 8)
+    let ok, why, c = wav.decode(b)
+    if not ok or why != "" or c.rate != 48000 or c.channels != 1: do stop("bad wave ", why) end
+    let a = new_array(int)
+    for i in 0 until c.frames: do add(a, sound.sample(c, i, 0)) end
+    do print(a)
+end
+func main():
+    do hear(1, 8, -1, "\0\x80\xff")
+    do hear(1, 16, -1, "\0\x80\xff\xff\0\0\xff\x7f")
+    do hear(1, 24, -1, "\0\0\x80\x7f\xff\xff\x80\xff\xff\x7f\0\0\x80\0\0\xff\xff\x7f")
+    do hear(1, 32, -1, "\0\0\0\x80\xff\x7f\xff\xff\0\x80\xff\xff\0\x80\0\0\xff\xff\xff\x7f")
+    do hear(1, 24, 20, "\0\0\x80\0\0\x40\xf0\xff\x7f")
+    do hear(3, 32, 0, "\0\0\x80\x3f\0\0\x80\xbf\0\0\0\x3f\0\0\0\xbf\0\0\0\0")
+    do hear(3, 32, -1, "\0\0\x20\x40\0\0\x20\xc0\0\0\xc0\x7f\0\0\x80\x7f\0\0\x80\xff\0\0\x80\x37\0\0\x80\xb7\xff\xff\x7f\x37")
+    do hear(3, 64, -1, "\0\0\0\0\0\0\xe0\x3f\0\0\0\0\0\0\xf0\xbf\0\0\0\0\0\0\xf8\x7f")
+end
+----
+stdout until ----
+[-32768, 0, 32512]
+[-32768, -1, 0, 32767]
+[-32768, -1, 0, 0, 1, 32767]
+[-32768, -1, 0, 1, 32767]
+[-32768, 16384, 32767]
+[32767, -32768, 16384, -16384, 0]
+[32767, -32768, 0, 32767, -32768, 1, -1, 0]
+[16384, -32768, 0]
+----
+end
+case wav: short containers, garbage, broken chunk boundaries, order, format checks and partial frames all give a reason and an empty clip
+libs linux text sha256 files sound wav
+source until ----
+use linux, sound, wav
+func bad(b):
+    let ok, why, c = wav.decode(b)
+    if ok or why == "" or has(why, "\n") or has(why, "\r"): do stop("missing reason") end
+    if c.frames != 0 or c.rate != 44100 or c.channels != 1: do stop("bad fallback") end
+end
+func wrap(body):
+    let b = new_buffer()
+    do extend(b, "RIFF\0\0\0\0WAVE", body)
+    do linux.put32(b, 4, count(body) + 4)
+    return b
+end
+func main():
+    let fmt = "fmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0"
+    let data = "data\x02\0\0\0\0\0"
+    let both = concat(fmt, data)
+    for n in 0 until 46:
+        let b = wrap(both)
+        do shorten(b, n)
+        do bad(b)
+    end
+    for body in ["", "1234567", fmt, data, concat(data, fmt), concat(fmt, both), concat(both, data),
+                 concat(both, "x"), concat(both, "JUNK\xff\xff\xff\xff"), concat("JUNK\x01\0\0\0x", both),
+                 concat("fmt \x02\0\0\0\0\0", data), concat(fmt, "data\x01\0\0\0x\0")]:
+        do bad(wrap(body))
+    end
+    for change in [(0, 0), (4, 3), (4, 37), (8, 0), (16, 15), (20, 2), (20, 3), (20, 65534), (22, 0), (22, 3),
+                   (24, 0), (26, 6), (28, 42), (32, 1), (34, 12), (40, 4)]:
+        let b = wrap(both)
+        do linux.put16(b, change.0, change.1)
+        do bad(b)
+    end
+    let extra = "\x16\0\x10\0\x04\0\0\0\x01\0\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71"
+    let ext = wrap(concat(slice(fmt, 0, 4), "\x28\0\0\0\xfe\xff", slice(fmt, 10, 24), extra, data))
+    if not wav.decode(ext).0: do stop("valid extensible file") end
+    for change in [(36, 21), (36, 23), (38, 17), (44, 2), (46, 1), (58, 0)]:
+        let b = new_buffer()
+        do extend(b, freeze(ext))
+        do linux.put16(b, change.0, change.1)
+        do bad(b)
+    end
+    do print("all refused")
+end
+----
+stdout until ----
+all refused
+----
+end
+case wav: save, read, replace, reject a bad path, a folder or damage and carry on
+libs linux text sha256 files sound wav
+source until ----
+use files, sound, wav
+func main():
+    let path = "sound-test.wav"
+    do wav.save(path, sound.square(8000, 4, 2000, 37))
+    do print(sound.sample(wav.must_read(path), 3, 0))
+    do print(wav.try_save(path, sound.new(44100, 2, 99)))
+    let ok, why, c = wav.read(path)
+    do print((ok, why, c.rate, c.channels, c.frames))
+    do files.save(path, "bad")
+    do print(wav.read(path).1)
+    do print(wav.read(".").1)
+    do print(wav.read("").1)
+    do print((wav.read("a\0b").0, wav.try_save("", c).0, wav.try_save("", c).1 != ""))
+end
+----
+stdout until ----
+-37
+(true, "")
+(true, "", 44100, 2, 99)
+cannot read sound-test.wav: not a RIFF WAVE file
+cannot read .: it is not a regular file
+cannot read a file with no name
+(false, false, true)
+----
+end
+case chime: show the two uses when no path is given
+libs linux text sha256 files program sound wav
+source-file examples/chime.herb
+stdout until ----
+----
+stderr until ----
+usage: a.out --info FILE.wav or [--preset NAME | --notes NOTES] [--note-ms MS] [--rate HZ] OUTPUT.wav
+----
+status 1
+end
+case chime: a custom tune, both rests, all three presets and an exact stereo report
+libs linux text sha256 files program sound wav examples/chime
+source until ----
+use chime, sound, wav
+func main():
+    do chime.save_chime("sound-notes.wav", chime.tune("A4 R - E5", 8000, 125))
+    let c = wav.must_read("sound-notes.wav")
+    for i in 1000 until 3000:
+        if sound.sample(c, i, 0) != 0: do stop("not a rest") end
+    end
+    do print((c.frames, sound.peak(c) > 0, sound.sample(c, 0, 0), sound.sample(c, 3999, 0)))
+    for name in ["cue", "alert", "countdown"]:
+        let d = chime.preset(name, 44100, 220)
+        do print((d.rate, d.channels, sound.duration_ms(d), sound.peak(d) > 0))
+    end
+    do wav.save("sound-info.wav", sound.to_stereo(sound.square(8000, 8, 2000, 1000)))
+    do chime.info("sound-info.wav")
+end
+----
+stdout until ----
+wrote sound-notes.wav (8000 Hz, mono, 500 ms)
+(4000, true, 0, 0)
+(44100, 1, 660, true)
+(44100, 1, 440, true)
+(44100, 1, 4500, true)
+sound-info.wav: 8000 Hz, stereo, 8 frames, 1 ms, peak 1000, rms 1000
+----
+end
+case wav: odd final 8-bit data chunk without trailing pad, RIFF container pad and WAVEFORMATEX extension size
+libs linux text sha256 files sound wav
+source until ----
+use linux, sound, wav
+func main():
+    let fmt = "fmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0"
+    let data = "data\x05\0\0\0\x80\x90\xa0\x70\x60"
+    let unpadded = new_buffer()
+    do extend(unpadded, "RIFF\x29\0\0\0WAVE", fmt, data)
+    let ok1, why1, c1 = wav.decode(unpadded)
+    let container_pad = new_buffer()
+    do extend(container_pad, freeze(unpadded), "\0")
+    let ok2, why2, c2 = wav.decode(container_pad)
+    let bad_ext = new_buffer()
+    do extend(bad_ext, "RIFF\x2c\0\0\0WAVEfmt \x12\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0\x04\0data\x02\0\0\0\0\0")
+    let ok3, why3, c3 = wav.decode(bad_ext)
+    do print((ok1, why1, c1.frames, sound.sample(c1, 0, 0), sound.sample(c1, 1, 0), sound.sample(c1, 4, 0)))
+    do print((ok2, why2, c2.frames, sound.sample(c2, 4, 0), ok3, why3 != ""))
+end
+----
+stdout until ----
+(true, "", 5, 0, 4096, -8192)
+(true, "", 5, -8192, false, true)
+----
+end
+case chime: high notes omit the octave overtone when it would fold across Nyquist
+libs linux text sha256 files program sound wav examples/chime
+source until ----
+use chime, sound
+func main():
+    let hi = chime.tune("A7", 8000, 125)
+    let pure = sound.envelope(sound.sine(8000, 1000, sound.hz("A7"), 20000), 6, 70, 55, 80)
+    do print(freeze(hi.pcm) == freeze(pure.pcm))
+end
+----
+stdout until ----
+true
+----
+end
+cases 49

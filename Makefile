@@ -24,9 +24,11 @@ parted = for file in $(1); do printf '%s\n' "-- part: $$file"; cat "$$file"; don
 EVERYDAY := linux text sha256 files program random csv clock terminal json
 WEB := net hash aead curves certs dns inflate wire tls http web feeds server
 PICTURES := inflate canvas png
+SOUND := sound wav
 EVERYDAY_APPS := election snake countdown prompter overdue
 WEB_APPS := feedsheet weather headlines signup
 PICTURES_APPS := chart
+SOUND_APPS := chime
 
 all: $(SCANNER)
 
@@ -43,7 +45,7 @@ check: $(SCANNER) $(BUILD)/scans compiler-source-check
 # every case that is not refused, and its program must be the first's byte for
 # byte (run --same); with SAME unset, build/same is a copy of the seed that is
 # never run. VERIFYING.md says what a case is.
-ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/decimals.cases checks/nothing.cases checks/words.cases checks/parts.cases checks/messages.cases checks/libraries.cases checks/rundown.cases checks/fragments.cases checks/memory.cases checks/memory_long.cases checks/planted.cases
+ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/decimals.cases checks/nothing.cases checks/words.cases checks/parts.cases checks/messages.cases checks/libraries.cases checks/rundown.cases checks/sound.cases checks/fragments.cases checks/memory.cases checks/memory_long.cases checks/planted.cases
 .PHONY: answers
 answers:
 	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/herbert-answers.XXXXXX") && mkdir "$$work/build" "$$work/run" && \
@@ -122,7 +124,7 @@ syscalls: $(BUILD)/scope-helper $(BUILD)/syscalls
 # the terminal. Scope is here for the sizes it prints, which need no window. It
 # writes nothing on the disk. VERIFYING.md says what it holds them to.
 .PHONY: player
-player: $(EVERYDAY_APPS) $(WEB_APPS) $(PICTURES_APPS) scope $(BUILD)/player
+player: $(EVERYDAY_APPS) $(WEB_APPS) $(PICTURES_APPS) $(SOUND_APPS) scope $(BUILD)/player
 	@$(BUILD)/player "$(CURDIR)/$(BUILD)" "$(CURDIR)/examples"
 
 # The seed maker's checks, written in Herbert (checks/seeds.herb). The committed
@@ -251,6 +253,7 @@ program: export PROGRAM_SUPPORT = $(value SUPPORT)
 program: export PROGRAM_EVERYDAY = $(EVERYDAY)
 program: export PROGRAM_WEB = $(EVERYDAY) $(WEB)
 program: export PROGRAM_PICTURES = $(EVERYDAY) $(PICTURES)
+program: export PROGRAM_SOUND = $(EVERYDAY) $(SOUND)
 program: export PROGRAM_OUTPUT = $(if $(value OUTPUT),$(value OUTPUT),build/program)
 program:
 	@set -euo pipefail; set -f; \
@@ -286,6 +289,7 @@ program:
 	  units=(); support=" $$PROGRAM_SUPPORT "; \
 	  if [[ "$$PROGRAM_SUPPORT" == web ]]; then support=" $$PROGRAM_WEB "; fi; \
 	  if [[ "$$PROGRAM_SUPPORT" == pictures ]]; then support=" $$PROGRAM_PICTURES "; fi; \
+	  if [[ "$$PROGRAM_SUPPORT" == sound ]]; then support=" $$PROGRAM_SOUND "; fi; \
 	  for alias in $${support/ everyday / $$PROGRAM_EVERYDAY }; do \
 	    [[ "$$alias" =~ ^[a-zA-Z0-9_]+$$ && -f "$$root/lib/$$alias.herb" ]] || die "unknown support alias: $$alias"; \
 	    units+=("$$root/lib/$$alias.herb"); \
@@ -339,9 +343,11 @@ knock_SOURCES := lib/linux.herb lib/text.herb lib/net.herb examples/knock.herb
 EVERYDAY_LIBS := $(EVERYDAY:%=lib/%.herb)
 WEB_LIBS := $(EVERYDAY_LIBS) $(WEB:%=lib/%.herb)
 PICTURES_LIBS := $(EVERYDAY_LIBS) $(PICTURES:%=lib/%.herb)
+SOUND_LIBS := $(EVERYDAY_LIBS) $(SOUND:%=lib/%.herb)
 $(foreach app,$(EVERYDAY_APPS),$(eval $(app)_SOURCES := $(EVERYDAY_LIBS) examples/$(app).herb))
 $(foreach app,$(WEB_APPS),$(eval $(app)_SOURCES := $(WEB_LIBS) examples/$(app).herb))
 $(foreach app,$(PICTURES_APPS),$(eval $(app)_SOURCES := $(PICTURES_LIBS) examples/$(app).herb))
+$(foreach app,$(SOUND_APPS),$(eval $(app)_SOURCES := $(SOUND_LIBS) examples/$(app).herb))
 player_SOURCES := $(EVERYDAY_LIBS) checks/player.herb
 hands_SOURCES := lib/linux.herb lib/text.herb lib/x11.herb checks/hands.herb
 stand-in_SOURCES := lib/linux.herb lib/x11.herb checks/stand_in.herb
@@ -356,7 +362,7 @@ command_SOURCES := $(EVERYDAY_LIBS) lib/folder.herb lib/child.herb lib/fault.her
 learn_SOURCES := lib/linux.herb lib/text.herb lib/sha256.herb lib/files.herb lib/folder.herb lib/child.herb lib/stage.herb checks/learn.herb
 helper_SOURCES := lib/linux.herb lib/text.herb lib/net.herb lib/figures.herb lib/fault.herb checks/helper.herb
 syscalls_SOURCES := lib/linux.herb lib/text.herb lib/sha256.herb lib/files.herb lib/folder.herb lib/child.herb lib/net.herb checks/syscalls.herb
-.PHONY: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS) $(WEB_APPS) $(PICTURES_APPS) hosted-apps
+.PHONY: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS) $(WEB_APPS) $(PICTURES_APPS) $(SOUND_APPS) hosted-apps
 first-steps: $(BUILD)/first-steps
 maze: $(BUILD)/maze
 notes: $(BUILD)/notes
@@ -364,8 +370,8 @@ rundown: $(BUILD)/rundown
 scope: $(BUILD)/scope
 scope-helper: $(BUILD)/scope-helper
 knock: $(BUILD)/knock
-$(EVERYDAY_APPS) $(WEB_APPS) $(PICTURES_APPS): %: $(BUILD)/%
-hosted-apps: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS) $(WEB_APPS) $(PICTURES_APPS)
+$(EVERYDAY_APPS) $(WEB_APPS) $(PICTURES_APPS) $(SOUND_APPS): %: $(BUILD)/%
+hosted-apps: first-steps maze notes rundown scope scope-helper knock $(EVERYDAY_APPS) $(WEB_APPS) $(PICTURES_APPS) $(SOUND_APPS)
 
 $(BUILD)/first-steps: $(first-steps_SOURCES)
 $(BUILD)/maze: $(maze_SOURCES)
@@ -377,6 +383,7 @@ $(BUILD)/knock: $(knock_SOURCES)
 $(EVERYDAY_APPS:%=$(BUILD)/%): $(BUILD)/%: $(EVERYDAY_LIBS) examples/%.herb
 $(WEB_APPS:%=$(BUILD)/%): $(BUILD)/%: $(WEB_LIBS) examples/%.herb
 $(PICTURES_APPS:%=$(BUILD)/%): $(BUILD)/%: $(PICTURES_LIBS) examples/%.herb
+$(SOUND_APPS:%=$(BUILD)/%): $(BUILD)/%: $(SOUND_LIBS) examples/%.herb
 $(BUILD)/player: $(player_SOURCES)
 $(BUILD)/hands: $(hands_SOURCES)
 $(BUILD)/stand-in: $(stand-in_SOURCES)
@@ -393,7 +400,7 @@ $(BUILD)/learn: $(learn_SOURCES)
 $(BUILD)/scans: $(scans_SOURCES)
 $(BUILD)/core-text: $(core-text_SOURCES)
 $(SCANNER): $(scan_SOURCES)
-$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/rundown $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(WEB_APPS:%=$(BUILD)/%) $(PICTURES_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/syscalls $(BUILD)/herbert $(BUILD)/command $(BUILD)/learn $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
+$(BUILD)/first-steps $(BUILD)/maze $(BUILD)/notes $(BUILD)/rundown $(BUILD)/scope $(BUILD)/scope-helper $(BUILD)/knock $(EVERYDAY_APPS:%=$(BUILD)/%) $(WEB_APPS:%=$(BUILD)/%) $(PICTURES_APPS:%=$(BUILD)/%) $(SOUND_APPS:%=$(BUILD)/%) $(BUILD)/player $(BUILD)/hands $(BUILD)/stand-in $(BUILD)/run $(BUILD)/reseed $(BUILD)/seeds $(BUILD)/seed-stand-in $(BUILD)/cli $(BUILD)/helper $(BUILD)/syscalls $(BUILD)/herbert $(BUILD)/command $(BUILD)/learn $(BUILD)/scans $(BUILD)/core-text $(SCANNER): bootstrap/seed/gen1.seed bootstrap/seed/gen1.seed.sha256
 	@cd bootstrap/seed && sha256sum -c gen1.seed.sha256
 	@set -eu; \
 	  mkdir -p $@-work; \
