@@ -1,0 +1,198 @@
+-- RIFF WAVE files in memory and on disk. Check the whole container
+-- before making a clip, even the chunks that follow the samples.
+use files, linux, sound, text
+
+constant most_bytes = 268435456
+
+record Format:
+    tag: int
+    channels: int
+    rate: int
+    step: int
+    bits: int
+end
+
+func header(f, b, at, size):
+    if size < 16: return "the WAVE format is too short" end
+    f.tag = linux.u16(b, at)
+    f.channels = linux.u16(b, at + 2)
+    f.rate = linux.u32(b, at + 4)
+    let speed = linux.u32(b, at + 8)
+    f.step = linux.u16(b, at + 12)
+    f.bits = linux.u16(b, at + 14)
+    if f.channels != 1 and f.channels != 2: return "only mono and stereo WAVE files can be read" end
+    if f.rate < 1 or f.rate > 384000: return "the sample rate must be 1 to 384000 Hz" end
+    if size >= 18 and linux.u16(b, at + 16) > size - 18: return "the WAVE format extension has the wrong size" end
+    if f.tag == 65534:
+        if size < 40: return "the extended WAVE format is too short" end
+        if linux.u16(b, at + 16) < 22: return "the WAVE format extension has the wrong size" end
+        if linux.u16(b, at + 18) > f.bits: return "too many valid bits in a WAVE sample" end
+        -- The first four bytes of the GUID hold the format number. The
+        -- remaining twelve must identify the standard WAVE formats.
+        if not text.starts(b, at + 28, at + 40, "\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71"):
+            return "unknown WAVE subformat"
+        end
+        f.tag = linux.u32(b, at + 24)
+    end
+    if f.tag == 1:
+        if f.bits != 8 and f.bits != 16 and f.bits != 24 and f.bits != 32:
+            return "use 8, 16, 24 or 32 bits for PCM"
+        end
+    elif f.tag == 3:
+        if f.bits != 32 and f.bits != 64: return "use 32 or 64 bits for floating point samples" end
+    else:
+        return "use PCM or IEEE floating point WAVE audio"
+    end
+    if f.step != f.channels * floor(f.bits / 8): return "the WAVE frame size is wrong" end
+    if speed != f.rate * f.step: return "the WAVE byte rate is wrong" end
+    return ""
+end
+
+-- IEEE binary32 and binary64. The leading bit is implicit. Only the
+-- sixteen exponents just below one need rounding to the PCM scale.
+func floating(word, fraction, bias):
+    let unit = 1 << fraction
+    let mantissa = word & (unit - 1)
+    let top = 2 * bias + 1
+    let exponent = (word >> fraction) & top
+    if exponent == top and mantissa != 0: return 0 end
+    if exponent < bias - 16: return 0 end
+    let magnitude = 32768
+    if exponent < bias:
+        let shift = fraction + bias - 15 - exponent
+        magnitude = (unit + mantissa + (1 << (shift - 1))) >> shift
+    end
+    if (word >> fraction) > top: return -magnitude end
+    return min(32767, magnitude)
+end
+
+func converted(b, at, tag, bits):
+    if tag == 3:
+        if bits == 32: return floating(linux.u32(b, at), 23, 127) end
+        return floating(linux.u64(b, at), 52, 1023)
+    end
+    if bits == 8: return (buffer_get(b, at) - 128) * 256 end
+    -- For 24 and 32 bits take the signed high word and round it up
+    -- when the first discarded bit is set, including below zero.
+    let high = at + floor(bits / 8) - 2
+    let v = (linux.u16(b, high) ^ 32768) - 32768
+    return min(32767, v + (buffer_get(b, high - 1) >> 7))
+end
+
+func failure(why): return (false, why, sound.silence(44100, 1, 0)) end
+
+func decode(bytes):
+    let end_at = buffer_length(bytes)
+    if end_at < 12 or not text.starts(bytes, 0, end_at, "RIFF") or not text.starts(bytes, 8, end_at, "WAVE"):
+        return failure("not a RIFF WAVE file")
+    end
+    let size = linux.u32(bytes, 4)
+    let riff_end = size + 8
+    if size < 4 or size > most_bytes or (riff_end != end_at and not ((size & 1) == 1 and riff_end + 1 == end_at)):
+        return failure("the RIFF size does not match the file")
+    end
+    let f = Format(0, 0, 0, 0, 0)
+    let data = -1
+    let used = 0
+    let pos = 12
+    while pos < riff_end:
+        if riff_end - pos < 8: return failure("a WAVE chunk header is cut short") end
+        let at = pos + 8
+        let n = linux.u32(bytes, pos + 4)
+        if n > riff_end - at: return failure("a WAVE chunk is cut short") end
+        if text.starts(bytes, pos, riff_end, "fmt "):
+            if f.tag != 0: return failure("more than one WAVE format chunk") end
+            let why = header(f, bytes, at, n)
+            if why != "": return failure(why) end
+        elif text.starts(bytes, pos, riff_end, "data"):
+            if f.tag == 0: return failure("the WAVE format must come before the data") end
+            if data >= 0: return failure("more than one WAVE data chunk") end
+            data = at
+            used = n
+        end
+        pos = at + n + (n & 1)
+    end
+    if f.tag == 0: return failure("no WAVE format chunk") end
+    if data < 0: return failure("no WAVE data chunk") end
+    if used % f.step != 0: return failure("the WAVE data ends part way through a frame") end
+    let frames = floor(used / f.step)
+    let samples = frames * f.channels
+    if samples > sound.most_samples: return failure("the WAVE clip is too large") end
+    let c = sound.new(f.rate, f.channels, frames)
+    if f.bits == 16:
+        do buffer_copy(c.pcm, 0, bytes, data, used)
+    else:
+        let stride = floor(f.bits / 8)
+        for i in 0 until samples:
+            do linux.put16(c.pcm, 2 * i, converted(bytes, data + i * stride, f.tag, f.bits))
+        end
+    end
+    return (true, "", c)
+end
+
+-- Leave room for read_file_loop to notice growth after fstat.
+func take(fd):
+    let facts = linux.bytes(144)
+    let status = linux.fstat(fd, facts)
+    if status != 0: return (new_buffer(), files.reason(status)) end
+    if files.facts_kind(facts) != linux.s_ifreg(): return (new_buffer(), "it is not a regular file") end
+    let size = files.size(facts)
+    if size < 0 or size > most_bytes: return (new_buffer(), "the file is too large") end
+    let b = linux.bytes(size + 1)
+    let error, used = linux.read_file_loop(fd, b, 0, size)
+    if error != 0: return (b, files.reason(error)) end
+    do shorten(b, used)
+    return (b, "")
+end
+
+func read(path):
+    if false: do stderr_write(path) end
+    let trouble = files.unfit("read", path)
+    if trouble != "": return failure(trouble) end
+    let fd = linux.open(linux.cstring(path), linux.o_cloexec() + linux.o_nonblock(), 0)
+    if linux.is_error(fd): return failure(files.cannot("read", path, files.reason(fd))) end
+    let b, why = take(fd)
+    let closed = linux.close(fd)
+    if why != "": return failure(files.cannot("read", path, why)) end
+    if closed != 0: return failure(files.cannot("read", path, files.reason(closed))) end
+    let ok, damage, clip = decode(b)
+    if not ok: return (false, files.cannot("read", path, damage), clip) end
+    return (true, "", clip)
+end
+
+func must_read(path):
+    if false: do stderr_write(path) end
+    let ok, why, clip = read(path)
+    if not ok: do linux.fail(why) end
+    return clip
+end
+
+func encode(clip):
+    let size = buffer_length(clip.pcm)
+    let b = linux.bytes(44 + size)
+    do linux.put_text(b, 0, "RIFF")
+    do linux.put32(b, 4, size + 36)
+    do linux.put_text(b, 8, "WAVEfmt ")
+    do linux.put32(b, 16, 16)
+    do linux.put16(b, 20, 1)
+    do linux.put16(b, 22, clip.channels)
+    do linux.put32(b, 24, clip.rate)
+    do linux.put32(b, 28, clip.rate * clip.channels * 2)
+    do linux.put16(b, 32, clip.channels * 2)
+    do linux.put16(b, 34, 16)
+    do linux.put_text(b, 36, "data")
+    do linux.put32(b, 40, size)
+    do buffer_copy(b, 44, clip.pcm, 0, size)
+    return b
+end
+
+func try_save(path, clip):
+    if false: do stderr_write(path) end
+    let why = files.try_save(path, freeze(encode(clip)))
+    return (why == "", why)
+end
+
+func save(path, clip):
+    if false: do stderr_write(path) end
+    do files.save(path, freeze(encode(clip)))
+end
