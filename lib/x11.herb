@@ -11,7 +11,7 @@
 
 use linux
 
-record State:
+record WindowState:
     fd: int
     sequence: int
     root: int
@@ -40,6 +40,22 @@ record State:
     exposed: bool
     clip: Clip
     pointer_on: bool
+    resizable: bool
+    min_width: int
+    min_height: int
+    resized: bool
+end
+
+-- Keep the original State call for programs that make a connection by
+-- hand. Every window starts fixed at the size its caller gives it.
+func State(fd, sequence, root, visual, depth, id_base, id_mask, window, pixmap, gc,
+           wm_protocols, wm_delete, width, height, batch, min_keycode, max_keycode,
+           focused, closing, partial, map_refresh, queue_on, queue_head, queue_count,
+           reply_pending, exposed, clip, pointer_on):
+    return WindowState(fd, sequence, root, visual, depth, id_base, id_mask, window, pixmap, gc,
+                       wm_protocols, wm_delete, width, height, batch, min_keycode, max_keycode,
+                       focused, closing, partial, map_refresh, queue_on, queue_head, queue_count,
+                       reply_pending, exposed, clip, pointer_on, false, width, height, false)
 end
 
 -- The desktop clipboard (opt-in, x11_clipboard.enable). owned: this window claimed
@@ -89,7 +105,7 @@ record Clip:
 end
 
 record X11:
-    state: State
+    state: WindowState
     requests: buffer
     replies: buffer
     poll: buffer
@@ -323,6 +339,15 @@ func flush(c):
     st.batch = 0
 end
 
+func create_pixmap(c):
+    let st = c.state
+    let p = request(c, 53, 24, 16)
+    do linux.put32(c.requests, p + 4, st.pixmap)
+    do linux.put32(c.requests, p + 8, st.window)
+    do linux.put16(c.requests, p + 12, st.width)
+    do linux.put16(c.requests, p + 14, st.height)
+end
+
 func dispatch(c):
     let st = c.state
     let r = c.replies
@@ -372,6 +397,21 @@ func dispatch(c):
     end
     if kind == 12 and linux.u32(r, 4) == st.window:
         st.exposed = true
+    end
+    if st.resizable and kind == 22 and linux.u32(r, 8) == st.window:
+        let w = max(st.min_width, min(32767, linux.u16(r, 20)))
+        let h = max(st.min_height, min(32767, linux.u16(r, 22)))
+        if w != st.width or h != st.height:
+            st.width = w
+            st.height = h
+            st.resized = true
+            st.exposed = true
+            -- Queue both requests before the next drawing. No reply to wait
+            -- for here, even during a paste or a keyboard map change.
+            let fp = request(c, 54, 0, 8)
+            do linux.put32(c.requests, fp + 4, st.pixmap)
+            do create_pixmap(c)
+        end
     end
     if kind == 9 and linux.u32(r, 4) == st.window:
         st.focused = true
@@ -503,14 +543,12 @@ end
 func open(width, height, title):
     if false: do stderr_write(title) end do need(width > 0 and width <= 32767 and height > 0 and height <= 32767 and count(title) <= 1024, "desktop: invalid window size or title\n")
     let idle = Clip(false, false, 0, 0, 0, 0, 0, 0, 0, 0, new_buffer(), 0, new_buffer(), 0, false, 0, false, 0, 0, 0, 0, 0, 0, new_buffer(), 0, 0, false)
-    let c = X11(State(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, false, false, 0, 0, 0, false, idle, false), linux.bytes(65536), linux.bytes(65536), linux.bytes(8), linux.bytes(16), linux.bytes(256), linux.bytes(1024), linux.bytes(1024), linux.bytes(4096))
+    let c = X11(State(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, width, height, 0, 0, 0, false, false, 0, false, false, 0, 0, 0, false, idle, false), linux.bytes(65536), linux.bytes(65536), linux.bytes(8), linux.bytes(16), linux.bytes(256), linux.bytes(1024), linux.bytes(1024), linux.bytes(4096))
     let st = c.state
     let env = linux.environment()
     let display = display(linux.env(env, "DISPLAY"))
     let fd = connect(display, c.poll, c.clock)
     st.fd = fd
-    st.width = width
-    st.height = height
     do setup(c, env, display)
     let protocols = intern(c, "WM_PROTOCOLS")
     let deleted = intern(c, "WM_DELETE_WINDOW")
@@ -534,18 +572,14 @@ func open(width, height, title):
     do linux.put_text(c.requests, classpos + 8, "HerbertApp")
     let protocolpos = property(c, protocols, 4, 32, 1)
     do linux.put32(c.requests, protocolpos, deleted)
-    -- ICCCM normal hints: min=max for this deliberately fixed-size surface.
+    -- ICCCM normal hints: min=max until allow_resize.
     let hints = property(c, 40, 41, 32, 18)
     do linux.put32(c.requests, hints, 48)
     do linux.put32(c.requests, hints + 20, width)
     do linux.put32(c.requests, hints + 24, height)
     do linux.put32(c.requests, hints + 28, width)
     do linux.put32(c.requests, hints + 32, height)
-    let pix = request(c, 53, 24, 16)
-    do linux.put32(c.requests, pix + 4, st.pixmap)
-    do linux.put32(c.requests, pix + 8, st.window)
-    do linux.put16(c.requests, pix + 12, width)
-    do linux.put16(c.requests, pix + 14, height)
+    do create_pixmap(c)
     let gc = request(c, 55, 0, 20)
     do linux.put32(c.requests, gc + 4, st.gc)
     do linux.put32(c.requests, gc + 8, st.pixmap)
@@ -557,6 +591,31 @@ func open(width, height, title):
     do flush(c)
     return c
 end
+
+-- Lift the maximum size. Forget the old picture on resize and leave the
+-- background to the program so the server does not flash a solid colour.
+func allow_resize(c, min_width, min_height):
+    do need(min_width > 0 and min_width <= 32767 and min_height > 0 and min_height <= 32767, "desktop: invalid minimum window size\n")
+    let st = c.state
+    st.resizable = true
+    st.min_width = min_width
+    st.min_height = min_height
+    let hints = property(c, 40, 41, 32, 18)
+    do linux.put32(c.requests, hints, 16)
+    do linux.put32(c.requests, hints + 20, min_width)
+    do linux.put32(c.requests, hints + 24, min_height)
+    let p = request(c, 2, 0, 20)
+    do linux.put32(c.requests, p + 4, st.window)
+    do linux.put32(c.requests, p + 8, 17)
+    do linux.put32(c.requests, p + 12, 0)
+    do linux.put32(c.requests, p + 16, 0)
+    do flush(c)
+end
+
+func resized(c): return c.state.resized end
+func ack_resize(c): c.state.resized = false end
+func width(c): return c.state.width end
+func height(c): return c.state.height end
 
 -- Nonblocking event drain preserves partial 32-byte messages between frames.
 -- A bounded drain prevents a busy event source from starving screen updates.

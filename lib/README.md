@@ -119,13 +119,18 @@ chance, in calls that stop by themselves and say why.
   `figures.reply_put` writes it, `figures.reply_read` reads either version
   strictly. Requires `text.herb`. Used by Scope and Scope's helper, so the two
   work out the figures with the same code.
-- `x11.herb`: local display/authentication, a fixed-size window, server pixmap,
+- `x11.herb`: local display/authentication, a fixed-size window by default, server pixmap,
   keyboard mapping and key/focus/close events, rectangle/ellipse requests and
   presentation. X11 itself remains an external desktop service. Its supported
   profile and limitations are documented in the first-steps guide. A connection
-  is an `X11` record: `c.state` is a record in it (descriptor, server ids,
-  flags), and `c.poll` and `c.clock` are the scratch buffers callers pass to
+  is an `X11` record. Its `c.state` holds the descriptor, server ids and
+  flags. The original `x11.State(...)` call now makes an `x11.WindowState`
+  record. `c.poll` and `c.clock` are the scratch buffers callers pass to
   `linux.poll` and `linux.clock_ms`.
+  To let the window resize, call `x11.allow_resize(c, min_width, min_height)`
+  after `x11.open`. After `x11.events(c)`, if `x11.resized(c)` is true, read
+  `x11.width(c)` and `x11.height(c)` in pixels, call `x11.ack_resize(c)` and
+  redraw the whole picture. The new pixmap has no copy of the old picture.
   `x11.enable_pointer` (opt-in, after `x11.enable_text`) adds left-button presses,
   drags and releases, and scroll-wheel notches with a tick count, to the same
   ordered queue as key presses.
