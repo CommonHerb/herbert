@@ -738,6 +738,17 @@ func hands_focus(h, window):
     return hands_settled(h)
 end
 
+-- ConfigureWindow, changing only the width and height. The display takes
+-- the request before the program has necessarily drawn at the new size.
+func hands_resize(h, width, height):
+    let p = x11.request(h.c, 12, 0, 20)
+    do linux.put32(h.c.requests, p + 4, h.window)
+    do linux.put16(h.c.requests, p + 8, 12)
+    do linux.put32(h.c.requests, p + 12, width)
+    do linux.put32(h.c.requests, p + 16, height)
+    return hands_settled(h)
+end
+
 -- The file at path against the text want: 0 when it holds exactly that, 1
 -- when it holds something else, 2 when it cannot be opened (it is not there).
 func hands_file(h, path, want):
@@ -2323,6 +2334,43 @@ func hands_expect_long(h, path, base, m, got, mark, cut, limit):
     end
 end
 
+-- One line of 94 characters. At 70 columns it breaks after 70, at 95
+-- it fits, and at 46 it breaks after 40 and 80. Wait for Saved at each
+-- new bottom before reading the rows. A click on the third row must then
+-- put the next character just before india99999.
+func hands_notes_resize(h, notes, limit):
+    do hands_dir(h, "resize")
+    let line = "alpha1111 bravo2222 charlie33 delta4444 echo55555 foxtrot66 golf77777 hotel8888 india99999 end"
+    let edited = "alpha1111 bravo2222 charlie33 delta4444 echo55555 foxtrot66 golf77777 hotel8888 !india99999 end"
+    let file = hands_put(h, "resize/words.txt", line, 384)
+    let why = hands_at("opening the line of words", hands_show(h, notes, file, h.none, limit))
+    if count(why) != 0: return why end
+    do hands_keep_copy(h, "resize", h.app, hands_copy_number(h, "resize", h.app))
+    if hands_wait_ink(h, 40, 102, 160, 18, 15265527, 1, limit) <= 0: return "the first row did not appear" end
+    if hands_ink(h, 40, 122, 160, 18, 15265527) <= 0 or hands_ink(h, 40, 142, 160, 18, 15265527) != 0: return "the line did not start on two rows" end
+
+    if not hands_resize(h, 1200, 800): return "the display refused the larger window" end
+    if hands_wait_ink(h, 1106, 742, 30, 7, 11255503, 1, limit) <= 0: return "Saved did not move to the new bottom right" end
+    if hands_ink(h, 1050, 650, 1, 1, 1384240) != 1: return "the editor did not fill the larger window" end
+    if hands_ink(h, 920, 102, 160, 18, 15265527) <= 0 or hands_ink(h, 40, 122, 160, 18, 15265527) != 0: return "the line did not fit on one wider row" end
+
+    if not hands_resize(h, 620, 420): return "the display refused the smaller window" end
+    if hands_wait_ink(h, 526, 362, 30, 7, 11255503, 1, limit) <= 0: return "Saved did not move back up and left" end
+    for row in 0 until 3:
+        if hands_ink(h, 40, 102 + row * 20, 160, 18, 15265527) <= 0: return "the line did not fill three narrower rows" end
+    end
+    if hands_ink(h, 40, 162, 160, 18, 15265527) != 0: return "the line ran past the third row" end
+    do hands_point(h, 28, 148)
+    do hands_button(h, 1, true)
+    do hands_button(h, 1, false)
+    do hands_type(h, "!")
+    do hands_press(h, 115, true)
+    why = hands_at("typing at the start of the third row and saving", hands_expect_file(h, file, edited, limit))
+    if count(why) != 0: return why end
+    do hands_press(h, 65307, false)
+    return hands_at("closing after the resize", hands_expect_close(h, limit))
+end
+
 -- Notes on one line of words 64 bytes short of its 4 MiB, where an edit
 -- moves megabytes of text the owner never sees. A mark typed near the end
 -- (Ctrl+End, Up three times, Home) and saved with Ctrl+S, and then one at
@@ -2470,6 +2518,9 @@ func hands_notes_memory(h, notes, limit):
         why = hands_at("a round of edits, saved", hands_expect_file(h, path, concat(typed, rest), limit))
         if count(why) != 0: return why end
         if k >= 3 and k % 2 == 1:
+            -- Wait for Notes' recovery copy after the save before counting open files.
+            why = hands_at("the recovery copy after a save", hands_ping(h, limit))
+            if count(why) != 0: return why end
             let m = hands_memory(h, pid)
             let fds = hands_entries(h, hands_proc(pid, "fd"))
             if m.0 == -1 or m.1 == -1 or fds == -1: do hands_lost(h, "the check could not read Notes' memory and descriptors in /proc") end
@@ -3126,6 +3177,7 @@ func main():
     do hands_tally(h, "Notes opening files with Ctrl+O", hands_switch(h, notes, 20000), "")
     do hands_tally(h, "Notes killed and cut off in the middle of an edit", hands_crash(h, notes, 20000), "")
     do hands_tally(h, "Notes where no recovery copy can be made", hands_checkpoint(h, notes, 20000), "")
+    do hands_tally(h, "Notes resized wider and narrower", hands_notes_resize(h, notes, 20000), "")
     do hands_tally(h, "Notes on a line of 4 MiB", hands_long_line(h, notes, 20000), "")
     do hands_tally(h, "Notes' fields filled to their edge", hands_fields(h, notes, 20000), "")
     do hands_tally(h, "Notes' memory through a session", hands_notes_memory(h, notes, 20000), "")
