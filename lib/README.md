@@ -185,7 +185,13 @@ chance, in calls that stop by themselves and say why.
   and reusable atomic plain-text checkpoints. Copies persist until explicit user
   cleanup; reopening never adopts the original document. `session_recovery.reset(r)` ends
   a session so the next checkpoint starts a new one beside whichever document it
-  names. See the Notes guide.
+  names. `session_recovery.new(capacity)` keeps the relative path in `r.2`, a
+  128-byte buffer ending the name with a NUL. While opening, the name is
+  `.herbert-notes-<process>-<number>`. There is room for 114 bytes before
+  `/recovery.txt` and its NUL, and even two 19-digit numbers take the folder
+  name only to 54 bytes. When names are taken, `session_recovery.save` tries
+  up to 32 in a row. If all are taken it returns `-17` and the next save
+  starts at the next number. See the Notes guide.
 - `file_io.herb`: open a bounded regular file and save through an exclusive
   temporary file and atomic rename in its opened directory. Detected external
   changes are refused, with one exception a caller asks for: `file_io.recheck(f)`,
@@ -235,11 +241,18 @@ chance, in calls that stop by themselves and say why.
   prefix)` counts the folders in the handle's folder whose names begin with
   `prefix` and keeps the newest by modification time (`file_io.scan_name(scan)`),
   listing it with getdents64 into storage that `file_io.new_scan()` allocates
-  once; a symlink or a plain file wearing the name is skipped, and nothing
-  inside a folder is read. `file_io.load_inside(g, f, folder, name)` loads one
-  file inside one such folder into another handle, through descriptors, never
-  following a symlink at either name, and keeps that handle as it was on the
-  same refusals as `file_io.load`. Notes uses the two at open to say that
+  once. The 256 bytes of `scan.name` hold up to 255 bytes (Linux's limit for
+  one name) and a NUL. Longer entries, links and plain files are skipped.
+  Nothing inside a folder is read.
+  `file_io.load_inside(g, f, folder, name)` loads one file inside one such
+  folder into another handle, through descriptors, never following a symlink
+  at either name. Give `folder` one plain name with a NUL inside the buffer,
+  and `name` one plain name as a string, neither empty, `.`, `..` nor containing
+  a slash. The string must have no NUL. The path `folder/name` must take fewer
+  than 4096 bytes. These checks come first (`-22`), then the 255-byte limit
+  on `name` (`-36`). Linux refuses a folder name over 255 bytes at open
+  (`-36` too). The handle stays as it was on the same refusals as
+  `file_io.load`. Notes uses the two at open to say that
   session copies sit beside the document.
 - `../examples/first_steps.herb`: the application's position, controls and scene.
 
@@ -1509,9 +1522,9 @@ Linux gives them.
 | `figures.tenths(n, unit)` | `n / unit` to a tenth, a half rounding up, for `places(x, 1)`: with 1048576, `n` KiB in GiB. Rounded once, on the exact numbers (`n` from 0 up, less than 10^15 units) |
 | `figures.new_disk(path)` | a `figures.Disk` for the disk holding `path`, a plain string (`""` for none: statfs refuses it) |
 | `figures.statfs(disk)` | (asked, blocks, bfree, bavail, frsize) from statfs, f_bsize for an f_frsize of 0 |
-| `figures.disk_figures(disk, ok, blocks, bfree, bavail, frsize)` | nothing: sets `disk.state` (1 shown, 2 not), `used` and `avail` (blocks), `percent`, `size` and `free` (KiB), as `df` works them out, but the percent to the nearest where `df` rounds up |
+| `figures.disk_figures(disk, ok, blocks, bfree, bavail, frsize)` | nothing: sets `disk.state` (1 shown, 2 not), `used` and `avail` (blocks), `percent`, `size` and `free` (KiB), as `df` works them out |
 | `figures.disk_read(disk)` | nothing: the two above, again |
-| `figures.disk_percent(used, avail)` | in use over in use and free (their sum below 2^63), 100 with neither |
+| `figures.disk_percent(used, avail)` | in use over in use and free (both nonnegative, their sum below 2^63), rounded up to a whole percent as `df` does. 0 with nothing in use and some free, 100 with neither |
 | `figures.kib(n, f)` | (fits, KiB): `n` blocks of `f` bytes, rounded down, without forming `n * f` |
 | `figures.read_small(path, b)` | (readable, count): the start of a file into `b`, opened without blocking |
 | `figures.read_value(path, b)` | (plain, value): a file holding one whole number and at most one newline |
