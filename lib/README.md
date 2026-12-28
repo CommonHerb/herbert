@@ -132,8 +132,9 @@ chance, in calls that stop by themselves and say why.
   `x11.width(c)` and `x11.height(c)` in pixels, call `x11.ack_resize(c)` and
   redraw the whole picture. The new pixmap has no copy of the old picture.
   `x11.enable_pointer` (opt-in, after `x11.enable_text`) adds left-button presses,
-  drags and releases, and scroll-wheel notches with a tick count, to the same
-  ordered queue as key presses.
+  drags and releases, scroll-wheel notches with a tick count, and an unmap marker
+  (`symbol 0, state 65536`, or `x11.unmapped(c)` / `x11.ack_unmap(c)` when the
+  queue is full) to the same ordered queue as key presses.
 - `x11_clipboard.herb`: the desktop clipboard for that window, opt-in. It takes
   CLIPBOARD and answers other applications' requests (UTF8_STRING and
   text/plain;charset=utf-8, with TARGETS and TIMESTAMP), and asks the current owner

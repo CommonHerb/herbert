@@ -108,6 +108,13 @@ func notes_wrap_every(cols):
     return max(32, floor((576 + span - 1) / span))
 end
 
+func notes_cancel_drag(t, s):
+    if s.dragging and s.anchor == text_buffer.cursor(t): s.anchor = -1 end
+    s.dragging = false
+    s.bar.dragging = false
+    s.clicks.count = 0
+end
+
 func notes_sync_size(c, t, s):
     if not x11.resized(c): return end
     do x11.ack_resize(c)
@@ -117,7 +124,7 @@ func notes_sync_size(c, t, s):
     s.width = w
     s.height = h
     s.rows = max(1, floor((h - 180) / 20))
-    s.clicks.count = 0
+    do notes_cancel_drag(t, s)
     if cols != s.cols:
         s.cols = cols
         s.bar.total = 0
@@ -170,9 +177,7 @@ func notes_request_close(c, f, t, s, recovery):
     s.unicode_input = false
     s.opening = false
     s.going = false
-    s.dragging = false
-    s.bar.dragging = false
-    s.clicks.count = 0
+    do notes_cancel_drag(t, s)
     do notes_checkpoint(recovery, f, t, s)
     do x11.ack_close(c)
     if not s.dirty: do notes_quit(c, f, t, s, recovery) end
@@ -729,7 +734,7 @@ func notes_key(c, t, s, recovery, query, key, mods):
         -- The first Escape drops a selection; the next one closes.
         if notes_selected(t, s):
             s.anchor = -1
-            s.dragging = false
+            do notes_cancel_drag(t, s)
             do notes_redraw(s)
             return
         end
@@ -826,11 +831,16 @@ func notes_in_text(s, x, y): return x >= 26 and x < s.width - 26 and y >= 98 and
 func notes_point(t, s, x, y):
     let top = text_buffer.wrap_start(t, s.top)
     let row = top
-    if y < 100:
+    if y < 98:
         row = text_buffer.wrap_back(t, top, 1)
     else:
         let want = s.rows
-        if y < 100 + s.rows * 20: want = floor((y - 100) / 20) end
+        if y < s.height - 78:
+            want = max(0, floor((y - 100) / 20))
+            if want >= s.rows and text_buffer.wrap_ahead(t, top, s.rows).1 == s.rows:
+                want = s.rows - 1
+            end
+        end
         let ahead = text_buffer.wrap_ahead(t, top, want)
         if ahead.1 != want: return text_buffer.size(t) end
         row = ahead.0
@@ -894,8 +904,8 @@ func notes_unit(t, at, lines):
     return (first, last)
 end
 
-func notes_drag(t, s, press):
-    let raw = notes_point(t, s, s.drag_x, s.drag_y)
+func notes_drag_at(t, s, press, y):
+    let raw = notes_point(t, s, s.drag_x, y)
     let at = raw
     let clicks = s.clicks
     if clicks.count >= 2:
@@ -929,6 +939,10 @@ func notes_drag(t, s, press):
     let cursor = text_buffer.wrap_start(t, text_buffer.cursor(t))
     s.detached = cursor < top or text_buffer.wrap_ahead(t, top, notes_page_rows(s)).0 < cursor
     do notes_redraw(s)
+end
+
+func notes_drag(t, s, press):
+    do notes_drag_at(t, s, press, s.drag_y)
 end
 
 -- Count the wrapped rows once on opening, after edits or a change of
@@ -1058,7 +1072,9 @@ func notes_pointer(t, s, symbol, state, code):
     if not s.dragging: return end
     s.drag_x = x
     s.drag_y = y
-    do notes_drag(t, s, symbol == 4294967041)
+    -- Pointer motion stays within the rows on screen; the 50 ms timer paces
+    -- scrolling when the pointer is held above or below the text.
+    do notes_drag_at(t, s, symbol == 4294967041, min(s.height - 79, max(98, y)))
 end
 
 -- A wheel tick moves the view three screen rows and leaves the cursor and
@@ -1111,11 +1127,14 @@ func notes_prompted(s): return s.opening or s.finding or s.going or s.unicode_in
 
 func notes_keys(c, t, s, recovery, query, event):
     while x11.next_key(c, event):
-        s.time = linux.u32(event, 12)
         let symbol = linux.u32(event, 0)
-        if symbol >= 4294967041:
+        if symbol == 0 and linux.u32(event, 4) == 65536:
+            do notes_cancel_drag(t, s)
+        elif symbol >= 4294967041:
+            s.time = linux.u32(event, 12)
             do notes_pointer(t, s, symbol, linux.u32(event, 4), linux.u32(event, 8))
         else:
+            s.time = linux.u32(event, 12)
             if not notes_modifier(symbol):
                 s.clicks.count = 0
                 s.bar.dragging = false
@@ -1124,8 +1143,12 @@ func notes_keys(c, t, s, recovery, query, event):
             do notes_key(c, t, s, recovery, query, symbol, linux.u32(event, 4))
             -- A prompt this key opened ends a held drag, so its edge scroll never
             -- moves the cursor or the view under the prompt.
-            if notes_prompted(s): s.dragging = false end
+            if notes_prompted(s): do notes_cancel_drag(t, s) end
         end
+    end
+    if x11.unmapped(c):
+        do x11.ack_unmap(c)
+        do notes_cancel_drag(t, s)
     end
 end
 
@@ -1656,7 +1679,7 @@ func main():
         end
         do x11.ack_expose(c)
         let wait = 500 - now % 500
-        if held and wait > 50: wait = 50 end
+        if held: wait = min(wait, max(0, 50 - (now - s.scrolled_at))) end
         let waited = linux.poll(c.state.fd, c.poll, 1, wait)
         do x11.need(not linux.is_error(waited) or waited == -4, "notes: input wait failed\n")
         lastblink = blink

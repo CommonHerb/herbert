@@ -125,7 +125,7 @@ vertically of the previous one, without Shift.
 When selecting text, hold the pointer above or below the text to keep
 extending the selection past the screen. It scrolls one screen row
 every 50 ms while the button is held. Dragging to the side reaches the start or the last place of the
-row. Open, Find, Go to line, Unicode entry and the close prompt all end a
+row. Resizing or hiding the window, or opening Open, Find, Go to line, Unicode entry or the close prompt, ends a
 drag, including a scroll bar drag. While a prompt is open, clicks and the
 wheel do nothing. The wheel also waits until you let go of a drag. Keys,
 clicks and wheel notches are handled in the order they happened.
