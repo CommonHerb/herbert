@@ -879,6 +879,8 @@ func chat_browser(c):
     end
     do chat_post(c, concat("message=no&from=", text.repeat("é", 21)), 400)
     do chat_post(c, "message=no&from=a%0Ab", 400)
+    do chat_post(c, "message=no&from=a%09b", 400)
+    do chat_post(c, "message=no&from=%0DNico", 400)
     do chat_post(c, "message=no&from=a%E2%80%A8b", 400)
     do chat_post(c, "message=no&from=a%E2%80%A9b", 400)
     do chat_test(c, "bad posts left no trace", text.ends(chat_get(c, "/messages.json?after=2"), "\r\n\r\n[]\n"))
@@ -939,6 +941,33 @@ func chat_locked(c):
     return browser
 end
 
+func chat_edges(c):
+    do chat_start(c, ["--name", "desk"])
+    let tab_form = chat_post(c, "from=%09Nico%09&message=tabbed+form", 303)
+    let crlf_form = chat_post(c, "from=%0D%0ANico%0D%0A&message=crlf+form", 303)
+    let tab_json = chat_ask(c, "POST /send", "Content-Type: application/json\r\n", "{\"from\":\"\\t\\nNico\\t \",\"message\":\"tabbed json\"}", 303)
+    do chat_test(c, "tabs and line breaks at the ends of a sender name trim cleanly",
+        has(tab_form, "Location: /?from=Nico\r\n") and has(crlf_form, "Location: /?from=Nico\r\n") and has(tab_json, "Location: /?from=Nico\r\n"))
+    let tab_query = chat_get(c, "/?from=%09Nico%09")
+    do chat_test(c, "query sender name with tabs trims in form and refresh link",
+        has(tab_query, "value=\"Nico\"") and has(tab_query, "href=\"/?from=Nico\""))
+    do chat_cli(c, ["send", c.url, "--from", "\tNico\t", "tabbed cli"], "", 0)
+    do chat_cli(c, ["send", c.url, "--from", "--Nico", "separate double-dash"], "", 0)
+    do chat_cli(c, ["send", c.url, "--from=--Nico", "attached double-dash"], "", 0)
+    do chat_stop(c)
+    do chat_start(c, ["--key", "--blue", "--name", "\t--desk\t"])
+    do chat_cli(c, ["send", c.url, "--key", "--blue", "--from", "--Nico", "keyed double-dash"], "", 0)
+    let recent = chat_cli(c, ["read", c.url, "--key=--blue", "--last=3"], "", 0)
+    do chat_test(c, "double-dash keys, senders and attached option values",
+        has(recent, "] --Nico: separate double-dash\n") and has(recent, "] --Nico: attached double-dash\n") and text.ends(recent, "] --Nico: keyed double-dash\n"))
+    let home = chat_ask(c, "GET /", "X-Chat-Key: --blue\r\n", "", 200)
+    do chat_test(c, "trimmed double-dash default room name", has(home, "value=\"--desk\""))
+    do chat_stop(c)
+    do chat_start(c, ["--key=--plum"])
+    do chat_ask(c, "GET /messages.json", "X-Chat-Key: --plum\r\n", "", 200)
+    do chat_stop(c)
+end
+
 func chat_full(c, path):
     let b = new_buffer()
     do extend(b, "[")
@@ -970,7 +999,8 @@ func chat_checks(path, under):
                  ["serve", site, room, "--key", ""], ["serve", site, room, "--key", text.repeat("k", 129)],
                  ["read", c.url, "--last", "-1"], ["read", "http://127.88.0.2:0"],
                  ["read", "https://127.88.0.9:8090"], ["read", "http://8.8.8.8:8090"], ["read", concat(c.url, "/extra")],
-                 ["read", c.url, "--bogus"], ["send", c.url, "--from", "A", "--bogus"], ["send", c.url, "--from", "A", "-"]]:
+                 ["read", c.url, "--bogus"], ["read", c.url, "--help=1"], ["read", c.url, "--last=1", "--last", "1"],
+                 ["send", c.url, "--key", "--from", "A", "hello"], ["send", c.url, "--from", "A", "--bogus"], ["send", c.url, "--from", "A", "-"]]:
         do chat_cli(c, args, " \n", 2)
     end
     do chat_cli(c, ["read", c.url], "", 1)
@@ -1007,8 +1037,12 @@ func chat_checks(path, under):
     do chat_ask(c, "GET /messages.json", concat("X-Chat-Key: ", max_key, "\r\n"), "", 200)
     do chat_stop(c)
     do files.rename(room, concat(work, "/first.json"))
+    do chat_edges(c)
+    do files.rename(room, concat(work, "/edges.json"))
     do chat_full(c, room)
     do files.rename(room, concat(work, "/full.json"))
+    do files.save(room, "[{\"id\":1,\"time\":\"2026-12-01 12:00:00\",\"from\":\"\\tDesk\",\"message\":\"ok\"}]\n")
+    do chat_cli(c, ["serve", site, room], "", 1)
     do files.save(room, "[{}]\n")
     do chat_cli(c, ["serve", site, room], "", 1)
     do chat_test(c, "a damaged file is left alone", files.read(room) == "[{}]\n")

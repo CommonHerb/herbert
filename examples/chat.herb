@@ -16,8 +16,9 @@ func mistake(why):
     do process_exit(2)
 end
 
--- Check before trimming, so a control byte at either end cannot slip through.
--- A terminal must be able to print even a message from a room it does not know.
+-- Only spaces, tabs and line breaks are trimmed, so a control byte at either
+-- end cannot slip through. A terminal must be able to print even a message
+-- from a room it does not know.
 func readable(s, lines):
     let at = 0
     while at < count(s):
@@ -32,16 +33,19 @@ func readable(s, lines):
     return true
 end
 
+func trim_edge(c): return c == ' ' or c == '\t' or c == '\n' end
+
 func trimmed(s):
     let start = 0
     let stop = count(s)
-    while start < stop and text.gap(get(s, start)): start = start + 1 end
-    while stop > start and text.gap(get(s, stop - 1)): stop = stop - 1 end
+    while start < stop and trim_edge(get(s, start)): start = start + 1 end
+    while stop > start and trim_edge(get(s, stop - 1)): stop = stop - 1 end
     return slice(s, start, stop)
 end
 
 func wrong_name(name):
-    if count(name) > 40 or not readable(name, false) or trimmed(name) == "": return "Give a name on one line, 1 to 40 bytes of UTF-8 without control characters." end
+    let clean = trimmed(name)
+    if count(name) > 40 or clean == "" or not readable(clean, false): return "Give a name on one line, 1 to 40 bytes of UTF-8 without control characters." end
     return ""
 end
 
@@ -113,7 +117,7 @@ func history(source, body):
         let time = json.as_text(v, "time")
         let from = json.as_text(v, "from")
         let message = json.as_text(v, "message")
-        if not fits or id <= previous or not stamped(time) or wrong_name(from) != "" or wrong_message(message) != "": do linux.fail(problem) end
+        if not fits or id <= previous or not stamped(time) or not readable(from, false) or wrong_name(from) != "" or wrong_message(message) != "": do linux.fail(problem) end
         do add(notes, note(id, time, from, message))
         previous = id
     end
@@ -170,7 +174,7 @@ func posted(s, visit, name):
         let names = server.words(visit, "from")
         let messages = server.words(visit, "message")
         if count(names) > 1 or count(messages) != 1: return ("", "", "Send one message and at most one name.") end
-        if count(names) == 1: name = get(names, 0) end
+        if count(names) == 1: name = text.replace(get(names, 0), "\r\n", "\n") end
         message = text.replace(get(messages, 0), "\r\n", "\n")
     end
     let wrong = wrong_name(name)
@@ -547,14 +551,25 @@ func main():
             taking = false
         elif taking and word != "-" and text.begins(word, "-"):
             if word == "-h" or word == "--help": do help() end
-            let known = word == "--key" or (mode == "serve" and (word == "--name" or word == "--allow"))
-            if mode == "send" and word == "--from": known = true end
-            if mode == "read" and word == "--last": known = true end
-            if not known: do mistake(concat("Unknown option for ", mode, ": ", word, ".")) end
-            if has(options, word): do mistake(concat("Give ", word, " only once.")) end
-            if i == count(args) or text.begins(get(args, i), "--"): do mistake(concat("Give a value after ", word, ".")) end
-            do set(options, word, get(args, i))
-            i = i + 1
+            let name, at = text.piece_at(word, 0, '=')
+            let joined = at <= count(word)
+            if (name == "-h" or name == "--help") and joined: do mistake(concat("Give ", name, " without a value.")) end
+            let known = name == "--key" or (mode == "serve" and (name == "--name" or name == "--allow"))
+            if mode == "send" and name == "--from": known = true end
+            if mode == "read" and name == "--last": known = true end
+            if not known: do mistake(concat("Unknown option for ", mode, ": ", name, ".")) end
+            if has(options, name): do mistake(concat("Give ", name, " only once.")) end
+            let value = ""
+            if joined:
+                value = slice(word, at, count(word))
+            else:
+                if i == count(args) or has(["-h", "--help", "--", "--key", "--name", "--allow", "--from", "--last"], get(args, i)):
+                    do mistake(concat("Give a value after ", name, ", or write ", name, "=VALUE."))
+                end
+                value = get(args, i)
+                i = i + 1
+            end
+            do set(options, name, value)
         else:
             if taking and word == "-" and count(rest) == 1: pipe = true end
             do add(rest, word)
