@@ -11,13 +11,13 @@ knows nothing of them.
   [Unicode 18, UAX #29](https://www.unicode.org/reports/tr29/tr29-49.html), GB9c included. `unicode_grapheme.next` and
   `.previous` scan from the start, so they are for short text (a search query); in a document use `text_buffer.next`,
   `text_buffer.previous` and `text_buffer.seek`, which keep the boundaries ([the text buffer](../lib/README.md)).
-- **`unicode_display.herb`**: our own bitmap letters, one cell a cluster, 12 by 20 pixels at scale 2. Glyphs: printable
-  ASCII; printable Latin-1 but U+00AD; quotes U+2018/U+2019/U+201A/U+201C/U+201D/U+201E, dashes U+2013/U+2014, bullet
-  U+2022, ellipsis U+2026, euro U+20AC, arrows U+2190–2194, minus U+2212 and comparisons U+2260/U+2264/U+2265. The
-  combining marks U+0300, U+0301, U+0302, U+0303, U+0308, U+030A and U+0327 go on a Latin letter (ASCII, one of
-  Æ Ð Ø Þ ß æ ð ø þ, or an accented Latin-1 letter, which counts as its letter with that mark): at most one above and
-  one cedilla below, and not a ring with a cedilla. `unicode_display.supported` is the exact answer. Anything else is
-  one boxed marker, its bytes kept.
+- **`pixel_text.herb`** draws our [bitmap letters](#bitmap-letters) on a 5 by 7 grid. `pixel_text.glyph(cp)` takes
+  a scalar and gives seven rows of five bits as a string, top row first. `draw` and `draw_buffer` read UTF-8,
+  advancing six dots per scalar. An unknown scalar or a malformed byte takes one box. Buffer offsets and lengths
+  are still in bytes.
+- **`unicode_display.herb`** draws one whole grapheme cluster in a 6 by 10 cell, 12 by 20 pixels in Notes at
+  scale 2. It uses the same artwork with extra room for combining marks. `unicode_display.supported` says whether
+  the cluster can be drawn. An unsupported cluster gets one boxed cross, with its bytes kept.
 - **`text.herb`**: `text.width(s)`, how many columns of a terminal a text takes, by which `text.left`, `text.right` and
   `text.wrapped` set a page and `terminal.draw` shows it. Two for a letter that is Wide or Fullwidth in
   EastAsianWidth.txt. None from U+0300 on for what `unicode_tables.herb` has as Extend, ZWJ, Control or a vowel or a
@@ -35,6 +35,40 @@ knows nothing of them.
 
 Not supported: shaping of complex scripts, right-to-left layout, emoji pictures, input methods and compose keys. Notes
 also takes a scalar by its number (Ctrl+Shift+U).
+
+## Bitmap letters
+
+The shapes in [pixel_text.herb](../lib/pixel_text.herb) are original Herbert drawings. No font file or font
+service is needed. Both grids cover the following characters.
+
+| Group | Characters |
+| --- | --- |
+| Latin and ASCII | U+0020–007E and U+00A0–017F except soft hyphen U+00AD. This includes all of Latin Extended-A. No-break space has the same blank cell as space. |
+| Latin Extended-B | ƒ Ơ ơ Ư ư Ǎ ǎ Ǐ ǐ Ǒ ǒ Ǔ ǔ Ș ș Ț ț |
+| Greek | U+0386–03CE except the unassigned U+038B, U+038D and U+03A2. Includes monotonic vowels, both σ and ς, and the raised dot. |
+| Cyrillic | U+0400–045F and U+0490–0491, including Ё ё Є є І і Ї ї Ґ ґ Ђ ђ Ј ј Љ љ Њ њ Ћ ћ Џ џ |
+| Punctuation and signs beyond Latin-1 | ‘ ’ ‚ “ ” „ ‹ › – — † ‡ • … ‰ ′ ″ € ™ |
+| Arrows and mathematics | ← ↑ → ↓ ↔ ↵ ⇐ ⇒ ∆ ∑ − √ ∞ ≈ ≠ ≤ ≥ |
+| Shapes | ✓ ✗ ★ ☆ ♦ ♥ ♠ ♣ ■ □ |
+| Rules and blocks | ─ │ ┌ ┐ └ ┘ ├ ┤ ┬ ┴ ┼ ═ ║ █ ▓ ▒ ░ ▀ ▄ |
+
+In Notes, rules and fills use the spacing column so adjacent pieces meet. This leaves the advance unchanged.
+The three shades fill a quarter, half and three quarters of the cell.
+
+### Combining marks in a cluster
+
+`unicode_display` draws č the same way whether it is U+010D or c followed by U+030C. It leaves both spellings
+intact. A precomposed accent counts toward the same limits as a separate mark.
+
+- On A–Z, a–z or Æ Ð Ø Þ ß æ ð ø þ, one mark fits above (U+0300–0304, U+0306–0308 or U+030A–030C) and
+  one below (comma U+0326, cedilla U+0327 or ogonek U+0328). A ring above needs the room below too.
+  O, o, U and u also take a horn U+031B by itself.
+- Greek vowels take the acute U+0301. Iota and upsilon also take diaeresis U+0308. On ι and υ it can be
+  followed by the acute, or the two written together as U+0344.
+- In Cyrillic, Е е И и take the grave, Г г К к the acute, Е е І і the diaeresis and И и У у the breve U+0306.
+
+Other combinations, CJK, Arabic and emoji sequences still get the marker. The choice of glyph has no effect
+on grapheme boundaries, terminal columns or the bytes used for search.
 
 ## The tables
 

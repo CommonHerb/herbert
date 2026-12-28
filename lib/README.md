@@ -156,8 +156,9 @@ chance, in calls that stop by themselves and say why.
   or SendEvent there (Notes sends none that can fail); any other X11 error still
   stops the program. Call `x11_clipboard.enable` at startup and `x11_clipboard.serve` after
   each `x11.events`.
-- `pixel_text.herb`: original 5×7 printable ASCII glyphs, strings, buffer spans
-  and decimal numbers, rendered without temporary per-frame strings.
+- `pixel_text.herb` draws UTF-8 strings, buffer spans and decimal numbers with
+  original 5×7 [Latin, Greek, Cyrillic and symbol bitmaps](../docs/UNICODE.md#bitmap-letters).
+  Each scalar takes one cell, with no temporary per-frame strings.
 - `grid_map.herb`: bounded rectangular ASCII tile maps with enclosure, unique
   spawn and reachable collectible checks. Used by the maze.
 - `utf8.herb`: strict scalar decoding/encoding in buffers, without normalization. Used by Notes. (A
@@ -165,8 +166,8 @@ chance, in calls that stop by themselves and say why.
 - `unicode_tables.herb` and `unicode_grapheme.herb`: pinned Unicode 18 data and
   extended grapheme boundaries. Data provenance and regeneration are documented
   in [the Unicode guide](../docs/UNICODE.md).
-- `unicode_display.herb`: original Latin prose and punctuation glyphs, with
-  supported combining accents and an explicit marker for unavailable glyphs.
+- `unicode_display.herb` draws a whole grapheme cluster in one cell, with
+  room for combining accents and a boxed marker for unavailable glyphs.
 - `text_buffer.herb`: fixed-capacity UTF-8 text with byte offsets constrained to
   grapheme boundaries, whole-cluster deletion/navigation, four-column tabs and
   wrapped literal search. History retains up to 256 operations and at most

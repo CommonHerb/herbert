@@ -21,20 +21,22 @@ newline is added and text is never normalized or silently replaced.
 Malformed UTF-8, C0/DEL/C1 controls (except TAB and supported newlines), mixed
 LF/CRLF endings, bare CR and larger files are refused before editing unchanged.
 
-The original bitmap font displays ASCII, printable Latin-1 letters/symbols,
-common typographic quotes, dashes, arrows and mathematical signs. Common Latin
-combining accents display like their precomposed forms while keeping their
-original bytes. A cluster the font cannot draw appears as one boxed marker.
-The footer shows `Boxed glyphs unavailable` when such a cluster is visible,
-or just `Boxed` in a narrow window.
-This includes unsupported scripts, complex emoji and unsupported accent
-combinations. Their bytes remain intact. See [the Unicode guide](../docs/UNICODE.md)
-for precise font and character-boundary scope.
+Notes draws its own bitmap letters. It can display **Łódź, Český, Ștefan,
+Αθήνα, Київ and Љубљана**, along with currency, editorial and mathematical
+signs such as € ‰ † ≈ ∞ → ✓. Box-drawing lines meet across cells. Supported
+combining accents look the same as their precomposed forms. For example, a
+`c` followed by a caron looks like `č`. The original bytes still matter for Find.
+
+A cluster that Notes cannot draw, such as a Chinese character, an Arabic
+letter, an emoji or an unsupported combination of accents, takes one boxed
+marker. Its bytes remain intact. The footer shows `Boxed glyphs unavailable`
+when such a cluster is visible, or just `Boxed` in a narrow window.
+See the [full list of bitmap letters and marks](../docs/UNICODE.md#bitmap-letters).
 
 Direct Latin-1 and Unicode keysyms from the first two desktop keymap columns
 insert their characters. **Ctrl+Shift+U**, up to six hexadecimal digits, then
-**Enter or Space** inserts a Unicode scalar (for example `e9` for é or `2014`
-for an em dash). Backspace removes a hex digit; Escape cancels without editing.
+**Enter or Space** inserts a Unicode scalar (for example `141` for Ł, `3a9` for Ω,
+`416` for Ж or `2014` for an em dash). Backspace removes a hex digit. Escape cancels without editing.
 This also works while searching. Compose/IME and full XKB layouts are not
 implemented.
 
