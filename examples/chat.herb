@@ -1,0 +1,501 @@
+-- One room, one file, one computer listening. See examples/chat.md.
+use clock, dns, files, hash, http, json, linux, net, program, server, text, web, wire
+
+func help():
+    do print("chat serve IP:PORT FILE [--name NAME] [--allow IP[,IP...]] [--key WORD]")
+    do print("chat send http://HOST:PORT --from NAME [--key WORD] MESSAGE")
+    do print("chat read http://HOST:PORT [--last N] [--key WORD]")
+    do print("Use - for MESSAGE to read standard input. Use -- before a message starting with a dash.")
+    do print("Use a trusted network only. HTTP is not encrypted. Start here on this computer:")
+    do print("  chat serve 127.0.0.1:8090 ~/desk-chat.json")
+    do process_exit(0)
+end
+
+func mistake(why):
+    do stderr_write(concat("chat: ", linux.one_line(why), "\nTry chat --help for the commands.\n"))
+    do process_exit(2)
+end
+
+-- Check before trimming, so a control byte at either end cannot slip through.
+-- A terminal must be able to print even a message from a room it does not know.
+func readable(s, lines):
+    if not text.is_utf8(s): return false end
+    let b = linux.cstring(s)
+    for i, c in s:
+        if lines and (c == '\n' or c == '\t'): continue end
+        if web.sly(b, i) > 0: return false end
+    end
+    return true
+end
+
+func trimmed(s):
+    let start = 0
+    let stop = count(s)
+    while start < stop and text.gap(get(s, start)): start = start + 1 end
+    while stop > start and text.gap(get(s, stop - 1)): stop = stop - 1 end
+    return slice(s, start, stop)
+end
+
+func wrong_name(name):
+    if count(name) > 40 or not readable(name, false) or trimmed(name) == "": return "Give a name on one line, 1 to 40 bytes of UTF-8 without control characters." end
+    return ""
+end
+
+func wrong_message(message):
+    if count(message) > 4096: return "Shorten the message to 4,096 bytes or less." end
+    if not readable(message, true): return "Use UTF-8 text. Only tabs and line breaks may be control characters." end
+    if trimmed(message) == "": return "Type a message before sending." end
+    return ""
+end
+
+-- The file and the answer to a reader have the same shape. Keep each note's
+-- JSON ready so writing the list only copies it, even with 500 long snippets.
+record Note:
+    id: int
+    time: string
+    from: string
+    message: string
+    line: string
+end
+
+func most(): return 500 end
+func file_limit(): return 5242880 end
+
+func note(id, time, from, message):
+    let b = new_buffer()
+    do extend(b, "{\"id\":", id, ",\"time\":")
+    do json.quote(b, time)
+    do extend(b, ",\"from\":")
+    do json.quote(b, from)
+    do extend(b, ",\"message\":")
+    do json.quote(b, message)
+    do extend(b, "}")
+    return Note(id, time, from, message, freeze(b))
+end
+
+func list_after(b, notes, after):
+    do shorten(b, 0)
+    do extend(b, "[")
+    for n in notes:
+        if n.id <= after: continue end
+        if buffer_length(b) > 1: do extend(b, ",\n") end
+        do extend(b, n.line)
+    end
+    do extend(b, "]\n")
+end
+
+func field(v, name, kind): return json.there(v, name) and json.kind(v, name) == kind end
+
+func stamped(time):
+    if count(time) != 19 or get(time, 10) != ' ': return false end
+    let day = slice(time, 0, 10)
+    let hour = slice(time, 11, 19)
+    return clock.is_date(day) and clock.is_time(hour) and clock.time_24(clock.time(hour)) == hour
+end
+
+-- Read the whole list before printing or serving any of it. Refuse a file
+-- that is not ours instead of letting the first post write over it.
+func history(source, body):
+    let ok, list, why = json.try_within(source, body, 1 + most() * 9, 0)
+    if not ok: do linux.fail(why) end
+    if json.kind(list, "") != "list": do linux.fail(concat(source, " must hold a Chat list. Choose a new file for an empty room.")) end
+    let notes = new_array(Note)
+    let previous = 0
+    for i, v in json.items(list, ""):
+        let problem = concat(source, ", message ", i + 1, " is damaged. Check the Chat file before continuing.")
+        if i >= most() or json.kind(v, "") != "object" or count(json.names(v, "")) != 4: do linux.fail(problem) end
+        if not field(v, "id", "number") or not field(v, "time", "text") or not field(v, "from", "text") or not field(v, "message", "text"): do linux.fail(problem) end
+        let fits, id = text.read_whole(json.as_text(v, "id"))
+        let time = json.as_text(v, "time")
+        let from = json.as_text(v, "from")
+        let message = json.as_text(v, "message")
+        if not fits or id <= previous or not stamped(time) or wrong_name(from) != "" or wrong_message(message) != "": do linux.fail(problem) end
+        do add(notes, note(id, time, from, message))
+        previous = id
+    end
+    return notes
+end
+
+record Room:
+    path: string
+    name: string
+    allowed: array(int)
+    key: string
+    cookie: string
+    notes: array(Note)
+    page: buffer
+end
+
+func refuse(s, status, why): do server.send(s, status, "text/plain; charset=utf-8", concat(why, "\n")) end
+
+-- A browser writes a line break in a form as CR LF. Convert the pair once,
+-- leaving a lone CR for the same check as in JSON and at the terminal.
+func posted(s, visit, name):
+    let p = s.current
+    let message = ""
+    if p.json:
+        let body = text.of(p.inward, p.form, p.form + p.size)
+        let ok, v, why = json.try_within("the message", body, 16, 0)
+        if not ok or json.kind(v, "") != "object" or not field(v, "message", "text"):
+            return ("", "", "Send a JSON object with a message in quotes.")
+        end
+        let names = json.names(v, "")
+        if has(names, "from"):
+            if not field(v, "from", "text"): return ("", "", "Write the sender's name in quotes.") end
+            name = json.as_text(v, "from")
+        end
+        message = json.as_text(v, "message")
+    else:
+        let names = server.words(visit, "from")
+        let messages = server.words(visit, "message")
+        if count(names) > 1 or count(messages) != 1: return ("", "", "Send one message and at most one name.") end
+        if count(names) == 1: name = get(names, 0) end
+        message = text.replace(get(messages, 0), "\r\n", "\n")
+    end
+    let wrong = wrong_name(name)
+    if wrong == "": wrong = wrong_message(message) end
+    return (trimmed(name), trimmed(message), wrong)
+end
+
+func post(s, visit, room):
+    let from, message, wrong = posted(s, visit, room.name)
+    if wrong != "": do refuse(s, 400, wrong) return end
+    let n = count(room.notes)
+    let last = 0
+    if n > 0: last = get(room.notes, n - 1).id end
+    if last == linux.largest(): do refuse(s, 500, "This room has no message numbers left. Start a new file.") return end
+    -- Publish only a saved change. files.try_save is files.save with its error
+    -- returned, so even a full disk leaves the old room open and unchanged.
+    let start = 0
+    if n == most(): start = 1 end
+    let changed = slice(room.notes, start, n)
+    do add(changed, note(last + 1, clock.stamp(), from, message))
+    do list_after(room.page, changed, 0)
+    let why = files.try_save(room.path, freeze(room.page))
+    if why != "":
+        do stderr_write(concat("chat: ", why, "\n"))
+        do refuse(s, 500, "Message not saved. Check the computer running Chat and try again.")
+        return
+    end
+    room.notes = changed
+    do server.go(s, concat("/?from=", web.word(from)))
+end
+
+func messages(s, visit, room):
+    let words = server.words(visit, "after")
+    let after = 0
+    if count(words) > 0:
+        let good, id = text.read_whole(get(words, 0))
+        if not good or count(words) != 1: do refuse(s, 400, "Give one message number, zero or above, after ?after=.") return end
+        after = id
+    end
+    do list_after(room.page, room.notes, after)
+    do server.send(s, 200, "application/json; charset=utf-8", room.page)
+end
+
+-- Browser pages. Only the address gets a URL word. Everything a visitor
+-- typed goes through add_shown, including the value of the From box.
+func beginning(b):
+    do shorten(b, 0)
+    do extend(b, "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Desk chat</title>",
+        "<style>*{box-sizing:border-box}body{margin:0 auto;padding:1rem;max-width:68rem;",
+        "font:1rem/1.5 system-ui,sans-serif;background:#f3f6f5;color:#183535}",
+        "header,article div{display:flex;align-items:baseline;justify-content:space-between;gap:1rem}",
+        "h1{font-size:1.6rem;margin:.4rem 0 1rem;letter-spacing:-.04em}a{color:#00695c;padding:.6rem 0}",
+        "main{display:grid;gap:1rem;align-items:start}form,article{background:white;padding:1rem;",
+        "border:1px solid #d3e0dc;border-radius:1rem;min-width:0}section{min-width:0}",
+        "article+article{margin-top:.65rem}article:first-child{border-top:3px solid #138370}",
+        "label{font-weight:600}input,textarea,button{font:inherit;padding:.6rem .8rem;border-radius:.5rem;",
+        "border:1px solid #92aaa3;width:100%}input,textarea{display:block;margin:.25rem 0 .75rem}",
+        "textarea{resize:vertical}button{background:#00695c;color:white;font-weight:600;border:0;cursor:pointer}",
+        "time,small{color:#536966;font-size:.85rem}time{white-space:nowrap}strong,p{overflow-wrap:anywhere}",
+        "p{white-space:pre-wrap;margin:.45rem 0 0;tab-size:4}strong{color:#00695c}",
+        "@media(min-width:46rem){main{grid-template-columns:19rem 1fr}main form{position:sticky;top:1rem}}",
+        "</style><header><h1>Desk chat</h1>")
+end
+
+func page(s, visit, room):
+    let from = server.word(visit, "from")
+    if from == "": from = room.name end
+    let wrong = wrong_name(from)
+    if wrong != "": do refuse(s, 400, wrong) return end
+    let b = room.page
+    do beginning(b)
+    do extend(b, "<a href=\"/?from=", web.word(from), "\">Refresh</a></header>",
+        "<main><form method=\"post\" action=\"/send\"><label>From<input name=\"from\" required value=\"")
+    do server.add_shown(b, from)
+    do extend(b, "\"></label><label>Message<textarea name=\"message\" rows=\"3\" required></textarea></label>",
+        "<button>Send</button><small>Up to 4,096 bytes</small></form><section aria-label=\"Newest messages first\">")
+    let i = count(room.notes)
+    if i == 0: do extend(b, "<article>Nothing here yet. Send the first message.</article>") end
+    while i > 0:
+        i = i - 1
+        let n = get(room.notes, i)
+        do extend(b, "<article><div><strong dir=\"auto\">")
+        do server.add_shown(b, n.from)
+        do extend(b, "</strong><time>", slice(n.time, 0, 16), "</time></div><p dir=\"auto\">")
+        do server.add_shown(b, n.message)
+        do extend(b, "</p></article>\n")
+    end
+    do extend(b, "</section></main></html>")
+    do server.page(s, b)
+end
+
+-- One random cookie for this run. Neither a URL nor the room file holds
+-- the passcode. A restart makes every browser ask to join again.
+func cookie(port):
+    let random = linux.bytes(24)
+    if not hash.secret_random(random, 0, 24): do linux.fail("cannot make a cookie for this room. Try again.") end
+    return concat("chat", port, "=", web.word(freeze(random)))
+end
+
+-- The first header of this name (in small letters), or "". The head has already
+-- been checked by server.read_headers. Its bytes need not be UTF-8.
+func header(s, name):
+    let p = s.current
+    let b = p.inward
+    let line = text.up_to(b, p.first, p.form, '\r') + 2
+    while line < p.form - 2:
+        let stop = text.up_to(b, line, p.form, '\r')
+        let colon = text.up_to(b, line, stop, ':')
+        if server.is(b, line, colon, name):
+            let from, end_value = server.trimmed(b, colon + 1, stop)
+            return text.of(b, from, end_value)
+        end
+        line = stop + 2
+    end
+    return ""
+end
+
+func admitted(s, room):
+    if room.key == "": return true end
+    let key = header(s, "x-chat-key")
+    if key != "": return key == room.key end
+    for part in text.split(header(s, "cookie"), ";"):
+        if text.trim(part) == room.cookie: return true end
+    end
+    return false
+end
+
+func join_page(s, room):
+    let b = room.page
+    do beginning(b)
+    do extend(b, "</header><form method=\"post\" action=\"/join\">",
+        "<label>Enter the room key<input type=\"password\" name=\"key\" required></label>",
+        "<button>Join</button></form></html>")
+    do server.send(s, 403, "text/html; charset=utf-8", b)
+end
+
+func answer(s, visit, room):
+    let path = visit.path
+    let get_page = visit.method == "GET"
+    if count(room.allowed) > 0 and not has(room.allowed, s.current.peer):
+        do refuse(s, 403, "This address is not on the room's list.")
+    elif room.key != "" and path == "/join" and not get_page:
+        if server.word(visit, "key") == room.key:
+            do extend(s.extra, "Set-Cookie: ", room.cookie, "; Path=/; HttpOnly; SameSite=Strict\r\n")
+            do server.go(s, "/")
+        else:
+            do join_page(s, room)
+        end
+    elif not admitted(s, room):
+        if path == "/" and get_page: do join_page(s, room) else: do refuse(s, 403, "Check the room key.") end
+    elif path == "/" and get_page:
+        do page(s, visit, room)
+    elif path == "/messages.json" and get_page:
+        do messages(s, visit, room)
+    elif path == "/send" and not get_page:
+        do post(s, visit, room)
+    elif path == "/" or path == "/send" or path == "/messages.json":
+        do server.refuse(s, 405)
+    else:
+        do server.refuse(s, 404)
+    end
+end
+
+func serve(site, path, options):
+    let host, at = text.piece_at(site, 0, ':')
+    let good, ip = net.ipv4(host)
+    if not good or (ip != 0 and not server.home(ip)): do mistake("Give this computer's local IPv4 address, as in 127.0.0.1:8090.") end
+    if at >= count(site): do mistake("Put a colon and a port after the address, as in 127.0.0.1:8090.") end
+    let fits, port = net.port(slice(site, at, count(site)))
+    if not fits or port < 1024: do mistake("Use a port from 1024 to 65535.") end
+    if path == "": do mistake("Give a file name for the room, such as desk-chat.json.") end
+    let name = get(options, "--name", "Guest")
+    if wrong_name(name) != "": do mistake(wrong_name(name)) end
+    let allowed = new_array(int)
+    if has(options, "--allow"):
+        for word in text.split(get(options, "--allow"), ","):
+            let ok, address = net.ipv4(word)
+            if not ok or not server.home(address): do mistake("Give --allow one or more local IPv4 addresses separated by commas.") end
+            do add(allowed, address)
+        end
+    end
+    let room = Room(path, trimmed(name), allowed, get(options, "--key", ""), "", new_array(Note), new_buffer())
+    if room.key != "": room.cookie = cookie(port) end
+    -- umask 077 for a new file. files.save keeps an existing file's rights.
+    do linux_syscall6(95, 63, 0, 0, 0, 0, 0)
+    let why, facts = files.target("save", path)
+    if why != "": do linux.fail(why) end
+    let exists = files.facts_kind(facts) != 0
+    if exists:
+        if files.size(facts) > file_limit(): do linux.fail("That file is too large for a Chat room. Check the file name.") end
+        room.notes = history(path, files.read(path))
+    end
+    let s = server.open(site)
+    s.accept_json = true
+    if not exists: do files.save(path, "[]\n") end
+    if (ip >> 24) != 127 and count(allowed) == 0 and room.key == "":
+        do stderr_write("chat: anyone on this network can read and send. Use --key or --allow to limit access.\n")
+    end
+    do print("Chat is open at http://", site, "/")
+    while true:
+        let visit = server.wait(s)
+        do answer(s, visit, room)
+    end
+end
+
+-- Terminal. Check the complete address before reading a pipe or looking up
+-- a name. The client only sends to a local address and never follows redirects.
+func destination(address):
+    let u = http.new_url()
+    let bad = "Give the room address as http://HOST:PORT, for example http://127.0.0.1:8090."
+    if http.url(u, address) != 0 or u.secure or u.target != "/" or has(address, "#"): do mistake(bad) end
+    let site = text.piece_at(address, 7, '/').0
+    let port = net.port(text.nth(site, 1, ':'))
+    if not port.0 or port.1 < 1024: do mistake("Use a port from 1024 to 65535 in http://HOST:PORT.") end
+    let number, ip = net.ipv4(u.host)
+    if number and not server.home(ip): do mistake("Give a local IPv4 address or the room computer's name.") end
+    return u
+end
+
+func connect(u, until):
+    let names = dns.new()
+    let looked = dns.lookup(names, u.host, until)
+    if looked != 0: do linux.fail(dns.why(names, looked)) end
+    let line = wire.new()
+    let code = 0
+    for i in 0 until dns.found(names):
+        let ip = dns.address(names, i)
+        if server.home(ip):
+            code = wire.open(line, ip, u.port, until)
+            if code == 0: return line end
+        end
+    end
+    if code == 0: do linux.fail("This name gave no local address. Check the room computer's IPv4 address.") end
+    do linux.fail(concat(wire.why(line, code), ". Check the address and that Chat is running."))
+end
+
+-- One request and one reply. A completed send is a 303, not the page a
+-- browser reads afterwards. No retry here could tell if the first one arrived.
+func ask(u, key, body):
+    let until = linux.clock_ms(linux.bytes(16)) + 10000
+    let line = connect(u, until)
+    let h = http.new()
+    let b = h.sent
+    if body == "": do extend(b, "GET /messages.json") else: do extend(b, "POST /send") end
+    do extend(b, " HTTP/1.1\r\nHost: ", u.host, ":", u.port, "\r\nConnection: close\r\n")
+    if key != "": do extend(b, "X-Chat-Key: ", key, "\r\n") end
+    if body != "": do extend(b, "Content-Type: application/json\r\nContent-Length: ", count(body), "\r\n") end
+    do extend(b, "\r\n", body)
+    let code = wire.send(line, b, 0, buffer_length(b), until)
+    if code != 0: do linux.fail(wire.why(line, code)) end
+    code = http.answer(h, line, until)
+    let reply = new_buffer()
+    if code == 0 and body == "" and h.status == 200: code = http.page(h, line, reply, file_limit(), until) end
+    do wire.close(line)
+    if code != 0: do linux.fail(http.why(h, code)) end
+    if h.status == 403: do linux.fail("Access refused (403). Check --key and the room's --allow list.") end
+    if body != "" and h.status == 303: return "" end
+    if body == "" and h.status == 200 and not h.loose: return freeze(reply) end
+    if h.status == 500: do linux.fail("The room reported an error (500). Check its history file and free disk space.") end
+    do linux.fail(concat("Did not get a complete Chat answer (HTTP ", h.status, "). Check the room address."))
+end
+
+func read_room(u, key, options):
+    let last = most()
+    if has(options, "--last"):
+        let good, n = text.read_whole(get(options, "--last"))
+        if not good or n == 0: do mistake("Give --last a positive whole number.") end
+        last = n
+    end
+    let notes = history("the room's answer", ask(u, key, ""))
+    for i, n in notes:
+        if i >= count(notes) - last: do print("[", slice(n.time, 11, 16), "] ", n.from, ": ", n.message) end
+    end
+end
+
+-- Stop as soon as there is a byte too many, even on a pipe with no end.
+func snippet():
+    let b = linux.bytes(4097)
+    let n = 0
+    while n < 4097:
+        let got = files.await(0, b, n, 4097 - n)
+        if got < 0: do files.fail("read", "standard input", got) end
+        if got == 0: break end
+        n = n + got
+    end
+    do shorten(b, n)
+    return freeze(b)
+end
+
+func send(u, key, from, message):
+    let wrong = wrong_name(from)
+    if wrong != "": do mistake(wrong) end
+    if message == "-": message = snippet() end
+    wrong = wrong_message(message)
+    if wrong != "": do mistake(wrong) end
+    let v = json.of("{}")
+    do json.put_text(v, "from", trimmed(from))
+    do json.put_text(v, "message", trimmed(message))
+    do ask(u, key, json.written(v))
+end
+
+func main():
+    let args = program.arguments()
+    if count(args) == 0: do mistake("Choose serve, send or read.") end
+    let mode = get(args, 0)
+    if mode == "-h" or mode == "--help": do help() end
+    if not has(["serve", "send", "read"], mode): do mistake("Choose serve, send or read.") end
+    if count(args) < 2: do mistake("Give the address of the room.") end
+    let address = get(args, 1)
+    if address == "-h" or address == "--help": do help() end
+    let options = new_map(string, string)
+    let rest = new_array(string)
+    let taking = true
+    let i = 2
+    while i < count(args):
+        let word = get(args, i)
+        i = i + 1
+        if taking and word == "--":
+            taking = false
+        elif taking and word != "-" and text.begins(word, "-"):
+            if word == "-h" or word == "--help": do help() end
+            let known = word == "--key" or (mode == "serve" and (word == "--name" or word == "--allow"))
+            if mode == "send" and word == "--from": known = true end
+            if mode == "read" and word == "--last": known = true end
+            if not known: do mistake(concat("Unknown option for ", mode, ": ", word, ".")) end
+            if has(options, word): do mistake(concat("Give ", word, " only once.")) end
+            if i == count(args) or text.begins(get(args, i), "--"): do mistake(concat("Give a value after ", word, ".")) end
+            do set(options, word, get(args, i))
+            i = i + 1
+        else:
+            do add(rest, word)
+        end
+    end
+    let key = get(options, "--key", "")
+    if has(options, "--key") and (key == "" or count(key) > 128 or has(key, " ") or not readable(key, false)):
+        do mistake("Give --key one word of 1 to 128 bytes without spaces or control characters.")
+    end
+    if mode == "serve":
+        if count(rest) != 1: do mistake("Give one file name for the history.") end
+        do serve(address, get(rest, 0), options)
+    elif mode == "send":
+        if not has(options, "--from") or count(rest) != 1: do mistake("Give --from NAME and one message in quotes, or - for standard input.") end
+        do send(destination(address), key, get(options, "--from"), get(rest, 0))
+    else:
+        if count(rest) != 0: do mistake("After the room address, read takes only --last N and --key WORD.") end
+        do read_room(destination(address), key, options)
+    end
+end
