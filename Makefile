@@ -45,7 +45,7 @@ check: $(SCANNER) $(BUILD)/scans compiler-source-check
 # every case that is not refused, and its program must be the first's byte for
 # byte (run --same); with SAME unset, build/same is a copy of the seed that is
 # never run. VERIFYING.md says what a case is.
-ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/decimals.cases checks/nothing.cases checks/words.cases checks/parts.cases checks/messages.cases checks/libraries.cases checks/rundown.cases checks/sound.cases checks/fragments.cases checks/memory.cases checks/memory_long.cases checks/planted.cases
+ANSWERS := checks/rebuild.cases checks/first.cases checks/language.cases checks/loops.cases checks/types.cases checks/numbers.cases checks/decimals.cases checks/nothing.cases checks/functions.cases checks/words.cases checks/parts.cases checks/messages.cases checks/libraries.cases checks/rundown.cases checks/sound.cases checks/fragments.cases checks/memory.cases checks/memory_long.cases checks/planted.cases
 .PHONY: answers
 answers:
 	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/herbert-answers.XXXXXX") && mkdir "$$work/build" "$$work/run" && \
@@ -71,9 +71,9 @@ answers:
 # build/stress-part, the runner's folders too, until make clean.
 .PHONY: stress stress-part
 stress: heap_stress_CASES := $(filter-out checks/rebuild.cases,$(ANSWERS))
-stress: heap_tight_CASES := $(addprefix checks/,memory.cases memory_long.cases words.cases types.cases nothing.cases loops.cases)
-stress-part: heap_stress_CASES := checks/memory.cases
-stress-part: heap_tight_CASES := checks/memory.cases
+stress: heap_tight_CASES := $(addprefix checks/,memory.cases memory_long.cases functions.cases words.cases types.cases nothing.cases loops.cases)
+stress-part: heap_stress_CASES := checks/memory.cases checks/functions.cases
+stress-part: heap_tight_CASES := checks/memory.cases checks/functions.cases
 stress stress-part: compiler-source-check $(BUILD)/run
 	@set -eu; for pace in heap_stress heap_tight; do \
 	  dir=$(BUILD)/$@/$$pace; mkdir -p $$dir; \

@@ -527,23 +527,58 @@ func names_settle(pool, nodes):
     do note_records(pool.records, nodes, get(nodes, pool.program).1, 0)
 end
 
+func names_add_locals(locals, names, step):
+    for name in names:
+        if get(name, 0) != ' ':
+            do set(locals, name, get(locals, name, 0) + step)
+        end
+    end
+end
+
 func names_retag(pool, nodes, p):
     let file = get(pool.names.files, p)
     let hiders = names_hiders(pool, nodes, p, file.first)
+    let locals = new_map(string, int)
+    let for_at = new_array(int)
     for i in file.first until file.stop:
+        do add(for_at, -1)
+    end
+    for i in file.first until file.stop:
+        let node = get(nodes, i)
+        if node.0 == "for" or node.0 == "for-range":
+            let hdr = get(node.2, count(node.2) - 2)
+            do set(for_at, hdr + 1 - file.first, i)
+        end
+    end
+    for i in file.first until file.stop:
+        let open_loop = get(for_at, i - file.first)
+        if open_loop != -1:
+            do names_add_locals(locals, get(nodes, open_loop).1, 1)
+        end
         let node = get(nodes, i)
         let tag = node.0
         if tag == "call":
-            do names_call(pool, nodes, p, hiders, i)
-        elif tag == "name" or tag == "dot":
-            let thing = names_constant(pool, nodes, p, hiders, i)
-            if thing != -1:
-                do const_put(pool.names, nodes, i, thing)
-            end
+            do names_call(pool, nodes, p, hiders, locals, i)
+        elif tag == "name":
+            do names_name(pool, nodes, p, locals, i)
+        elif tag == "dot":
+            do names_dot(pool, nodes, p, hiders, i)
         elif tag == "type":
             do names_type(pool, nodes, p, i)
         elif tag == "let" or tag == "params" or tag == "for" or tag == "for-range":
             for name in node.1: do names_not_taken(pool, nodes, p, 5452, i, name) end
+            if tag == "let" or tag == "params":
+                do names_add_locals(locals, node.1, 1)
+            else:
+                do names_add_locals(locals, node.1, -1)
+            end
+        elif tag == "body":
+            for stmt in node.2:
+                let sn = get(nodes, stmt)
+                if sn.0 == "let":
+                    do names_add_locals(locals, sn.1, -1)
+                end
+            end
         elif tag == "assign" or tag == "field-assign":
             do names_not_taken(pool, nodes, p, 481, i, get(node.1, 0))
             if tag == "field-assign" and names_used(pool.names, p, get(node.1, 0)) != -1:
@@ -554,9 +589,73 @@ func names_retag(pool, nodes, p):
             do set(node.1, 0, name_in_file(pool.names, p, get(node.1, 0)))
             if tag == "func":
                 hiders = names_hiders(pool, nodes, p, i + 1)
+                locals = new_map(string, int)
             end
         end
     end
+end
+
+func names_is_dot_front(nodes, stop, i):
+    if i + 1 >= stop:
+        return false
+    end
+    let next = get(nodes, i + 1)
+    return next.0 == "dot" and get(next.2, 0) == i and not is_digit(get(get(next.1, 0), 0))
+end
+
+func names_name(pool, nodes, p, locals, i):
+    let names = pool.names
+    let file = get(names.files, p)
+    let node = get(nodes, i)
+    let name = get(node.1, 0)
+    let thing = names_thing(names, p, name)
+    if names_is_constant(names, thing):
+        do const_put(names, nodes, i, thing)
+        return
+    end
+    if get(locals, name, 0) > 0:
+        return
+    end
+    if names_is_dot_front(nodes, file.stop, i):
+        let what = get(get(nodes, i + 1).1, 0)
+        if names_used(names, p, name) != -1 or (name == file.name and names_find(names, p, what) != -1):
+            return
+        end
+    end
+    if thing != -1:
+        let made = get(names.things, thing)
+        let atoms = atoms1(made.5)
+        do add(atoms, made.2)
+        do set(nodes, i, ("name", atoms, kids0(), node.3))
+    end
+end
+
+func names_dot(pool, nodes, p, hiders, i):
+    let names = pool.names
+    let node = get(nodes, i)
+    let whole = get(nodes, get(node.2, 0))
+    if whole.0 != "name" or count(whole.1) > 1:
+        return
+    end
+    let part = get(whole.1, 0)
+    if names_used(names, p, part) == -1:
+        return
+    end
+    do names_not_hidden(pool, hiders, part, node.3)
+    let what = get(node.1, 0)
+    let used = names_used(names, p, part)
+    if names_find(names, used, what) == -1 and names_is_answer(what) and (part == "text" or not say_library_has(part)) and count(say_renamed(part, what)) == 0:
+        do refuse(pool.source, 13484, node.3, say_three(what, part, ""))
+    end
+    let thing = names_reach(pool, used, what, node.3)
+    if names_is_constant(names, thing):
+        do const_put(names, nodes, i, thing)
+        return
+    end
+    let made = get(names.things, thing)
+    let atoms = atoms1(made.5)
+    do add(atoms, made.2)
+    do set(nodes, i, ("name", atoms, kids0(), node.3))
 end
 
 -- The name that node i makes or gives a value is no constant's.
@@ -575,7 +674,7 @@ end
 
 -- What a call names. One that names nothing is this file's own that is not there: it is
 -- refused where a program comes to it (nc_no_function).
-func names_call(pool, nodes, p, hiders, i):
+func names_call(pool, nodes, p, hiders, locals, i):
     let names = pool.names
     let node = get(nodes, i)
     let name = get(node.1, 0)
@@ -605,10 +704,15 @@ func names_call(pool, nodes, p, hiders, i):
     end
     if names_is_constant(names, thing):
         do names_clash(pool, nodes, 2484, node.3, thing)
-    elif thing == -1:
-        do set(node.1, 0, name_in_file(names, p, name))
+    end
+    let top = name_in_file(names, p, name)
+    if thing != -1:
+        top = get(names.things, thing).5
+    end
+    if dot == count(get(node.1, 0)) and get(locals, name, 0) > 0 and (thing == -1 or get(names.things, thing).2 != "record"):
+        do add(node.1, top)
     else:
-        do set(node.1, 0, get(names.things, thing).5)
+        do set(node.1, 0, top)
     end
 end
 
@@ -634,7 +738,7 @@ func names_constant(pool, nodes, p, hiders, i):
     do names_not_hidden(pool, hiders, part, node.3)
     let thing = names_reach(pool, names_used(names, p, part), get(node.1, 0), node.3)
     if not names_is_constant(names, thing):
-        do refuse(pool.source, 3484, node.3, say_three(get(node.1, 0), part, get(names.things, thing).2))
+        do refuse_word(pool, 482, node.3, "call")
     end
     return thing
 end

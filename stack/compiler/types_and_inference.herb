@@ -85,6 +85,7 @@ record Pool:
     core_nodes: int                  -- where the core's own nodes begin (nc_core_open),
     core_funcs: int                  -- its functions among the program's,
     core_map: int                    -- and the node of its map; 0 while it is not open
+    has_funcs: bool                  -- whether any function value has been typed
 end
 
 -- Each type that has parts is entered once, so two types are the same exactly
@@ -94,7 +95,7 @@ func nc_type_pool_new(source, files, program):
     while count(index) < nc_type_index_size:
         do add(index, 0)
     end
-    return Pool(new_array((int, array(int))), new_array(int), new_array(int), new_array(int), index, new_array(int), new_map(int, int), new_map(string, int), new_map(string, (int, int, int, int)), source, names_new(files), program, 0, 0, 0)
+    return Pool(new_array((int, array(int))), new_array(int), new_array(int), new_array(int), index, new_array(int), new_map(int, int), new_map(string, int), new_map(string, (int, int, int, int)), source, names_new(files), program, 0, 0, 0, false)
 end
 
 constant nc_type_index_size = 4096
@@ -128,13 +129,49 @@ end
 -- stages (see nc_type_erase).
 constant nc_record_kind_base = 1000
 
+-- A function's name, used as a value, has a type of its own: kind 2^32 plus the
+-- function's place in the program, no children, one word that says nothing.
+-- A function handed f so gets a copy of its own for f, and a call of f there is
+-- an ordinary call of a copy of f.
+constant nc_func_kind_base = 4294967296
+
 -- A copy of a function is found as a type is (nc_infer_copy_of): its parameters'
 -- types are entered under this plus the function's place, far above any node index.
 constant nc_copy_kind_base = 8589934592
 
 func nc_type_is_record(pool, t):
     let k = nc_type_kind(pool, t)
-    return k >= nc_record_kind_base and k < nc_copy_kind_base
+    return k >= nc_record_kind_base and k < nc_func_kind_base
+end
+
+func nc_type_is_func(pool, t):
+    let k = nc_type_kind(pool, t)
+    return k >= nc_func_kind_base and k < nc_copy_kind_base
+end
+
+func nc_type_func_idx(pool, t):
+    return nc_type_kind(pool, t) - nc_func_kind_base
+end
+
+func nc_type_func(pool, fn_idx):
+    pool.has_funcs = true
+    return nc_type_intern(pool, nc_func_kind_base + fn_idx, kids0(), 0, 0)
+end
+
+-- Whether type t is a function, or holds one inside a tuple.
+func nc_type_has_func(pool, t):
+    if not pool.has_funcs or t < nc_type_struct_base:
+        return false
+    end
+    if nc_type_is_func(pool, t):
+        return true
+    end
+    for part in nc_type_reached(pool, t).0:
+        if nc_type_is_func(pool, part):
+            return true
+        end
+    end
+    return false
 end
 
 func nc_type_record_decl(pool, t):
@@ -345,7 +382,7 @@ func nc_type_width(pool, t):
     if t == nc_type_buffer_id:
         return 1
     end
-    if nc_type_is_array(pool, t) or nc_type_is_record(pool, t):
+    if nc_type_is_array(pool, t) or nc_type_is_record(pool, t) or nc_type_is_func(pool, t):
         return 1
     end
     let i = t - nc_type_struct_base
@@ -366,7 +403,7 @@ func nc_type_refs(pool, t):
     if t == nc_type_string_id or t == nc_type_buffer_id or nc_type_is_array(pool, t) or nc_type_is_record(pool, t):
         return 1
     end
-    if t < nc_type_struct_base:
+    if t < nc_type_struct_base or nc_type_is_func(pool, t):
         return 0
     end
     do nc_type_width(pool, t)
@@ -387,6 +424,8 @@ func nc_type_width_fill(pool, upto):
             w = nc_type_width_tuple(pool, kids, count(kids), 0)
             refs = 0
             for kid in kids: refs = refs + nc_type_refs(pool, kid) end
+        elif nc_type_kind(pool, t) >= nc_func_kind_base:
+            refs = 0
         end
         do add(pool.widths, w)
         do add(pool.refs, refs)
@@ -420,6 +459,8 @@ func nc_type_can(pool, t):
             can = nc_can_write
         elif nc_type_is_record(pool, entry):
             can = nc_can_compare + nc_can_write
+        elif nc_type_kind(pool, entry) >= nc_func_kind_base:
+            can = 0
         end
         do add(pool.can, can)
     end
@@ -501,6 +542,9 @@ func nc_type_rebind(pool, old, got):
     if nc_type_is_int_bool(old) and nc_type_is_int_bool(got):
         return 0
     end
+    if nc_type_is_func(pool, old) and nc_type_is_func(pool, got):
+        return 13430
+    end
     if nc_type_width(pool, old) != nc_type_width(pool, got):
         return 1433
     end
@@ -542,6 +586,9 @@ func nc_type_name_on(out, pool, nodes, t):
         name = nc_core_want_name(t)
     elif nc_type_is_record(pool, t) and not nc_core_is_map(pool, t):
         name = name_with_file(pool.names, get(nodes, nc_type_record_decl(pool, t)))
+    elif nc_type_is_func(pool, t):
+        let fn = get(nodes, get(get(nodes, pool.program).2, nc_type_func_idx(pool, t)))
+        name = concat("function '", name_with_file(pool.names, fn), "'")
     end
     if count(name) > 0:
         do append_str(out, name)
@@ -961,7 +1008,7 @@ end
 -- zelph: never-returning-function (type-bottom) recognition.
 func nc_expr_count_name(nodes, idx, name):
     let node = get(nodes, idx)
-    if node.0 == "name" and get(node.1, 0) == name:
+    if node.0 == "name" and count(node.1) == 1 and get(node.1, 0) == name:
         return 1
     end
     return nc_kids_count_name(nodes, node.2, count(node.2), name)
@@ -1264,6 +1311,8 @@ record Infer:
     loops: array(int)                    -- by loop node: the last of those, counted from 1, or 0
     first: int                           -- the first copy that the statement being typed calls and no visit has begun of
     asks: int                            -- the first call met that gives nothing and stands as a value, or -1 (nc_infer_value)
+    asks_to: int                         -- the copy that call resolved to, even when no path reached it
+    last_to: int                         -- the last copy called that gave nothing back
 end
 
 -- The value that is kid k of node up must be of type want, or unknown.
@@ -1449,6 +1498,16 @@ func nc_infer_expr(cx, env, idx):
     let node = get(cx.nodes, idx)
     let tag = node.0
     if tag == "name":
+        if count(node.1) > 1:
+            let top = get(node.1, 0)
+            if get(node.1, 1) == "record":
+                do nc_cannot_hand_over(cx, idx, top, "record")
+            end
+            if name_plain(top) == "main":
+                do nc_cannot_hand_over(cx, idx, top, "main")
+            end
+            return nc_type_func(cx.pool, nc_func_lookup(cx.pool, top).1)
+        end
         let li = nc_class_env_lookup_info(env, get(node.1, 0))
         if li.0 == 0:
             do nc_unbound(cx, idx, get(node.1, 0))
@@ -1598,6 +1657,7 @@ end
 func nc_infer_call(cx, env, idx):
     let name = get(get(cx.nodes, idx).1, 0)
     cx.byte = -1
+    cx.last_to = 0
     if err_is_void_builtin(name):
         do nc_no_value(cx, idx)
     end
@@ -1618,7 +1678,10 @@ func nc_infer_value(cx, env, idx):
     let word = get(get(cx.nodes, idx).1, 0)
     if word == ".insert" or word == ".reverse": do nc_no_value(cx, idx) end
     let t = nc_infer_call(cx, env, idx)
-    if t == nc_type_nothing_id and cx.asks < 0: cx.asks = idx end
+    if t == nc_type_nothing_id and cx.asks < 0:
+        cx.asks = idx
+        cx.asks_to = cx.last_to
+    end
     if t < 0: return nc_type_unknown end
     return t
 end
@@ -1703,6 +1766,21 @@ func nc_infer_items(cx, env, idx):
     return nc_type_int_id
 end
 
+func nc_infer_top_callee(cx, idx, name):
+    let node = get(cx.nodes, idx)
+    let callee = nc_func_lookup(cx.pool, name)
+    if callee.0 == 0:
+        do nc_no_function(cx, idx, name)
+    end
+    if name_plain(name) == "main":
+        do refuse_word(cx.pool, 421, node.3, "")
+    end
+    if callee.2 != count(node.2):
+        do nc_wrong_count(cx, idx)
+    end
+    return callee.1
+end
+
 -- Which function a call names: looked up and checked when the call is first met.
 func nc_infer_callee(cx, idx):
     while count(cx.callees) <= idx:
@@ -1714,27 +1792,47 @@ func nc_infer_callee(cx, idx):
         return known - 1
     end
     let node = get(cx.nodes, idx)
-    let name = get(node.1, 0)
-    let callee = nc_func_lookup(cx.pool, name)
-    if callee.0 == 0:
-        do nc_no_function(cx, idx, name)
-    end
-    if name_plain(name) == "main":
-        do refuse_word(cx.pool, 421, node.3, "")
-    end
-    if callee.2 != count(node.2):
-        do nc_wrong_count(cx, idx)
-    end
-    do set(cx.callees, idx, callee.1 + 1)
-    return callee.1
+    let fn = nc_infer_top_callee(cx, idx, get(node.1, count(node.1) - 1))
+    do set(cx.callees, idx, fn + 1)
+    return fn
 end
 
 func nc_infer_user_call(cx, env, idx):
-    let fn = nc_infer_callee(cx, idx)
-    let kids = get(cx.nodes, idx).2
-    if not nc_infer_parts(cx, env, kids, false) and (cx.asks < 0 or not nc_infer_reached(cx)):
+    let node = get(cx.nodes, idx)
+    let name = get(node.1, 0)
+    let li = (0, 0, 0)
+    if count(node.1) > 1:
+        li = nc_class_env_lookup_info(env, name)
+    end
+    let fn = -1
+    let waiting_callee = false
+    if li.0 != 0:
+        if li.2 == nc_type_unknown:
+            waiting_callee = true
+        elif nc_type_is_func(cx.pool, li.2):
+            fn = nc_type_func_idx(cx.pool, li.2)
+            if count(say_fn_parameters(cx, fn)) != count(node.2):
+                do nc_wrong_func_count(cx, idx, name, fn)
+            end
+        else:
+            let is_param = li.1 < count(get(cx.copies, cx.at).params)
+            let top = get(node.1, count(node.1) - 1)
+            if nc_func_lookup(cx.pool, top).0 == 0 or (is_param and not nc_param_is_plain(cx, get(cx.copies, cx.at).fn, name)):
+                do nc_not_callable(cx, idx, name, nc_type_as_value(li.2), is_param)
+            end
+            fn = nc_infer_top_callee(cx, idx, top)
+        end
+    else:
+        fn = nc_infer_callee(cx, idx)
+    end
+    let kids = node.2
+    let known = nc_infer_parts(cx, env, kids, false)
+    if (waiting_callee or not known) and (cx.asks < 0 or not nc_infer_reached(cx)):
         -- Which copy this calls is not known yet, so neither is that it comes back.
         cx.ended = true
+        return nc_type_unknown
+    end
+    if waiting_callee:
         return nc_type_unknown
     end
     return nc_infer_call_to(cx, idx, fn, count(kids))
@@ -1784,6 +1882,8 @@ func nc_infer_call_to(cx, idx, fn, n):
     end
     if callee.returns == nc_type_unknown:
         do nc_infer_cut(cx)
+    elif callee.returns == nc_type_nothing_id:
+        cx.last_to = to
     end
     return callee.returns
 end
@@ -1842,6 +1942,7 @@ func nc_infer_assign(cx, env, idx):
         do refuse_word(cx.pool, 450, node.3, get(node.1, 0))
     end
     let t = nc_infer_expr(cx, env, get(node.2, 0))
+    do nc_builtin_clash(cx, idx, get(node.1, 0), t, false)
     let old = nc_type_as_value(li.2)
     let code = nc_type_rebind(cx.pool, old, t)
     if code != 0:
@@ -2264,6 +2365,7 @@ func nc_infer_let(cx, env, idx):
     end
     do nc_infer_new_name(cx, env, idx, name)
     let t = nc_infer_expr(cx, env, get(node.2, 0))
+    do nc_builtin_clash(cx, idx, name, t, false)
     return nc_class_env_add(env, name, nc_infer_held(cx, env, get(node.2, 0), t))
 end
 
@@ -2281,6 +2383,7 @@ func nc_infer_let_parts(cx, env, idx):
         if t != nc_type_unknown:
             part = get(nc_type_children(cx.pool, t), i)
         end
+        do nc_builtin_clash(cx, idx, name, part, false)
         env = nc_class_env_add(env, name, part)
     end
     return env
@@ -2423,6 +2526,7 @@ func nc_infer_visit(cx, at):
     let names = get(cx.nodes, get(fn.2, 0)).1
     let env = nc_class_env_new()
     for i, name in names:
+        do nc_builtin_clash(cx, get(fn.2, 0), name, get(copy.params, i), true)
         env = nc_class_env_add(env, name, get(copy.params, i))
     end
     do nc_infer_body(cx, env, get(fn.2, 1), 0)
@@ -2435,7 +2539,7 @@ func nc_infer_new(pool, nodes, prog_idx):
     while count(callees) < count(nodes):
         do add(callees, 0)
     end
-    return Infer(pool, nodes, prog_idx, callees, new_array(Copy), new_array(int), -1, 0, false, false, nc_exits_new(), nc_exits_new(), nc_exits_new(), new_array(int), 0, new_array(int), -1, 0, new_array((int, int, int)), new_array(int), 0, -1)
+    return Infer(pool, nodes, prog_idx, callees, new_array(Copy), new_array(int), -1, 0, false, false, nc_exits_new(), nc_exits_new(), nc_exits_new(), new_array(int), 0, new_array(int), -1, 0, new_array((int, int, int)), new_array(int), 0, -1, 0, 0)
 end
 
 -- Visits the copies that are due, from the last met back, until none is: at first
@@ -2508,7 +2612,9 @@ func nc_infer_finish(cx):
     end
     if main.returns != nc_type_nothing_id and not nc_is_number(main.returns) and main.returns != nc_type_bool_id and not nc_type_is_renderable_aggregate(cx.pool, main.returns):
         let code = 432
-        if (nc_type_can(cx.pool, main.returns) & nc_can_write) == 0:
+        if nc_type_has_func(cx.pool, main.returns):
+            do nc_main_func(cx, main.gives, main.returns)
+        elif (nc_type_can(cx.pool, main.returns) & nc_can_write) == 0:
             code = 1432
         elif nc_type_renderable_rec(cx.pool, main.returns):
             code = 2432
@@ -2633,7 +2739,13 @@ func nc_type_erase_new(pool):
     let from = count(pool.erased) + base
     let stop = count(pool.parts) + base
     for t in from until stop:
-        if nc_type_is_record(pool, t): do add(pool.erased, nc_type_open(pool, 2)) else: do add(pool.erased, 0) end
+        if nc_type_is_record(pool, t):
+            do add(pool.erased, nc_type_open(pool, 2))
+        elif nc_type_is_func(pool, t):
+            do add(pool.erased, nc_type_int_id)
+        else:
+            do add(pool.erased, 0)
+        end
     end
     for t in from until stop:
         if nc_type_is_array(pool, t):
@@ -2797,5 +2909,5 @@ func nc_verify_ast(nodes, prog_idx, pool):
     let prog = get(nodes, prog_idx)
     do nc_records_check(pool, nodes, prog.1)
     let copies = nc_infer_program(pool, nodes, prog_idx)
-    return (copies, nc_signatures(pool, copies, count(prog.1) > 0))
+    return (copies, nc_signatures(pool, copies, count(prog.1) > 0 or pool.has_funcs))
 end

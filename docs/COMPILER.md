@@ -142,7 +142,10 @@ as a program is built (`err_parse_program`). `files_parse` puts the trees of all
 gives every name in it its meaning. After that no stage knows of files:
 
 - A function or a record that a part makes is called `PART`, a byte 1 and `NAME`, which no source can spell; what the
-  program's own file makes keeps its name. A call has that name, and so has a type.
+  program's own file makes keeps its name. A call has that name, and so have a type and a function or record named as a
+  value (`names_name`, `names_dot`), unless a local in reach has the name. Where an unqualified call stands inside the
+  reach of a local of the same name, the file's top-level name is carried behind the local's (`names_call`) so inference
+  can try the local first and still reach the file's function when the local holds a plain value.
 - A call that names nothing in its file is a word of the language, `.find` for `find`. One that is still nothing gets the
   name it would have in its own file, and is refused if the program comes to it (419).
 - A constant is worked out here, and where it is used its value stands, as a node like that of one written out, with the
@@ -262,6 +265,16 @@ answer (477, `nc_core_never_answers`).
 The pieces of `print` and `concat` are typed one by one, and what each is in this copy, a text, a number or something
 that the core writes, is noted in two masks (`nc_infer_pieces`; a decimal is in both). Text and numbers are one
 instruction, so `print("n = ", n)` opens no core, and `print("hello")` takes no heap.
+
+**Function values.** A user function named without brackets has a type of its own (`nc_func_kind_base + fn`, below
+`nc_copy_kind_base`), with no children, width 1, zero heap references (`nc_type_refs`), and `nc_type_can == 0` so neither
+the function nor a tuple holding it can be written out, compared or ordered. A higher-order function receives a `Copy`
+per concrete function type it is handed, and calling a local or parameter of that type resolves directly to `fn`
+(`nc_infer_user_call`), specializing polymorphic callees per call site; arrays and maps refuse function-holding items
+before any container type is interned (`nc_infer_array`). After inference, `nc_type_erase_new` erases every function type
+to `nc_type_int` (`emit_expr` pushes `0` for a top-level function's name), so lowering, metadata and the collector treat
+the dummy word as a plain integer and never chase `0` as a heap address, even inside tuples beside heap strings and
+arrays.
 
 **Decimals.** A decimal is one word, its digits and a power of ten; `decimals.herb` says how, at its top. Lowering gives
 `a + b` and `a < b` the instruction they have for ints, and the metadata scan makes `DECIMAL_SUM` of it when a side is a
