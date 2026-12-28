@@ -52,6 +52,15 @@ programs like this one. A program may be made of several files, and use those in
 [the everyday library](lib/README.md#the-everyday-library): files, arguments and options, text, spreadsheets, dates and times,
 JSON, the terminal's window and chance.
 
+## Walker, the first sister language
+
+[Walker](docs/WALKER.md) (`.walk`) is Herbert's first sister language: a front end written in Herbert (`tools/walker.herb`)
+that lowers `.walk` files to Herbert and compiles them through Herbert's one compiler to standalone Linux x86-64 programs.
+It shares every Herbert type and `lib/*.herb` unit, and adds tagged sum types (`type`), exhaustive `match` with `when`
+guards, immutable `let` alongside mutable `var`, `= expr` and `= match` functions, `|>` pipelines, and `check ... else`
+guards. `./build/forge install` installs `walker` right beside `herbert` (and `./build/forge walker` builds `./build/walker`
+and runs its check suite); [examples/walker.md](examples/walker.md) walks through six `.walk` programs in `examples/walker/`.
+
 ## The programs here
 
 ```sh
@@ -101,7 +110,9 @@ people hit first. The editor's own limits are in [the Notes guide](examples/note
 
 - [docs/LANGUAGE.md](docs/LANGUAGE.md): the language, its builtins, input and output, errors, limits and examples;
   enough to write correct Herbert from.
-- [docs/BUILDING.md](docs/BUILDING.md): the `herbert` command, and building a program without it.
+- [docs/WALKER.md](docs/WALKER.md): Walker (`.walk`), Herbert's first sister language, its `walker` command and its
+  sum types, exhaustive `match`, `let`/`var` rules, pipelines and `check ... else` guards.
+- [docs/BUILDING.md](docs/BUILDING.md): the `herbert` and `walker` commands, and building a program without them.
 - [docs/COMPILER.md](docs/COMPILER.md): the compiler's source stages and how to change it.
 - [docs/UNICODE.md](docs/UNICODE.md): UTF-8 text, grapheme boundaries and the bitmap font.
 - [lib/README.md](lib/README.md): the support libraries (the everyday one, Linux, X11, text).
@@ -116,8 +127,9 @@ people hit first. The editor's own limits are in [the Notes guide](examples/note
 - `lib/` and `examples/`: the support libraries and the programs.
 - `bootstrap/seed/`: the committed compiler and its checksum.
 - `checks/`: the checks, written in Herbert, and their cases: programs with their right answers.
-- `tools/`: `forge_boot.herb` and `forge.herb`, the build tool, `herbert.herb`, the command, `scan.herb`, the allowlist scanner, `reseed.herb`, the seed maker, and
-  `core_text.herb`, which makes a part of the compiler's source of another. No C, Python or shell source is left.
+- `tools/`: `forge_boot.herb` and `forge.herb`, the build tool, `herbert.herb`, the command, `walker.herb`, Walker's
+  compiler and command, `scan.herb`, the allowlist scanner, `reseed.herb`, the seed maker, and `core_text.herb`, which
+  makes a part of the compiler's source of another. No C, Python or shell source is left.
 - `BOOTSTRAP-ALLOWLIST`: every tracked file that is not `.herb`, checked by `./build/forge check`.
 
 A claim about Herbert counts when a check shows it; start with

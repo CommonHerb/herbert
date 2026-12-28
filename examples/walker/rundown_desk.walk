@@ -1,0 +1,77 @@
+use clock, linux, program, text
+
+type Cue = Live(string, int) | Package(string, string, int) | Break(int) | Note(string)
+
+func clean_slug(raw, max_w) = raw |> text.trim() |> linux.one_line() |> text.cut(max_w) |> text.upper()
+
+func parse_secs(raw, line):
+    let s = raw |> text.trim()
+    check clock.is_duration(s) else stop("bad duration in: ", line)
+    let secs = clock.duration(s)
+    check secs > 0 else stop("duration must be positive in: ", line)
+    return secs
+end
+
+func parse_cue(line):
+    let parts = text.split(line, "|")
+    let kind = get(parts, 0) |> text.trim() |> text.upper()
+    if kind == "LIVE":
+        check count(parts) == 3 else stop("LIVE needs LIVE|slug|dur: ", line)
+        return Live(clean_slug(get(parts, 1), 22), parse_secs(get(parts, 2), line))
+    elif kind == "PKG":
+        check count(parts) == 4 else stop("PKG needs PKG|reporter|slug|dur: ", line)
+        let rep = get(parts, 1) |> text.trim() |> linux.one_line() |> text.upper()
+        check rep != "" else stop("PKG missing reporter: ", line)
+        return Package(rep, clean_slug(get(parts, 2), 16), parse_secs(get(parts, 3), line))
+    elif kind == "BREAK":
+        check count(parts) == 2 else stop("BREAK needs BREAK|dur: ", line)
+        return Break(parse_secs(get(parts, 1), line))
+    elif kind == "NOTE":
+        check count(parts) == 2 else stop("NOTE needs NOTE|text: ", line)
+        return Note(get(parts, 1) |> text.trim() |> linux.one_line())
+    end
+    do stop("unknown cue kind: ", kind)
+end
+
+func cue_seconds(c: Cue) -> int = match c:
+    Live(_, secs) => secs
+    Package(_, _, secs) => secs
+    Break(secs) => secs
+    Note(_) => 0
+end
+
+func cue_line(c: Cue, at_secs: int) -> string:
+    let stamp = at_secs |> clock.duration_text() |> text.right(5)
+    return match c:
+        Live(slug, secs) => concat(stamp, "  LIVE   ", slug |> text.left(24), secs |> clock.duration_text() |> text.right(5))
+        Package(rep, slug, secs) => concat(stamp, "  PKG    ", concat(slug, " (", rep, ")") |> text.left(24), secs |> clock.duration_text() |> text.right(5))
+        Break(secs) => concat(stamp, "  BREAK  ", "--- COMMERCIAL ---" |> text.left(24), secs |> clock.duration_text() |> text.right(5))
+        Note(msg) => concat("       NOTE   ", msg)
+    end
+end
+
+func main():
+    let lines = program.lines()
+    check count(lines) > 0 else stop("empty rundown input")
+    let head = get(lines, 0)
+    check has(head, "|") and (head |> text.before("|") |> text.trim() |> text.upper()) == "TARGET" else stop("first line must be TARGET|duration")
+    let target = parse_secs(text.after(head, "|"), head)
+    var elapsed = 0
+    var commercial = 0
+    for i in 1 until count(lines):
+        let raw = get(lines, i) |> text.trim()
+        check raw != "" else continue
+        let cue = parse_cue(raw)
+        cue |> cue_line(elapsed) |> print()
+        elapsed = elapsed + cue_seconds(cue)
+        match cue:
+            Break(secs) => commercial = commercial + secs
+            else => pass
+        end
+    end
+    let delta = elapsed - target
+    var verdict = "ON TIME"
+    if delta > 0: verdict = concat("OVER BY ", clock.duration_text(delta)) end
+    if delta < 0: verdict = concat("UNDER BY ", clock.duration_text(-delta)) end
+    do print("TOTAL ", clock.duration_text(elapsed), " (ADS ", clock.duration_text(commercial), ") — ", verdict)
+end

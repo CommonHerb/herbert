@@ -1,0 +1,104 @@
+use linux, program, text
+
+type AlertState =
+    | Idle
+    | Draft(string, int)
+    | Verified(string, int, string)
+    | Sent(string, int, string)
+    | Killed(string)
+
+type Cmd =
+    | Pitch(string, int)
+    | Confirm(string)
+    | Priority(int)
+    | Publish
+    | Kill(string)
+
+func clean_text(s):
+    let out = s |> text.trim() |> linux.one_line()
+    check out != "" else stop("empty editorial field")
+    return out
+end
+
+func parse_prio(s, line):
+    let p_str = s |> text.trim()
+    check text.is_whole(p_str) else stop("bad priority in: ", line)
+    let p = text.whole(p_str)
+    check p >= 1 and p <= 5 else stop("priority must be 1..5 in: ", line)
+    return p
+end
+
+func parse_cmd(line):
+    let parts = text.split(line, "|")
+    let verb = get(parts, 0) |> text.trim() |> text.upper()
+    if verb == "PITCH":
+        check count(parts) == 3 else stop("PITCH needs PITCH|headline|prio: ", line)
+        return Pitch(clean_text(get(parts, 1)), parse_prio(get(parts, 2), line))
+    elif verb == "CONFIRM":
+        check count(parts) == 2 else stop("CONFIRM needs CONFIRM|source: ", line)
+        return get(parts, 1) |> clean_text() |> Confirm()
+    elif verb == "PRIORITY":
+        check count(parts) == 2 else stop("PRIORITY needs PRIORITY|1..5: ", line)
+        return parse_prio(get(parts, 1), line) |> Priority()
+    elif verb == "PUBLISH":
+        check count(parts) == 1 else stop("PUBLISH takes no fields: ", line)
+        return Publish
+    elif verb == "KILL":
+        check count(parts) == 2 else stop("KILL needs KILL|reason: ", line)
+        return get(parts, 1) |> clean_text() |> Kill()
+    end
+    do stop("unknown wire command: ", verb)
+end
+
+func step(st: AlertState, cmd: Cmd) -> (AlertState, string):
+    match st:
+        Sent(_, _, _) => return (st, "LOCKED")
+        Killed(_) => return (st, "LOCKED")
+        else => pass
+    end
+    return match cmd:
+        Pitch(head, prio) => (Draft(head, prio), "DRAFTED")
+        Confirm(src) => match_confirm(st, src)
+        Priority(new_p) => match_prio(st, new_p)
+        Publish => match_publish(st)
+        Kill(why) => (Killed(why), "KILLED")
+    end
+end
+
+func match_confirm(st: AlertState, src: string) -> (AlertState, string) = match st:
+    Draft(head, prio) => (Verified(head, prio, src), "VERIFIED")
+    Verified(head, prio, _) => (Verified(head, prio, src), "RE-VERIFIED")
+    else => (st, "IGNORED")
+end
+
+func match_prio(st: AlertState, new_p: int) -> (AlertState, string) = match st:
+    Draft(head, _) => (Draft(head, new_p), "REPRIORITIZED")
+    Verified(head, _, src) => (Verified(head, new_p, src), "REPRIORITIZED")
+    else => (st, "IGNORED")
+end
+
+func match_publish(st: AlertState) -> (AlertState, string) = match st:
+    Verified(head, prio, src) => (Sent(head, prio, src), "PUBLISHED")
+    Draft(_, _) => (st, "BLOCKED-UNVERIFIED")
+    else => (st, "IGNORED")
+end
+
+func describe_state(st: AlertState) -> string = match st:
+    Idle => "IDLE"
+    Draft(h, p) => concat("DRAFT[P", p, "] ", h)
+    Verified(h, p, src) => concat("READY[P", p, " via ", src, "] ", h)
+    Sent(h, p, src) => concat("SENT[P", p, " via ", src, "] ", h)
+    Killed(why) => concat("KILLED (", why, ")")
+end
+
+func main():
+    var st = Idle
+    for raw in program.lines():
+        let line = raw |> text.trim()
+        check line != "" else continue
+        let res = step(st, parse_cmd(line))
+        st = res.0
+        do print(res.1 |> text.left(20), " => ", describe_state(st))
+    end
+    do print("FINAL: ", describe_state(st))
+end

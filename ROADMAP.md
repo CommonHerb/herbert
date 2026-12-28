@@ -22,7 +22,9 @@ checked where a fault would cost their user something. The old ones are in git a
 
 When its owner has an idea, Herbert is the first tool reached for. That needs the larger pieces: the network done
 properly (names, the web, encryption, all written here), pictures and sound, and the first sister language. A sister
-language is a front end written in Herbert that translates into Herbert and goes through Herbert's one compiler.
+language is a front end written in Herbert that translates into Herbert and goes through Herbert's one compiler;
+[Walker](docs/WALKER.md) (`.walk`) is the first, bringing tagged sum types, exhaustive `match`, immutable `let` vs
+mutable `var`, `|>` pipelines and `check ... else` guards onto the same seed and libraries.
 
 ## 3. Herbert's own machine
 

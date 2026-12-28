@@ -33,15 +33,17 @@ herbert build show.herb to bin/s  # the same, bin/s
 herbert check show.herb           # only looks for mistakes
 ```
 
-`./build/forge herbert` in this checkout makes it: `./build/herbert`. `./build/forge install` puts it under your home, with what it needs:
-the command in `~/.local/lib/herbert`, beside the compiler and a copy of `lib/`, and a link to it in `~/.local/bin`.
-`./build/forge install PREFIX=/somewhere` puts it there instead, and `./build/forge uninstall`, with the same `PREFIX`, takes away again
-what it put there. In `lib/herbert`, the files `herbert`, `compiler` and `installed` are its own: `./build/forge install` puts
-new ones in their place, and `./build/forge uninstall` deletes them, whatever is in them by then. `installed` lists the files of
+`./build/forge herbert` in this checkout makes `./build/herbert`, and `./build/forge walker` makes `./build/walker`
+for [Walker](WALKER.md) (`.walk`), Herbert's first sister language, and runs its checks. `./build/forge install` puts
+both under your home, with what they need: `herbert` and `walker` in `~/.local/lib/herbert`, beside `compiler` and a copy
+of `lib/`, and links to them in `~/.local/bin`. `./build/forge install PREFIX=/somewhere` puts them there instead, and
+`./build/forge uninstall`, with the same `PREFIX`, takes away again what it put there. In `lib/herbert`, the files
+`herbert`, `walker`, `compiler` and `installed` are its own: `./build/forge install` puts new ones in their place, and
+`./build/forge uninstall` deletes them, whatever is in them by then. `installed` lists the files of
 the library, and any other file there that is not in the list, or that you have changed since, is yours: it stays, and
 both name it. When one of yours has the name of a file of the library, `./build/forge install` changes nothing, and names it for
 you to move; and when what is there cannot be listed, both change nothing and say so. The folders `bin` and `lib` stay
-too, empty or not. Neither touches a `herbert` that is somebody else's.
+too, empty or not. Neither touches a `herbert` or `walker` that is somebody else's.
 
 - **The files of a program.** The command reads `show.herb` and every file that `use` lines lead to
   ([the language guide](LANGUAGE.md), section 1, More than one file). `use deck` is `deck.herb` in the folder of the file that says so,
@@ -73,6 +75,22 @@ too, empty or not. Neither touches a `herbert` that is somebody else's.
   error, too much open or running, or standard output that cannot be written to; then the program that build made is
   there all the same, and it says so. Its own folder is gone after each of these; when that cannot be deleted, it says
   where it is.
+
+## The walker command
+
+```sh
+walker run show.walk one two      # lowers show.walk to Herbert, builds it, and starts it
+walker build show.walk            # writes a standalone Linux program, show, in the folder you are in
+walker build show.walk to bin/s   # the same, bin/s
+walker check show.walk            # checks Stage 1 and Stage 2 without leaving a program
+walker emit show.walk             # prints the lowered Herbert source to standard output
+```
+
+`walker` finds `compiler` and `lib/` beside its own resolved executable (both in `build/` after `./build/forge walker`
+and in `~/.local/lib/herbert/` after `./build/forge install`), falls back to `HERBERT_LIB` or the checkout's verified
+`bootstrap/seed/gen1.seed` when needed, and reads sibling `.walk` modules and `lib/*.herb` units automatically.
+[docs/WALKER.md](WALKER.md) describes the language in full, and [examples/walker.md](../examples/walker.md) walks through
+the programs in `examples/walker/`.
 
 ## Without the command
 

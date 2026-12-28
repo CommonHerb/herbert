@@ -804,7 +804,7 @@ func check_installed(root, mine, besides):
     for name in files.names(concat(root, "/lib")):
         if text.ends(name, ".herb"): do set(wanted, concat("lib/", name), concat("420 ", files.checksum(concat(root, "/lib/", name)))) end
     end
-    for name in ["herbert", "compiler"]: do set(wanted, name, concat("493 ", files.checksum(concat(root, "/build/", name)))) end
+    for name in ["herbert", "walker", "compiler"]: do set(wanted, name, concat("493 ", files.checksum(concat(root, "/build/", name)))) end
     let facts = linux.bytes(144)
     for i, name in besides:
         if i % 2 == 0:
@@ -822,6 +822,7 @@ func check_installed(root, mine, besides):
         if what != "" and concat((linux.u32(facts, 24) & 4095), " ", files.checksum(path)) != what: return concat(name, " is not what it should be") end
     end
     if check_leads(concat(mine, "/../../bin/herbert")) != "../lib/herbert/herbert": return "bin/herbert does not lead to it" end
+    if check_leads(concat(mine, "/../../bin/walker")) != "../lib/herbert/walker": return "bin/walker does not lead to it" end
     return ""
 end
 
@@ -831,9 +832,9 @@ func check_installing(c, root, forge):
     let place = concat(c.work, "/home")
     let install = ["-C", root, "install", concat("PREFIX=", place)]
     let uninstall = ["-C", root, "uninstall", concat("PREFIX=", place)]
-    let said = concat("herbert is ", place, "/bin/herbert; to type it by its name alone, put ", place, "/bin in PATH\n")
+    let said = concat("herbert is ", place, "/bin/herbert and walker is ", place, "/bin/walker; to type them by their names alone, put ", place, "/bin in PATH\n")
     let mine = concat(place, "/lib/herbert")
-    do check_stage(c, ["a.herb", "use text\nfunc main(): do print(text.upper(\"hello\")) end\n"])
+    do check_stage(c, ["a.herb", "use text\nfunc main(): do print(text.upper(\"hello\")) end\n", "w.walk", "use text\ntype Tag = Word(string)\nfunc show_tag(t: Tag) -> string = match t: Word(s) => s |> text.trim() |> text.upper() end\nfunc main(): \"  walker  \" |> Word() |> show_tag() |> print() end\n"])
     c.command = forge
     do check_start(c, install)
     let why = check_judge(c, 0, said, "", none)
@@ -845,7 +846,7 @@ func check_installing(c, root, forge):
     let listed = files.read(concat(mine, "/installed"))
     do files.save(concat(mine, "/lib/dropped.herb"), "an older library's")
     do files.save(concat(mine, "/lib/clock.herb"), "an older clock")
-    for name in ["herbert", "compiler"]: do files.save(concat(mine, "/", name), "an older one") end
+    for name in ["herbert", "walker", "compiler"]: do files.save(concat(mine, "/", name), "an older one") end
     let list = concat(listed, files.checksum(concat(mine, "/lib/dropped.herb")), "  lib/dropped.herb\n", files.checksum(concat(mine, "/lib/clock.herb")), "  lib/clock.herb\n")
     do files.save(concat(mine, "/installed"), list)
     do check_start(c, install)
@@ -856,6 +857,9 @@ func check_installing(c, root, forge):
     c.command = concat(place, "/bin/herbert")
     do check_start(c, ["run", "a.herb"])
     do check_tally(c, "what it installs runs, with the library", check_judge(c, 0, "HELLO\n", "", none), "")
+    c.command = concat(place, "/bin/walker")
+    do check_start(c, ["run", "w.walk"])
+    do check_tally(c, "installed walker runs a .walk program outside the checkout, with the library", check_judge(c, 0, "WALKER\n", "", none), "")
     -- What is not from here stays where it is, and is named: a file that is in no list, one that somebody
     -- changed, and one that the list names by a way round.
     do files.save(concat(mine, "/lib/mine.herb"), "my own")
@@ -935,6 +939,35 @@ func check_installing(c, root, forge):
     why = ""
     if c.ran.1 == 0 or join(rising(check_names(theirs)), " ") != "bin/ bin/herbert" or files.read(concat(theirs, "/bin/herbert")) != "somebody else's": why = "it was changed" end
     do check_tally(c, "a herbert that is somebody else's is left alone", why, "")
+    let theirs_walker = concat(c.work, "/theirs-walker")
+    do check_make_folder(theirs_walker)
+    do check_make_folder(concat(theirs_walker, "/bin"))
+    do files.save(concat(theirs_walker, "/bin/walker"), "somebody else's walker")
+    do check_start(c, ["-C", root, "install", concat("PREFIX=", theirs_walker)])
+    why = ""
+    if c.ran != (0, 2) or join(rising(check_names(theirs_walker)), " ") != "bin/ bin/walker" or files.read(concat(theirs_walker, "/bin/walker")) != "somebody else's walker": why = "it was changed" end
+    do check_tally(c, "a walker that is somebody else's is left alone", why, "")
+    let theirs_wlink = concat(c.work, "/theirs-walker-link")
+    do check_make_folder(theirs_wlink)
+    do check_make_folder(concat(theirs_wlink, "/bin"))
+    do check_link("../other/walker", concat(theirs_wlink, "/bin/walker"))
+    do check_start(c, ["-C", root, "install", concat("PREFIX=", theirs_wlink)])
+    why = ""
+    if c.ran != (0, 2) or join(rising(check_names(theirs_wlink)), " ") != "bin/ bin/walker" or check_leads(concat(theirs_wlink, "/bin/walker")) != "../other/walker": why = "it was changed" end
+    do check_tally(c, "a bin/walker link to another target is left alone", why, "")
+    -- And if somebody puts their own bin/walker beside an installed herbert, neither install nor uninstall touches it.
+    do check_start(c, install)
+    do linux_syscall6(87, buffer_address(linux.cstring(concat(place, "/bin/walker"))), 0, 0, 0, 0, 0)
+    do files.save(concat(place, "/bin/walker"), "foreign walker")
+    for verb in ["install", "uninstall"]:
+        do check_start(c, ["-C", root, verb, concat("PREFIX=", place)])
+        why = ""
+        if c.ran != (0, 2) or files.read(concat(place, "/bin/walker")) != "foreign walker": why = "it touched a foreign bin/walker" end
+        do check_tally(c, concat("a foreign bin/walker beside an installed herbert stops forge ", verb), why, "")
+    end
+    do linux_syscall6(87, buffer_address(linux.cstring(concat(place, "/bin/walker"))), 0, 0, 0, 0, 0)
+    do check_start(c, uninstall)
+    do check_tally(c, "and forge uninstall cleans up once the foreign bin/walker is moved away", check_holds(place, "bin/ lib/", concat(place, "/lib"), ""), "")
     -- An installed herbert whose lib somebody made a link to a folder of theirs.
     let linked = concat(c.work, "/linked")
     for part in ["", "/bin", "/lib", "/lib/herbert", "/own"]: do check_make_folder(concat(linked, part)) end

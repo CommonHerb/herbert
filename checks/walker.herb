@@ -1,0 +1,2247 @@
+-- checks/walker.herb: 100% pure-Herbert verification & RED-first C-01 test suite
+-- for Walker (.walk), Herbert's first sister language (zero Python, zero shell).
+--
+-- Usage:
+--   walker-check                  runs RED-first C-01 bite check + full 102-check suite
+--   walker-check --plant-c01      stand-in mode: runs C-01 battery against planted Dolo
+--                                 tuple-erasure + stale branch env bug; MUST exit 1 (RED)
+
+use child, files, folder, linux, sha256, text
+
+constant lang_name = "walker"
+constant lang_ext = ".walk"
+
+record RunOut:
+    kind: int
+    code: int
+    out: string
+    err: string
+end
+
+record Score:
+    passed: int
+    failed: int
+    work_dir: string
+    walker_bin: string
+    compiler_bin: string
+    herbert_root: string
+    plant_c01: bool
+    seq: int
+end
+
+func die_setup(msg):
+    do stderr_write(concat("walker-check: ", msg, "\n"))
+    do process_exit(2)
+end
+
+func current_dir():
+    let b = linux.bytes(4096)
+    let n = linux_syscall6(79, buffer_address(b), 4096, 0, 0, 0, 0)
+    if n <= 1:
+        return "."
+    end
+    do shorten(b, n - 1)
+    return freeze(b)
+end
+
+func abs_path(path):
+    if path == "" or text.begins(path, "/"):
+        return path
+    end
+    let cwd = current_dir()
+    if path == ".":
+        return cwd
+    end
+    if cwd == "/":
+        return concat("/", path)
+    end
+    return concat(cwd, "/", path)
+end
+
+func folder_of(path):
+    let parts = text.split(path, "/")
+    let leaf = get(parts, count(parts) - 1)
+    let prefix = slice(path, 0, count(path) - count(leaf))
+    if prefix == "": return "." end
+    if prefix == "/": return "/" end
+    return slice(prefix, 0, count(prefix) - 1)
+end
+
+func exe_folder():
+    let room = linux.bytes(4096)
+    let n = linux_syscall6(89, buffer_address(linux.cstring("/proc/self/exe")), buffer_address(room), 4096, 0, 0, 0)
+    if n <= 0 or n >= 4096:
+        return current_dir()
+    end
+    return folder_of(text.of(room, 0, n))
+end
+
+func locate_herbert_root():
+    let ex = abs_path(exe_folder())
+    let cands = [concat(ex, "/.."), current_dir(), ex]
+    for c in cands:
+        if files.there(concat(c, "/tools/walker.herb")) and files.there(concat(c, "/bootstrap/seed/gen1.seed")):
+            return abs_path(c)
+        end
+    end
+    do die_setup("cannot locate herbert checkout root containing tools/walker.herb and bootstrap/seed/gen1.seed")
+    return "."
+end
+
+func next_dir(sc, tag):
+    let idx = sc.seq
+    sc.seq = idx + 1
+    let d = concat(sc.work_dir, "/case-", idx, "-", tag)
+    do files.make_folder(d)
+    return d
+end
+
+func high_fd(fd):
+    if fd > 2: return fd end
+    let up = linux_syscall6(72, fd, 1030, 3, 0, 0, 0)
+    do linux.close(fd)
+    return up
+end
+
+func point_fd(path, flags, number):
+    let fd = linux.open(path, flags, 384)
+    if linux.is_error(fd): return false end
+    if fd != number:
+        do linux_syscall6(33, fd, number, 0, 0, 0, 0)
+        do linux.close(fd)
+    end
+    return true
+end
+
+func run_with_env_entries(c, folder_b, path_b, argv, env_entries, input_b, output_b, errors_b, seconds):
+    let envp = child.new_arguments(count(env_entries))
+    for i, entry in env_entries:
+        do child.put_argument(envp, i, linux.cstring(entry))
+    end
+    if linux.is_error(linux_syscall6(293, buffer_address(c.pipe), 524288, 0, 0, 0, 0)): return (4, 0) end
+    let reader = high_fd(linux.u32(c.pipe, 0))
+    let writer = high_fd(linux.u32(c.pipe, 4))
+    if linux.is_error(reader) or linux.is_error(writer):
+        if not linux.is_error(reader): do linux.close(reader) end
+        if not linux.is_error(writer): do linux.close(writer) end
+        return (4, 0)
+    end
+    let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux.is_error(pid):
+        do linux.close(reader)
+        do linux.close(writer)
+        return (4, 0)
+    end
+    if pid == 0:
+        do buffer_set(c.pipe, 0, 3)
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+        let ready = linux_syscall6(110, 0, 0, 0, 0, 0, 0) == me
+        if ready and buffer_get(folder_b, 0) != 0: ready = not linux.is_error(linux_syscall6(80, buffer_address(folder_b), 0, 0, 0, 0, 0)) end
+        if ready and buffer_get(input_b, 0) != 0: ready = point_fd(input_b, 0, 0) end
+        if ready and buffer_get(input_b, 0) == 0: ready = point_fd(c.null, 0, 0) end
+        if ready and buffer_get(output_b, 0) != 0: ready = point_fd(output_b, 577, 1) end
+        if ready and buffer_get(errors_b, 0) != 0: ready = point_fd(errors_b, 577, 2) end
+        if ready:
+            do linux_syscall6(160, 4, buffer_address(c.core), 0, 0, 0, 0)
+            if seconds > 0: do linux_syscall6(37, linux.timeout(seconds), 0, 0, 0, 0, 0) end
+            do linux_syscall6(59, buffer_address(path_b), buffer_address(argv), buffer_address(envp), 0, 0, 0)
+            do buffer_set(c.pipe, 0, 2)
+        end
+        do linux_syscall6(1, writer, buffer_address(c.pipe), 1, 0, 0, 0)
+        do process_exit(127)
+    end
+    do linux.close(writer)
+    let told = linux_syscall6(0, reader, buffer_address(c.pipe), 1, 0, 0, 0)
+    while told == -4:
+        told = linux_syscall6(0, reader, buffer_address(c.pipe), 1, 0, 0, 0)
+    end
+    do linux.close(reader)
+    let w = linux_syscall6(61, pid, buffer_address(c.status), 0, buffer_address(c.usage), 0, 0)
+    while w == -4:
+        w = linux_syscall6(61, pid, buffer_address(c.status), 0, buffer_address(c.usage), 0, 0)
+    end
+    if linux.is_error(w): return (4, 0) end
+    if told == 1: return (buffer_get(c.pipe, 0), 0) end
+    let st = linux.u32(c.status, 0)
+    if (st & 127) != 0: return (1, (st & 127)) end
+    return (0, ((st >> 8) & 255))
+end
+
+func run_cmd_env(dir, bin_path, args_list, extra_env, stdin_text):
+    let in_file = concat(dir, "/stdin.txt")
+    let out_file = concat(dir, "/stdout.txt")
+    let err_file = concat(dir, "/stderr.txt")
+    do files.save(in_file, stdin_text)
+
+    let c = child.new()
+    let argv = child.new_arguments(count(args_list) + 1)
+    do child.put_argument(argv, 0, linux.cstring(bin_path))
+    for i, a in args_list:
+        do child.put_argument(argv, i + 1, linux.cstring(a))
+    end
+
+    let env_tmp = linux.env(linux.environment(), "TMPDIR")
+    let entries = new_array(string)
+    if env_tmp != "" and text.begins(env_tmp, "/"):
+        do add(entries, concat("TMPDIR=", env_tmp))
+    end
+    for ee in extra_env:
+        do add(entries, ee)
+    end
+
+    let ran = (0, 0)
+    if count(entries) > 0:
+        ran = run_with_env_entries(
+            c,
+            linux.cstring(dir),
+            linux.cstring(bin_path),
+            argv,
+            entries,
+            linux.cstring(in_file),
+            linux.cstring(out_file),
+            linux.cstring(err_file),
+            60
+        )
+    else:
+        ran = child.run(
+            c,
+            linux.cstring(dir),
+            linux.cstring(bin_path),
+            argv,
+            linux.cstring(in_file),
+            linux.cstring(out_file),
+            linux.cstring(err_file),
+            60
+        )
+    end
+    let out_s = ""
+    let err_s = ""
+    if files.there(out_file): out_s = files.read(out_file) end
+    if files.there(err_file): err_s = files.read(err_file) end
+    return RunOut(ran.0, ran.1, out_s, err_s)
+end
+
+func run_cmd(dir, bin_path, args_list, stdin_text):
+    return run_cmd_env(dir, bin_path, args_list, new_array(string), stdin_text)
+end
+
+func run_walker(sc, verb, plant, walk_source, file_leaf, stdin_text):
+    let d = next_dir(sc, verb)
+    let walk_file = concat(d, "/", file_leaf)
+    do files.save(walk_file, walk_source)
+    let args = [verb]
+    if plant:
+        do add(args, "--plant-c01")
+    end
+    do add(args, walk_file)
+    return (walk_file, run_cmd(d, sc.walker_bin, args, stdin_text))
+end
+
+-- Multi-file helper: `file_pairs` is `[leaf0, content0, leaf1, content1, ...]`; last leaf is entry.
+func run_walker_multi(sc, verb, file_pairs, extra_args, stdin_text):
+    let d = next_dir(sc, concat("multi-", verb))
+    let entry_path = ""
+    let idx = 0
+    while idx + 1 < count(file_pairs):
+        let p = concat(d, "/", get(file_pairs, idx))
+        do files.save(p, get(file_pairs, idx + 1))
+        entry_path = p
+        idx = idx + 2
+    end
+    let args = [verb, entry_path]
+    for ea in extra_args:
+        do add(args, ea)
+    end
+    return (d, entry_path, run_cmd(d, sc.walker_bin, args, stdin_text))
+end
+
+func pass_case(sc, name):
+    sc.passed = sc.passed + 1
+    do print("  PASS  ", name)
+end
+
+func fail_case(sc, name, detail):
+    sc.failed = sc.failed + 1
+    do print("  RED   ", name, " — ", detail)
+end
+
+func expect_run_ok(sc, name, plant, file_leaf, walk_src, stdin_text, expected_out):
+    let res = run_walker(sc, "run", plant, walk_src, file_leaf, stdin_text)
+    let r = res.1
+    if r.kind != 0 or r.code != 0:
+        do fail_case(sc, name, concat("expected exit 0, got kind=", r.kind, " status=", r.code, " stderr=", linux.one_line(r.err)))
+        return
+    end
+    if r.out != expected_out:
+        do fail_case(sc, name, concat("stdout mismatch: expected ", text.quoted(expected_out), ", got ", text.quoted(r.out)))
+        return
+    end
+    do pass_case(sc, name)
+end
+
+func expect_refused_at(sc, name, plant, file_leaf, walk_src, expected_line, expected_phrase):
+    let res = run_walker(sc, "run", plant, walk_src, file_leaf, "")
+    let walk_path = res.0
+    let r = res.1
+    let want_loc = concat(walk_path, ":", expected_line, ":")
+    if r.kind == 0 and r.code == 0:
+        do fail_case(sc, name, concat("SILENT MISCOMPILE / UNCAUGHT ERROR: expected refusal at ", file_leaf, ":", expected_line, ", but exited 0 with stdout=", text.quoted(r.out)))
+        return
+    end
+    if not has(r.err, want_loc):
+        do fail_case(sc, name, concat("wrong diagnostic location: expected ", text.quoted(want_loc), " in stderr=", linux.one_line(r.err)))
+        return
+    end
+    if expected_phrase != "" and not has(r.err, expected_phrase):
+        do fail_case(sc, name, concat("missing diagnostic phrase ", text.quoted(expected_phrase), " in stderr=", linux.one_line(r.err)))
+        return
+    end
+    do pass_case(sc, name)
+end
+
+func expect_runtime_stop(sc, name, file_leaf, walk_src, stdin_text, expected_err_sub):
+    let res = run_walker(sc, "run", false, walk_src, file_leaf, stdin_text)
+    let r = res.1
+    if r.kind != 0 or r.code == 0:
+        do fail_case(sc, name, concat("expected runtime stop (exit 1), got status=", r.code, " stdout=", text.quoted(r.out)))
+        return
+    end
+    if not has(r.err, expected_err_sub):
+        do fail_case(sc, name, concat("expected ", text.quoted(expected_err_sub), " in stderr=", linux.one_line(r.err)))
+        return
+    end
+    do pass_case(sc, name)
+end
+
+-- ---------------------------------------------------------------------------
+-- Canonical C-01 Source (Nominal 30, Dolo Bug Emits 20)
+-- ---------------------------------------------------------------------------
+
+func c01_then_source():
+    return join([
+        "record A:",
+        "    x: int",
+        "    y: int",
+        "end",
+        "record B:",
+        "    y: int",
+        "    x: int",
+        "end",
+        "func main():",
+        "    var r = A(10, 99)",
+        "    if true:",
+        "        r = B(30, 20)",
+        "    end",
+        "    do print(r.y)",
+        "end"
+    ], "\n")
+end
+
+-- ---------------------------------------------------------------------------
+-- Suite 0: Mandatory Automatic RED-First C-01 Harness Bite Verification
+-- ---------------------------------------------------------------------------
+
+func verify_c01_bite_automatically(sc):
+    do print("[0/8] RED-first C-01 harness bite proof (planted Dolo tuple-erasure + stale branch env)")
+    let res = run_walker(sc, "run", true, c01_then_source(), concat("c01_planted", lang_ext), "")
+    let r = res.1
+    if r.kind == 0 and r.code == 0 and r.out == "20\n":
+        do pass_case(sc, "c01-0-bite-witness (planted bug reproduces Dolo nominal 30 -> emitted 20, caught RED)")
+    else:
+        do fail_case(sc, "c01-0-bite-witness", concat("expected planted C-01 to emit '20\\n', got status=", r.code, " out=", text.quoted(r.out), " err=", linux.one_line(r.err)))
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Suite 1: C-01 Branch Soundness, Immutable `let` vs `var`, & Match Locking
+-- ---------------------------------------------------------------------------
+
+func run_c01_and_binding_suite(sc):
+    do print("[1/8] C-01 branch soundness, let/var immutability, & match-subject locking (plant_c01=", sc.plant_c01, ")")
+
+    -- 1. Canonical C-01 then-branch record reassignment (line 12)
+    do expect_refused_at(
+        sc,
+        "c01-1-then-branch-record-reassignment",
+        sc.plant_c01,
+        "c01_then.walk",
+        c01_then_source(),
+        12,
+        "expected 'A'"
+    )
+
+    -- 2. C-01 else-branch record reassignment (line 14)
+    let c01_else = join([
+        "record A:",
+        "    x: int",
+        "    y: int",
+        "end",
+        "record B:",
+        "    y: int",
+        "    x: int",
+        "end",
+        "func main():",
+        "    var r = A(10, 99)",
+        "    if false:",
+        "        r = A(11, 88)",
+        "    else:",
+        "        r = B(30, 20)",
+        "    end",
+        "    do print(r.y)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-2-else-branch-record-reassignment", sc.plant_c01, "c01_else.walk", c01_else, 14, "expected 'A'")
+
+    -- 3. C-01 nested dead-branch reassignment (line 13)
+    let c01_nested = join([
+        "record A:",
+        "    x: int",
+        "    y: int",
+        "end",
+        "record B:",
+        "    y: int",
+        "    x: int",
+        "end",
+        "func main():",
+        "    var r = A(10, 30)",
+        "    if false:",
+        "        if true:",
+        "            r = B(30, 20)",
+        "        end",
+        "    end",
+        "    do print(r.y)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-3-nested-dead-branch-record-reassignment", sc.plant_c01, "c01_nested.walk", c01_nested, 13, "expected 'A'")
+
+    -- 4. C-01 while-loop record reassignment (line 6)
+    let c01_loop = join([
+        "record A(x: int, y: int)",
+        "record B(y: int, x: int)",
+        "func main():",
+        "    var r = A(10, 30)",
+        "    while false:",
+        "        r = B(30, 20)",
+        "    end",
+        "    do print(r.y)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-4-while-loop-record-reassignment", sc.plant_c01, "c01_loop.walk", c01_loop, 6, "expected 'A'")
+
+    if sc.plant_c01:
+        return
+    end
+
+    -- 5. Cross-sum-type reassignment inside branch (line 6)
+    let c01_sum_cross = join([
+        "type Shape = Circle(decimal) | Empty",
+        "type Light = Red | Green",
+        "func main():",
+        "    var s = Circle(2.5)",
+        "    if true:",
+        "        s = Red",
+        "    end",
+        "    do print(1)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-5-cross-sum-branch-reassignment", false, "c01_sum_cross.walk", c01_sum_cross, 6, "expected 'Shape'")
+
+    -- 6. Unguarded field/payload read on sum type without match (line 4)
+    let c01_unguarded = join([
+        "type Pair = First(int, int) | Swapped(int, int)",
+        "func main():",
+        "    let p = Swapped(30, 20)",
+        "    do print(p.y)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-6-unguarded-sum-field-projection", false, "c01_unguarded.walk", c01_unguarded, 4, "use exhaustive 'match'")
+
+    -- 7. Sound branch reassignment across variants of SAME sum type -> live tag gives 30!
+    let c01_valid_sum = join([
+        "type Pair = First(int, int) | Swapped(int, int)",
+        "func read_y(p: Pair) -> int = match p:",
+        "    First(x, y) => y",
+        "    Swapped(y, x) => y",
+        "end",
+        "func main():",
+        "    var p = First(10, 99)",
+        "    if true:",
+        "        p = Swapped(30, 20)",
+        "    end",
+        "    do print(read_y(p))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "c01-7-sound-same-sum-branch-reassignment-yields-30", false, "c01_valid_sum.walk", c01_valid_sum, "", "30\n")
+
+    -- 8. Anti-cf47058 control case (branch-local B + early guard return does not corrupt outer A)
+    let c01_control = join([
+        "record A(x: int, y: int)",
+        "record B(y: int, x: int)",
+        "func helper(flag: bool) -> int:",
+        "    let r = A(10, 30)",
+        "    if flag:",
+        "        let other = B(99, 20)",
+        "        check other.y == 0 else return other.y - 69",
+        "    end",
+        "    return r.y",
+        "end",
+        "func main():",
+        "    do print(helper(false), \" \", helper(true))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "c01-8-anti-cf47058-branch-local-and-early-return", false, "c01_control.walk", c01_control, "", "30 30\n")
+
+    -- 9. Reassigning immutable `let` binding refused (line 3)
+    let immut_let = join([
+        "func main():",
+        "    let price = 10",
+        "    price = 30",
+        "    do print(price)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-9-immutable-let-reassignment-refused", false, "immut_let.walk", immut_let, 3, "declare mutable locals with 'var")
+
+    -- 10. Reassigning immutable parameter refused (line 2)
+    let immut_param = join([
+        "func bump(x: int) -> int:",
+        "    x = x + 1",
+        "    return x",
+        "end",
+        "func main():",
+        "    do print(bump(5))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-10-immutable-parameter-reassignment-refused", false, "immut_param.walk", immut_param, 2, "immutable binding 'x'")
+
+    -- 11. Reassigning immutable `for` loop variable refused (line 3)
+    let immut_for = join([
+        "func main():",
+        "    for i in 0 until 3:",
+        "        i = 9",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-11-immutable-for-var-reassignment-refused", false, "immut_for.walk", immut_for, 3, "immutable binding 'i'")
+
+    -- 12. Mutating field on immutable `let` record refused (line 4)
+    let immut_field = join([
+        "record Box(a: int, b: int)",
+        "func main():",
+        "    let bx = Box(1, 2)",
+        "    bx.a = 9",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-12-field-write-on-immutable-let-refused", false, "immut_field.walk", immut_field, 4, "immutable binding 'bx'")
+
+    -- 13. Direct match-subject mutation inside arm refused (line 6)
+    let lock_direct = join([
+        "type Item = Empty | Number(int)",
+        "func main():",
+        "    var item = Number(30)",
+        "    match item:",
+        "        Number(n) =>",
+        "            item = Empty",
+        "            do print(n)",
+        "        Empty => do print(0)",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-13-match-subject-locked-direct-arm", false, "lock_direct.walk", lock_direct, 6, "locked as a 'match' subject")
+
+    -- 14. Match-subject mutation deep inside nested for + if + inner match refused (line 10)
+    let lock_nested = join([
+        "type Inner = Full(int)",
+        "type Outer = Wrap(Inner) | Blank",
+        "func main():",
+        "    var out_v = Wrap(Full(7))",
+        "    match out_v:",
+        "        Wrap(inn) =>",
+        "            for k in 0 until 2:",
+        "                match inn:",
+        "                    Full(n) =>",
+        "                        if k == 1: out_v = Blank end",
+        "                        do print(n)",
+        "                end",
+        "            end",
+        "        Blank => pass",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "c01-14-match-subject-locked-inside-nested-loop-if-match", false, "lock_nested.walk", lock_nested, 10, "locked as a 'match' subject")
+
+    -- 15. Value-copied int argument in `match Total(n):` is NOT falsely locked!
+    let copied_ok = join([
+        "type Sum = Total(int)",
+        "func main():",
+        "    var n = 1",
+        "    match Total(n):",
+        "        Total(x) => n = x + 1",
+        "    end",
+        "    do print(n)",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "c01-15-copied-arg-in-match-ctor-remains-mutable", false, "copied_ok.walk", copied_ok, "", "2\n")
+end
+
+-- ---------------------------------------------------------------------------
+-- Suite 2: Hybrid Sum-Type Lowering, Recursive Auto-Boxing, & Sound `==`
+-- ---------------------------------------------------------------------------
+
+func run_hybrid_sum_suite(sc):
+    do print("[2/8] Hybrid flat/boxed sum-type lowering, mutual recursion, & sound '=='")
+
+    -- 16. Flat pooled sum types + equality after reassigning from wider to narrower variant (zero leftover slot garbage!)
+    let flat_eq = join([
+        "type Shape = Circle(decimal) | Box(decimal, decimal) | Empty",
+        "func main():",
+        "    var s = Box(2.0, 99.5)",
+        "    s = Circle(2.0)",
+        "    let eq_same = s == Circle(2.0)",
+        "    let eq_diff_tag = Circle(2.0) == Box(2.0, 0.0)",
+        "    let ne_empty = s != Empty",
+        "    do print(eq_same, \" \", eq_diff_tag, \" \", ne_empty)",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "sum-1-flat-pooled-equality-clears-unused-slots", false, "flat_eq.walk", flat_eq, "", "true false true\n")
+
+    -- 17. Direct self-recursive sum type (`Add(Expr, Expr)`) without manual array(...)!
+    let rec_expr = join([
+        "type Expr = Lit(int) | Add(Expr, Expr) | Mul(Expr, Expr) | Neg(Expr) | Tagged(string, Expr)",
+        "func eval(e: Expr) -> int = match e:",
+        "    Lit(n) => n",
+        "    Add(a, b) => eval(a) + eval(b)",
+        "    Mul(a, b) => eval(a) * eval(b)",
+        "    Neg(x) => -eval(x)",
+        "    Tagged(_, sub) => eval(sub)",
+        "end",
+        "func main():",
+        "    let t = Tagged(\"root\", Mul(Add(Lit(10), Neg(Lit(3))), Lit(4)))",
+        "    do print(eval(t))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "sum-2-direct-recursive-sum-auto-boxed", false, "rec_expr.walk", rec_expr, "", "28\n")
+
+    -- 18. Mutually recursive sum types (`Even` <-> `Odd`)
+    let mut_rec = join([
+        "type Even = ENil | ECons(int, Odd)",
+        "type Odd = OCons(int, Even)",
+        "func sum_even(e: Even) -> int = match e:",
+        "    ENil => 0",
+        "    ECons(x, rest) => x + sum_odd(rest)",
+        "end",
+        "func sum_odd(o: Odd) -> int = match o:",
+        "    OCons(x, rest) => x + sum_even(rest)",
+        "end",
+        "func main():",
+        "    let xs = ECons(1, OCons(2, ECons(3, OCons(4, ENil))))",
+        "    do print(sum_even(xs))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "sum-3-mutually-recursive-sum-types", false, "mut_rec.walk", mut_rec, "", "10\n")
+
+    -- 19. Mutually recursive `record` + `type` (`Branch` <-> `RTree`)
+    let rec_and_sum = join([
+        "record Branch(weight: int, child: RTree)",
+        "type RTree = RLeaf(int) | RSub(Branch)",
+        "func total(t: RTree) -> int = match t:",
+        "    RLeaf(n) => n",
+        "    RSub(br) => br.weight + total(br.child)",
+        "end",
+        "func main():",
+        "    let tr = RSub(Branch(10, RSub(Branch(20, RLeaf(5)))))",
+        "    do print(total(tr))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "sum-4-mutually-recursive-record-and-sum", false, "rec_and_sum.walk", rec_and_sum, "", "35\n")
+
+    -- 20. Recursive sum type through tuple payload `TPair((TNode, int))`
+    let tuple_rec = join([
+        "type TNode = TEnd | TPair((TNode, int))",
+        "func walk(n: TNode) -> int = match n:",
+        "    TEnd => 0",
+        "    TPair(p) => p.1 + walk(p.0)",
+        "end",
+        "func main():",
+        "    let c = TPair((TPair((TEnd, 7)), 8))",
+        "    do print(walk(c))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "sum-5-recursive-sum-via-tuple-payload", false, "tuple_rec.walk", tuple_rec, "", "15\n")
+
+    -- 21. Nested sum types inside records, arrays, maps, and tuples
+    let nested_containers = join([
+        "type Opt = Some(int) | None",
+        "record Cell(name: string, val: Opt)",
+        "func unwrap_or(o: Opt, d: int) -> int = match o:",
+        "    Some(v) => v",
+        "    None => d",
+        "end",
+        "func main():",
+        "    let arr = [Cell(\"a\", Some(10)), Cell(\"b\", None)]",
+        "    let mp = [\"k1\": Some(25), \"k2\": None]",
+        "    let tup = (get(arr, 0).val, get(mp, \"k1\"))",
+        "    do print(unwrap_or(tup.0, 0) + unwrap_or(tup.1, 0) + unwrap_or(get(arr, 1).val, 3))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "sum-6-nested-inside-records-arrays-maps-tuples", false, "nested_containers.walk", nested_containers, "", "38\n")
+
+    -- 22. Injective constructor helper naming (`A_B` + `C` vs `A` + `B_C`)
+    let inj_names = join([
+        "type A_B = C(int) | Z1",
+        "type A = B_C(int) | Z2",
+        "func f1(x: A_B) -> int = match x: C(n) => n | Z1 => 0 end",
+        "func f2(x: A) -> int = match x: B_C(n) => n | Z2 => 0 end",
+        "func main():",
+        "    do print(f1(C(11)) + f2(B_C(31)))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "sum-7-injective-helper-hygiene-A_B_C", false, "inj_names.walk", inj_names, "", "42\n")
+
+    -- 23. Refusal: `==` on direct recursive sum type -> clean compile error pointing to `match` helper!
+    let bad_rec_eq = join([
+        "type Expr = Lit(int) | Add(Expr, Expr)",
+        "func main():",
+        "    let a = Add(Lit(1), Lit(2))",
+        "    let b = Add(Lit(1), Lit(2))",
+        "    do print(a == b)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "sum-8-recursive-sum-eq-cleanly-refused", false, "bad_rec_eq.walk", bad_rec_eq, 5, "recursive sum type 'Expr' cannot be compared directly with '=='")
+
+    -- 24. Refusal: `!=` on record containing a recursive sum type -> clean compile error!
+    let bad_holder_eq = join([
+        "type Expr = Lit(int) | Add(Expr, Expr)",
+        "record Holder(e: Expr, tag: int)",
+        "func main():",
+        "    let h1 = Holder(Lit(1), 0)",
+        "    let h2 = Holder(Lit(1), 0)",
+        "    do print(h1 != h2)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "sum-9-record-containing-recursive-sum-eq-refused", false, "bad_holder_eq.walk", bad_holder_eq, 6, "recursive sum type 'Expr'")
+
+    -- 25. Refusal: `==` on non-recursive sum type containing `MaybeExpr(Expr)` or `buffer`
+    let bad_buf_eq = join([
+        "type Packet = Raw(buffer) | Ping",
+        "func main():",
+        "    do print(Ping == Ping)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "sum-10-sum-containing-buffer-eq-refused", false, "bad_buf_eq.walk", bad_buf_eq, 3, "type 'buffer' cannot be compared with '=='")
+
+    -- 26. Refusal: pure-record unboxed self-cycle
+    let bad_rec_cycle = join([
+        "record LoopRec(x: int, next: LoopRec)",
+        "func main():",
+        "    do print(1)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "sum-11-pure-record-unboxed-cycle-refused", false, "bad_rec_cycle.walk", bad_rec_cycle, 1, "contains itself directly")
+
+    -- 27. Refusal: calling sum type name as constructor
+    let bad_sum_call = join([
+        "type Shape = Circle(decimal) | Empty",
+        "func main():",
+        "    let s = Shape(0, 1.0)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "sum-12-sum-type-called-as-constructor-refused", false, "bad_sum_call.walk", bad_sum_call, 3, "is a sum type, not a constructor")
+
+    -- 28. Refusal: 0-arg variant called with `()`
+    let bad_zero_parens = join([
+        "type Shape = Circle(decimal) | Empty",
+        "func main():",
+        "    let s = Empty()",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "sum-13-zero-arg-variant-with-parens-refused", false, "bad_zero_parens.walk", bad_zero_parens, 3, "takes no arguments")
+
+    -- 29. Refusal: constructor arity mismatch
+    let bad_ctor_arity = join([
+        "type Shape = Box(decimal, decimal) | Empty",
+        "func main():",
+        "    let s = Box(2.0)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "sum-14-constructor-arity-mismatch-refused", false, "bad_ctor_arity.walk", bad_ctor_arity, 3, "expects 2 argument(s), got 1")
+
+    -- 30. Refusal: constructor payload type mismatch
+    let bad_ctor_ty = join([
+        "type Shape = Circle(decimal) | Empty",
+        "func main():",
+        "    let s = Circle(\"bad\")",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "sum-15-constructor-payload-type-mismatch", false, "bad_ctor_ty.walk", bad_ctor_ty, 3, "expects 'decimal', got 'string'")
+
+    -- 31. Refusal: mutating immutable pattern binding
+    let immut_pat = join([
+        "type Shape = Circle(decimal) | Empty",
+        "func main():",
+        "    match Circle(3.0):",
+        "        Circle(r) => r = 9.0",
+        "        Empty => pass",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "sum-16-immutable-pattern-binding-refused", false, "immut_pat.walk", immut_pat, 4, "immutable binding 'r'")
+end
+
+-- ---------------------------------------------------------------------------
+-- Suite 3: `= expr` / `= match` Functions, `when` Guards, `else =>`, & Exhaustiveness
+-- ---------------------------------------------------------------------------
+
+func run_match_and_guard_suite(sc):
+    do print("[3/8] '= expr' / '= match' functions, 'when' guards, 'else =>' vs '_ =>', & exhaustiveness")
+
+    -- 32. `when` guards across all 4 match positions (`= match`, `let = match`, `x = match`, statement `match`)
+    let guard_modes = join([
+        "type Score = Pts(int) | Dq",
+        "func tier(s: Score) -> string = match s:",
+        "    Pts(n) when n >= 90 => \"A\"",
+        "    Pts(n) when n >= 75 => \"B\"",
+        "    Pts(_) => \"C\"",
+        "    Dq => \"DQ\"",
+        "end",
+        "func main():",
+        "    let items = [Pts(95), Pts(80), Pts(50), Dq]",
+        "    let b = new_buffer()",
+        "    for it in items:",
+        "        let tag = match it:",
+        "            Pts(n) when n >= 90 => \"gold\"",
+        "            else => \"std\"",
+        "        end",
+        "        var bonus = 0",
+        "        bonus = match it:",
+        "            Pts(n) when n > 85 => 10",
+        "            Pts(n) when n > 70 => 5",
+        "            else => 0",
+        "        end",
+        "        match it:",
+        "            Pts(n) when n == 50 => do extend(b, \"half;\")",
+        "            else => pass",
+        "        end",
+        "        do extend(b, tier(it), \":\", tag, \":\", bonus, \" \")",
+        "    end",
+        "    do print(freeze(b))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "match-1-when-guards-across-all-match-forms", false, "guard_modes.walk", guard_modes, "", "A:gold:10 B:std:5 half;C:std:0 DQ:std:0 \n")
+
+    -- 33. One-line `= expr` functions with inferred & explicit return types
+    let expr_fns = join([
+        "func sq(n: int) -> int = n * n",
+        "func hypot_sq(a: int, b: int) = sq(a) + sq(b)",
+        "func greet(who: string) = concat(\"hi \", who)",
+        "func main():",
+        "    do print(hypot_sq(3, 4), \" \", greet(\"desk\"))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "match-2-one-line-expr-functions", false, "expr_fns.walk", expr_fns, "", "25 hi desk\n")
+
+    -- 34. Refusal: bare `_ =>` wildcard catch-all arm refused with helpful `else =>` hint!
+    let bad_wild = join([
+        "type Light = Red | Yellow | Green",
+        "func label(l: Light) -> string = match l:",
+        "    Red => \"stop\"",
+        "    _ => \"other\"",
+        "end",
+        "func main():",
+        "    do print(label(Green))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-3-bare-underscore-catchall-refused-with-else-hint", false, "bad_wild.walk", bad_wild, 4, "write explicit 'else =>'")
+
+    -- 35. Refusal: non-exhaustive match missing a variant
+    let non_exh = join([
+        "type Shape = Circle(decimal) | Box(decimal, decimal) | Empty",
+        "func area(s: Shape) -> decimal:",
+        "    return match s:",
+        "        Circle(r) => r",
+        "        Box(w, h) => w * h",
+        "    end",
+        "end",
+        "func main():",
+        "    do print(area(Empty))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-4-non-exhaustive-missing-variant-refused", false, "non_exh.walk", non_exh, 3, "missing variant(s) Empty")
+
+    -- 36. Refusal: every variant has `when true` guard and NO unguarded arm or `else =>`!
+    let all_guarded = join([
+        "type Gate = Locked | Open(int)",
+        "func check_g(g: Gate) -> int = match g:",
+        "    Locked when true => 0",
+        "    Open(n) when true => n",
+        "end",
+        "func main():",
+        "    do print(check_g(Locked))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-5-all-when-true-without-unguarded-or-else-refused", false, "all_guarded.walk", all_guarded, 2, "missing unguarded arm")
+
+    -- 37. Refusal: non-bool `when` guard expression
+    let bad_guard_ty = join([
+        "type Gate = Locked | Open(int)",
+        "func check_g(g: Gate) -> int = match g:",
+        "    Open(n) when n + 1 => n",
+        "    else => 0",
+        "end",
+        "func main():",
+        "    do print(check_g(Locked))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-6-non-bool-when-guard-refused", false, "bad_guard_ty.walk", bad_guard_ty, 3, "'when' guard condition must be 'bool'")
+
+    -- 38. Refusal: duplicate unguarded variant arm (or guarded arm after unguarded arm)
+    let dup_arm = join([
+        "type Gate = Locked | Open(int)",
+        "func check_g(g: Gate) -> int = match g:",
+        "    Open(n) => n",
+        "    Open(n) when n > 0 => 99",
+        "    Locked => 0",
+        "end",
+        "func main():",
+        "    do print(check_g(Locked))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-7-guarded-arm-after-unguarded-same-variant-refused", false, "dup_arm.walk", dup_arm, 4, "already covered by an earlier unguarded arm")
+
+    -- 39. Refusal: unreachable arm after `else =>`
+    let after_else = join([
+        "type Light = Red | Yellow | Green",
+        "func f(l: Light) -> int = match l:",
+        "    Red => 1",
+        "    else => 0",
+        "    Green => 2",
+        "end",
+        "func main():",
+        "    do print(f(Red))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-8-unreachable-arm-after-else-refused", false, "after_else.walk", after_else, 5, "unreachable match arm after 'else =>'")
+
+    -- 40. Refusal: redundant `else =>` when all variants are already covered unconditionally
+    let red_else = join([
+        "type Coin = Heads | Tails",
+        "func flip(c: Coin) -> int = match c:",
+        "    Heads => 1",
+        "    Tails => 2",
+        "    else => 3",
+        "end",
+        "func main():",
+        "    do print(flip(Heads))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-9-redundant-else-after-full-coverage-refused", false, "red_else.walk", red_else, 5, "redundant 'else =>'")
+
+    -- 41. Refusal: wrong payload binding arity in pattern
+    let bad_arity = join([
+        "type Shape = Box(decimal, decimal) | Empty",
+        "func area(s: Shape) -> decimal = match s:",
+        "    Box(w) => w",
+        "    Empty => 0.0",
+        "end",
+        "func main():",
+        "    do print(area(Empty))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-10-wrong-pattern-arity-refused", false, "bad_arity.walk", bad_arity, 3, "2 payload field(s), but pattern binds 1")
+
+    -- 42. Refusal: duplicate binding name inside pattern `Box(w, w)`
+    let dup_pat_var = join([
+        "type Shape = Box(decimal, decimal) | Empty",
+        "func area(s: Shape) -> decimal = match s:",
+        "    Box(w, w) => w",
+        "    Empty => 0.0",
+        "end",
+        "func main():",
+        "    do print(area(Empty))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-11-duplicate-pattern-binding-name-refused", false, "dup_pat_var.walk", dup_pat_var, 3, "duplicate payload binding 'w'")
+
+    -- 43. Refusal: pattern binding shadows outer local variable
+    let shadow_pat = join([
+        "type Shape = Circle(decimal) | Empty",
+        "func main():",
+        "    let r = 5.0",
+        "    match Circle(2.0):",
+        "        Circle(r) => do print(r)",
+        "        Empty => pass",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-12-pattern-binding-shadowing-outer-local-refused", false, "shadow_pat.walk", shadow_pat, 5, "already has a value in this scope")
+
+    -- 44. Refusal: foreign variant from a different sum type
+    let foreign_var = join([
+        "type A = One(int)",
+        "type B = Two(int)",
+        "func f(x: A) -> int = match x:",
+        "    Two(n) => n",
+        "end",
+        "func main():",
+        "    do print(f(One(1)))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-13-foreign-variant-in-match-refused", false, "foreign_var.walk", foreign_var, 4, "belongs to sum type 'B', expected 'A'")
+
+    -- 45. Refusal: declared `-> string` function returning `int` in arm
+    let bad_ret_ann = join([
+        "type Item = Num(int) | Blank",
+        "func show_it(x: Item) -> string = match x:",
+        "    Num(n) => n",
+        "    Blank => \"\"",
+        "end",
+        "func main():",
+        "    do print(show_it(Blank))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "match-14-return-type-annotation-mismatch-refused", false, "bad_ret_ann.walk", bad_ret_ann, 3, "expected 'string'")
+end
+
+-- ---------------------------------------------------------------------------
+-- Suite 4: Pipelines `|>`, `check ... else`, Function Values, & Herbert Superset
+-- ---------------------------------------------------------------------------
+
+func run_pipe_guard_fnval_suite(sc):
+    do print("[4/8] Pipelines (|>), 'check ... else', first-class function values, & Herbert superset")
+
+    -- 46. Pipelines (module/variant/value + `do (x |> log())` + bare `x |> print()` + stage eval order)
+    let pipe_all = join([
+        "use text",
+        "type Tag = Badge(string)",
+        "func mark(b: buffer, n: int) -> int:",
+        "    do extend(b, n, \",\")",
+        "    return n",
+        "end",
+        "func sub(x: int, y: int) -> int = x - y",
+        "func emit_buf(s: string, b: buffer):",
+        "    do extend(b, s, \";\")",
+        "end",
+        "func unwrap(t: Tag) -> string = match t: Badge(s) => s end",
+        "func main():",
+        "    let log = new_buffer()",
+        "    let diff = mark(log, 30) |> sub(mark(log, 20))",
+        "    let badge = \"  news  \" |> text.trim |> text.upper() |> Badge() |> unwrap()",
+        "    do (badge |> emit_buf(log))",
+        "    concat(freeze(log), diff) |> print()",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "pg-1-pipelines-eval-order-and-terminal-void-forms", false, "pipe_all.walk", pipe_all, "", "30,20,NEWS;10\n")
+
+    -- 47. `check ... else` with return value, void return, break, continue
+    let chk_pos = join([
+        "func clamp_pos(n: int) -> int:",
+        "    check n >= 0 else return -1",
+        "    return n + 10",
+        "end",
+        "func record_word(b: buffer, w: string):",
+        "    check w != \"skip\" else return",
+        "    do extend(b, w, \";\")",
+        "end",
+        "func main():",
+        "    let b = new_buffer()",
+        "    for w in [\"a\", \"\", \"skip\", \"b\", \"halt\", \"c\"]:",
+        "        check w != \"halt\" else break",
+        "        check w != \"\" else continue",
+        "        do record_word(b, w)",
+        "    end",
+        "    do print(clamp_pos(5), \" \", clamp_pos(-2), \" \", freeze(b))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "pg-2-check-else-return-break-continue", false, "chk_pos.walk", chk_pos, "", "15 -1 a;b;\n")
+
+    -- 48. `check ... else stop(...)` runtime halt
+    let chk_stop = join([
+        "func validate(n: int) -> int:",
+        "    check n > 0 else stop(\"must be positive, got \", n)",
+        "    return n * 2",
+        "end",
+        "func main():",
+        "    do print(validate(0))",
+        "end"
+    ], "\n")
+    do expect_runtime_stop(sc, "pg-3-check-else-stop-runtime-halt", "chk_stop.walk", chk_stop, "", "must be positive, got 0")
+
+    -- 49. First-class Herbert function values (`4f1e4b3`): bare func, `mod.func`, tuple carry, `let`, return, pipe!
+    let fn_vals = join([
+        "use text",
+        "func twice(n: int) -> int = n * 2",
+        "func apply1(fn, x):",
+        "    return x |> fn()",
+        "end",
+        "func pick_double():",
+        "    return twice",
+        "end",
+        "func shorter(a: string, b: string) -> bool = count(a) < count(b)",
+        "func sort_words(items: array(string), before):",
+        "    for i in 1 until count(items):",
+        "        let cur = get(items, i)",
+        "        var j = i",
+        "        while j > 0 and before(cur, get(items, j - 1)):",
+        "            do set(items, j, get(items, j - 1))",
+        "            j = j - 1",
+        "        end",
+        "        do set(items, j, cur)",
+        "    end",
+        "end",
+        "func main():",
+        "    let f = pick_double()",
+        "    let pair = (text.trim, 21)",
+        "    let trimmer, num = pair",
+        "    let words = [\"weather\", \"on\", \"desk\"]",
+        "    do sort_words(words, shorter)",
+        "    do print(f(num), \" \", apply1(trimmer, \"  clean  \"), \" \", join(words, \",\"))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "pg-4-first-class-function-values-and-higher-order-calls", false, "fn_vals.walk", fn_vals, "", "42 clean on,desk,weather\n")
+
+    -- 50. Full Herbert superset: decimal, buffer, map `for k, v`, nested tuples `t.1.0`, bitwise, INT64_MIN, sha256!
+    let superset = join([
+        "use sha256, text",
+        "func main():",
+        "    let min_i = -9223372036854775808",
+        "    let bits = ((5 << 2) | 3) & 15",
+        "    let nested = (10, (\"ok\", 3.5))",
+        "    let mp = [\"a\": 2, \"b\": 5]",
+        "    var sum_v = 0",
+        "    for k, v in mp:",
+        "        if k != \"\": sum_v = sum_v + v end",
+        "    end",
+        "    let buf = new_buffer()",
+        "    do extend(buf, \"abc\")",
+        "    let st = sha256.new()",
+        "    do sha256.of(st, buf, 0, buffer_length(buf))",
+        "    let digest = slice(sha256.hex(st), 0, 8)",
+        "    do print(min_i < 0, \" \", bits, \" \", nested.1.0, \" \", places(nested.1.1 * 2, 1), \" \", sum_v, \" \", digest)",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "pg-5-full-herbert-superset-types-bitwise-int64min-sha256", false, "superset.walk", superset, "", "true 7 ok 7.0 7 ba7816bf\n")
+
+    -- 51. Refusal: void call in middle of pipeline (`10 |> print() |> count()`)
+    let void_mid_pipe = join([
+        "func main():",
+        "    let n = 10 |> print() |> count()",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-6-void-call-in-middle-of-pipeline-refused", false, "void_mid_pipe.walk", void_mid_pipe, 2, "produces no value (void)")
+
+    -- 52. Refusal: bare value-producing pipeline standing as statement (`10 |> sq()`)
+    let val_stmt_pipe = join([
+        "func sq(n: int) -> int = n * n",
+        "func main():",
+        "    10 |> sq()",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-7-unused-value-pipeline-statement-refused", false, "val_stmt_pipe.walk", val_stmt_pipe, 3, "produces a value of type 'int'")
+
+    -- 53. Refusal: plain call without `do`
+    let no_do_call = join([
+        "func main():",
+        "    print(42)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-8-plain-call-without-do-refused", false, "no_do_call.walk", no_do_call, 2, "needs 'do' in front")
+
+    -- 54. Refusal: non-diverging call in `check ... else`
+    let bad_chk = join([
+        "func main():",
+        "    let x = 5",
+        "    check x > 0 else print(\"falls through\")",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-9-non-diverging-check-else-action-refused", false, "bad_chk.walk", bad_chk, 3, "must terminate execution")
+
+    -- 55. Refusal: `check ... else continue` outside loop
+    let bad_loop_chk = join([
+        "func main():",
+        "    let x = 5",
+        "    check x > 0 else continue",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-10-check-continue-outside-loop-refused", false, "bad_loop_chk.walk", bad_loop_chk, 3, "inside a loop")
+
+    -- 56. Refusal: invalid pipeline RHS (`x |> 42`)
+    let bad_pipe_rhs = join([
+        "func main():",
+        "    let y = 10 |> 42",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-11-invalid-pipeline-rhs-refused", false, "bad_pipe_rhs.walk", bad_pipe_rhs, 2, "right side of '|>'")
+
+    -- 57. Refusal: reserved `__` identifier prefix
+    let bad_dunder = join([
+        "func main():",
+        "    let __tag = 1",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-12-reserved-dunder-identifier-refused", false, "bad_dunder.walk", bad_dunder, 2, "starting with '__' are reserved")
+
+    -- 58. Refusal: glued `--` minus signs without space (`30 --20`)
+    let bad_glued_minus = join([
+        "func main():",
+        "    let price = 30 --20",
+        "    do print(price)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-13-glued-double-minus-refused", false, "bad_glued_minus.walk", bad_glued_minus, 2, "space on each side of '--'")
+
+    -- 59. Refusal: block-local variable does not escape `if` block
+    let local_escape = join([
+        "func main():",
+        "    if true:",
+        "        let inner_n = 4",
+        "    end",
+        "    do print(inner_n)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-14-block-local-does-not-escape", false, "local_escape.walk", local_escape, 5, "unknown variable")
+
+    -- 60. Refusal: function with value return path missing return at end
+    let missing_ret = join([
+        "func maybe_num(flag: bool) -> int:",
+        "    if flag:",
+        "        return 7",
+        "    end",
+        "end",
+        "func main():",
+        "    do print(maybe_num(true))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "pg-15-missing-return-path-refused", false, "missing_ret.walk", missing_ret, 1, "every execution path must return")
+end
+
+-- ---------------------------------------------------------------------------
+-- Suite 5: Multi-File `.walk` `use` Modules, Hardened Driver, & Stage-2 Remap
+-- ---------------------------------------------------------------------------
+
+func run_multifile_and_driver_suite(sc):
+    do print("[5/8] Multi-file '.walk' modules, cycle detection, Stage-2 multi-file remap, & hardened driver")
+
+    -- 61. Multi-file `.walk` qualified `use` (flat + recursive sum types, records, constants, pipes, function values!)
+    let mod_tok = join([
+        "use text",
+        "constant max_len = 8",
+        "record Span(line: int, col: int)",
+        "type Tok = Word(string) | Num(int) | Eof",
+        "type Ast = Val(int) | Sum(Ast, Ast)",
+        "func cap(s: string) -> string = s |> text.trim() |> text.first(max_len) |> text.upper()",
+        "func eval_ast(a: Ast) -> int = match a:",
+        "    Val(n) => n",
+        "    Sum(l, r) => eval_ast(l) + eval_ast(r)",
+        "end"
+    ], "\n")
+    let mod_app = join([
+        "use text, tok",
+        "func apply_str(fn, s: string) -> string = fn(s)",
+        "func score_tok(t: tok.Tok) -> string = match t:",
+        "    tok.Word(w) => apply_str(tok.cap, w)",
+        "    Num(n) when n > 10 => concat(\"BIG:\", n)",
+        "    Num(n) => show(n)",
+        "    Eof => \"END\"",
+        "end",
+        "func main():",
+        "    let sp = tok.Span(3, 9)",
+        "    let t1 = \"  headlines_today  \" |> tok.Word()",
+        "    let t2 = tok.Num(15)",
+        "    let t3 = tok.Eof",
+        "    let tree = tok.Sum(tok.Val(12), tok.Val(30))",
+        "    do print(score_tok(t1), \" \", score_tok(t2), \" \", score_tok(t3), \" \", tok.eval_ast(tree), \" \", sp.col)",
+        "end"
+    ], "\n")
+    let m1 = run_walker_multi(sc, "run", ["tok.walk", mod_tok, "app.walk", mod_app], new_array(string), "")
+    if m1.2.kind == 0 and m1.2.code == 0 and m1.2.out == "HEADLINE BIG:15 END 42 9\n":
+        do pass_case(sc, "mf-1-qualified-walk-imports-flat-and-recursive-sums-and-fnval")
+    else:
+        do fail_case(sc, "mf-1-qualified-walk-imports-flat-and-recursive-sums-and-fnval", concat("code=", m1.2.code, " out=", text.quoted(m1.2.out), " err=", linux.one_line(m1.2.err)))
+    end
+
+    -- 62. Multi-file selective `use ... from` + same-named sum types across 2 `.walk` modules without collision!
+    let mod_alpha = join([
+        "constant base_n = 100",
+        "record PairRec(a: int, b: int)",
+        "type Item = Boxed(int) | EmptyItem",
+        "func unpack(it: Item) -> int = match it:",
+        "    Boxed(v) => v + base_n",
+        "    EmptyItem => 0",
+        "end"
+    ], "\n")
+    let mod_beta = join([
+        "type Item = Other(string)",
+        "func tag(it: Item) -> string = match it: Other(s) => s end"
+    ], "\n")
+    let mod_from_app = join([
+        "use Item, Boxed, EmptyItem, PairRec, base_n, unpack from alpha",
+        "use beta",
+        "func wrap_twice(n: int) -> array(Item):",
+        "    let xs = new_array(Item)",
+        "    do add(xs, Boxed(n))",
+        "    do add(xs, EmptyItem)",
+        "    return xs",
+        "end",
+        "func main():",
+        "    let pr = PairRec(4, 5)",
+        "    let xs = wrap_twice(pr.a + pr.b)",
+        "    let b_it = beta.Other(\"ok\")",
+        "    do print(unpack(get(xs, 0)), \" \", unpack(get(xs, 1)), \" \", base_n, \" \", beta.tag(b_it))",
+        "end"
+    ], "\n")
+    let m2 = run_walker_multi(sc, "run", ["alpha.walk", mod_alpha, "beta.walk", mod_beta, "main_from.walk", mod_from_app], new_array(string), "")
+    if m2.2.kind == 0 and m2.2.code == 0 and m2.2.out == "109 0 100 ok\n":
+        do pass_case(sc, "mf-2-selective-use-from-and-same-name-sum-hygiene")
+    else:
+        do fail_case(sc, "mf-2-selective-use-from-and-same-name-sum-hygiene", concat("code=", m2.2.code, " out=", text.quoted(m2.2.out), " err=", linux.one_line(m2.2.err)))
+    end
+
+    -- 63. Diamond `.walk` dependency (`app -> left_m, right_m` and both `-> shared_m`, passing `shared_m.Val` across!)
+    let mod_shared = join([
+        "type Packet = NumP(int) | NilP"
+    ], "\n")
+    let mod_left = join([
+        "use shared_m",
+        "func produce(n: int) -> shared_m.Packet = shared_m.NumP(n * 3)"
+    ], "\n")
+    let mod_right = join([
+        "use shared_m",
+        "func consume(p: shared_m.Packet) -> int = match p:",
+        "    NumP(v) => v + 1",
+        "    NilP => 0",
+        "end"
+    ], "\n")
+    let mod_diamond = join([
+        "use left_m, right_m",
+        "func main():",
+        "    let pkt = left_m.produce(7)",
+        "    do print(right_m.consume(pkt))",
+        "end"
+    ], "\n")
+    let m3 = run_walker_multi(sc, "run", ["shared_m.walk", mod_shared, "left_m.walk", mod_left, "right_m.walk", mod_right, "diamond.walk", mod_diamond], new_array(string), "")
+    if m3.2.kind == 0 and m3.2.code == 0 and m3.2.out == "22\n":
+        do pass_case(sc, "mf-3-diamond-walk-module-dependency-type-identity")
+    else:
+        do fail_case(sc, "mf-3-diamond-walk-module-dependency-type-identity", concat("code=", m3.2.code, " out=", text.quoted(m3.2.out), " err=", linux.one_line(m3.2.err)))
+    end
+
+    -- 64. Local `.herb` helper module imported alongside `.walk` module (`.walk` prioritized first, fallback to local `.herb`!)
+    let local_herb = join([
+        "func triple(n):",
+        "    return n * 3",
+        "end"
+    ], "\n")
+    let mix_app = join([
+        "use hmath",
+        "func main():",
+        "    do print(14 |> hmath.triple())",
+        "end"
+    ], "\n")
+    let m4 = run_walker_multi(sc, "run", ["hmath.herb", local_herb, "mix_app.walk", mix_app], new_array(string), "")
+    if m4.2.kind == 0 and m4.2.code == 0 and m4.2.out == "42\n":
+        do pass_case(sc, "mf-4-fallback-to-local-herb-module")
+    else:
+        do fail_case(sc, "mf-4-fallback-to-local-herb-module", concat("code=", m4.2.code, " out=", text.quoted(m4.2.out), " err=", linux.one_line(m4.2.err)))
+    end
+
+    -- 65. Refusal: circular `.walk` module import (`cyc_a -> cyc_b -> cyc_a`)
+    let cyc_a = "use cyc_b\nfunc fa() -> int = 1\n"
+    let cyc_b = "use cyc_a\nfunc fb() -> int = 2\nfunc main():\n    do print(1)\nend\n"
+    let m5 = run_walker_multi(sc, "run", ["cyc_a.walk", cyc_a, "cyc_b.walk", cyc_b], new_array(string), "")
+    if m5.2.code != 0 and has(m5.2.err, "cyc_a.walk:1:") and has(m5.2.err, "circular .walk module import"):
+        do pass_case(sc, "mf-5-circular-walk-module-import-refused")
+    else:
+        do fail_case(sc, "mf-5-circular-walk-module-import-refused", concat("code=", m5.2.code, " err=", linux.one_line(m5.2.err)))
+    end
+
+    -- 66. Refusal: importing nonexistent symbol via `use Missing from alpha`
+    let bad_from = "use NotThere from alpha\nfunc main():\n    do print(1)\nend\n"
+    let m6 = run_walker_multi(sc, "run", ["alpha.walk", mod_alpha, "bad_from.walk", bad_from], new_array(string), "")
+    if m6.2.code != 0 and has(m6.2.err, "bad_from.walk:1:") and has(m6.2.err, "no exported symbol 'NotThere'"):
+        do pass_case(sc, "mf-6-unknown-imported-symbol-refused")
+    else:
+        do fail_case(sc, "mf-6-unknown-imported-symbol-refused", concat("code=", m6.2.code, " err=", linux.one_line(m6.2.err)))
+    end
+
+    -- 67. Refusal: missing module in `use`
+    let bad_mod = "use no_such_unit_xyz\nfunc main():\n    do print(1)\nend\n"
+    do expect_refused_at(sc, "mf-7-missing-module-in-use-refused", false, "bad_mod.walk", bad_mod, 1, "cannot find module 'no_such_unit_xyz'")
+
+    -- 68. Multi-file Stage-2 Herbert error remapping across TWO `.walk` files with shifted sum-type lines!
+    let s2_helper = join([
+        "type PadA = P1(int) | P2(string) | P3",
+        "-- PadA expands to ~22 Herbert lines above bad_measure, shifting line numbers!",
+        "func bad_measure(x) = x |> count()"
+    ], "\n")
+    let s2_main = join([
+        "use s2_helper",
+        "type PadB = Q1(decimal) | Q2(int, int) | Q3",
+        "-- PadB ALSO expands to ~22 Herbert lines above main!",
+        "func main():",
+        "    do print(42 |> s2_helper.bad_measure())",
+        "end"
+    ], "\n")
+    let d_s2 = next_dir(sc, "multi-stage2-remap")
+    let p_hlp = concat(d_s2, "/s2_helper.walk")
+    let p_mn = concat(d_s2, "/s2_main.walk")
+    let p_unbuilt = concat(d_s2, "/should_not_exist")
+    do files.save(p_hlp, s2_helper)
+    do files.save(p_mn, s2_main)
+    let r_s2 = run_cmd(d_s2, sc.walker_bin, ["build", p_mn, "to", p_unbuilt], "")
+    let want_call_loc = concat(p_mn, ":5:")
+    let want_body_loc = concat(p_hlp, ":3:")
+    if r_s2.code != 0 and has(r_s2.err, want_call_loc) and has(r_s2.err, want_body_loc) and not has(r_s2.err, "__walk_part_") and not files.there(p_unbuilt):
+        do pass_case(sc, "mf-8-multi-file-stage2-herbert-trace-remaps-both-walk-files-and-lines")
+    else:
+        do fail_case(sc, "mf-8-multi-file-stage2-herbert-trace-remaps-both-walk-files-and-lines", concat("code=", r_s2.code, " unbuilt_exists=", files.there(p_unbuilt), " err=", linux.one_line(r_s2.err)))
+    end
+
+    -- 69. CLI modes: `emit`, `check`, `build FILE to OUT`, `run FILE ARGS...`, and occupied output preservation!
+    let cli_prog = join([
+        "use program",
+        "type Token = Num(int) | Add",
+        "func eval_tok(t: Token) -> int = match t:",
+        "    Num(n) => ((n << 1) + 1) & 255",
+        "    Add => 1",
+        "end",
+        "func main():",
+        "    let args = program.arguments()",
+        "    let extra = get(args, 0, \"none\")",
+        "    do print(5 |> Num() |> eval_tok(), \":\", extra)",
+        "end"
+    ], "\n")
+    let d_cli = next_dir(sc, "cli-contract")
+    let cli_walk = concat(d_cli, "/cli_modes.walk")
+    let cli_bin = concat(d_cli, "/cli_modes_bin")
+    let kept_file = concat(d_cli, "/kept.txt")
+    do files.save(cli_walk, cli_prog)
+    do files.save(kept_file, "keep me untouched")
+
+    let r_emit = run_cmd(d_cli, sc.walker_bin, ["emit", cli_walk], "")
+    let r_chk = run_cmd(d_cli, sc.walker_bin, ["check", cli_walk], "")
+    let r_bld = run_cmd(d_cli, sc.walker_bin, ["build", cli_walk, "to", cli_bin], "")
+    let r_rebld = run_cmd(d_cli, sc.walker_bin, ["build", cli_walk, cli_bin], "")
+    let r_exe = run_cmd(d_cli, cli_bin, ["arg_ok"], "")
+    let r_run_args = run_cmd(d_cli, sc.walker_bin, ["run", cli_walk, "via_execveat"], "")
+    let r_kept = run_cmd(d_cli, sc.walker_bin, ["build", cli_walk, "to", kept_file], "")
+
+    if r_emit.code == 0 and has(r_emit.out, "record Token:") and r_chk.code == 0 and r_bld.code == 0 and r_rebld.code == 0 and r_exe.code == 0 and r_exe.out == "11:arg_ok\n" and r_run_args.code == 0 and r_run_args.out == "11:via_execveat\n" and r_kept.code != 0 and files.read(kept_file) == "keep me untouched":
+        do pass_case(sc, "mf-9-cli-emit-check-build-execveat-args-and-occupied-output-protection")
+    else:
+        do fail_case(sc, "mf-9-cli-emit-check-build-execveat-args-and-occupied-output-protection", concat("emit=", r_emit.code, " chk=", r_chk.code, " bld=", r_bld.code, " rebld=", r_rebld.code, " exe=", text.quoted(r_exe.out), " run=", text.quoted(r_run_args.out), " kept_code=", r_kept.code))
+    end
+
+    -- 70. Hardened seed SHA-256 verification refuses tampered seed before running!
+    let d_sha = next_dir(sc, "tampered-seed")
+    let fake_root = concat(d_sha, "/fake_herbert")
+    do files.make_folder(fake_root)
+    do files.make_folder(concat(fake_root, "/bootstrap"))
+    do files.make_folder(concat(fake_root, "/bootstrap/seed"))
+    do files.save(concat(fake_root, "/bootstrap/seed/gen1.seed"), "not-a-valid-seed")
+    do files.save(concat(fake_root, "/bootstrap/seed/gen1.seed.sha256"), "0000000000000000000000000000000000000000000000000000000000000000  gen1.seed\n")
+    let tiny_walk = concat(d_sha, "/tiny.walk")
+    do files.save(tiny_walk, "func main():\n    do print(1)\nend\n")
+    let r_tamper = run_cmd(d_sha, sc.walker_bin, ["check", "--herbert", fake_root, tiny_walk], "")
+    if r_tamper.code != 0 and has(r_tamper.err, "seed checksum mismatch"):
+        do pass_case(sc, "mf-10-tampered-seed-sha256-refused-closed")
+    else:
+        do fail_case(sc, "mf-10-tampered-seed-sha256-refused-closed", concat("code=", r_tamper.code, " err=", linux.one_line(r_tamper.err)))
+    end
+
+    -- 71. Auto-locates Herbert root from outside temp folder WITHOUT `--herbert` + cross-module `==` checks!
+    let auto_mod = join([
+        "type Flat = F1(int) | F2(string)",
+        "type RTree = RLeaf(int) | RNode(RTree, RTree)"
+    ], "\n")
+    let auto_ok = join([
+        "use auto_mod",
+        "func main():",
+        "    do print(auto_mod.F1(7) == auto_mod.F1(7), \" \", auto_mod.F1(7) == auto_mod.F2(\"7\"))",
+        "end"
+    ], "\n")
+    let auto_bad_eq = join([
+        "use auto_mod",
+        "func main():",
+        "    do print(auto_mod.RLeaf(1) == auto_mod.RLeaf(1))",
+        "end"
+    ], "\n")
+    let d_auto = next_dir(sc, "outside-cwd-no-flag")
+    do files.save(concat(d_auto, "/auto_mod.walk"), auto_mod)
+    do files.save(concat(d_auto, "/auto_ok.walk"), auto_ok)
+    do files.save(concat(d_auto, "/auto_bad_eq.walk"), auto_bad_eq)
+    let r_auto_ok = run_cmd(d_auto, sc.walker_bin, ["run", "auto_ok.walk"], "")
+    let r_auto_bad = run_cmd(d_auto, sc.walker_bin, ["check", "auto_bad_eq.walk"], "")
+    if r_auto_ok.code == 0 and r_auto_ok.out == "true false\n" and r_auto_bad.code != 0 and has(r_auto_bad.err, "auto_bad_eq.walk:3:") and has(r_auto_bad.err, "recursive sum type 'auto_mod.RTree'"):
+        do pass_case(sc, "mf-11-outside-cwd-without-herbert-flag-and-cross-module-eq-rules")
+    else:
+        do fail_case(sc, "mf-11-outside-cwd-without-herbert-flag-and-cross-module-eq-rules", concat("ok_code=", r_auto_ok.code, " ok_out=", text.quoted(r_auto_ok.out), " bad_code=", r_auto_bad.code, " bad_err=", linux.one_line(r_auto_bad.err)))
+    end
+
+    -- 72. Variant-shadowing local variable & field-matched record mutation refused!
+    let var_shadow = join([
+        "type Flag = Ready | Busy",
+        "func main():",
+        "    let Ready = 123",
+        "    do print(Ready)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "mf-12-local-shadowing-variant-name-refused", false, "var_shadow.walk", var_shadow, 3, "is a sum-type variant")
+
+    let field_lock = join([
+        "type Flag = Ready(int) | Busy",
+        "record Holder(f: Flag, count: int)",
+        "func main():",
+        "    var h = Holder(Ready(5), 0)",
+        "    match h.f:",
+        "        Ready(n) => h.f = Busy",
+        "        Busy => pass",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "mf-13-field-match-locks-parent-var-against-field-mutation", false, "field_lock.walk", field_lock, 6, "locked as a 'match' subject")
+end
+
+-- ---------------------------------------------------------------------------
+-- Suite 6: 6 Real `.walk` Example Programs (Exact Output & Guard Verification)
+-- ---------------------------------------------------------------------------
+
+func count_sloc(src):
+    let sloc = 0
+    for raw in text.split_lines(src):
+        let t = text.trim(raw)
+        if t != "" and not text.begins(t, "--"):
+            sloc = sloc + 1
+        end
+    end
+    return sloc
+end
+
+func verify_example(sc, stem, extra_walk_stems, sample_in, expected_out, bad_in, bad_phrase):
+    let walk_path = concat(sc.herbert_root, "/examples/walker/", stem, lang_ext)
+    let walk_src = files.read(walk_path)
+
+    let walk_total = count(text.split_lines(walk_src))
+    let walk_sloc = count_sloc(walk_src)
+    for es in extra_walk_stems:
+        let es_src = files.read(concat(sc.herbert_root, "/examples/walker/", es, lang_ext))
+        walk_total = walk_total + count(text.split_lines(es_src))
+        walk_sloc = walk_sloc + count_sloc(es_src)
+    end
+
+    let d1 = next_dir(sc, concat(stem, "-walk"))
+    let r_walk = run_cmd(d1, sc.walker_bin, ["run", walk_path], sample_in)
+    if r_walk.kind != 0 or r_walk.code != 0:
+        do fail_case(sc, concat("example-", stem), concat(".walk failed: ", linux.one_line(r_walk.err)))
+        return
+    end
+    if r_walk.out != expected_out:
+        do fail_case(sc, concat("example-", stem), concat("stdout differed: got=", text.quoted(r_walk.out), " expected=", text.quoted(expected_out)))
+        return
+    end
+
+    if bad_phrase != "":
+        let d2 = next_dir(sc, concat(stem, "-guard"))
+        let r_bad = run_cmd(d2, sc.walker_bin, ["run", walk_path], bad_in)
+        if r_bad.kind != 0 or r_bad.code == 0 or not has(r_bad.err, bad_phrase):
+            do fail_case(sc, concat("example-", stem, "-guard"), concat("expected guard stop with ", text.quoted(bad_phrase), ", got err=", linux.one_line(r_bad.err)))
+            return
+        end
+    end
+
+    do pass_case(sc, concat("example-", stem, " (lines=", walk_total, ", SLOC=", walk_sloc, ")"))
+end
+
+func run_examples_suite(sc):
+    do print("[6/8] Real 'examples/walker/*.walk' programs & guard checks (6 programs)")
+
+    let in1 = join([
+        "TARGET|4:30",
+        "LIVE| cold open: river bridge | 0:35",
+        "PKG| dvořák | water rate vote | 2:15",
+        "NOTE| standby live truck 2",
+        "BREAK| 1:30",
+        ""
+    ], "\n")
+    let out1 = join([
+        " 0:00  LIVE   COLD OPEN: RIVER BRID\xe2\x80\xa6   0:35",
+        " 0:35  PKG    WATER RATE VOTE (DVO\xc5\x98\xc3\x81K) 2:15",
+        "       NOTE   standby live truck 2",
+        " 2:50  BREAK  --- COMMERCIAL ---       1:30",
+        "TOTAL 4:20 (ADS 1:30) \xe2\x80\x94 UNDER BY 0:10",
+        ""
+    ], "\n")
+    do verify_example(sc, "rundown_desk", new_array(string), in1, out1, "TARGET|0:00\n", "duration must be positive")
+
+    let in2 = join([
+        "circle | 2.0",
+        "box | 10.0 | 4.5",
+        "empty",
+        "circle | 1.5",
+        ""
+    ], "\n")
+    let out2 = join([
+        "circle(r=2.00)       -> 1.5x area=   28.27 perim=   18.85",
+        "box(10.00x4.50)      -> 1.5x area=  101.25 perim=   43.50",
+        "empty                -> 1.5x area=    0.00 perim=    0.00",
+        "circle(r=1.50)       -> 1.5x area=   15.90 perim=   14.14",
+        "ACTIVE 3 | AREA 145.43 | PERIM 76.49",
+        ""
+    ], "\n")
+    do verify_example(sc, "shape_sheet", new_array(string), in2, out2, "circle | -3.0\n", "dimension must be > 0")
+
+    let in3 = join([
+        "PITCH | Council approves bridge bond | 3",
+        "PUBLISH",
+        "PRIORITY | 1",
+        "CONFIRM | City Hall bureau",
+        "PUBLISH",
+        "KILL | too late",
+        ""
+    ], "\n")
+    let out3 = join([
+        "DRAFTED              => DRAFT[P3] Council approves bridge bond",
+        "BLOCKED-UNVERIFIED   => DRAFT[P3] Council approves bridge bond",
+        "REPRIORITIZED        => DRAFT[P1] Council approves bridge bond",
+        "VERIFIED             => READY[P1 via City Hall bureau] Council approves bridge bond",
+        "PUBLISHED            => SENT[P1 via City Hall bureau] Council approves bridge bond",
+        "LOCKED               => SENT[P1 via City Hall bureau] Council approves bridge bond",
+        "FINAL: SENT[P1 via City Hall bureau] Council approves bridge bond",
+        ""
+    ], "\n")
+    do verify_example(sc, "wire_alert_fsm", new_array(string), in3, out3, "PITCH | Bad prio | 9\n", "priority must be 1..5")
+
+    let out4 = "((9 + -2) * 4) = 28\n-(3 * (5 + 1)) = -18\n"
+    do verify_example(sc, "tree", new_array(string), "", out4, "", "")
+
+    let in5 = "open\nkey\nopen\ncross\nclose\nopen\ncross\n"
+    let out5 = "locked\nready\nopen 0\nopen 1\nready\nopen 1\nopen 2\n"
+    do verify_example(sc, "gate", new_array(string), in5, out5, "", "")
+
+    let in6 = join([
+        "BREAKING | bridge vote passes | 1",
+        "BRIEF | weather clear tonight",
+        "KILL | duplicate wire advisory",
+        "BREAKING | late sports score | 4",
+        ""
+    ], "\n")
+    let out6 = join([
+        "[P1] BRIDGE VOTE PASSES",
+        "[BRIEF] WEATHER CLEAR TONIGHT",
+        "[KILL] duplicate wire advisory",
+        "[P4] LATE SPORTS SCORE",
+        "DESK LIVE=3 URGENT=1",
+        ""
+    ], "\n")
+    do verify_example(sc, "wire_desk", ["wire_rules"], in6, out6, "BREAKING | missing prio\n", "BREAKING needs BREAKING|slug|prio")
+end
+
+-- ---------------------------------------------------------------------------
+-- Suite 7: Adversarial Review r1 Permanent Regression Battery (18 Checks)
+-- ---------------------------------------------------------------------------
+
+func run_r1_adversarial_regression_suite(sc):
+    do print("[7/8] Adversarial review r1 permanent regression battery (18 checks across all 11 findings)")
+
+    -- Finding 1a: Polymorphic identity function cannot smuggle foreign flat sum into annotated match function
+    let r1_typed = join([
+        "type One = Hit(int) | Miss",
+        "type Other = Free",
+        "func identity(v) = v",
+        "func read(x: One) -> int = match x:",
+        "    Hit(n) => n",
+        "    Miss => 0",
+        "end",
+        "func main():",
+        "    do print(read(identity(Free)))",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "r1-1a-poly-identity-foreign-flat-sum-refused", false, "typed.walk", r1_typed, 9, "expects 'One', got 'Other'")
+
+    -- Finding 1b: Polymorphic identity function cannot smuggle foreign sum into recursive boxed match
+    let r1_boxed = join([
+        "type Expr = Lit(int) | Wrap(Expr)",
+        "type Other = Empty",
+        "func id(v) = v",
+        "func value(e: Expr) -> int = match e:",
+        "    Lit(n) => n",
+        "    Wrap(inner) => value(inner)",
+        "end",
+        "func main():",
+        "    do print(value(id(Empty)))",
+        "end"
+    ], "\n")
+    let r1_boxed_chk = run_walker(sc, "check", false, r1_boxed, "boxed.walk", "")
+    if r1_boxed_chk.1.code != 0 and has(r1_boxed_chk.1.err, "boxed.walk:9:") and has(r1_boxed_chk.1.err, "expects 'Expr', got 'Other'"):
+        do pass_case(sc, "r1-1b-poly-identity-foreign-recursive-boxed-sum-refused")
+    else:
+        do fail_case(sc, "r1-1b-poly-identity-foreign-recursive-boxed-sum-refused", concat("code=", r1_boxed_chk.1.code, " err=", linux.one_line(r1_boxed_chk.1.err)))
+    end
+
+    -- Finding 1c: Unannotated match parameter infers nominal sum type (both declaration orders + ext .herb passthrough)
+    let r1_cross = join([
+        "type One = Hit(int) | Miss",
+        "type Other = Free",
+        "func read(x) -> int = match x:",
+        "    Hit(n) => n",
+        "    Miss => 0",
+        "end",
+        "func main():",
+        "    do print(read(Free))",
+        "end"
+    ], "\n")
+    let r1_cross_rev = join([
+        "type One = Hit(int) | Miss",
+        "type Other = Free",
+        "func main():",
+        "    do print(read(Free))",
+        "end",
+        "func read(x) -> int = match x:",
+        "    Hit(n) => n",
+        "    Miss => 0",
+        "end"
+    ], "\n")
+    let r1_c1 = run_walker(sc, "check", false, r1_cross, "cross.walk", "")
+    let r1_c2 = run_walker(sc, "check", false, r1_cross_rev, "cross_rev.walk", "")
+    if r1_c1.1.code != 0 and has(r1_c1.1.err, "cross.walk:8:") and r1_c2.1.code != 0 and has(r1_c2.1.err, "cross_rev.walk:4:"):
+        do pass_case(sc, "r1-1c-unannotated-match-param-infers-nominal-sum-type")
+    else:
+        do fail_case(sc, "r1-1c-unannotated-match-param-infers-nominal-sum-type", concat("c1=", r1_c1.1.code, ":", linux.one_line(r1_c1.1.err), " c2=", r1_c2.1.code, ":", linux.one_line(r1_c2.1.err)))
+    end
+
+    -- Finding 2a: `check ... else program.usage(...)` refused when sibling `program.walk` shadows stdlib `program`
+    let r1_prog_walk = "func usage(msg: string):\n    do print(msg)\nend\n"
+    let r1_badguard = join([
+        "use program",
+        "func main():",
+        "    check false else program.usage(\"failed\")",
+        "    do print(\"continued\")",
+        "end"
+    ], "\n")
+    let r1_f2a = run_walker_multi(sc, "check", ["program.walk", r1_prog_walk, "badguard.walk", r1_badguard], new_array(string), "")
+    if r1_f2a.2.code != 0 and has(r1_f2a.2.err, "badguard.walk:3:") and has(r1_f2a.2.err, "must terminate execution"):
+        do pass_case(sc, "r1-2a-check-else-shadowed-sibling-program-walk-refused")
+    else:
+        do fail_case(sc, "r1-2a-check-else-shadowed-sibling-program-walk-refused", concat("code=", r1_f2a.2.code, " err=", linux.one_line(r1_f2a.2.err)))
+    end
+
+    -- Finding 2b: `check ... else stop(...)` refused when local `func stop(...)` shadows builtin `stop`
+    let r1_localstop = join([
+        "func stop(msg: string):",
+        "    do print(msg)",
+        "end",
+        "func main():",
+        "    check false else stop(\"failed\")",
+        "    do print(\"continued\")",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "r1-2b-check-else-shadowed-local-stop-refused", false, "localstop.walk", r1_localstop, 5, "must terminate execution")
+
+    -- Finding 3a: C-01 early-returning branch type change through polymorphic identity function refused
+    let r1_branch_any = join([
+        "func same(v) = v",
+        "func main():",
+        "    var r = 1",
+        "    if true:",
+        "        r = same(true)",
+        "        return",
+        "    end",
+        "    do print(r)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "r1-3a-c01-early-return-branch-through-poly-identity-refused", false, "branch_any.walk", r1_branch_any, 5, "C-01 branch/type invariance")
+
+    -- Finding 3b: C-01 dead post-`continue` record reassignment through polymorphic & external `.herb` identity refused
+    let r1_dead_c01 = join([
+        "record A(x: int, y: int)",
+        "record B(y: int, x: int)",
+        "func identity(v) = v",
+        "func main():",
+        "    var r = A(10, 20)",
+        "    for i in 0 until 1:",
+        "        continue",
+        "        r = identity(B(99, 20))",
+        "    end",
+        "    do print(r.x)",
+        "end"
+    ], "\n")
+    let r1_herbid = "func pass(x):\n    return x\nend\n"
+    let r1_dead_ext = join([
+        "use herbid",
+        "record A(x: int, y: int)",
+        "record B(y: int, x: int)",
+        "func main():",
+        "    var r = A(10, 20)",
+        "    for i in 0 until 1:",
+        "        continue",
+        "        r = herbid.pass(B(99, 20))",
+        "    end",
+        "    do print(r.x)",
+        "end"
+    ], "\n")
+    let r1_d1 = run_walker(sc, "check", false, r1_dead_c01, "dead_c01.walk", "")
+    let r1_d2 = run_walker_multi(sc, "check", ["herbid.herb", r1_herbid, "dead_ext.walk", r1_dead_ext], new_array(string), "")
+    if r1_d1.1.code != 0 and has(r1_d1.1.err, "dead_c01.walk:8:") and r1_d2.2.code != 0 and has(r1_d2.2.err, "dead_ext.walk:8:"):
+        do pass_case(sc, "r1-3b-c01-dead-post-continue-through-poly-and-ext-herb-refused")
+    else:
+        do fail_case(sc, "r1-3b-c01-dead-post-continue-through-poly-and-ext-herb-refused", concat("d1=", r1_d1.1.code, ":", linux.one_line(r1_d1.1.err), " d2=", r1_d2.2.code, ":", linux.one_line(r1_d2.2.err)))
+    end
+
+    -- Finding 4a: Match field lock blocks mutation through shared record alias (`alias.flag = Down`)
+    let r1_lock_alias = join([
+        "type Flag = Up(int) | Down",
+        "record Box(flag: Flag, count: int)",
+        "func main():",
+        "    var box = Box(Up(7), 0)",
+        "    var alias = box",
+        "    match box.flag:",
+        "        Up(n) =>",
+        "            for i in 0 until 1:",
+        "                alias.flag = Down",
+        "            end",
+        "            do print(n)",
+        "        Down => pass",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "r1-4a-match-field-lock-blocks-record-alias-mutation", false, "lock_alias.walk", r1_lock_alias, 9, "locked as a 'match' subject")
+
+    -- Finding 4b: Match field lock blocks mutation via helper function (declared below `main`) and external `.herb` passthrough
+    let r1_lock_helper = join([
+        "type Flag = Up(int) | Down",
+        "record Box(flag: Flag, count: int)",
+        "func main():",
+        "    var box = Box(Up(7), 0)",
+        "    match box.flag:",
+        "        Up(n) =>",
+        "            do flip(box)",
+        "            do print(n)",
+        "        Down => pass",
+        "    end",
+        "end",
+        "func flip(b: Box):",
+        "    var a = b",
+        "    a.flag = Down",
+        "end"
+    ], "\n")
+    let r1_lock_ext = join([
+        "use herbid",
+        "type Flag = Up(int) | Down",
+        "record Box(flag: Flag, count: int)",
+        "func main():",
+        "    var box = Box(Up(7), 0)",
+        "    match box.flag:",
+        "        Up(n) =>",
+        "            var a = herbid.pass(box)",
+        "            a.flag = Down",
+        "            do print(n)",
+        "        Down => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r1_lh1 = run_walker(sc, "check", false, r1_lock_helper, "lock_helper.walk", "")
+    let r1_lh2 = run_walker_multi(sc, "check", ["herbid.herb", r1_herbid, "lock_ext.walk", r1_lock_ext], new_array(string), "")
+    if r1_lh1.1.code != 0 and has(r1_lh1.1.err, "locked as a 'match' subject") and r1_lh2.2.code != 0 and has(r1_lh2.2.err, "lock_ext.walk:9:"):
+        do pass_case(sc, "r1-4b-match-field-lock-blocks-helper-and-ext-passthrough-mutation")
+    else:
+        do fail_case(sc, "r1-4b-match-field-lock-blocks-helper-and-ext-passthrough-mutation", concat("lh1=", r1_lh1.1.code, ":", linux.one_line(r1_lh1.1.err), " lh2=", r1_lh2.2.code, ":", linux.one_line(r1_lh2.2.err)))
+    end
+
+    -- Finding 5: Default (`walker build tiny.walk`) and relative (`walker build tiny.walk to tiny_rel`) builds in cwd
+    let r1_tiny_dir = next_dir(sc, "r1-rel-build")
+    do files.save(concat(r1_tiny_dir, "/tiny.walk"), "func main():\n    do print(\"ok\")\nend\n")
+    let r_b_def = run_cmd(r1_tiny_dir, sc.walker_bin, ["build", "tiny.walk"], "")
+    let r_b_rel = run_cmd(r1_tiny_dir, sc.walker_bin, ["build", "tiny.walk", "to", "tiny_rel"], "")
+    let r_run_def = run_cmd(r1_tiny_dir, concat(r1_tiny_dir, "/tiny"), new_array(string), "")
+    let r_run_rel = run_cmd(r1_tiny_dir, concat(r1_tiny_dir, "/tiny_rel"), new_array(string), "")
+    if r_b_def.code == 0 and r_b_rel.code == 0 and r_run_def.code == 0 and r_run_def.out == "ok\n" and r_run_rel.code == 0 and r_run_rel.out == "ok\n":
+        do pass_case(sc, "r1-5-default-and-relative-build-outputs")
+    else:
+        do fail_case(sc, "r1-5-default-and-relative-build-outputs", concat("def=", r_b_def.code, ":", linux.one_line(r_b_def.err), " rel=", r_b_rel.code, ":", linux.one_line(r_b_rel.err), " out1=", text.quoted(r_run_def.out), " out2=", text.quoted(r_run_rel.out)))
+    end
+
+    -- Finding 6: Statement pipeline ending in polymorphic or external `.herb` value-returning function refused
+    let r1_unused = join([
+        "func identity(v) = v",
+        "func main():",
+        "    42 |> identity()",
+        "    do print(\"continued\")",
+        "end"
+    ], "\n")
+    let r1_unused_ext = join([
+        "use herbid",
+        "func main():",
+        "    42 |> herbid.pass()",
+        "end"
+    ], "\n")
+    let r1_u1 = run_walker(sc, "check", false, r1_unused, "unused.walk", "")
+    let r1_u2 = run_walker_multi(sc, "check", ["herbid.herb", r1_herbid, "unused_ext.walk", r1_unused_ext], new_array(string), "")
+    if r1_u1.1.code != 0 and has(r1_u1.1.err, "unused.walk:3:") and r1_u2.2.code != 0 and has(r1_u2.2.err, "unused_ext.walk:3:"):
+        do pass_case(sc, "r1-6-value-pipeline-through-poly-and-ext-herb-refused")
+    else:
+        do fail_case(sc, "r1-6-value-pipeline-through-poly-and-ext-herb-refused", concat("u1=", r1_u1.1.code, ":", linux.one_line(r1_u1.1.err), " u2=", r1_u2.2.code, ":", linux.one_line(r1_u2.2.err)))
+    end
+
+    -- Finding 7a: Unused sum-type slot holding external `.herb` record (`herbbox.Box`) synthesizes typed zero helper
+    let r1_herbbox = "record Box:\n    a: int\n    b: int\nend\n"
+    let r1_external = join([
+        "use herbbox",
+        "type Choice = Full(herbbox.Box) | Empty",
+        "func main():",
+        "    let a = Empty",
+        "    let b = Full(herbbox.Box(1, 2))",
+        "    do print(a == Empty, \" \", a != b)",
+        "end"
+    ], "\n")
+    let r1_f7a = run_walker_multi(sc, "run", ["herbbox.herb", r1_herbbox, "external.walk", r1_external], new_array(string), "")
+    if r1_f7a.2.code == 0 and r1_f7a.2.out == "true true\n":
+        do pass_case(sc, "r1-7a-sum-unused-slot-with-external-herb-record")
+    else:
+        do fail_case(sc, "r1-7a-sum-unused-slot-with-external-herb-record", concat("code=", r1_f7a.2.code, " out=", text.quoted(r1_f7a.2.out), " err=", linux.one_line(r1_f7a.2.err)))
+    end
+
+    -- Finding 7b: Unused sum-type slot holding nested stdlib `json.Json` record (`json.Document` -> `until: int`)
+    let r1_json_sum = join([
+        "use json",
+        "type Reply = None | Doc(json.Json)",
+        "func main():",
+        "    let r = None",
+        "    match r:",
+        "        None => do print(\"none\")",
+        "        Doc(d) => do print(json.as_text(d, \"title\"))",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "r1-7b-sum-unused-slot-with-nested-stdlib-json-record", false, "json_sum.walk", r1_json_sum, "", "none\n")
+
+    -- Finding 8: `let xs = match ...` producing `array(tokenlib.Token)` (compound type over imported `.walk` sum)
+    let r1_tokenlib = join([
+        "type Token = Word(string) | Index(int) | Blank",
+        "func render(t: Token) -> string = match t:",
+        "    Word(w) => w",
+        "    Index(i) => show(i)",
+        "    Blank => \"_\"",
+        "end"
+    ], "\n")
+    let r1_nested = join([
+        "use tokenlib",
+        "func main():",
+        "    let tok = tokenlib.Index(2)",
+        "    let xs = match tok:",
+        "        tokenlib.Index(i) => [tokenlib.Index(i)]",
+        "        else => [tokenlib.Blank]",
+        "    end",
+        "    do print(get(xs, 0) == tok)",
+        "end"
+    ], "\n")
+    let r1_f8 = run_walker_multi(sc, "run", ["tokenlib.walk", r1_tokenlib, "nested.walk", r1_nested], new_array(string), "")
+    if r1_f8.2.code == 0 and r1_f8.2.out == "true\n":
+        do pass_case(sc, "r1-8-let-match-producing-array-of-imported-walk-sum")
+    else:
+        do fail_case(sc, "r1-8-let-match-producing-array-of-imported-walk-sum", concat("code=", r1_f8.2.code, " out=", text.quoted(r1_f8.2.out), " err=", linux.one_line(r1_f8.2.err)))
+    end
+
+    -- Finding 9a: Selective `use ... from <herb_mod>` preserves `<herb_mod>.*` qualified access
+    let r1_partial_text = join([
+        "use trim from text",
+        "func main():",
+        "    do print(text.upper(trim(\"  hello  \")))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "r1-9a-selective-use-from-herb-keeps-module-qualifier", false, "partial_text.walk", r1_partial_text, "", "HELLO\n")
+
+    -- Finding 9b: Selective `use ... from <walk_mod>` preserves `<walk_mod>.*` qualified access alongside imported names
+    let r1_partial_walk = join([
+        "use Word, render from tokenlib",
+        "func main():",
+        "    let t1 = Word(\"ok\")",
+        "    let t2 = tokenlib.Word(\"ok\")",
+        "    do print(tokenlib.render(t1), \" \", render(t2))",
+        "end"
+    ], "\n")
+    let r1_f9b = run_walker_multi(sc, "run", ["tokenlib.walk", r1_tokenlib, "partial.walk", r1_partial_walk], new_array(string), "")
+    if r1_f9b.2.code == 0 and r1_f9b.2.out == "ok ok\n":
+        do pass_case(sc, "r1-9b-selective-use-from-walk-keeps-module-qualifier")
+    else:
+        do fail_case(sc, "r1-9b-selective-use-from-walk-keeps-module-qualifier", concat("code=", r1_f9b.2.code, " out=", text.quoted(r1_f9b.2.out), " err=", linux.one_line(r1_f9b.2.err)))
+    end
+
+    -- Finding 10: Multi-line call arguments and multi-line value-match arm expressions remap to exact `.walk` lines in Stage 2
+    let r1_badexpr = join([
+        "type Shape = Wide(int, int) | Dot",
+        "func measure(x):",
+        "    return match Dot:",
+        "        Wide(_, _) => 1",
+        "        Dot =>",
+        "            count(x)",
+        "    end",
+        "end"
+    ], "\n")
+    let r1_badmain = join([
+        "use badexpr",
+        "type Status = Yes | No",
+        "func main():",
+        "    do print(",
+        "        badexpr.measure(42)",
+        "    )",
+        "end"
+    ], "\n")
+    let r1_f10 = run_walker_multi(sc, "check", ["badexpr.walk", r1_badexpr, "badmain.walk", r1_badmain], new_array(string), "")
+    let want_m10 = concat(r1_f10.0, "/badmain.walk:5:")
+    let want_e10 = concat(r1_f10.0, "/badexpr.walk:6:")
+    if r1_f10.2.code != 0 and has(r1_f10.2.err, want_m10) and has(r1_f10.2.err, want_e10):
+        do pass_case(sc, "r1-10-multiline-stage2-error-remaps-exact-arg-and-arm-lines")
+    else:
+        do fail_case(sc, "r1-10-multiline-stage2-error-remaps-exact-arg-and-arm-lines", concat("code=", r1_f10.2.code, " err=", linux.one_line(r1_f10.2.err)))
+    end
+
+    -- Finding 11: Generic polymorphic `func same(x, y) = x == y` on recursive sum refused in Stage 1 on BOTH `emit` and `check`
+    let r1_rec_eq = join([
+        "type Expr = Lit(int) | Add(Expr, Expr)",
+        "func same(x, y) = x == y",
+        "func main():",
+        "    let e = Add(Lit(1), Lit(2))",
+        "    do print(same(e, e))",
+        "end"
+    ], "\n")
+    let r1_emit11 = run_walker(sc, "emit", false, r1_rec_eq, "rec_eq.walk", "")
+    let r1_chk11 = run_walker(sc, "check", false, r1_rec_eq, "rec_eq.walk", "")
+    if r1_emit11.1.code != 0 and has(r1_emit11.1.err, "recursive sum type 'Expr' cannot be compared directly with '=='") and r1_chk11.1.code != 0 and has(r1_chk11.1.err, "recursive sum type 'Expr' cannot be compared directly with '=='"):
+        do pass_case(sc, "r1-11-generic-poly-recursive-eq-refused-in-stage1-emit-and-check")
+    else:
+        do fail_case(sc, "r1-11-generic-poly-recursive-eq-refused-in-stage1-emit-and-check", concat("emit=", r1_emit11.1.code, ":", linux.one_line(r1_emit11.1.err), " chk=", r1_chk11.1.code, ":", linux.one_line(r1_chk11.1.err)))
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Suite 8: Installed Layout (`PREFIX/bin/walker`), `HERBERT_LIB`, & Checkout Discovery
+-- ---------------------------------------------------------------------------
+
+func copy_exe(from, to):
+    do files.save(to, files.read(from))
+    if linux_syscall6(90, buffer_address(linux.cstring(to)), 493, 0, 0, 0, 0) != 0:
+        do die_setup(concat("cannot mark ", to, " executable"))
+    end
+end
+
+func copy_lib_units(root, dst_lib):
+    do files.make_folder(dst_lib)
+    for name in files.names(concat(root, "/lib")):
+        if text.ends(name, ".herb"):
+            do files.save(concat(dst_lib, "/", name), files.read(concat(root, "/lib/", name)))
+        end
+    end
+end
+
+func run_installed_and_toolchain_suite(sc):
+    do print("[8/8] Installed layout (/proc/self/exe symlink), HERBERT_LIB fallback, & checkout seed discovery")
+
+    -- 99. Installed mode (`PREFIX/bin/walker -> ../lib/herbert/walker` + `PREFIX/lib/herbert/{compiler,lib}`)
+    --     with ZERO `bootstrap/seed/gen1.seed` and run from an isolated working directory!
+    let d_inst = next_dir(sc, "installed-mode")
+    let prefix = concat(d_inst, "/prefix")
+    let p_bin = concat(prefix, "/bin")
+    let p_home = concat(prefix, "/lib/herbert")
+    let p_lib = concat(p_home, "/lib")
+    let p_cwd = concat(d_inst, "/outside_cwd")
+    do files.make_folder(p_bin)
+    do files.make_folder(p_home)
+    do files.make_folder(p_cwd)
+    do copy_exe(sc.walker_bin, concat(p_home, "/walker"))
+    do copy_exe(sc.compiler_bin, concat(p_home, "/compiler"))
+    do copy_lib_units(sc.herbert_root, p_lib)
+    if linux_syscall6(88, buffer_address(linux.cstring("../lib/herbert/walker")), buffer_address(linux.cstring(concat(p_bin, "/walker"))), 0, 0, 0, 0) != 0:
+        do die_setup("cannot symlink bin/walker in installed-mode check")
+    end
+
+    let inst_helper = join([
+        "use text",
+        "type Tag = Headline(string) | Blank",
+        "func show_tag(t: Tag) -> string = match t:",
+        "    Headline(s) => s |> text.trim() |> text.upper()",
+        "    Blank => \"-\"",
+        "end"
+    ], "\n")
+    let inst_app = join([
+        "use inst_helper, json",
+        "func main():",
+        "    let doc = json.of(\"{\\\"slug\\\": \\\"  walker live  \\\"}\")",
+        "    let slug = json.as_text(doc, \"slug\")",
+        "    slug |> inst_helper.Headline() |> inst_helper.show_tag() |> print()",
+        "end"
+    ], "\n")
+    do files.save(concat(p_cwd, "/inst_helper.walk"), inst_helper)
+    do files.save(concat(p_cwd, "/inst_app.walk"), inst_app)
+
+    let inst_bin = concat(p_bin, "/walker")
+    let r_i_emit = run_cmd(p_cwd, inst_bin, ["emit", "inst_app.walk"], "")
+    let r_i_chk = run_cmd(p_cwd, inst_bin, ["check", "inst_app.walk"], "")
+    let r_i_bld = run_cmd(p_cwd, inst_bin, ["build", "inst_app.walk", "to", "inst_prog"], "")
+    let r_i_exe = run_cmd(p_cwd, concat(p_cwd, "/inst_prog"), new_array(string), "")
+    let r_i_run = run_cmd(p_cwd, inst_bin, ["run", "inst_app.walk"], "")
+    if r_i_emit.code == 0 and r_i_chk.code == 0 and r_i_bld.code == 0 and r_i_exe.code == 0 and r_i_exe.out == "WALKER LIVE\n" and r_i_run.code == 0 and r_i_run.out == "WALKER LIVE\n":
+        do pass_case(sc, "inst-1-installed-symlink-layout-without-checkout-or-seed")
+    else:
+        do fail_case(sc, "inst-1-installed-symlink-layout-without-checkout-or-seed", concat("emit=", r_i_emit.code, " chk=", r_i_chk.code, " bld=", r_i_bld.code, " exe=", text.quoted(r_i_exe.out), " run=", text.quoted(r_i_run.out), " err=", linux.one_line(r_i_run.err)))
+    end
+
+    -- 100. `HERBERT_LIB` env fallback when `<exe_dir>/lib` is absent + fail-closed refusal on invalid `HERBERT_LIB`!
+    let d_env = next_dir(sc, "herbert-lib-env")
+    let bare_dir = concat(d_env, "/bare")
+    let env_lib_dir = concat(d_env, "/custom_lib")
+    let env_cwd = concat(d_env, "/cwd")
+    do files.make_folder(bare_dir)
+    do files.make_folder(env_cwd)
+    do copy_exe(sc.walker_bin, concat(bare_dir, "/walker"))
+    do copy_exe(sc.compiler_bin, concat(bare_dir, "/compiler"))
+    do copy_lib_units(sc.herbert_root, env_lib_dir)
+    do files.save(concat(env_cwd, "/hi.walk"), "use text\nfunc main():\n    \"  via env  \" |> text.trim() |> text.upper() |> print()\nend\n")
+
+    let r_env_ok = run_cmd_env(env_cwd, concat(bare_dir, "/walker"), ["run", "hi.walk"], [concat("HERBERT_LIB=", env_lib_dir)], "")
+    let r_env_bad = run_cmd_env(env_cwd, concat(bare_dir, "/walker"), ["run", "hi.walk"], [concat("HERBERT_LIB=", d_env, "/missing_folder")], "")
+    if r_env_ok.code == 0 and r_env_ok.out == "VIA ENV\n" and r_env_bad.code == 2 and has(r_env_bad.err, "HERBERT_LIB"):
+        do pass_case(sc, "inst-2-herbert-lib-env-fallback-and-missing-folder-refusal")
+    else:
+        do fail_case(sc, "inst-2-herbert-lib-env-fallback-and-missing-folder-refusal", concat("ok=", r_env_ok.code, ":", text.quoted(r_env_ok.out), " bad=", r_env_bad.code, ":", linux.one_line(r_env_bad.err)))
+    end
+
+    -- 101. Checkout `./build/walker` fallback when `build/compiler` does NOT exist yet (`../bootstrap/seed/gen1.seed` + SHA-256 + `../lib`)!
+    let d_co = next_dir(sc, "checkout-no-build-compiler")
+    let co_root = concat(d_co, "/checkout")
+    let co_cwd = concat(d_co, "/outside")
+    do files.make_folder(concat(co_root, "/build"))
+    do files.make_folder(concat(co_root, "/bootstrap/seed"))
+    do files.make_folder(co_cwd)
+    do copy_exe(sc.walker_bin, concat(co_root, "/build/walker"))
+    do files.save(concat(co_root, "/bootstrap/seed/gen1.seed"), files.read(concat(sc.herbert_root, "/bootstrap/seed/gen1.seed")))
+    do files.save(concat(co_root, "/bootstrap/seed/gen1.seed.sha256"), files.read(concat(sc.herbert_root, "/bootstrap/seed/gen1.seed.sha256")))
+    do copy_lib_units(sc.herbert_root, concat(co_root, "/lib"))
+    do files.save(concat(co_cwd, "/co.walk"), "use text\ntype S = Ok(string)\nfunc get_s(x: S) -> string = match x: Ok(s) => s end\nfunc main():\n    \"  seed fallback  \" |> text.trim() |> Ok() |> get_s() |> print()\nend\n")
+
+    let r_co = run_cmd(co_cwd, concat(co_root, "/build/walker"), ["run", "co.walk"], "")
+    if r_co.code == 0 and r_co.out == "seed fallback\n":
+        do pass_case(sc, "inst-3-checkout-build-walker-without-build-compiler-auto-finds-seed")
+    else:
+        do fail_case(sc, "inst-3-checkout-build-walker-without-build-compiler-auto-finds-seed", concat("code=", r_co.code, " out=", text.quoted(r_co.out), " err=", linux.one_line(r_co.err)))
+    end
+
+    -- 102. `--help` exits 0 to stdout + `json` stdlib typing across `let = match`, `json.try`, `json.items`, `decimal`, `|>`!
+    let d_js = next_dir(sc, "json-and-help")
+    let r_help = run_cmd(d_js, sc.walker_bin, ["--help"], "")
+    let js_prog = join([
+        "use json, text",
+        "type Source = Inline(string) | Empty",
+        "func total_feed(src: Source) -> string:",
+        "    let doc = match src:",
+        "        Inline(s) => json.of(s)",
+        "        Empty => json.of(\"{\\\"items\\\": []}\")",
+        "    end",
+        "    var total = 0.0",
+        "    for it in json.items(doc, \"items\"):",
+        "        check json.there(it, \"mins\") else continue",
+        "        total = total + json.number(it, \"mins\")",
+        "    end",
+        "    return concat(json.as_text(doc, \"desk\") |> text.trim() |> text.upper(), \":\", places(total, 1))",
+        "end",
+        "func main():",
+        "    let ok, _, _ = json.try(\"bad\", \"{\")",
+        "    let feed = \"{\\\"desk\\\": \\\"  night  \\\", \\\"items\\\": [{\\\"mins\\\": 1.5}, {}, {\\\"mins\\\": 2.25}]}\"",
+        "    do print(ok, \" \", total_feed(Inline(feed)))",
+        "end"
+    ], "\n")
+    do files.save(concat(d_js, "/js.walk"), js_prog)
+    let r_js = run_cmd(d_js, sc.walker_bin, ["run", "js.walk"], "")
+    if r_help.code == 0 and has(r_help.out, "walker run") and r_help.err == "" and r_js.code == 0 and r_js.out == "false NIGHT:3.8\n":
+        do pass_case(sc, "inst-4-help-exit0-and-json-decimal-stdlib-typing")
+    else:
+        do fail_case(sc, "inst-4-help-exit0-and-json-decimal-stdlib-typing", concat("help=", r_help.code, " js=", r_js.code, ":", text.quoted(r_js.out), " err=", linux.one_line(r_js.err)))
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Main Runner
+-- ---------------------------------------------------------------------------
+
+func read_cmdline_args():
+    let raw = files.read("/proc/self/cmdline")
+    let parts = text.split(raw, "\0")
+    if count(parts) > 0 and get(parts, count(parts) - 1) == "":
+        do remove(parts, count(parts) - 1)
+    end
+    if count(parts) > 0:
+        do remove(parts, 0)
+    end
+    return parts
+end
+
+func main():
+    let args = read_cmdline_args()
+    let plant_c01 = false
+    for a in args:
+        if a == "--plant-c01":
+            plant_c01 = true
+        else:
+            do die_setup(concat("unknown option '", a, "' (supported: --plant-c01)"))
+        end
+    end
+
+    let herb_root = locate_herbert_root()
+    let ex = abs_path(exe_folder())
+    let walker_bin = concat(ex, "/walker")
+    if not files.there(walker_bin):
+        walker_bin = concat(herb_root, "/build/walker")
+    end
+    if not files.there(walker_bin):
+        do die_setup(concat("missing compiled walker binary at ", walker_bin))
+    end
+
+    let compiler_bin = concat(folder_of(walker_bin), "/compiler")
+    if not files.there(compiler_bin):
+        compiler_bin = concat(herb_root, "/bootstrap/seed/gen1.seed")
+    end
+    if not files.there(compiler_bin):
+        do die_setup(concat("missing compiler binary at ", compiler_bin))
+    end
+
+    let tmp_base = "/tmp"
+    let env_tmp = linux.env(linux.environment(), "TMPDIR")
+    if text.begins(env_tmp, "/"):
+        tmp_base = env_tmp
+    end
+
+    let own = folder.own(tmp_base, "herbert-walker")
+    if own.0 != 0:
+        do die_setup(concat("cannot create private check workspace under ", tmp_base))
+    end
+
+    let sc = Score(0, 0, own.1, walker_bin, compiler_bin, herb_root, plant_c01, 0)
+
+    if plant_c01:
+        do print("=== walker-check (--plant-c01 STAND-IN FAULT MODE) ===")
+        do run_c01_and_binding_suite(sc)
+    else:
+        do print("=== walker-check (100% Pure-Herbert Walker Verification Suite) ===")
+        do verify_c01_bite_automatically(sc)
+        do run_c01_and_binding_suite(sc)
+        do run_hybrid_sum_suite(sc)
+        do run_match_and_guard_suite(sc)
+        do run_pipe_guard_fnval_suite(sc)
+        do run_multifile_and_driver_suite(sc)
+        do run_examples_suite(sc)
+        do run_r1_adversarial_regression_suite(sc)
+        do run_installed_and_toolchain_suite(sc)
+    end
+
+    if sc.failed > 0:
+        do print("------------------------------------------------------------")
+        if plant_c01:
+            do folder.delete(own.3, linux.cstring(own.2))
+            do print("VERDICT: RED — ", sc.failed, " failed, ", sc.passed, " passed (planted C-01 fault caught)")
+        else:
+            do print("VERDICT: RED — ", sc.failed, " failed, ", sc.passed, " passed (evidence in ", own.1, ")")
+        end
+        do process_exit(1)
+    end
+    do folder.delete(own.3, linux.cstring(own.2))
+    do print("------------------------------------------------------------")
+    do print("VERDICT: GREEN — all ", sc.passed, " checks passed (0 failed)")
+end
