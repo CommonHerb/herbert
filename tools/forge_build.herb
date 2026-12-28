@@ -1,0 +1,146 @@
+-- Shared by the project builds, installation and the one-program build.
+use child, files, folder, linux, sha256, text
+
+constant seed_path = "bootstrap/seed/gen1.seed"
+constant everyday = "linux text sha256 files program random csv clock terminal json"
+constant web = concat(everyday, " net hash aead curves certs dns inflate wire tls http web feeds server")
+constant pictures = concat(everyday, " inflate canvas png")
+constant sound = concat(everyday, " sound wav")
+
+func fail(message):
+    do stderr_write(concat(message, "\n"))
+    do process_exit(2)
+end
+
+func current():
+    let b = linux.bytes(4096)
+    let n = linux_syscall6(79, buffer_address(b), 4096, 0, 0, 0, 0)
+    if n <= 1: do fail("forge: cannot find this folder") end
+    do shorten(b, n - 1)
+    return freeze(b)
+end
+
+func absolute(path):
+    if text.begins(path, "/"): return path end
+    return concat(current(), "/", path)
+end
+
+func directory(path):
+    if files.kind(path) == "nothing": do files.make_folder(path) end
+    if files.kind(path) != "folder": do fail(concat("forge: ", path, " must be a folder, never a link")) end
+end
+
+func workspace(under, stem):
+    let error, path, leaf, fd = folder.own(under, stem)
+    if error != 0: do files.fail("make a work folder in", under, error) end
+    return (path, leaf, fd)
+end
+
+func done(work):
+    let error = folder.delete(work.2, linux.cstring(work.1))
+    do linux.close(work.2)
+    if error != 0: do files.fail("remove", work.0, error) end
+end
+
+func permit(path, mode):
+    let result = linux_syscall6(90, buffer_address(linux.cstring(path)), mode, 0, 0, 0, 0)
+    if result != 0: do files.fail("set permissions on", path, result) end
+end
+
+-- Where replacing a named file is intended. Both names must be on one disk.
+func publish(from, to):
+    let result = linux_syscall6(82, buffer_address(linux.cstring(from)), buffer_address(linux.cstring(to)), 0, 0, 0, 0)
+    if result != 0: do files.fail("publish", to, result) end
+end
+
+func run(under, words, input, output, errors, seconds):
+    let argv = child.new_arguments(count(words))
+    for i, word in words: do child.put_argument(argv, i, linux.cstring(word)) end
+    let how, status = child.run(child.new(), linux.cstring(under), linux.cstring(get(words, 0)), argv,
+        linux.cstring(input), linux.cstring(output), linux.cstring(errors), seconds)
+    if how == 0: return status end
+    if how == 1:
+        do stderr_write(concat(get(words, 0), " stopped by signal ", status, "\n"))
+        return 128 + status
+    end
+    do stderr_write(concat("forge: cannot start ", get(words, 0), ". Check its path, folder and files\n"))
+    return 127
+end
+
+func require(words):
+    let status = run("", words, "", "", "", 0)
+    if status != 0: do fail(concat("forge: ", get(words, 0), " failed with status ", status)) end
+end
+
+func image(s):
+    return count(s) >= 64 and text.begins(s, "\x7fELF\x02\x01") and slice(s, 18, 20) == ">\0"
+end
+
+func digest(s):
+    let sum = sha256.new()
+    do sha256.of(sum, linux.cstring(s), 0, count(s))
+    return sha256.hex(sum)
+end
+
+-- Read once. Only these very bytes are copied and run.
+func seed():
+    let pin = concat(seed_path, ".sha256")
+    if files.kind(seed_path) != "file" or files.kind(pin) != "file": do fail("forge: restore the seed and its checksum as plain files") end
+    let s = files.read(seed_path)
+    if not image(s) or files.read(pin) != concat(digest(s), "  gen1.seed\n"):
+        do fail("forge: committed seed checksum or image mismatch. Restore the pair in bootstrap/seed")
+    end
+    return s
+end
+
+func executable(path, bytes):
+    do files.save(path, bytes)
+    do permit(path, 493)
+end
+
+func source(paths):
+    let b = new_buffer()
+    for path in paths:
+        let name = path
+        if path == "tools/unicode_tables.herb": name = "build/unicode-tables.herb" end
+        let whole = files.read(path)
+        do extend(b, "-- part: ", name, "\n", whole)
+        if not text.ends(whole, "\n"): do append(b, 10) end
+    end
+    return freeze(b)
+end
+
+-- Compile in a fresh folder. Never accept an old a.out, a compiler's
+-- mistaken success marker or a link in place of a program.
+func compile(work, compiler, given, personal):
+    do files.save(concat(work, "/source.herb"), given)
+    let status = run(work, [compiler], "source.herb", "compiler.stdout", "compiler.stderr", 60)
+    do files.save(concat(work, "/compiler.status"), concat(status, "\n"))
+    let errors = files.read(concat(work, "/compiler.stderr"))
+    if status != 0:
+        do stderr_write(errors)
+        if personal: do stderr_write("No library was given with it. If this program uses one, add SUPPORT=everyday.\n") end
+        do fail(concat("program: compiler exited with status ", status))
+    end
+    if files.read(concat(work, "/compiler.stdout")) != "0\n" or errors != "":
+        do fail(concat("forge: expected 0 and a newline alone, with no errors. Inspect ", work))
+    end
+    let out = concat(work, "/a.out")
+    if files.kind(out) != "file" or not image(files.read(out)): do fail(concat("forge: expected a Linux program in ", work)) end
+    do permit(out, 493)
+    return out
+end
+
+func library(names):
+    let paths = new_array(string)
+    for name in text.words(names): do add(paths, concat("lib/", name, ".herb")) end
+    return paths
+end
+
+func unit(name):
+    if name == "": return false end
+    for c in name:
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or text.is_digit(c) or c == '_'): return false end
+    end
+    return true
+end

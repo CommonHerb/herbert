@@ -1,0 +1,205 @@
+-- Build from the root of the checkout. One name is one target, and an
+-- argument such as SOURCE=two words.herb stays one argument throughout.
+use files, folder, forge_boot, forge_build, forge_install, forge_program, linux, program, text
+use absolute, compile, current, directory, done, executable, fail, library, publish, require, run, source, workspace from forge_build
+
+constant apps = "first-steps maze notes rundown scope scope-helper knock election snake countdown prompter overdue feedsheet weather headlines signup chart chime"
+constant suites = "check answers stress-part cli command learn hands seeds helper syscalls unicode player"
+constant cases = "rebuild first language loops types numbers decimals nothing words parts messages libraries rundown sound fragments memory memory_long planted"
+constant stages = "frontend_vm names types_and_inference core core_text metadata hosted_emitter heap_text decimals routes explain driver"
+
+record Project:
+    root: string
+    out: string
+    under: string
+    settings: map(string, string)
+    built: map(string, string)
+    seed: string
+    forge: string
+end
+
+func options():
+    let settings = new_map(string, string)
+    let env = linux.environment()
+    let keys = text.words("PREFIX SOURCE SUPPORT OUTPUT COMPILER SAME TMPDIR")
+    for key in keys: do set(settings, key, linux.env(env, key)) end
+    do set(settings, "BUILD", "build")
+    let goals = new_array(string)
+    let words = program.arguments()
+    let i = 0
+    while i < count(words):
+        let word = get(words, i)
+        i = i + 1
+        if word == "-C":
+            if i == count(words): do fail("forge: give a checkout after -C") end
+            let path = get(words, i)
+            i = i + 1
+            let error = linux_syscall6(80, buffer_address(linux.cstring(path)), 0, 0, 0, 0, 0)
+            if error != 0: do files.fail("enter", path, error) end
+        elif has(word, "="):
+            let key = text.before(word, "=")
+            if not has(settings, key) and key != "ANSWERS": do fail(concat("forge: unknown setting ", key, ". Try ./forge help")) end
+            do set(settings, key, text.after(word, "="))
+        else:
+            do add(goals, word)
+        end
+    end
+    if count(goals) == 0: do add(goals, "all") end
+    let under = get(settings, "TMPDIR")
+    if under == "": under = "/tmp" end
+    let build = get(settings, "BUILD")
+    if build == "": do fail("forge: give a build folder") end
+    return (Project(current(), absolute(build), absolute(under), settings, new_map(string, string), "", ""), goals)
+end
+
+func seed(p):
+    if p.seed == "": p.seed = forge_build.seed() end
+    return p.seed
+end
+
+-- The names of all the files given to the compiler, in order. A main
+-- file's name need not be the name of the program it makes.
+func recipe(name):
+    let base = "linux text"
+    let tools = "linux text sha256 files folder child"
+    let desktop = "linux x11 pixel_text"
+    let command = concat(forge_build.everyday, " folder child")
+    let libs = base
+    let path = concat("checks/", name, ".herb")
+    if has(text.words(apps), name):
+        path = concat("examples/", text.replace(name, "-", "_"), ".herb")
+        if name == "first-steps": libs = desktop
+        elif name == "maze": libs = concat(desktop, " grid_map")
+        elif name == "notes": libs = concat(desktop, " x11_clipboard utf8 unicode_tables unicode_grapheme unicode_display file_io text_buffer session_recovery")
+        elif name == "rundown":
+            let parts = library(concat(desktop, " x11_clipboard utf8 unicode_tables unicode_grapheme unicode_display text_buffer text clock file_io"))
+            for part in text.words("letters panes show keep sample desk rundown"): do add(parts, concat("examples/rundown/", part, ".herb")) end
+            return parts
+        elif name == "scope": libs = concat(desktop, " text net figures")
+        elif name == "scope-helper": libs = "linux text net figures"
+        elif name == "knock": libs = "linux text net"
+        elif has(["feedsheet", "weather", "headlines", "signup"], name): libs = forge_build.web
+        elif name == "chart": libs = forge_build.pictures
+        elif name == "chime": libs = forge_build.sound
+        else: libs = forge_build.everyday end
+    elif name == "scan": path = "tools/scan.herb"
+    elif name == "scans": libs = "linux text folder child"
+    elif name == "core-text": return ["tools/core_text.herb"]
+    elif name == "run": libs = base
+    elif name == "seeds" or name == "reseed":
+        libs = "linux text sha256 folder child"
+        if name == "reseed": path = "tools/reseed.herb" end
+    elif name == "seed-stand-in": path = "checks/seed_stand_in.herb"
+    elif name == "stand-in":
+        path = "checks/stand_in.herb"
+        libs = "linux x11"
+    elif name == "hands": libs = "linux text x11"
+    elif name == "helper": libs = "linux text net figures fault"
+    elif name == "syscalls": libs = concat(tools, " net")
+    elif name == "unicode-tables":
+        libs = "linux text sha256 files utf8 unicode_tables unicode_grapheme text_buffer"
+        path = "tools/unicode_tables.herb"
+    elif name == "unicode": libs = tools
+    elif name == "player": libs = forge_build.everyday
+    elif name == "cli": libs = "linux text folder"
+    elif name == "command":
+        libs = concat(command, " fault")
+        path = "checks/herbert.herb"
+    elif name == "learn": libs = concat(tools, " stage")
+    elif name == "herbert":
+        libs = command
+        path = "tools/herbert.herb"
+    else: do fail(concat("forge: no program called ", name, ". Try ./forge help")) end
+    let paths = library(libs)
+    do add(paths, path)
+    return paths
+end
+
+-- A new work folder for each compile, and the finished file in place in
+-- one step. Within one invocation each prerequisite is built just once.
+func build(p, name):
+    if has(p.built, name): return get(p.built, name) end
+    let paths = recipe(name)
+    do directory(p.out)
+    let work = workspace(p.out, concat(name, "-work"))
+    do executable(concat(work.0, "/compiler"), seed(p))
+    let image = compile(work.0, "./compiler", source(paths), false)
+    let path = concat(p.out, "/", name)
+    do publish(image, path)
+    do done(work)
+    do set(p.built, name, path)
+    return path
+end
+
+func time_of(path):
+    let facts = linux.bytes(144)
+    let error = files.look(4, linux.cstring(path), facts)
+    if error != 0: do files.fail("check the date of", path, error) end
+    return linux.u64(facts, 88) * 1000000000 + linux.u64(facts, 96)
+end
+
+-- Also when called directly as build/forge. The launcher handles a
+-- missing file. Re-enter with the original arguments and environment.
+func refresh():
+    let path = "build/forge"
+    if files.kind(path) != "file" or files.kind("tools/forge.herb") != "file": return end
+    let date = time_of(path)
+    let latest = time_of(forge_build.seed_path)
+    for dir in ["lib", "tools"]:
+        for leaf in files.names(dir):
+            if text.ends(leaf, ".herb"):
+                let changed = time_of(concat(dir, "/", leaf))
+                if changed > latest: latest = changed end
+            end
+        end
+    end
+    if date >= latest: return end
+    do directory("build")
+    let work = workspace("build", "forge-work")
+    do executable(concat(work.0, "/compiler"), forge_build.seed())
+    let image = compile(work.0, "./compiler", source(forge_boot.parts()), false)
+    if time_of(image) < latest: do fail("forge: a source has a date in the future. Check the clock") end
+    do publish(image, path)
+    do done(work)
+    do forge_boot.start(path)
+end
+
+func target(p, goal):
+    if goal == "all": do build(p, "scan")
+    elif goal == "herbert" or goal == "install" or goal == "uninstall":
+        if goal != "uninstall":
+            do build(p, "herbert")
+            do executable(concat(p.out, "/compiler"), seed(p))
+            do forge_install.point(concat(p.out, "/lib"), concat(p.root, "/lib"))
+        end
+        if goal != "herbert": do forge_install.install(goal, get(p.settings, "PREFIX"), p.out) end
+    elif goal == "command":
+        do target(p, "herbert")
+        do require([build(p, "command"), concat(p.out, "/herbert"), concat(p.out, "/compiler"), p.root, p.forge, p.under])
+    elif goal == "program": do forge_program.build(p.root, p.settings)
+    elif goal == "hosted-apps":
+        for app in text.words(apps): do build(p, app) end
+    elif has(text.words(apps), goal): do build(p, goal)
+    elif text.begins(goal, "build/"): do build(p, text.after(goal, "/"))
+    elif goal == "clean":
+        if files.kind("tools/forge.herb") != "file" or files.kind("BOOTSTRAP-ALLOWLIST") != "file": do fail("forge: run clean from the root of the Herbert checkout") end
+        let fd = folder.open(linux.cstring("."))
+        let error = folder.delete(fd, linux.cstring("build"))
+        do linux.close(fd)
+        if error != 0 and error != -2: do files.fail("remove", "build", error) end
+        p.built = new_map(string, string)
+    elif goal == "help" or goal == "--help":
+        do print("Usage: ./forge TARGET ... [NAME=value ...]\n",
+            "all herbert install uninstall program hosted-apps clean\n", apps, "\n",
+            "compiler-source-membership compiler-source-check compiler-source reseed\n",
+            "verify-local stress ", suites, "\n",
+            "SOURCE=path SUPPORT=everyday OUTPUT=build/program PREFIX=path COMPILER=path SAME=path TMPDIR=path")
+    else: do fail(concat("forge: unknown target ", goal, ". Try ./forge help")) end
+end
+
+func main():
+    do refresh()
+    let p, goals = options()
+    p.forge = concat(p.root, "/build/forge")
+    for goal in goals: do target(p, goal) end
+end

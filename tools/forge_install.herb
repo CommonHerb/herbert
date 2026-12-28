@@ -1,0 +1,163 @@
+-- The link identifies an installation. Only an exact library name with
+-- matching bytes in its saved list belongs to it. Make the whole inventory
+-- before changing anything, including on a second install.
+use files, folder, forge_build, linux, text
+use fail from forge_build
+
+constant target = "../lib/herbert/herbert"
+
+func link(path, to):
+    if files.kind(path) == "link":
+        let b = linux.bytes(4096)
+        let n = linux_syscall6(89, buffer_address(linux.cstring(path)), buffer_address(b), 4096, 0, 0, 0)
+        if n < 0: do files.fail("read the link", path, n) end
+        do shorten(b, n)
+        return freeze(b) == to
+    end
+    return false
+end
+
+func point(path, to):
+    if link(path, to): return end
+    let error = linux_syscall6(88, buffer_address(linux.cstring(to)), buffer_address(linux.cstring(path)), 0, 0, 0, 0)
+    if error != 0: do files.fail("make the link", path, error) end
+end
+
+func remove_file(path):
+    let error = linux_syscall6(87, buffer_address(linux.cstring(path)), 0, 0, 0, 0, 0)
+    if error != 0 and error != -2: do files.fail("remove", path, error) end
+end
+
+func names(verb, path):
+    if files.kind(path) == "nothing": return new_array(string) end
+    let fd = folder.open(linux.cstring(path))
+    if fd < 0: do fail(concat(verb, ": cannot list ", path, ": ", files.reason(fd), "; nothing is changed")) end
+    let found = files.list(fd, path, linux.bytes(32768))
+    do linux.close(fd)
+    return found
+end
+
+func library():
+    let paths = new_array(string)
+    for name in files.names("lib"):
+        if not text.ends(name, ".herb"): continue end
+        let path = concat("lib/", name)
+        if not forge_build.unit(slice(name, 0, count(name) - 5)) or files.kind(path) != "file":
+            do fail(concat("install: expected a plain library file with a unit name at ", path))
+        end
+        do add(paths, path)
+    end
+    return rising(paths)
+end
+
+-- Compare complete lines with the names we found. No path from a manifest
+-- is ever used to open or delete a file.
+func inventory(verb, home):
+    let own = new_array(string)
+    let ours = new_array(string)
+    let contents = names(verb, home)
+    let inside = names(verb, concat(home, "/lib"))
+    for name in contents:
+        if name == "lib": continue end
+        if has(["herbert", "compiler", "installed"], name):
+            if files.kind(concat(home, "/", name)) != "file":
+                do fail(concat(verb, ": ", home, "/", name, " must be a plain file; nothing is changed"))
+            end
+        else:
+            do add(own, name)
+        end
+    end
+    let lines = new_array(string)
+    if has(contents, "installed"): lines = text.split(files.read(concat(home, "/installed")), "\n") end
+    for name in inside:
+        let relative = concat("lib/", name)
+        let path = concat(home, "/", relative)
+        if text.ends(name, ".herb") and forge_build.unit(slice(name, 0, count(name) - 5)) and files.kind(path) == "file" and linux_syscall6(21, buffer_address(linux.cstring(path)), 4, 0, 0, 0, 0) == 0:
+            if has(lines, concat(files.checksum(path), "  ", relative)):
+                do add(ours, relative)
+                continue
+            end
+        end
+        do add(own, relative)
+    end
+    return (ours, rising(own))
+end
+
+func report(message, home, names):
+    if count(names) == 0: return end
+    do stderr_write(concat(message, "\n"))
+    for name in names: do stderr_write(concat("  ", home, "/", linux.one_line(name), "\n")) end
+end
+
+func install(verb, prefix, out):
+    if prefix == "": prefix = concat(files.home(), "/.local") end
+    let bin = concat(prefix, "/bin")
+    let command = concat(bin, "/herbert")
+    let home = concat(prefix, "/lib/herbert")
+    let lib = concat(home, "/lib")
+    for path in [prefix, bin, concat(prefix, "/lib"), home, lib]:
+        if not has(["nothing", "folder"], files.kind(path)):
+            do fail(concat(verb, ": ", path, " must be a folder, never a link; nothing is changed"))
+        end
+    end
+    let known = link(command, target)
+    if verb == "uninstall" and (not known or files.kind(home) != "folder"):
+        do fail(concat("uninstall: ", command, " is not a herbert that forge install put there; nothing is changed"))
+    end
+    if not known and files.kind(command) != "nothing":
+        do fail(concat("install: ", command, " is there already and is not this one; nothing is changed"))
+    end
+    if not known and files.kind(home) != "nothing":
+        do fail(concat("install: ", home, " is there already, and is not what forge install puts there; nothing is changed. Look in that folder, and delete it when nothing in it is yours"))
+    end
+    let ours, own = inventory(verb, home)
+    if verb == "uninstall":
+        for file in ours: do remove_file(concat(home, "/", file)) end
+        for name in ["herbert", "compiler", "installed"]: do remove_file(concat(home, "/", name)) end
+        do remove_file(command)
+        -- rmdir can only remove an empty folder.
+        for path in [lib, home]:
+            let error = linux_syscall6(84, buffer_address(linux.cstring(path)), 0, 0, 0, 0, 0)
+            if error != 0 and error != -39 and error != -2: do files.fail("remove", path, error) end
+        end
+        do report("uninstall: these are not from forge install, or somebody has changed them, and they stay; delete each that you do not need:", home, own)
+        return
+    end
+    let units = library()
+    let taken = new_array(string)
+    for name in units:
+        if has(own, name): do add(taken, name) end
+    end
+    if count(taken) != 0:
+        do report("install: nothing is changed. These have the name of a file of the library, and are not as forge install puts them there; move each to another place, and type forge install again:", home, taken)
+        do process_exit(2)
+    end
+    do files.make_folder(bin)
+    do files.make_folder(lib)
+    let work = forge_build.workspace(home, ".install")
+    do files.make_folder(concat(work.0, "/lib"))
+    let list = new_buffer()
+    for name in units:
+        let path = concat(work.0, "/", name)
+        do files.save(path, files.read(name))
+        do forge_build.permit(path, 420)
+        do extend(list, files.checksum(path), "  ", name, "\n")
+    end
+    do files.save(concat(work.0, "/installed"), freeze(list))
+    for name in ["herbert", "compiler"]:
+        do forge_build.executable(concat(work.0, "/", name), files.read(concat(out, "/", name)))
+    end
+    for name in ours: do remove_file(concat(home, "/", name)) end
+    for name in units: do files.rename(concat(work.0, "/", name), concat(home, "/", name)) end
+    for name in ["herbert", "compiler", "installed"]:
+        do forge_build.publish(concat(work.0, "/", name), concat(home, "/", name))
+    end
+    do forge_build.done(work)
+    do point(command, target)
+    do report("install: these are not from forge install, and stay:", home, own)
+    let advice = ""
+    if not has(text.split(linux.env(linux.environment(), "PATH"), ":"), bin):
+        advice = concat("; to type it by its name alone, put ", bin, " in PATH")
+    end
+    do print("herbert is ", command, advice)
+end

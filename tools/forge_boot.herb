@@ -1,0 +1,124 @@
+-- The only part built alone. The checked copy of gen1.seed, build-boot,
+-- builds this launcher and, when build/forge is missing, the whole tool.
+-- The tool looks after its own rebuilding from then on.
+func parts():
+    return ["lib/linux.herb", "lib/text.herb", "lib/sha256.herb", "lib/files.herb",
+            "lib/program.herb", "lib/folder.herb", "lib/child.herb",
+            "tools/forge_boot.herb", "tools/forge_build.herb", "tools/forge_install.herb",
+            "tools/forge_program.herb", "tools/forge.herb"]
+end
+
+func fail(why):
+    do stderr_write(concat("forge: ", why, "\n"))
+    do process_exit(2)
+end
+
+func address(path):
+    let b = new_buffer()
+    do extend(b, path, "\0")
+    return buffer_address(b)
+end
+
+func room(n):
+    let b = new_buffer()
+    do buffer_fill(b, n, 0)
+    return b
+end
+
+func read(path):
+    let fd = linux_syscall6(2, address(path), 524288, 0, 0, 0, 0)
+    if fd < 0: do fail(concat("cannot open ", path, ". Run ./forge in the checkout")) end
+    let b = room(65536)
+    let used = 0
+    while true:
+        if used == buffer_length(b): do buffer_fill(b, used, 0) end
+        let got = linux_syscall6(0, fd, buffer_address(b) + used, buffer_length(b) - used, 0, 0, 0)
+        if got == 0: break end
+        if got == -4: continue end
+        if got < 0: do fail(concat("cannot read ", path)) end
+        used = used + got
+    end
+    do linux_syscall6(3, fd, 0, 0, 0, 0, 0)
+    do shorten(b, used)
+    return freeze(b)
+end
+
+-- execve takes the addresses of NUL-terminated words, then a zero address.
+-- Keep the bytes in one buffer, including empty arguments and their ends.
+func vector(s):
+    let b = new_buffer()
+    do extend(b, s)
+    let start = buffer_address(b)
+    let v = new_buffer()
+    for i, c in s:
+        if i == 0 or get(s, i - 1) == 0:
+            for j in 0 until 8: do append(v, ((start + i) >> (8 * j)) & 255) end
+        end
+    end
+    do buffer_fill(v, 8, 0)
+    return buffer_address(v)
+end
+
+func start(path):
+    do linux_syscall6(59, address(path), vector(read("/proc/self/cmdline")), vector(read("/proc/self/environ")), 0, 0, 0)
+    do fail(concat("cannot start ", path, ". Check its permissions"))
+end
+
+-- Open a fresh file (or the source just written), and point the compiler's
+-- standard input or output at it.
+func point(path, number):
+    let flags = 193
+    if number == 0: flags = 0 end
+    let fd = linux_syscall6(2, address(path), flags, 384, 0, 0, 0)
+    if fd < 0 or linux_syscall6(33, fd, number, 0, 0, 0, 0) < 0: do fail(concat("cannot open ", path)) end
+    if fd != number: do linux_syscall6(3, fd, 0, 0, 0, 0, 0) end
+end
+
+func compile(work):
+    let source = new_buffer()
+    for path in parts(): do extend(source, "-- part: ", path, "\n", read(path), "\n") end
+    let fd = linux_syscall6(2, address(concat(work, "/source")), 193, 384, 0, 0, 0)
+    let size = buffer_length(source)
+    if fd < 0 or linux_syscall6(1, fd, buffer_address(source), size, 0, 0, 0) != size or linux_syscall6(3, fd, 0, 0, 0, 0, 0) != 0:
+        do fail(concat("cannot write the source in ", work))
+    end
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid < 0: do fail("cannot start a compiler process") end
+    if pid == 0:
+        if linux_syscall6(80, address(work), 0, 0, 0, 0, 0) != 0: do fail(concat("cannot enter ", work)) end
+        do point("source", 0)
+        do point("marker", 1)
+        do point("errors", 2)
+        do linux_syscall6(59, address("../../build-boot"), vector("build-boot\0"), 0, 0, 0, 0)
+        do fail("cannot start build-boot. Repeat the bootstrap in docs/BUILDING.md")
+    end
+    let status = room(4)
+    let waited = -4
+    while waited == -4: waited = linux_syscall6(61, pid, buffer_address(status), 0, 0, 0, 0) end
+    let errors = read(concat(work, "/errors"))
+    if waited != pid or freeze(status) != "\0\0\0\0" or errors != "" or read(concat(work, "/marker")) != "0\n":
+        do stderr_write(errors)
+        do fail(concat("build failed. Inspect ", work))
+    end
+    let image = concat(work, "/a.out")
+    if slice(read(image), 0, 6) != "\x7fELF\x02\x01" or linux_syscall6(90, address(image), 493, 0, 0, 0, 0) != 0:
+        do fail(concat("no executable in ", work))
+    end
+    if linux_syscall6(82, address(image), address("build/forge"), 0, 0, 0, 0) != 0: do fail("cannot put build/forge in place") end
+end
+
+func main():
+    do linux_syscall6(83, address("build"), 511, 0, 0, 0, 0)
+    -- O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    if linux_syscall6(2, address("build"), 720896, 0, 0, 0, 0) < 0: do fail("build must be a folder here, never a link") end
+    let facts = room(144)
+    let found = linux_syscall6(6, address("build/forge"), buffer_address(facts), 0, 0, 0, 0)
+    if found == -2:
+        let work = concat("build/boot-", linux_syscall6(39, 0, 0, 0, 0, 0, 0))
+        if linux_syscall6(83, address(work), 448, 0, 0, 0, 0) != 0: do fail(concat("cannot make ", work)) end
+        do compile(work)
+    elif found != 0 or (buffer_get(facts, 25) & 240) != 128:
+        do fail("build/forge must be a plain file")
+    end
+    do start("build/forge")
+end

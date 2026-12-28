@@ -1,0 +1,155 @@
+-- Build a single program. Resolve the paths and check all of them before
+-- making a work folder beside the output. No command line is interpreted.
+use files, forge_build, linux, text
+use absolute, fail from forge_build
+
+func refuse(why): do fail(concat("program: ", why)) end
+
+func check_name(path):
+    if has(path, "\t") or has(path, "\n"): do refuse("paths containing tabs/newlines are unsupported") end
+end
+
+-- Ask Linux where an existing path leads. O_PATH needs no read permission
+-- and does not open a device or wait for a pipe.
+func resolved(path):
+    let fd = linux.open(linux.cstring(path), 2621440, 0)
+    if fd < 0: do files.fail("resolve", path, fd) end
+    let b = linux.bytes(4096)
+    let n = linux_syscall6(89, buffer_address(files.self(fd)), buffer_address(b), 4096, 0, 0, 0)
+    do linux.close(fd)
+    if n < 1 or n == 4096: do refuse(concat("cannot resolve ", path)) end
+    do shorten(b, n)
+    let name = freeze(b)
+    do check_name(name)
+    if not text.begins(name, "/"): do refuse(concat("cannot resolve ", path)) end
+    return name
+end
+
+-- A parent may not exist yet. Resolve each existing link before considering
+-- a following .. and refuse dangling links, including in the middle.
+func destination(path):
+    if text.ends(path, "/") or not has(["file", "nothing"], files.kind(path)):
+        do refuse("output must not be a symlink or directory")
+    end
+    let here = "/"
+    for name in text.split(absolute(path), "/"):
+        if name == "" or name == ".": continue end
+        if name == "..":
+            here = files.folder_of(here)
+            if here != "/": here = slice(here, 0, count(here) - 1) end
+        else:
+            if here != "/": here = concat(here, "/") end
+            here = concat(here, name)
+            if files.kind(here) != "nothing": here = resolved(here) end
+        end
+    end
+    if not has(["file", "nothing"], files.kind(here)): do refuse("output must not be a symlink or directory") end
+    return here
+end
+
+func same(a, b):
+    if a == b: return true end
+    let one = linux.bytes(144)
+    let two = linux.bytes(144)
+    if files.look(4, linux.cstring(a), one) != 0: return false end
+    if files.look(4, linux.cstring(b), two) != 0: return false end
+    return linux.u64(one, 0) == linux.u64(two, 0) and linux.u64(one, 8) == linux.u64(two, 8)
+end
+
+-- Ask Git itself, including in linked worktrees. A failed query never
+-- counts as an empty answer. Capture its words in an unnamed file (319).
+func git(words):
+    let fd = linux_syscall6(319, buffer_address(linux.cstring("forge")), 1, 0, 0, 0, 0)
+    if fd < 0: do refuse("cannot open a file for Git's answer") end
+    let path = concat("/proc/self/fd/", fd)
+    let status = forge_build.run("", words, "", path, "", 60)
+    if status != 0: do refuse("cannot establish tracked-file protection") end
+    let answer = files.read(path)
+    do linux.close(fd)
+    return answer
+end
+
+func protect(root, output):
+    let paths = text.split(git(["/usr/bin/git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]), "\n")
+    if count(paths) != 3 or get(paths, 2) != "": do refuse("cannot establish repository metadata protection") end
+    for path in [concat(root, "/.git"), resolved(get(paths, 0)), resolved(get(paths, 1))]:
+        if output == path or text.begins(output, concat(path, "/")): do refuse("output would replace repository metadata") end
+    end
+    if same(output, forge_build.seed_path): do refuse("output would replace the seed") end
+    if text.begins(output, concat(root, "/")):
+        let relative = slice(output, count(root) + 1, count(output))
+        if git(["/usr/bin/git", "--literal-pathspecs", "ls-files", "-z", "--", relative]) != "":
+            do refuse("output would replace a tracked project file")
+        end
+    end
+end
+
+func units(root, support):
+    if support == "web": support = forge_build.web end
+    if support == "sound": support = forge_build.sound end
+    if support == "pictures": support = forge_build.pictures end
+    let paths = new_array(string)
+    for alias in text.words(support):
+        let names = alias
+        if alias == "everyday": names = forge_build.everyday end
+        for name in text.words(names):
+            let path = concat(root, "/lib/", name, ".herb")
+            if not forge_build.unit(name) or files.kind(path) != "file": do refuse(concat("unknown support alias: ", name)) end
+            do add(paths, path)
+        end
+    end
+    return paths
+end
+
+-- Eight fresh hex digits. Only mkdir's success gives us the folder.
+func evidence(under):
+    let b = linux.bytes(4)
+    for i in 0 until 20:
+        if linux_syscall6(318, buffer_address(b), 4, 0, 0, 0, 0) != 4: do refuse("cannot get a fresh folder name") end
+        let work = concat(under, ".herbert-build.")
+        for byte in b:
+            for digit in [byte >> 4, byte & 15]: work = concat(work, letter(get("0123456789abcdef", digit))) end
+        end
+        let error = linux_syscall6(83, buffer_address(linux.cstring(work)), 448, 0, 0, 0, 0)
+        if error == 0:
+            do stderr_write(concat("program build evidence: ", work, "\n"))
+            return work
+        end
+        if error != -17: do files.fail("make", work, error) end
+    end
+    do refuse("cannot find a free work folder name")
+end
+
+func build(root, settings):
+    let input = get(settings, "SOURCE")
+    let out = get(settings, "OUTPUT")
+    if out == "": out = "build/program" end
+    for path in [root, input, out]: do check_name(path) end
+    if input == "": do refuse("use ./forge program SOURCE=path [SUPPORT=\"linux ...\"] [OUTPUT=build/program]") end
+    let facts = linux.bytes(144)
+    if files.look(4, linux.cstring(input), facts) != 0 or files.facts_kind(facts) != linux.s_ifreg() or linux_syscall6(21, buffer_address(linux.cstring(input)), 4, 0, 0, 0, 0) != 0:
+        do refuse(concat("source is not a readable file: ", input))
+    end
+    let main_file = resolved(input)
+    let output = destination(out)
+    if same(output, main_file): do refuse("output would replace the source") end
+    do protect(root, output)
+    let paths = units(root, get(settings, "SUPPORT"))
+    for path in paths:
+        if same(output, path): do refuse("output would replace an input source") end
+    end
+    do add(paths, main_file)
+    let parent = files.folder_of(output)
+    do files.make_folder(parent)
+    let work = evidence(parent)
+    let seed = forge_build.seed()
+    do forge_build.executable(concat(work, "/compiler"), seed)
+    do files.save(concat(work, "/compiler.sha256"), concat(forge_build.digest(seed), "\n"))
+    let image = forge_build.compile(work, "./compiler", forge_build.source(paths), count(paths) == 1)
+    do files.save(concat(work, "/image.sha256"), concat(files.checksum(image), "  ", image, "\n"))
+    let ready = concat(work, "/publish")
+    do forge_build.executable(ready, files.read(image))
+    if destination(out) != output: do refuse("the output path changed during the build") end
+    do forge_build.publish(ready, output)
+    do print("Built ", output)
+end
