@@ -6,6 +6,35 @@ use fail from forge_build
 
 constant target = "../lib/herbert/herbert"
 
+func kind_of(verb, path):
+    if count(path) == 0: return "nothing" end
+    let facts = linux.bytes(144)
+    let looked = files.look(6, files.path("look at", path), facts)
+    if looked == -2 or looked == -20: return "nothing" end
+    if looked == -13 or looked == -1:
+        let parent = files.folder_of(path)
+        while count(parent) > 1 and text.ends(parent, "/"): parent = slice(parent, 0, count(parent) - 1) end
+        if parent == "": parent = "." end
+        do fail(concat(verb, ": cannot list ", parent, ": ", files.reason(looked), "; nothing is changed"))
+    end
+    if linux.is_error(looked): do files.fail("look at", path, looked) end
+    if files.facts_kind(facts) == linux.s_ifreg(): return "file" end
+    if files.facts_kind(facts) == 16384: return "folder" end
+    if files.facts_kind(facts) == 40960: return "link" end
+    return "other"
+end
+
+func link_for(verb, path, to):
+    if kind_of(verb, path) == "link":
+        let b = linux.bytes(4096)
+        let n = linux_syscall6(89, buffer_address(linux.cstring(path)), buffer_address(b), 4096, 0, 0, 0)
+        if n < 0: do files.fail("read the link", path, n) end
+        do shorten(b, n)
+        return freeze(b) == to
+    end
+    return false
+end
+
 func link(path, to):
     if files.kind(path) == "link":
         let b = linux.bytes(4096)
@@ -29,7 +58,7 @@ func remove_file(path):
 end
 
 func names(verb, path):
-    if files.kind(path) == "nothing": return new_array(string) end
+    if kind_of(verb, path) == "nothing": return new_array(string) end
     let fd = folder.open(linux.cstring(path))
     if fd < 0: do fail(concat(verb, ": cannot list ", path, ": ", files.reason(fd), "; nothing is changed")) end
     let found = files.list(fd, path, linux.bytes(32768))
@@ -60,7 +89,7 @@ func inventory(verb, home):
     for name in contents:
         if name == "lib": continue end
         if has(["herbert", "compiler", "installed"], name):
-            if files.kind(concat(home, "/", name)) != "file":
+            if kind_of(verb, concat(home, "/", name)) != "file":
                 do fail(concat(verb, ": ", home, "/", name, " must be a plain file; nothing is changed"))
             end
         else:
@@ -72,7 +101,7 @@ func inventory(verb, home):
     for name in inside:
         let relative = concat("lib/", name)
         let path = concat(home, "/", relative)
-        if text.ends(name, ".herb") and forge_build.unit(slice(name, 0, count(name) - 5)) and files.kind(path) == "file" and linux_syscall6(21, buffer_address(linux.cstring(path)), 4, 0, 0, 0, 0) == 0:
+        if text.ends(name, ".herb") and forge_build.unit(slice(name, 0, count(name) - 5)) and kind_of(verb, path) == "file" and linux_syscall6(21, buffer_address(linux.cstring(path)), 4, 0, 0, 0, 0) == 0:
             if has(lines, concat(files.checksum(path), "  ", relative)):
                 do add(ours, relative)
                 continue
@@ -90,25 +119,36 @@ func report(message, home, names):
 end
 
 func install(verb, prefix, out):
-    if prefix == "": prefix = concat(files.home(), "/.local") end
-    let bin = concat(prefix, "/bin")
+    if prefix == "":
+        let home_dir = files.home()
+        while count(home_dir) > 1 and text.ends(home_dir, "/"): home_dir = slice(home_dir, 0, count(home_dir) - 1) end
+        prefix = concat(home_dir, "/.local")
+    end
+    while count(prefix) > 1 and text.ends(prefix, "/"): prefix = slice(prefix, 0, count(prefix) - 1) end
+    let base = prefix
+    if base == "/": base = "" end
+    let bin = concat(base, "/bin")
     let command = concat(bin, "/herbert")
-    let home = concat(prefix, "/lib/herbert")
+    let lib_root = concat(base, "/lib")
+    let home = concat(lib_root, "/herbert")
     let lib = concat(home, "/lib")
-    for path in [prefix, bin, concat(prefix, "/lib"), home, lib]:
-        if not has(["nothing", "folder"], files.kind(path)):
+    for path in [prefix, bin, lib_root, home]:
+        if not has(["nothing", "folder"], kind_of(verb, path)):
             do fail(concat(verb, ": ", path, " must be a folder, never a link; nothing is changed"))
         end
     end
-    let known = link(command, target)
-    if verb == "uninstall" and (not known or files.kind(home) != "folder"):
+    let known = link_for(verb, command, target)
+    if verb == "uninstall" and (not known or kind_of(verb, home) != "folder"):
         do fail(concat("uninstall: ", command, " is not a herbert that forge install put there; nothing is changed"))
     end
-    if not known and files.kind(command) != "nothing":
+    if not known and kind_of(verb, command) != "nothing":
         do fail(concat("install: ", command, " is there already and is not this one; nothing is changed"))
     end
-    if not known and files.kind(home) != "nothing":
+    if not known and kind_of(verb, home) != "nothing":
         do fail(concat("install: ", home, " is there already, and is not what forge install puts there; nothing is changed. Look in that folder, and delete it when nothing in it is yours"))
+    end
+    if not has(["nothing", "folder"], kind_of(verb, lib)):
+        do fail(concat(verb, ": ", lib, " must be a folder, never a link; nothing is changed"))
     end
     let ours, own = inventory(verb, home)
     if verb == "uninstall":

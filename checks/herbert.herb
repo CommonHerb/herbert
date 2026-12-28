@@ -889,6 +889,14 @@ func check_installing(c, root, forge):
         if why == "" and before != show(check_state(mine)): why = "it changed something" end
         do check_tally(c, concat("nor where what is there cannot be listed, by forge ", verb), why, "")
     end
+    for verb in ["install", "uninstall"]:
+        do check_permit(mine, 0)
+        do check_start(c, ["-C", root, verb, concat("PREFIX=", place)])
+        do check_permit(mine, 493)
+        why = check_judge(c, 2, "", concat(verb, ": cannot list ", mine, ": you are not allowed to; nothing is changed\n"), none)
+        if why == "" and before != show(check_state(mine)): why = "it changed something" end
+        do check_tally(c, concat("nor where lib/herbert itself has mode 0000, by forge ", verb), why, "")
+    end
     for name in ["text", "json"]: do linux_syscall6(87, buffer_address(linux.cstring(concat(mine, "/lib/", name, ".herb"))), 0, 0, 0, 0, 0) end
     do check_start(c, install)
     why = check_installed(root, mine, own)
@@ -939,6 +947,16 @@ func check_installing(c, root, forge):
         why = ""
         if c.ran.1 == 0 or files.read(concat(linked, "/own/text.herb")) != "somebody else's" or not files.there(concat(linked, "/lib/herbert/installed")): why = "it was changed" end
         do check_tally(c, concat("nor is anything touched through a link, by forge ", verb), why, "")
+    end
+    let sym_real = concat(c.work, "/sym-real")
+    let sym_link = concat(c.work, "/sym-prefix")
+    do check_make_folder(sym_real)
+    do check_link(sym_real, sym_link)
+    for verb in ["install", "uninstall"]:
+        do check_start(c, ["-C", root, verb, concat("PREFIX=", sym_link, "/")])
+        why = check_judge(c, 2, "", concat(verb, ": ", sym_link, " must be a folder, never a link; nothing is changed\n"), none)
+        if why == "" and count(files.names(sym_real)) != 0: why = "it wrote through a trailing-slash symlink PREFIX" end
+        do check_tally(c, concat("a symlink PREFIX with a trailing slash is refused by forge ", verb), why, "")
     end
     let prog = concat(c.work, "/chime-prog")
     let build = concat(c.work, "/chime-build")
@@ -1179,7 +1197,86 @@ func check_program_target(c, root, forge):
         why = "the advice does not name the build command"
     end
     do check_tally(c, "forge program gives a working command for a missing library", why, "")
+    do check_program_mends(c, repo, second, forge)
+end
 
+func check_program_mends(c, repo, second, forge):
+    let old = concat(repo, "/old")
+    let mark = check_program_kept(old)
+    do check_link("nowhere", concat(repo, "/dangling"))
+    let names = rising(files.names(repo))
+
+    do check_forge_program(c, repo, forge, "plain.herb", "README.md/../old", "")
+    let why = ""
+    if c.ran != (0, 2) or files.read(concat(c.work, "/err")) != concat("program: output parent is not a directory: ", repo, "/README.md\n"):
+        why = "it did not refuse regular_file/.."
+    elif check_program_kept(old) != mark or join(rising(files.names(repo)), "\0") != join(names, "\0"):
+        why = "it changed the output or folder on regular_file/.."
+    end
+    do check_tally(c, "forge program refuses regular_file/.. in OUTPUT", why, "")
+
+    do check_forge_program(c, repo, forge, "plain.herb", "dangling/prog", "")
+    why = ""
+    if c.ran != (0, 2) or files.read(concat(c.work, "/err")) != concat("program: cannot resolve ", repo, "/dangling: there is no such file or folder\n"):
+        why = "it did not refuse a broken parent link with status 2"
+    elif join(rising(files.names(repo)), "\0") != join(names, "\0"):
+        why = "it changed the folder on a broken parent link"
+    end
+    do check_tally(c, "forge program refuses a broken parent link in OUTPUT with status 2", why, "")
+
+    do check_program_refusal(c, second, forge, "tracked.herb", "../repo/README.md", "", "output would replace a tracked project file")
+    do check_program_refusal(c, second, forge, "tracked.herb", "../repo/forge", "", "output would replace the build tool")
+    do check_program_refusal(c, second, forge, "tracked.herb", "../repo/bootstrap/seed/gen1.seed", "", "output would replace the seed")
+
+    let second_names = rising(files.names(second))
+    do check_forge_program(c, second, forge, "tracked.herb", "allowed", "")
+    why = ""
+    if c.ran != (0, 2) or files.read(concat(c.work, "/err")) != "forge: restore the seed and its checksum as plain files\n":
+        why = "it did not refuse when the seed is missing"
+    elif join(rising(files.names(second)), "\0") != join(second_names, "\0"):
+        why = "it left a build folder when the seed check failed"
+    end
+    do check_tally(c, "forge program checks the seed before making a build folder", why, "")
+
+    let sub = concat(repo, "/sub")
+    do check_make_folder(sub)
+    let readme_kept = check_program_kept(concat(repo, "/README.md"))
+    let forge_kept = check_program_kept(concat(repo, "/forge"))
+    let seed_kept = check_program_kept(concat(repo, "/bootstrap/seed/gen1.seed"))
+    let repo_names = rising(files.names(repo))
+    c.folder = sub
+    c.command = forge
+    let targets = ["../README.md", "output would replace a tracked project file",
+                   "../forge", "output would replace the build tool",
+                   "../bootstrap/seed/gen1.seed", "output would replace the seed"]
+    let i = 0
+    while i < count(targets):
+        let target_out = get(targets, i)
+        let reason = get(targets, i + 1)
+        i = i + 2
+        do check_start(c, ["program", "SOURCE=../plain.herb", concat("OUTPUT=", target_out)])
+        why = ""
+        if c.ran != (0, 2) or files.read(concat(c.work, "/err")) != concat("program: ", reason, "\n") or files.read(concat(c.work, "/out")) != "":
+            why = "it did not refuse from a subdirectory"
+        elif check_program_kept(concat(repo, "/README.md")) != readme_kept or check_program_kept(concat(repo, "/forge")) != forge_kept or check_program_kept(concat(repo, "/bootstrap/seed/gen1.seed")) != seed_kept:
+            why = "it changed a protected file from a subdirectory"
+        elif join(rising(files.names(repo)), "\0") != join(repo_names, "\0") or count(files.names(sub)) != 0:
+            why = "it left something in the checkout or subdirectory"
+        end
+        do check_tally(c, concat("forge program from a subdirectory refuses OUTPUT=", target_out), why, "")
+    end
+
+    do check_start(c, ["program", "SOURCE=../two words.herb", "SUPPORT=linux text", "OUTPUT=from-sub"])
+    let built = concat(sub, "/from-sub")
+    why = ""
+    if c.ran != (0, 0) or files.read(concat(c.work, "/out")) != concat("Built ", built, "\n") or not files.there(built):
+        why = "it did not build from a subdirectory"
+    else:
+        c.command = built
+        do check_start(c, new_array(string))
+        why = check_judge(c, 0, "A9223372036854775807\n", "", new_array(string))
+    end
+    do check_tally(c, "forge program from a subdirectory builds with SUPPORT and runs", why, "")
 end
 
 -- Each program in examples/ builds in a folder of its own, by its name alone: its use lines

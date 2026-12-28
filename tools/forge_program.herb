@@ -13,7 +13,7 @@ end
 -- and does not open a device or wait for a pipe.
 func resolved(path):
     let fd = linux.open(linux.cstring(path), 2621440, 0)
-    if fd < 0: do files.fail("resolve", path, fd) end
+    if fd < 0: do refuse(concat("cannot resolve ", path, ": ", files.reason(fd))) end
     let b = linux.bytes(4096)
     let n = linux_syscall6(89, buffer_address(files.self(fd)), buffer_address(b), 4096, 0, 0, 0)
     do linux.close(fd)
@@ -25,11 +25,23 @@ func resolved(path):
     return name
 end
 
+func kind_of(path):
+    if count(path) == 0: return "nothing" end
+    let facts = linux.bytes(144)
+    let looked = files.look(6, files.path("look at", path), facts)
+    if looked == -2 or looked == -20: return "nothing" end
+    if linux.is_error(looked): do refuse(concat("cannot resolve ", path, ": ", files.reason(looked))) end
+    if files.facts_kind(facts) == linux.s_ifreg(): return "file" end
+    if files.facts_kind(facts) == 16384: return "folder" end
+    if files.facts_kind(facts) == 40960: return "link" end
+    return "other"
+end
+
 -- A parent may not exist yet. Resolve each existing link before considering
--- a following .. and refuse dangling links, including in the middle.
+-- a following .. and refuse dangling links or non-folders in the middle.
 func destination(path):
     let parts = text.split(absolute(path), "/")
-    if has(["", ".", ".."], get(parts, count(parts) - 1)) or not has(["file", "nothing"], files.kind(path)):
+    if has(["", ".", ".."], get(parts, count(parts) - 1)) or not has(["file", "nothing"], kind_of(path)):
         do refuse("output must not be a symlink or directory")
     end
     let here = "/"
@@ -41,12 +53,17 @@ func destination(path):
         else:
             if here != "/": here = concat(here, "/") end
             here = concat(here, name)
-            let kind = files.kind(here)
+            let kind = kind_of(here)
             if i + 1 == count(parts) and kind == "link": do refuse("output must not be a symlink or directory") end
-            if kind != "nothing": here = resolved(here) end
+            if kind != "nothing":
+                here = resolved(here)
+                if i + 1 < count(parts) and kind_of(here) != "folder":
+                    do refuse(concat("output parent is not a directory: ", here))
+                end
+            end
         end
     end
-    if not has(["file", "nothing"], files.kind(here)): do refuse("output must not be a symlink or directory") end
+    if not has(["file", "nothing"], kind_of(here)): do refuse("output must not be a symlink or directory") end
     return here
 end
 
@@ -61,30 +78,78 @@ end
 
 -- Ask Git itself, including in linked worktrees. A failed query never
 -- counts as an empty answer. Capture its words in an unnamed file (319).
-func git(words):
+func try_git(words):
     let fd = linux_syscall6(319, buffer_address(linux.cstring("forge")), 1, 0, 0, 0, 0)
     if fd < 0: do refuse("cannot open a file for Git's answer") end
     let path = concat("/proc/self/fd/", fd)
     let status = forge_build.run("", words, "", path, "", 60)
-    if status != 0: do refuse("cannot establish tracked-file protection") end
     let answer = files.read(path)
     do linux.close(fd)
+    return (status, answer)
+end
+
+func git(words):
+    let status, answer = try_git(words)
+    if status != 0: do refuse("cannot establish tracked-file protection") end
     return answer
 end
 
-func protect(root, output):
-    let paths = text.split(git(["/usr/bin/git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]), "\n")
-    if count(paths) != 3 or get(paths, 2) != "": do refuse("cannot establish repository metadata protection") end
-    for path in [concat(root, "/.git"), resolved(get(paths, 0)), resolved(get(paths, 1))]:
+func worktree():
+    let paths = text.split(git(["/usr/bin/git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"]), "\n")
+    if count(paths) != 4 or get(paths, 3) != "": do refuse("cannot establish repository metadata protection") end
+    return (resolved(get(paths, 0)), resolved(get(paths, 1)), resolved(get(paths, 2)))
+end
+
+func existing_parent(path):
+    let dir = files.folder_of(path)
+    while count(dir) > 1 and text.ends(dir, "/"): dir = slice(dir, 0, count(dir) - 1) end
+    while dir != "/" and kind_of(dir) == "nothing":
+        dir = files.folder_of(dir)
+        while count(dir) > 1 and text.ends(dir, "/"): dir = slice(dir, 0, count(dir) - 1) end
+    end
+    return dir
+end
+
+func protect_tree(tree, git_dir, common_dir, output):
+    for path in [concat(tree, "/.git"), git_dir, common_dir]:
         if output == path or text.begins(output, concat(path, "/")): do refuse("output would replace repository metadata") end
     end
-    if same(output, forge_build.seed_path): do refuse("output would replace the seed") end
-    if text.begins(output, concat(root, "/")):
-        let relative = slice(output, count(root) + 1, count(output))
+    if same(output, concat(tree, "/", forge_build.seed_path)): do refuse("output would replace the seed") end
+    if text.ends(common_dir, "/.git") and same(output, concat(slice(common_dir, 0, count(common_dir) - 5), "/", forge_build.seed_path)):
+        do refuse("output would replace the seed")
+    end
+    if text.begins(output, concat(tree, "/")):
+        let relative = slice(output, count(tree) + 1, count(output))
         if has(["forge", "build-boot", "build/forge"], relative): do refuse("output would replace the build tool") end
-        if git(["/usr/bin/git", "--literal-pathspecs", "ls-files", "-z", "--", relative]) != "":
+        if git(["/usr/bin/git", "-C", tree, "--literal-pathspecs", "ls-files", "-z", "--", relative]) != "":
             do refuse("output would replace a tracked project file")
         end
+    end
+end
+
+func protect(top, git_dir, common_dir, output):
+    do protect_tree(top, git_dir, common_dir, output)
+    let dir = existing_parent(output)
+    let status, answer = try_git(["/usr/bin/git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])
+    if status == 0:
+        let meta = text.split(answer, "\n")
+        if count(meta) != 3 or get(meta, 2) != "": do refuse("cannot establish repository metadata protection") end
+        let other_git = resolved(get(meta, 0))
+        let other_common = resolved(get(meta, 1))
+        for path in [other_git, other_common]:
+            if output == path or text.begins(output, concat(path, "/")): do refuse("output would replace repository metadata") end
+        end
+        let top_status, top_answer = try_git(["/usr/bin/git", "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel"])
+        if top_status == 0:
+            let lines = text.split(top_answer, "\n")
+            if count(lines) != 2 or get(lines, 1) != "": do refuse("cannot establish repository metadata protection") end
+            let other_top = resolved(get(lines, 0))
+            if other_top != top: do protect_tree(other_top, other_git, other_common, output) end
+        elif top_status != 128:
+            do refuse("cannot establish tracked-file protection")
+        end
+    elif status != 128:
+        do refuse("cannot establish tracked-file protection")
     end
 end
 
@@ -98,7 +163,7 @@ func units(root, support):
         if alias == "everyday": names = forge_build.everyday end
         for name in text.words(names):
             let path = concat(root, "/lib/", name, ".herb")
-            if not forge_build.unit(name) or files.kind(path) != "file": do refuse(concat("unknown support alias: ", name)) end
+            if not forge_build.unit(name) or kind_of(path) != "file": do refuse(concat("unknown support alias: ", name)) end
             do add(paths, path)
         end
     end
@@ -127,7 +192,6 @@ end
 func build(root, settings):
     let input = get(settings, "SOURCE")
     let out = get(settings, "OUTPUT")
-    if out == "": out = "build/program" end
     for path in [root, input, out]: do check_name(path) end
     if input == "": do refuse("use ./forge program SOURCE=path [SUPPORT=\"linux ...\"] [OUTPUT=build/program]") end
     let facts = linux.bytes(144)
@@ -135,18 +199,24 @@ func build(root, settings):
         do refuse(concat("source is not a readable file: ", input))
     end
     let main_file = resolved(input)
-    let output = destination(out)
+    let output = ""
+    if out != "": output = destination(out) end
+    let top, git_dir, common_dir = worktree()
+    if out == "":
+        out = concat(top, "/build/program")
+        output = destination(out)
+    end
     if same(output, main_file): do refuse("output would replace the source") end
-    do protect(root, output)
-    let paths = units(root, get(settings, "SUPPORT"))
+    do protect(top, git_dir, common_dir, output)
+    let paths = units(top, get(settings, "SUPPORT"))
     for path in paths:
         if same(output, path): do refuse("output would replace an input source") end
     end
     do add(paths, main_file)
+    let seed = forge_build.seed_at(top)
     let parent = files.folder_of(output)
     do files.make_folder(parent)
     let work = evidence(parent)
-    let seed = forge_build.seed()
     do forge_build.executable(concat(work, "/compiler"), seed)
     do files.save(concat(work, "/compiler.sha256"), concat(forge_build.digest(seed), "\n"))
     let image = forge_build.compile(work, "./compiler", forge_build.source(paths), count(paths) == 1)
