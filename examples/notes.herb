@@ -1,7 +1,7 @@
 -- A bounded plain-text editor, compiled and supported entirely in Herbert.
 -- Libraries: linux, x11_clipboard, utf8, unicode_grapheme, file_io, text_buffer,
 -- session_recovery, x11, pixel_text, unicode_display. UTF-8 + LF/CRLF + TAB.
--- App state is one record, built once in main and updated in place.
+-- App state is built once in main and updated in place.
 -- It holds the open document's File and a spare one: Ctrl+O loads the spare and
 -- the two swap, so opening a file allocates nothing either. The selection runs
 -- from anchor (-1 when there is none) to the cursor. Copied text lives in the
@@ -20,9 +20,20 @@
 -- scan's storage, allocated here once; found is how many session folders sat
 -- beside the document when it opened, and found_differs whether the newest
 -- one's copy differs from the file (notes_recovery_scan).
--- No per-event/frame/save string or tuple creation.
+-- No per-event/frame/save heap allocation.
 
 use file_io, linux, pixel_text, session_recovery, text_buffer, unicode_display, unicode_grapheme, utf8, x11, x11_clipboard
+
+-- Successive presses at the same spot. Keep both ends of the unit first
+-- selected, so a drag can cross back over it in either direction.
+record NotesClicks:
+    count: int
+    time: int
+    x: int
+    y: int
+    first: int
+    last: int
+end
 
 record NotesState:
     doc: file_io.File
@@ -65,6 +76,7 @@ record NotesState:
     height: int
     cols: int
     rows: int
+    clicks: NotesClicks
 end
 
 -- The largest document, in bytes on disk. The number appears in the startup refusal, two status messages and the
@@ -111,6 +123,7 @@ end
 
 func notes_changed(s):
     s.anchor = -1
+    s.dragging = false
     s.dirty = true
     s.checkpoint_pending = true
     do notes_message(s, 1)
@@ -143,6 +156,7 @@ func notes_request_close(c, f, t, s, recovery):
     s.opening = false
     s.going = false
     s.dragging = false
+    s.clicks.count = 0
     do notes_checkpoint(recovery, f, t, s)
     do x11.ack_close(c)
     if not s.dirty: do notes_quit(c, f, t, s, recovery) end
@@ -787,8 +801,8 @@ end
 
 func notes_in_text(s, x, y): return x >= 26 and x < s.width - 26 and y >= 98 and y < s.height - 78 end
 
--- The character boundary nearest a point in the text, on the screen row it is
--- in. Above or below the text it is on the row past the view, so a held drag
+-- The nearest boundary for a caret, the cell under the pointer for a word.
+-- Above or below the text it is on the row past the view, so a held drag
 -- scrolls; below the last row it is the text's end. Beside the text it is the
 -- row's start or its last place, and nothing scrolls sideways.
 func notes_point(t, s, x, y):
@@ -807,9 +821,83 @@ func notes_point(t, s, x, y):
     if x >= 28 + s.cols * 12:
         col = s.cols
     elif x >= 28:
-        col = floor((x - 28 + 6) / 12)
+        let bias = 6
+        if s.clicks.count == 2: bias = 0 end
+        col = floor((x - 28 + bias) / 12)
     end
     return text_buffer.wrap_position(t, row, col)
+end
+
+-- X times in milliseconds wrap after 32 bits. A fourth press starts over.
+func notes_press(clicks, time, x, y):
+    if clicks.count == 3 or (time - clicks.time) % 4294967296 > 400 or abs(x - clicks.x) > 6 or abs(y - clicks.y) > 6:
+        clicks.count = 0
+    end
+    clicks.count = clicks.count + 1
+    clicks.time = time
+    clicks.x = x
+    clicks.y = y
+end
+
+-- At the start of a grapheme: 1 word, 2 horizontal blank, 0 on its own.
+-- Non-ASCII graphemes join a word except for Unicode white space.
+func notes_kind(t, at):
+    let ch = buffer_get(t.bytes, at)
+    if ch == 32 or ch == 9: return 2 end
+    if ch == '_' or (ch >= '0' and ch <= '9') or (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z'): return 1 end
+    if ch < 128: return 0 end
+    let cp = utf8.decode(t.bytes, at, text_buffer.size(t)).0
+    if cp == 160 or cp == 5760 or (cp >= 8192 and cp <= 8202) or cp == 8232 or cp == 8233 or cp == 8239 or cp == 8287 or cp == 12288: return 0 end
+    return 1
+end
+
+-- A whole file line includes its newline if it has one. A double click
+-- past its last character takes the last unit, or nothing on an empty line.
+func notes_unit(t, at, lines):
+    let size = text_buffer.size(t)
+    if lines: return (text_buffer.line_start(t, at), min(size, text_buffer.line_end(t, at) + 1)) end
+    if at == size or buffer_get(t.bytes, at) == 10:
+        if at == 0 or buffer_get(t.bytes, at - 1) == 10: return (at, at) end
+        at = text_buffer.previous(t, at)
+    end
+    let kind = notes_kind(t, at)
+    let first = at
+    let last = text_buffer.next(t, at)
+    if kind != 0:
+        while first > 0:
+            let before = text_buffer.previous(t, first)
+            if notes_kind(t, before) != kind: break end
+            first = before
+        end
+        while last < size and notes_kind(t, last) == kind:
+            last = text_buffer.next(t, last)
+        end
+    end
+    return (first, last)
+end
+
+func notes_drag(t, s, press):
+    let at = notes_point(t, s, s.drag_x, s.drag_y)
+    let clicks = s.clicks
+    if clicks.count >= 2:
+        let first, last = notes_unit(t, at, clicks.count == 3)
+        if press:
+            clicks.first = first
+            clicks.last = last
+        end
+        if first < clicks.first:
+            s.anchor = clicks.last
+            at = first
+        else:
+            s.anchor = clicks.first
+            at = last
+        end
+    elif press:
+        if clicks.count == 1: s.anchor = at end
+        if s.anchor == -1: s.anchor = text_buffer.cursor(t) end
+    end
+    do text_buffer.seek(t, at)
+    do notes_redraw(s)
 end
 
 -- A left press in the text places the cursor (with Shift, extends the
@@ -823,30 +911,32 @@ func notes_pointer(t, s, symbol, state, code):
         s.dragging = false
         return
     end
-    if s.confirming or s.unicode_input or s.opening or s.finding or s.going: return end
+    if notes_prompted(s): return end
     if symbol == 4294967044 or symbol == 4294967045:
         if s.dragging: return end
+        s.clicks.count = 0
         do notes_wheel(t, s, symbol == 4294967044, code)
         return
     end
     let x = code % 65536
     let y = floor(code / 65536)
     if symbol == 4294967041:
-        if not notes_in_text(s, x, y): return end
+        if not notes_in_text(s, x, y):
+            s.clicks.count = 0
+            return
+        end
         do notes_attach(s)
-        let target = notes_point(t, s, x, y)
         if (state & 1) != 0:
-            if s.anchor == -1: s.anchor = text_buffer.cursor(t) end
+            s.clicks.count = 0
         else:
-            s.anchor = target
+            do notes_press(s.clicks, s.time, x, y)
         end
         s.dragging = true
     end
     if not s.dragging: return end
     s.drag_x = x
     s.drag_y = y
-    do text_buffer.seek(t, notes_point(t, s, x, y))
-    do notes_redraw(s)
+    do notes_drag(t, s, symbol == 4294967041)
 end
 
 -- A wheel tick moves the view three screen rows and leaves the cursor and
@@ -904,7 +994,10 @@ func notes_keys(c, t, s, recovery, query, event):
         if symbol >= 4294967041:
             do notes_pointer(t, s, symbol, linux.u32(event, 4), linux.u32(event, 8))
         else:
-            if not notes_modifier(symbol): do notes_attach(s) end
+            if not notes_modifier(symbol):
+                s.clicks.count = 0
+                do notes_attach(s)
+            end
             do notes_key(c, t, s, recovery, query, symbol, linux.u32(event, 4))
             -- A prompt this key opened ends a held drag, so its edge scroll never
             -- moves the cursor or the view under the prompt.
@@ -1397,7 +1490,7 @@ func main():
         do linux.die("notes: expected valid UTF-8 text, TAB and uniform LF or CRLF. Invalid encoding, controls and mixed endings are refused unchanged.\n")
     end
     let f = opened
-    let s = NotesState(f, file_io.new(notes_capacity), 0, false, false, 0, 0, false, false, 0, false, false, 0, false, false, false, 0, 0, false, linux.bytes(4096), 0, 0, -1, linux.bytes(65536), 0, false, 0, 0, 0, false, false, 0, 0, file_io.new_scan(), 0, false, 900, 600, 70, 21)
+    let s = NotesState(f, file_io.new(notes_capacity), 0, false, false, 0, 0, false, false, 0, false, false, 0, false, false, false, 0, 0, false, linux.bytes(4096), 0, 0, -1, linux.bytes(65536), 0, false, 0, 0, 0, false, false, 0, 0, file_io.new_scan(), 0, false, 900, 600, 70, 21, NotesClicks(0, 0, 0, 0, 0, 0))
     do text_buffer.wrap(t, s.cols, notes_wrap_every(s.cols))
     do notes_recovery_scan(s)
     let recovery = session_recovery.new(notes_capacity)
@@ -1426,8 +1519,7 @@ func main():
         let held = s.dragging and (s.drag_y < 98 or s.drag_y >= s.height - 78)
         if held and now - s.scrolled_at >= 50:
             s.scrolled_at = now
-            do text_buffer.seek(t, notes_point(t, s, s.drag_x, s.drag_y))
-            do notes_redraw(s)
+            do notes_drag(t, s, false)
         end
         let blink = floor(now / 500) % 2
         if s.needs_draw or blink != lastblink:

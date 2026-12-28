@@ -93,11 +93,26 @@ without closing Notes. Typing, Enter, Tab, Unicode entry and Ctrl+V replace the
 selection; Backspace and Delete remove it. **Ctrl+X cuts, Ctrl+C copies and Ctrl+V
 pastes**; a cut, a paste or a typed replacement is one undo step.
 
-**The mouse.** A left click in the text places the cursor at the nearest
-character boundary on the screen row clicked, dragging selects, and Shift+click
-extends the selection to the click; a click that does not drag, or a drag that
-ends where it began, selects nothing. A click below the last row goes to the end
-of the text. Dragging above or below the text scrolls the view one screen row
+**The mouse.** A single left click in the text places the cursor at the nearest
+character boundary on the screen row clicked. Drag to select, or Shift+click
+to extend the selection. A single click below the last row goes to the end
+of the text.
+
+**Double-click** to select a word. Letters A–Z and a–z, digits, `_` and
+non-ASCII characters other than white space run together as a word. A space
+or tab selects the whole run of spaces and tabs. Other marks, like a comma,
+select just one character. Accents and joined emoji stay with their character.
+Beyond the end of a line you get its last word, run of blanks or mark.
+An empty line gives no selection. Hold the second click and drag to extend
+the selection in whole units, in either direction.
+
+**Triple-click** to select a whole line, including all its wrapped rows and
+the newline at its end if it has one. Hold the third click and drag to
+select whole lines. A fourth click starts over as a single click. Each
+press must be within 400 milliseconds and six pixels horizontally and
+vertically of the previous one, without Shift.
+
+Dragging above or below the text scrolls the view one screen row
 every 50 ms while the button is held, so a selection can run past one screen;
 beside the text, it reaches the start or the last place of the row and scrolls
 nothing. Opening the Open, Find or Go to
@@ -288,8 +303,7 @@ race the final conflict check and rename. A crash can leave an owned
 `.herbert-save-*.tmp` file beside the document.
 
 Current limits include gaps in font and keyboard coverage. There is
-no compose/IME, primary selection (middle-click paste), double- or triple-click
-selection, scroll bar, drag-and-drop,
+no compose/IME, primary selection (middle-click paste), scroll bar, drag-and-drop,
 general save-as dialog, file browser or multi-file tabs. Ctrl+O replaces the open document; to edit two files at
 once, launch another instance with the other path. Two windows on one file do not
 know of each other, and nothing locks the file. When one saves, the other's next
