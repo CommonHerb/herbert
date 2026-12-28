@@ -14,6 +14,39 @@ use linux, x11, x11_clipboard, text, clock, panes, show, keep, sample, desk
 constant page_min_width = 820
 constant page_min_height = 500
 
+-- The fallback face doubles its advance at size 14. Allow for eight digits in
+-- each time column even when the grid shares the whole-show view with advice.
+constant page_pixel_grid = 1200
+
+-- Keep the chosen size in the settings. A small window borrows smaller letters
+-- until there is room for the whole grid and the longest menu again.
+func page_fit_letters(w):
+    let fit = min(floor(w.width / 62), floor(w.height / 38))
+    if not w.l.plain.on and w.width < page_pixel_grid: fit = min(fit, 13) end
+    let size = min(w.preferred, fit)
+    if size != w.size: do panes.set_size(w, size) end
+end
+
+-- Make the fonts once, at start-up or a change of preference. A drag across
+-- several sizes only looks them up, just as drawing the same size again does.
+func page_letters(w, wanted):
+    w.preferred = max(10, min(wanted, 40))
+    for u in min(13, w.preferred) until w.preferred + 1:
+        do panes.set_size(w, u)
+        do panes.font(w, true, w.small.size)
+        do panes.font(w, false, floor(u * 5 / 4))
+        do panes.font(w, true, floor(u * 5 / 4))
+        do panes.font(w, true, floor(u * 9 / 8))
+        do panes.font(w, true, floor(u * 11 / 8))
+        do panes.font(w, true, floor(u * 3 / 2))
+        do panes.font(w, true, u * 2)
+        do panes.font(w, true, floor(u * 9 / 4))
+        do panes.font(w, true, floor(u * 11 / 4))
+        do panes.font(w, true, u * 3)
+    end
+    do page_fit_letters(w)
+end
+
 -- The strip on top: menus, the five things done most, and whether all is saved ---------------------------------------------
 
 func page_title(w, my, id, title, items, x, high):
@@ -37,7 +70,8 @@ func page_strip(w, my, wide, high):
     let view, x5 = page_title(w, my, 5, "View", my.menu_view, x4, high)
     let x10 = x5
     let tool = 0
-    if wide > w.size * 64:
+    let tools = panes.width(w, w.body, "New rowBreakFloatDelete rowUndo") + 184
+    if my.keep.trouble == "" and wide >= x5 + tools + w.size * 12:
         let new, x6 = page_tool(w, 101, "New row", x5 + 24, high)
         let break_in, x7 = page_tool(w, 102, "Break", x6, high)
         let float, x8 = page_tool(w, 103, "Float", x7, high)
@@ -125,8 +159,8 @@ func page_strip(w, my, wide, high):
         do desk.dress(w, my)
     end
     if view == 3 or view == 4: my.twelve = view == 3 end
-    if view == 6: do panes.set_size(w, w.size + 1) end
-    if view == 7: do panes.set_size(w, w.size - 1) end
+    if view == 6: do page_letters(w, w.preferred + 1) end
+    if view == 7: do page_letters(w, w.size - 1) end
     if view == 9: do page_turn_view(w, my) end
     if view == 11: do desk.ask_keys(w, my) end
     if view >= 0 and view < 11: do desk.settings(w, my) end
@@ -146,6 +180,7 @@ end
 -- A small word over a larger one.
 func page_stat(w, my, label, b, colour, x, y, wide, high):
     let f = panes.font(w, true, floor(w.size * 11 / 8))
+    if panes.width(w, f, b) > wide: f = w.strong end
     do panes.words(w, f, colour, b, x, y + floor(high * 2 / 5), wide, floor(high * 3 / 5), 0)
     do panes.words(w, w.small, my.paint.dim, label, x, y, wide, floor(high * 2 / 5), 0)
 end
@@ -166,7 +201,9 @@ func page_band(w, my, y, wide, high):
     if w.drawing:
         let b = panes.line(w)
         do show.put_clock(b, my.now, my.twelve, false)
-        do panes.words(w, panes.font(w, true, floor(u * 11 / 4)), p.text, b, x, top + floor(tall / 4), clock_wide, floor(tall * 3 / 4), 1)
+        let digits = panes.font(w, true, floor(u * 11 / 4))
+        if panes.width(w, digits, b) > clock_wide: digits = panes.font(w, true, floor(u * 9 / 4)) end
+        do panes.words(w, digits, p.text, b, x, top + floor(tall / 4), clock_wide, floor(tall * 3 / 4), 1)
         let label = "CLOCK"
         let colour = p.dim
         if my.twelve:
@@ -205,13 +242,17 @@ func page_band(w, my, y, wide, high):
         end
         if t.over == 0: word = "ON TIME" end
         do panes.frame(w, ground, ground, x, top, over_wide, tall)
-        do panes.words(w, panes.font(w, true, floor(u * 3 / 2)), p.text, word, x + pad, top, over_wide - pad * 2, tall, 0)
+        let label = panes.font(w, true, floor(u * 3 / 2))
+        do panes.words(w, label, p.text, word, x + pad, top, over_wide - pad * 2, tall, 0)
         let b = panes.line(w)
         do show.put_length(b, t.over)
-        -- An hour or more has two figures more: smaller, so that the word beside it keeps its place.
+        -- Reserve the word's actual width, even for the wider pixel letters.
+        let room = over_wide - pad * 2 - panes.width(w, label, word) - 6
         let f = panes.font(w, true, u * 3)
-        if t.over >= 3600 or t.over <= -3600: f = panes.font(w, true, u * 2) end
-        do panes.words(w, f, p.text, b, x + pad, top, over_wide - pad * 2, tall, 1)
+        if panes.width(w, f, b) > room: f = panes.font(w, true, u * 2) end
+        if panes.width(w, f, b) > room: f = label end
+        if panes.width(w, f, b) > room: f = w.strong end
+        do panes.words(w, f, p.text, b, x + over_wide - pad - room, top, room, tall, 1)
     end
     let right = x - pad
     -- The show, at the left: a click opens its name and times.
@@ -225,14 +266,20 @@ func page_band(w, my, y, wide, high):
         x = pad
     elif w.drawing:
         if hot: do panes.frame(w, p.panel, p.panel, 6, top, name_wide, tall) end
-        do panes.words(w, panes.font(w, true, floor(u * 11 / 8)), p.text, my.show.name, pad + 2, top + 2, name_wide - pad, floor(tall / 2), 0)
+        let title = panes.font(w, true, floor(u * 11 / 8))
+        if panes.width(w, title, my.show.name) > name_wide - pad: title = w.strong end
+        do panes.words(w, title, p.text, my.show.name, pad + 2, top + 2, name_wide - pad, floor(tall / 2), 0)
         let b = panes.line(w)
-        let date = clock.split(my.show.date)
-        do extend(b, slice("SunMonTueWedThuFriSat", my.show.date % 7 * 3, my.show.date % 7 * 3 + 3), " ", date.1, "/", date.2, "   ")
+        if wide >= u * 80:
+            let date = clock.split(my.show.date)
+            do extend(b, slice("SunMonTueWedThuFriSat", my.show.date % 7 * 3, my.show.date % 7 * 3 + 3), " ", date.1, "/", date.2, "   ")
+        end
         do show.put_clock(b, my.show.start, my.twelve, false)
         do extend(b, " – ")
         do show.put_clock(b, my.show.finish, my.twelve, true)
-        do panes.words(w, w.body, p.dim, b, pad + 2, top + floor(tall / 2), name_wide - pad, floor(tall / 2), 0)
+        let times = w.body
+        if panes.width(w, times, b) > name_wide - pad: times = w.small end
+        do panes.words(w, times, p.dim, b, pad + 2, top + floor(tall / 2), name_wide - pad, floor(tall / 2), 0)
     else:
         if panes.pressed(w, 110, 6, top, name_wide, tall): do desk.ask(w, my, false) end
     end
@@ -251,7 +298,11 @@ func page_band_plan(w, my, x, y, right, high):
     let u = w.size
     let buttons = u * 9
     let off = my.run.on
-    if right - x > buttons:
+    let step = u * 7
+    if right - x < step * 2: step = floor((right - x) / 2) end
+    let first = step
+    if off: first = u * 11 end
+    if right - x >= buttons + first:
         right = right - buttons
         if off:
             if panes.button(w, 112, "Plan again", right, y, buttons - 6, floor(high / 2) - 2): do desk.leave(w, my) end
@@ -261,7 +312,6 @@ func page_band_plan(w, my, x, y, right, high):
             if panes.button(w, 113, "On air", right, y + floor(high / 2) + 2, buttons - 6, floor(high / 2) - 2): do desk.air(w, my) end
         end
     end
-    let step = u * 7
     -- How many rows still wait for a script. A click goes to the next of them.
     let waits = 0
     let at = x + step * 4 + u * 3
@@ -305,7 +355,7 @@ func page_band_plan(w, my, x, y, right, high):
                 label = "WITHOUT BREAKS"
                 do show.put_length(b, t.total - t.breaks)
             end
-            do page_stat(w, my, label, b, p.text, x, y, step + u, high)
+            do page_stat(w, my, label, b, p.text, x, y, step, high)
             x = x + step
             if k == 2: x = x + u end
         end
@@ -520,11 +570,13 @@ end
 func page_columns(w, my, wide):
     let g = my.grid
     let u = w.size
+    let compact = wide < u * 72
+    g.pad = 8
+    if compact: g.pad = 4 end
     let mark = u * 2
     if mark < 30: mark = 30 end
     do set(g.widths, desk.col_ready(), mark)
     do set(g.widths, desk.col_page(), floor(u * 7 / 2))
-    do set(g.widths, desk.col_slug(), 0)
     do set(g.widths, desk.col_format(), u * 6)
     do set(g.widths, desk.col_talent(), floor(u * 15 / 2))
     do set(g.widths, desk.col_est(), floor(u * 9 / 2))
@@ -533,6 +585,10 @@ func page_columns(w, my, wide):
     do set(g.widths, desk.col_front(), floor(u * 23 / 4))
     do set(g.widths, desk.col_back(), floor(u * 23 / 4))
     do set(g.widths, desk.col_float(), u * 4)
+    if compact:
+        do set(g.widths, desk.col_format(), u * 5)
+        do set(g.widths, desk.col_talent(), u * 6)
+    end
     -- No length and no time is cut: at small letters, or with a row of an hour and more, these take what they need.
     let longest = 0
     for row in my.show.rows:
@@ -547,28 +603,25 @@ func page_columns(w, my, wide):
     let figures = "88:88"
     if longest >= 3600: figures = "8:88:88" end
     if longest >= 36000: figures = "88:88:88" end
-    let length = panes.width(w, w.strong, figures) + 17
-    let time = panes.width(w, w.strong, "88:88:88") + 17
-    for column in desk.col_est() until desk.col_back() + 1:
-        let need = length
-        if column >= desk.col_front(): need = time end
-        if get(g.widths, column) < need: do set(g.widths, column, need) end
+    let length = panes.width(w, w.strong, figures)
+    let time = panes.width(w, w.strong, "88:88:88")
+    -- Reserve the bar even when the show is short. The last column gets its
+    -- place when the bar goes away, so a new row need not move the other cells.
+    let left = wide - 2 - panes.bar()
+    for column in 0 until desk.col_notes():
+        if column == desk.col_slug(): continue end
+        let need = panes.width(w, w.small, get(g.titles, column))
+        if column == desk.col_est(): need = max(need, panes.width(w, w.small, "no time")) end
+        if column >= desk.col_est() and column <= desk.col_actual(): need = max(need, length) end
+        if column == desk.col_front() or column == desk.col_back(): need = max(need, time) end
+        let width = max(get(g.widths, column), need + 2 * g.pad + 1)
+        do set(g.widths, column, width)
+        left = left - width
     end
-    -- In a small window, or with large letters, the columns that can be missed go first.
-    if wide < u * 64: do set(g.widths, desk.col_talent(), 1) end
-    if wide < u * 56: do set(g.widths, desk.col_read(), 1) end
-    if wide < u * 51: do set(g.widths, desk.col_format(), 1) end
-    if wide < u * 45: do set(g.widths, desk.col_float(), 1) end
-    let left = wide - u * 49
-    if left > u * 26:
-        -- Slug and notes share what is left; the slug has enough at 26, so that the eye has not far to go.
-        left = floor(left * 3 / 5)
-        if left > u * 26: left = u * 26 end
-        do set(g.widths, desk.col_slug(), left)
-        do set(g.widths, desk.col_notes(), 0)
-    else:
-        do set(g.widths, desk.col_notes(), 1)
-    end
+    -- Both stay available to type in, even with one already open while the window shrinks.
+    let notes = panes.width(w, w.small, get(g.titles, desk.col_notes())) + 2 * g.pad
+    do set(g.widths, desk.col_slug(), min(left - notes, min(u * 26, floor(left * 3 / 5))))
+    do set(g.widths, desk.col_notes(), 0)
 end
 
 -- A word on a small ground of its own colour.
@@ -698,8 +751,8 @@ func page_row(w, my, i, block, sum, span):
     do page_cell(w, my, i, desk.col_slug(), strong, ink, row.slug)
     let slug = panes.grid_cell(g, i, desk.col_slug())
     let written = panes.width(w, strong, row.slug)
-    if written > slug.2 - 16: written = slug.2 - 16 end
-    if state == 1: do panes.box(w, faint, slug.0 + 8, y + floor(high / 2), written, 1) end
+    if written > slug.2 - g.pad * 2: written = slug.2 - g.pad * 2 end
+    if state == 1: do panes.box(w, faint, slug.0 + g.pad, y + floor(high / 2), written, 1) end
     -- At the right of the slug: how heavy the show is up to a row that must hit its time, and a block's total on its break.
     let edge = slug.0 + slug.2 - 10
     let share = get(t.heavy, i)
@@ -721,7 +774,7 @@ func page_row(w, my, i, block, sum, span):
         if my.q_est != -1: est = my.q_est end
         ink = look.accent
     end
-    if format != "" and (typed or not is_break) and get(g.widths, desk.col_format()) != 1:
+    if format != "" and (typed or not is_break):
         let f = panes.font(w, true, w.small.size)
         let tint = desk.tint(my, format)
         if state == 1 or state == 2 or state == 4: tint = desk.tint(my, "BREAK") end
@@ -799,10 +852,8 @@ func page_row(w, my, i, block, sum, span):
             do panes.words(w, w.small, colour, b, notes.0, y, notes.2 - 10, high, 1)
         end
     end
-    if notes.2 > 16 + taken: do panes.words(w, w.small, faint, row.notes, notes.0 + 8, y, notes.2 - 16 - taken, high, 0) end
+    do panes.words(w, w.small, faint, row.notes, notes.0 + g.pad, y, notes.2 - g.pad * 2 - taken, high, 0)
 end
-
-func page_hidden(g): return get(g.widths, g.column) == 1 end
 
 -- The row whose cell is typed in stays in view, however it was chosen and whatever became of the page meanwhile: seen
 -- is how many rows go into the grid as high as it is now.
@@ -825,7 +876,6 @@ func page_grid(w, my, x, y, wide, high):
     -- Enter in a new row's line has just made the next row: the rows are counted behind it.
     let n = desk.rows(my)
     let before = g.chosen
-    let column = g.column
     let shift = (w.mods & 1) != 0
     let key = w.key
     let pressed = w.mouse == 1
@@ -843,12 +893,6 @@ func page_grid(w, my, x, y, wide, high):
         what = 0
     end
     if g.to > n: g.to = n end
-    -- Over a column that is not shown the choice goes on to the next.
-    let way = 1
-    if g.column < column: way = -1 end
-    while g.column >= 0 and g.column <= desk.col_notes() and page_hidden(g): g.column = g.column + way end
-    if g.column < 0 or g.column > desk.col_notes(): g.column = column end
-    if page_hidden(g): g.column = desk.col_slug() end
     pressed = pressed and w.mouse == 0 and what != 0
     if g.from >= n:
         g.from = -1
@@ -965,13 +1009,16 @@ func page_foot_row(w, my, block, sum, span):
         return
     end
     let slug = panes.grid_cell(g, n, desk.col_slug())
-    do panes.words(w, w.small, w.look.faint, "END OF SHOW", slug.0 + 8, y, slug.2, g.high, 0)
-    let edge = slug.0 + slug.2 - 10
-    if my.t.pins > 0: edge = page_share(w, my, my.t.tail, span, block, block, edge, y, g.high - 1) - 8 end
+    let edge = slug.0 + slug.2 - g.pad
+    let label = "END OF SHOW"
+    if slug.2 < panes.width(w, w.small, label) + g.pad * 2: label = "END" end
+    do panes.words(w, w.small, w.look.faint, label, slug.0 + g.pad, y, slug.2 - g.pad * 2, g.high, 0)
+    let after = slug.0 + g.pad + panes.width(w, w.small, label) + 8
+    if my.t.pins > 0 and edge - after >= w.size * 14: edge = page_share(w, my, my.t.tail, span, block, block, edge, y, g.high - 1) - 8 end
     let b = panes.line(w)
     do extend(b, "block ", letter('A' + block % 26), " ")
     do show.put_length(b, sum)
-    do panes.words(w, w.small, w.look.faint, b, slug.0, y, edge - slug.0, g.high, 1)
+    if panes.width(w, w.small, b) <= edge - after: do panes.words(w, w.small, w.look.faint, b, after, y, edge - after, g.high, 1) end
     let strong = w.strong
     if my.tight: strong = panes.font(w, true, w.small.size) end
     b = panes.line(w)
@@ -989,20 +1036,20 @@ end
 func page_script(w, my, x, y, wide, high):
     let look = w.look
     let u = w.size
-    -- The page is as wide as a script is good to read; what is left of a wide window goes to the two panels beside it.
-    let side = u * 21
-    let advice = 0
-    let page = wide
-    if wide >= u * 56: page = wide - side - 8 end
+    -- Keep the offers beside the script. READ and EST are already in the grid,
+    -- so their larger panel can wait until there is room for all three.
+    let side = 0
+    let advice = u * 20
+    let page = wide - advice - 8
     if wide >= u * 84:
-        advice = u * 20
-        page = wide - side - advice - 16
+        side = u * 21
+        page = page - side - 8
         if page > u * 78:
             advice = advice + page - u * 78
             page = u * 78
         end
     end
-    if advice > 0: do page_advice(w, my, x + wide - advice, y, advice, high) end
+    do page_advice(w, my, x + wide - advice, y, advice, high)
     if desk.rows(my) == 0:
         if w.drawing: do panes.frame(w, look.paper, look.line, x, y, wide - advice - 8, high) end
         return
@@ -1036,8 +1083,8 @@ func page_script(w, my, x, y, wide, high):
     if w.drawing and content.size == 0 and w.focus != desk.at_script() and not bare:
         do panes.words(w, f, look.faint, "No script yet. Enter, or a click here, and write.", x + 14, y + head + 8, page - 40, f.height, 0)
     end
-    if page != wide and bare: do page_side_break(w, my, row, x + page + 8, y, side, high) end
-    if page != wide and not bare: do page_side(w, my, row, content, x + page + 8, y, side, high) end
+    if side > 0 and bare: do page_side_break(w, my, row, x + page + 8, y, side, high) end
+    if side > 0 and not bare: do page_side(w, my, row, content, x + page + 8, y, side, high) end
 end
 
 -- In the place of a break's script, which it seldom has: the block that comes after it, for a break is when he decides
@@ -1105,6 +1152,7 @@ func page_side_break(w, my, row, x, y, wide, high):
     let i = desk.chosen(my)
     let small = w.small.height + 2
     let big = panes.font(w, true, floor(u * 9 / 4))
+    if 2 * (small + big.height + u) > high: big = panes.font(w, true, floor(u * 3 / 2)) end
     do panes.frame(w, look.paper, look.line, x, y, wide, high)
     do panes.clip(w, x + 1, y + 1, wide - 2, high - 2)
     y = y + floor(u * 2 / 3)
@@ -1224,7 +1272,7 @@ func page_put_head(my, b):
     elif o.need == 0:
         do extend(b, "ON TIME: NOTHING TO DO")
     elif offers > 0:
-        do extend(b, "UNDER: THERE IS ROOM TO BRING BACK")
+        do extend(b, "UNDER: BRING BACK")
     else:
         do extend(b, "UNDER: ROOM TO SPARE")
     end
@@ -1468,6 +1516,13 @@ func page_foot(w, my, y, wide, high):
         do panes.words(w, w.small, w.look.ink, my.said, 14, y, room, high, 0)
     end
     let hinted = panes.width(w, w.small, hint)
+    if hinted > room:
+        hint = "Enter: script    F4: float    F1: all keys"
+        if my.run.on: hint = "F9: next row    F8: undo the take    F5: leave" end
+        if w.focus == desk.at_script(): hint = "Esc: back to the rundown    F1: all keys" end
+        if w.focus == desk.at_cell(): hint = "Enter: done    Tab: next cell    Esc: as it was" end
+        hinted = panes.width(w, w.small, hint)
+    end
     -- Several rows chosen together: what they take together, before the hint, or in its place when there is no room.
     if my.to > my.from and my.to < desk.rows(my):
         let b = panes.line(w)
@@ -1755,22 +1810,25 @@ func page_keys(w, my):
         if w.what == 6 or w.what == 1: do page_shut(w, my) end
         return
     end
-    let wide = w.size * 70
-    let line = w.body.height + 3
+    let wide = min(w.width - 8, w.size * 70)
+    let line = min(w.body.height + 3, floor((w.height - 8 - floor(w.size * 9 / 2)) / 21))
+    let f = w.body
+    if wide < w.size * 70 or line < f.height: f = w.small end
+    let column = floor((wide - 48) / 2)
     let x, y = page_panel(w, my, wide, floor(w.size * 9 / 2) + 21 * line, "The keys")
     let top = y
     for i in 0 until count(my.menu_keys):
         let item = get(my.menu_keys, i)
         if item == "|":
-            x = x + floor((wide - 48) / 2)
+            x = x + column
             y = top
         else:
             let tab = find(item, "\t")
             if tab == -1:
                 do panes.words(w, w.strong, w.look.accent, item, x, y, floor(wide / 2), line, 0)
             else:
-                do panes.words(w, w.body, w.look.ink, slice(item, 0, tab), x, y, w.size * 10, line, 0)
-                do panes.words(w, w.body, w.look.faint, slice(item, tab + 1, count(item)), x + w.size * 10, y, floor(wide / 2) - w.size * 11, line, 0)
+                do panes.words(w, f, w.look.ink, slice(item, 0, tab), x, y, w.size * 10, line, 0)
+                do panes.words(w, f, w.look.faint, slice(item, tab + 1, count(item)), x + w.size * 10, y, column - w.size * 10 - 8, line, 0)
             end
             y = y + line
         end
@@ -1823,11 +1881,11 @@ func page_shortcuts(w, my):
         return
     end
     if panes.key(w, panes.ctrl(), '=') or panes.key(w, panes.ctrl() + panes.shift(), '+') or panes.key(w, panes.ctrl(), '+'):
-        do panes.set_size(w, w.size + 1)
+        do page_letters(w, w.preferred + 1)
         do desk.settings(w, my)
     end
     if panes.key(w, panes.ctrl(), '-'):
-        do panes.set_size(w, w.size - 1)
+        do page_letters(w, w.size - 1)
         do desk.settings(w, my)
     end
     if panes.key(w, panes.alt(), panes.page_down()): do desk.other(w, my, 1) end
@@ -1910,6 +1968,7 @@ end
 
 func page(w, my):
     if w.resized:
+        do page_fit_letters(w)
         my.holding = false
         for e in my.edits:
             e.goal = -1
@@ -1923,9 +1982,7 @@ func page(w, my):
     my.still = w.held >= 150 and w.held <= 152 and w.what != 6
     do desk.times(my)
     let wide = w.width
-    if wide < w.size * 40: wide = w.size * 40 end
     let tall = w.height
-    if tall < w.size * 26: tall = w.size * 26 end
     let strip = w.body.height + 14
     let band = w.size * 6
     let foot = w.small.height + 8
@@ -1949,7 +2006,9 @@ func page(w, my):
     if my.view == 1:
         -- The whole show, as many whole rows as go, and beside it what to do about the over.
         let advice = 0
-        if wide >= w.size * 84: advice = w.size * 23 + 8 end
+        let need = w.size * 62
+        if not w.l.plain.on and w.size >= 14: need = max(need, page_pixel_grid) end
+        if wide >= need + w.size * 23 + 8: advice = w.size * 23 + 8 end
         let grid = floor((room - w.small.height - 10) / row) * row + w.small.height + 10
         do page_grid(w, my, 8, y, wide - 16 - advice, grid)
         if not w.drawing: do desk.times(my) end
@@ -1957,6 +2016,10 @@ func page(w, my):
     else:
         -- As many whole rows as go into the grid's part.
         let grid = floor(room * my.split / 1000) - 5
+        -- Bound the split here, without changing the user's saved proportion.
+        -- Leave three rows on each side, plus the headings, padding and divider.
+        let script = w.body.height + 27 + 3 * panes.font(w, false, floor(w.size * 5 / 4)).height
+        grid = max(w.small.height + 10 + 3 * row, min(grid, room - 10 - script))
         grid = floor((grid - w.small.height - 10) / row) * row + w.small.height + 10
         do page_grid(w, my, 8, y, wide - 16, grid)
         -- The grid may have changed the rows as well.
@@ -2101,6 +2164,7 @@ func main():
     let size = 16
     if trouble == "": size = desk.read_settings(my, content) end
     let w = panes.open(1760, 960, "Rundown", desk.look(my.dark), size, page_min_width, page_min_height)
+    do page_letters(w, size)
     do page_fit(w)
     do desk.plain_repeat(w)
     my.paint = desk.paint(my.dark)
