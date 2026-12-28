@@ -5,7 +5,7 @@ use linux, x11, x11_clipboard, utf8, text_buffer, letters
 --
 -- A program has one function that lays out its page, and runs it over and over:
 --
---   let w = panes.open(1200, 800, "Shopping", panes.light(), 16)
+--   let w = panes.open(1200, 800, "Shopping", panes.light(), 16, 480, 320)
 --   while true:
 --       do panes.next(w)
 --       if w.closing: do panes.close(w) end
@@ -68,6 +68,7 @@ record Panes:
     text: buffer
     clip: buffer
     drawing: bool
+    resized: bool
     dirty: bool
     closing: bool
     now: int
@@ -133,8 +134,9 @@ end
 
 -- A window that the desktop may make larger and smaller. size is the height of its letters in pixels: 16 is easy to
 -- read at an arm's length, 13 is small. The colours are its own from here on: change w.look at any time.
-func open(width, height, title, look, size):
+func open(width, height, title, look, size, min_width, min_height):
     let c = x11.open(width, height, title)
+    do x11.allow_resize(c, min_width, min_height)
     do x11.enable_text(c)
     do x11_clipboard.enable(c, 65536)
     do x11.enable_pointer(c)
@@ -143,30 +145,19 @@ func open(width, height, title, look, size):
     let line = linux.bytes(4096)
     let text = linux.bytes(4096)
     let menu = PanesMenu(0, new_array(string), 0, 0, 0, -1, false, false, -1, 0, 0)
-    let w = Panes(c, l, look, width, height, size, f, f, f, [PanesFont(size, false, f)], linux.bytes(16), line, text, linux.bytes(65536), false, true, false, 0, -1, -1, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", menu, x11.intern(c, "_NET_WM_NAME"))
+    let w = Panes(c, l, look, width, height, size, f, f, f, [PanesFont(size, false, f)], linux.bytes(16), line, text, linux.bytes(65536), false, false, true, false, 0, -1, -1, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", menu, x11.intern(c, "_NET_WM_NAME"))
     let class = x11.property(c, 67, 31, 8, 9 + count(title))
     do linux.put_text(c.requests, class, "herbert")
     do linux.put_text(c.requests, class + 8, title)
     do title(w, title)
     do set_size(w, size)
-    do loosen(w)
-    return w
-end
-
--- What x11.herb set up for a window that keeps its size, changed: no largest size and no smallest but a small one;
--- the mouse is followed while no button is down; and the display does not paint the window dark before we draw it.
-func loosen(w):
-    let c = w.c
-    let hints = x11.property(c, 40, 41, 32, 18)
-    do linux.put32(c.requests, hints, 16)
-    do linux.put32(c.requests, hints + 20, 480)
-    do linux.put32(c.requests, hints + 24, 320)
-    let p = x11.request(c, 2, 0, 20)
+    -- The mask from enable_pointer, plus motion with no button down, for hovering over a part.
+    let p = x11.request(c, 2, 0, 16)
     do linux.put32(c.requests, p + 4, c.state.window)
-    do linux.put32(c.requests, p + 8, 2049)
-    do linux.put32(c.requests, p + 12, 0)
-    do linux.put32(c.requests, p + 16, 2261327)
+    do linux.put32(c.requests, p + 8, 2048)
+    do linux.put32(c.requests, p + 12, 2261327)
     do x11.flush(c)
+    return w
 end
 
 -- The window's title, a string or a buffer, any letters. Give it when it changes, not in every pass.
@@ -227,6 +218,7 @@ func next(w):
         if w.what == 3: w.held = 0 end
     end
     w.what = 0
+    w.resized = false
     w.key = 0
     w.mouse = 0
     w.seen = 0
@@ -237,14 +229,19 @@ func next(w):
             do x11.events(c)
             do x11_clipboard.serve(c)
         end
-        if x11.next_key(c, w.event):
+        if x11.exposed(c):
+            do x11.ack_expose(c)
+            w.dirty = true
+        end
+        -- Rewrap, scroll and place even an open cell before a click already in the queue.
+        if x11.resized(c): do resize(w) end
+        if not w.resized and x11.next_key(c, w.event):
             if event(w): return end
-        elif x11.closed(c):
+        elif not w.resized and x11.closed(c):
             do x11.ack_close(c)
             w.closing = true
             return
         else:
-            do measure(w)
             w.now = linux.clock_ms(c.clock)
             if w.again != -1 and w.now >= w.again:
                 w.again = -1
@@ -271,33 +268,21 @@ func next(w):
     end
 end
 
--- x11.herb does not tell when the window changes its size, but the display then always asks for the page again.
--- So ask it for the size each time it does, and draw on a new sheet of that size.
-func measure(w):
+-- X11 has already replaced the pixmap. Rebind the letters to it and forget every
+-- press, repeat and menu tied to the old coordinates, keeping the keyboard focus.
+func resize(w):
     let c = w.c
-    let st = c.state
-    if not st.exposed or st.clip.asking != 0: return end
-    do x11_clipboard.settle(c)
-    st.exposed = false
-    w.dirty = true
-    let p = x11.request(c, 14, 0, 8)
-    do linux.put32(c.requests, p + 4, st.window)
-    do x11.flush(c)
-    do x11_clipboard.reply_runtime(c, st.sequence)
-    let width = linux.u16(c.replies, 16)
-    let height = linux.u16(c.replies, 18)
-    if width == st.width and height == st.height: return end
-    st.width = width
-    st.height = height
-    w.width = width
-    w.height = height
-    do linux.put32(c.requests, x11.request(c, 54, 0, 8) + 4, st.pixmap)
-    let q = x11.request(c, 53, 24, 16)
-    do linux.put32(c.requests, q + 4, st.pixmap)
-    do linux.put32(c.requests, q + 8, st.window)
-    do linux.put16(c.requests, q + 12, width)
-    do linux.put16(c.requests, q + 14, height)
+    w.width = x11.width(c)
+    w.height = x11.height(c)
+    do x11.ack_resize(c)
     do letters.surface(w.l)
+    w.resized = true
+    w.dirty = true
+    w.held = 0
+    w.again = -1
+    w.clicks = 0
+    w.over = 0
+    w.menu.open = 0
 end
 
 -- Take one entry from the window's queue. False when it is nothing for a page: a Shift key alone, say.
@@ -1297,6 +1282,12 @@ end
 -- then draws the rows from g.top up to, not including, grid_end(g), each with row and a cell for
 -- each column, and calls grid_done. Keys with Ctrl or Alt are left to the program.
 func grid(w, id, g, rows, x, y, width, height):
+    if w.resized:
+        g.moving = false
+        g.from = -1
+        g.to = -1
+        if g.chosen >= g.top and g.chosen < g.top + g.seen: g.follow = true end
+    end
     let high = g.row
     if high == 0: high = w.body.height + 6 end
     let head = w.small.height + 8
