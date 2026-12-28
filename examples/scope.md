@@ -1,8 +1,9 @@
 # Herbert Scope
 
 A window to leave open on this computer. It shows the computer's name, how busy its processor is, how much of its
-memory is in use, how full its disk is and how warm its drive and processor are, read again once a second, and the
-owner's other computers, each with whether it answers, checked every 5 seconds, and, for a computer that runs
+memory is in use, how full its disk is and how warm its drive and processor are. The drive temperature updates once
+a minute and the other figures once a second. Every 5 seconds Scope checks whether the owner's other computers
+answer and, for a computer that runs
 [Scope's helper](scope_helper.md), how busy its processor is, how much of its memory is in use, how full its disk is
 and how warm its drive is.
 
@@ -53,8 +54,10 @@ with **Escape**, **Q** or the window's close button. It is 552 pixels tall plus 
   Linux keeps these in its hwmon files (`/sys/class/hwmon/hwmon0`, `hwmon1`, and so on), each device's `name` saying
   what it is. Linux may number them differently at each start, so Scope looks through `hwmon0` to `hwmon63` once, when
   it starts, skipping any number that is not there: the drive is the first named `nvme`, the processor the first named
-  `k10temp` (AMD), or, without one, the first named `coretemp` (Intel). Each is its `temp1_input`, read again with the
-  other figures. The drive's warning limit (`temp1_max`) and critical limit (`temp1_crit`) are read once, at start; a
+  `k10temp` (AMD), or, without one, the first named `coretemp` (Intel). Each temperature comes from `temp1_input`.
+  Scope reads both at startup. It reads the processor again every second and keeps the drive reading, even
+  `n/a`, until the first update at least 60 seconds later on Linux's monotonic clock. Reading the drive can wake it.
+  The drive's warning limit (`temp1_max`) and critical limit (`temp1_crit`) are read once, at start. A
   limit that is missing, not a plain number, zero or above 200 °C means no limit (the owner's drive gives 65261.85 °C
   for one of its other sensors' limits). The critical limit is read but not drawn: the colours follow the warning
   limit alone.
@@ -64,7 +67,7 @@ with **Escape**, **Q** or the window's close button. It is 552 pixels tall plus 
     [helper](scope_helper.md) sent its figures. The processor is worked out from two answers 5 seconds apart, as
     this computer's is from two readings, so it shows a dash (`CPU -`) after the first; memory, the disk and the
     drive come from one answer each, the disk's percent and the drive's whole degrees worked out as this computer's
-    are. All of it is green but the drive's part, which takes this computer's drive's colours against that drive's
+    are. The helper also keeps its drive reading for a minute. All of it is green but the drive's part, which takes this computer's drive's colours against that drive's
     own warning limit (green, amber within 10 °C under it, red at it or above, grey for `n/a`). A figure the helper
     could not read shows `n/a`, and a computer with no NVMe drive has no `DRIVE` part. These figures are drawn
     smaller than the rest of the row (at most 43 characters, `CPU 100%  MEM 100%  DISK 100%  DRIVE 1000 C`, fit
@@ -163,13 +166,13 @@ as before.
   that byte in its status line, so the line says `35 C`.
 - Only the first 64 hwmon devices are looked at, and only when Scope starts: a drive added later is not shown until
   Scope is started again. A reading is up to 31 bytes of plain decimal; anything else is `n/a`.
-- Reading the drive's temperature makes Linux ask the drive itself, which takes about 3 ms on the owner's computer,
-  once a second.
+- Reading the drive's temperature makes Linux ask the drive itself, which takes about 3 ms on the owner's computer.
+  A change can take a minute to show up.
 - Linux only, with an X11 or XWayland desktop, like the other Herbert windows. The window is a fixed size; the
   display profile it needs is described in [the First steps guide](first_steps.md). There are no settings and no
   sound, and it writes no files. Besides those in `/proc`, it reads the list of other computers and the hwmon files
   in `/sys/class/hwmon`.
-- Readings are about a second apart, plus the few milliseconds a frame takes to draw. It is not a clock.
+- Apart from the drive temperature, readings are about a second apart, plus the few milliseconds a frame takes to draw.
 - A counter in `/proc/stat` that goes backwards between two readings, as iowait can, counts no time for that
   interval. If two readings count no time at all, the figure stays as it was rather than dividing by zero. The
   counters start again only when the computer does, which ends Scope too; if their total ever went backwards
@@ -296,7 +299,8 @@ widest row, one sending 257 bytes, one sending an SSH greeting, one dripping a b
 that never answers), where it must never send a byte, give the silent one up at its limit and close within a second of
 Escape; and for half a minute reading every 10 ms through files the check turns among the real `/proc`, short,
 missing and malformed ones, stand-in temperatures and the disk, while knocking every 20 ms, with the same size, its
-memory within 64 KiB, at most one file open and no knock left open. The cases of `./build/forge answers`
+memory within 64 KiB, at most one file open and no knock left open. When both temperature files turn unreadable,
+the processor must turn grey and the drive stay green through that half minute. The cases of `./build/forge answers`
 (`checks/libraries.cases`) hold its arithmetic: the processor and memory figures, percents and sizes rounded at their
 edges, the disk, the drive's temperature and shade, the sensors found by name, the helper's line written and read back,
 the reply reader's verdicts, an empty reply, and the knock library. `./build/forge player` holds the sizes it shows, by

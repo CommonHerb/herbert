@@ -6,8 +6,9 @@
 -- allowed addresses) and runs until it is stopped. At startup it finds the
 -- drive's temperature among the hwmon devices in /sys/class/hwmon, as Scope
 -- does. For each connection: when it comes from an allowed address, it reads
--- /proc/stat, /proc/meminfo, the disk holding / (statfs) and the drive's
--- temperature afresh, writes one line (figures.reply_put in lib/figures.herb,
+-- /proc/stat, /proc/meminfo and the disk holding / (statfs) afresh. It reads
+-- the drive temperature on the first such connection and at most once a
+-- minute after that. It writes one line (figures.reply_put in lib/figures.herb,
 -- version 2) and closes; from any other address it closes at once and writes
 -- nothing. It never reads from a connection, so nothing that comes over the
 -- network is ever looked at.
@@ -15,10 +16,10 @@
 -- does the same, reading STAT and MEMINFO instead of the files in /proc, with
 -- no disk and no drive (its line says "unavailable" and "none" for them), so
 -- the line depends only on the two files.
---   scope-helper --test-all STAT MEMINFO HWMON STATFS LISTEN_ADDRESS PORT ALLOWED_ADDRESS [...]
+--   scope-helper --test-all STAT MEMINFO HWMON STATFS [--drive-refresh-ms N] LISTEN_ADDRESS PORT ALLOWED_ADDRESS [...]
 -- also finds the drive under the directory HWMON instead of /sys/class/hwmon
--- and reads the disk holding STATFS instead of /. Both --test forms are for
--- the tests.
+-- and reads the disk holding STATFS instead of /. Only this test form can
+-- shorten the minute, to N milliseconds.
 -- A command line it cannot read prints why on stderr and exits 2 before any
 -- socket is made; a listening socket it cannot set up prints why and exits 1.
 -- It writes nothing else, anywhere. Everything is made at startup; nothing is
@@ -26,7 +27,7 @@
 -- Linux's calls and flags go by their names in lib/linux.herb: socket,
 -- setsockopt, bind, listen, accept4, sendto, nanosleep and close as
 -- linux.socket, linux.set_option, linux.bind, linux.listen, linux.accept,
--- linux.send, linux.sleep and linux.close; statfs and the files' open, read
+-- linux.send, linux.sleep and linux.close; clock_gettime, statfs and the files' open, read
 -- and close through lib/figures.herb.
 -- https://man7.org/linux/man-pages/man2/accept.2.html
 -- https://man7.org/linux/man-pages/man7/socket.7.html (SO_REUSEADDR)
@@ -108,7 +109,7 @@ func helper_allowed(h):
     return false
 end
 
--- The reply, read afresh, as one send that waits for nothing and raises no
+-- The reply as one send that waits for nothing and raises no
 -- SIGPIPE. Whatever send says, the connection is closed next: a reply that
 -- does not go out whole is not tried again. The processor's temperature is
 -- not read: the line does not carry it.
@@ -116,7 +117,7 @@ func helper_answer(h, fd):
     let cpu = figures.read_stat(h.scan, h.stat_path)
     let memory = figures.read_meminfo(h.scan, h.meminfo_path)
     do figures.disk_read(h.disk)
-    do figures.sensor_read(h.heat.drive, h.heat.line)
+    do figures.drive_sample(h.heat)
     let n = figures.reply_put(h.reply, cpu, memory, h.disk, h.heat.drive)
     do linux.send(fd, h.reply, 0, n, linux.msg_dontwait() | linux.msg_nosignal())
 end
@@ -144,12 +145,19 @@ end
 -- and the socket is made. watch is false for --test, which has no disk (an
 -- empty path, which statfs refuses) and looks for no sensor.
 func helper_run(args, count, first, stat, meminfo, watch, hwmon, disk):
+    let heat = figures.new_heat()
+    if linux.argument(args, 1) == "--test-all" and linux.argument(args, first) == "--drive-refresh-ms":
+        let ms = text.read_whole(linux.argument(args, first + 1))
+        if not ms.0 or ms.1 > 60000: do helper_refuse("scope-helper: after --drive-refresh-ms write a number from 0 to 60000\n") end
+        heat.drive_refresh_ms = ms.1
+        first = first + 2
+    end
     let allowed = count - first - 2
     if allowed < 1 or allowed > 4: do helper_usage() end
     let address = helper_address(linux.argument(args, first))
     let port = net.port(linux.argument(args, first + 1))
     if not port.0: do helper_refuse("scope-helper: not a port; write a number 1 to 65535\n") end
-    let h = Helper(linux.cstring(stat), linux.cstring(meminfo), figures.new_scan(), figures.new_disk(disk), figures.new_heat(), linux.bytes(figures.reply_longest()), new_array(int), linux.bytes(16), linux.bytes(8), linux.bytes(8), linux.bytes(16))
+    let h = Helper(linux.cstring(stat), linux.cstring(meminfo), figures.new_scan(), figures.new_disk(disk), heat, linux.bytes(figures.reply_longest()), new_array(int), linux.bytes(16), linux.bytes(8), linux.bytes(8), linux.bytes(16))
     for k in first + 2 until count:
         do add(h.allowed, helper_address(linux.argument(args, k)))
     end

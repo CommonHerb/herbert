@@ -36,8 +36,10 @@ no `DRIVE` part.
 ## What it does with a connection
 
 - If the connection comes from one of the addresses it was given, it reads `/proc/stat` and `/proc/meminfo` afresh,
-  asks Linux how full the disk holding `/` is (`statfs`), reads the drive's temperature, writes one line and closes
-  the connection.
+  asks Linux how full the disk holding `/` is (`statfs`), writes one line and closes the connection.
+  It reads the drive's temperature on the first allowed connection. The next reading waits for an allowed connection
+  at least 60 seconds later on Linux's monotonic clock. In between it sends the previous result, even if that was
+  `unavailable`. With no connections it never asks the drive for its temperature.
 - From any other address, it closes the connection at once and writes nothing.
 - It never reads from a connection. Nothing that comes over the network is ever looked at, so nothing anyone sends
   can change what it does.
@@ -130,9 +132,10 @@ with status 1 and systemd starts it again 5 seconds later. Nothing here is insta
 STAT and MEMINFO instead of `/proc/stat` and `/proc/meminfo`, and reads no disk and looks for no drive (its line
 says `unavailable` and `none` for them), so the tests know the exact figures each reply must carry.
 
-`scope-helper --test-all STAT MEMINFO HWMON STATFS LISTEN_ADDRESS PORT ALLOWED_ADDRESS [...]` also looks for the
+`scope-helper --test-all STAT MEMINFO HWMON STATFS [--drive-refresh-ms N] LISTEN_ADDRESS PORT ALLOWED_ADDRESS [...]` also looks for the
 drive under the directory HWMON instead of `/sys/class/hwmon`, and reads the disk holding the path STATFS instead of
-`/`; the tests write a stand-in hwmon directory and change its files while the helper runs.
+`/`. Only in this form, `--drive-refresh-ms N` sets the wait between drive readings to 0 through 60000 milliseconds.
+The default is 60000. With 0 the helper reads the drive on every allowed connection.
 
 ## Limits
 
@@ -140,8 +143,8 @@ drive under the directory HWMON instead of `/sys/class/hwmon`, and reads the dis
   pairs of counts), so it is not encrypted, and anyone on the network who can make a connection appear to come from
   an allowed address can read it.
 - One connection at a time: each takes the time to read two small files and ask about the disk, well under a
-  millisecond, and to read the drive's temperature, which makes Linux ask the drive itself (about 2 ms on the owner's
-  computer). A client that connects and never reads holds nothing up, since the line is written without waiting and
+  millisecond. When the temperature is due Linux asks the drive itself (about 2 ms on the owner's computer).
+  A client that connects and never reads holds nothing up, since the line is written without waiting and
   the connection closed.
 - The drive is looked for once, when the helper starts, among the first 64 hwmon devices: a drive added later is not
   seen until it is started again. Only the drive's temperature is sent; Scope has no room in a row for the
@@ -172,7 +175,9 @@ fails, it keeps running on next to no processor time, then answers once the limi
 failed as when a client gives up first. A client that resets while the helper is stopped does not end it. 64 clients
 that never read hold nothing up. 20,000 connections, one in five refused, leave its size, its memory (within 64 KiB)
 and its open files as they were. Asked to stop, it ends within a second, and at a port another program holds it ends
-with status 1. The line's figures and the drive's readings are held by the cases of `./build/forge answers`
+with status 1. The check also changes all four sources between two connections. The processor, memory and disk
+must change in the second reply. The drive must keep its first temperature for the default interval and give the
+new temperature with a zero interval. The line's figures and the drive's readings are held by the cases of `./build/forge answers`
 (`checks/libraries.cases`), and `./build/forge hands` has Scope read a version-2 helper's line.
 
 Not checked: the flags of each accept and send and that a connection is never read (those need the system calls

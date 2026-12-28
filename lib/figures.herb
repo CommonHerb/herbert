@@ -558,11 +558,14 @@ record Sensor:
 end
 
 -- The drive and the processor, and line, the bytes read from a sensor's file
--- (32, more than a reading needs).
+-- (32, more than a reading needs). drive_due is the next time drive_sample
+-- may ask the drive, in monotonic milliseconds. Zero lets it start at once.
 record Heat:
     drive: Sensor
     processor: Sensor
     line: buffer
+    drive_due: int
+    drive_refresh_ms: int
 end
 
 func new_sensor():
@@ -571,7 +574,7 @@ end
 
 -- Temperatures with no device found; figures.heat_find finds them.
 func new_heat():
-    return Heat(new_sensor(), new_sensor(), linux.bytes(32))
+    return Heat(new_sensor(), new_sensor(), linux.bytes(32), 0, 60000)
 end
 
 func sensor_found(sensor, root, which, kind):
@@ -636,7 +639,21 @@ func sensor_read(sensor, b):
     end
 end
 
--- Both temperatures again.
+-- Reading temp1_input can wake the drive. Keep even a failed reading for
+-- a minute. The clock can use the same scratch space as the sensor.
+func drive_sample(heat):
+    if not heat.drive.found: return end
+    let now = linux.clock_ms(heat.line)
+    if linux.is_error(now):
+        heat.drive.state = 2
+        return
+    end
+    if now < heat.drive_due: return end
+    do sensor_read(heat.drive, heat.line)
+    heat.drive_due = now + heat.drive_refresh_ms
+end
+
+-- Both temperatures again, without waiting for a drive_sample deadline.
 func heat_read(heat):
     do sensor_read(heat.drive, heat.line)
     do sensor_read(heat.processor, heat.line)

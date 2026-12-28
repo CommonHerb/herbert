@@ -1535,10 +1535,11 @@ Linux gives them.
 | `figures.read_value(path, b)` | (plain, value): a file holding one whole number and at most one newline |
 | `figures.hwmon_path(b, root, which, file)` | the offset of the NUL after `root/hwmonN/file`, written into `b` |
 | `figures.hwmon_name(path, b)` | the length of a hwmon name file, less one newline; 0 when unreadable |
-| `figures.new_heat()`, `figures.new_sensor()` | a `figures.Heat` (drive, processor, a 32-byte line) with nothing found, and one `figures.Sensor` |
+| `figures.new_heat()`, `figures.new_sensor()` | a `figures.Heat` (drive, processor, a 32-byte line and the drive timer) with nothing found, and one `figures.Sensor` |
 | `figures.heat_find(heat, root)` | nothing: `root` a plain string; finds the first `nvme` and the first `k10temp` (else `coretemp`) in `root/hwmon0` to `hwmon63`, and the drive's `temp1_max` and `temp1_crit` (0 for none: missing, not plain, 0 or above 200000) |
 | `figures.sensor_found(sensor, root, which, kind)`, `figures.limit(path, b)` | its steps: a sensor found at `hwmonN` (kind 1 nvme, 2 k10temp, 3 coretemp); a limit read |
 | `figures.sensor_read(sensor, b)`, `figures.heat_read(heat)` | nothing: a sensor's `temp1_input` again (state 1 and `reading`, or 2 for n/a); both of them |
+| `figures.drive_sample(heat)` | reads the drive on the first call and keeps its result, including n/a, for `heat.drive_refresh_ms` (60000 by default) on the monotonic clock. A clock error gives n/a without asking the drive |
 | `figures.degrees(milli)` | whole degrees, a half rounding up |
 | `figures.shade(state, reading, warning)` | a drive's colour: 0 green, 1 amber within 10 °C under `warning`, 2 red at or above it, 3 grey when `state` is not 1; `warning` 0 is none (green) |
 | `figures.reply_longest()` | 150: the longest version-2 line, its newline included |

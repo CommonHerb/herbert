@@ -574,7 +574,7 @@ func chk_idle(c):
 end
 
 -- total connections, one in five from an address it was not given, each
--- allowed one reading /proc, the disk holding / and the stand-in drive; the
+-- allowed one reading /proc and the disk holding /, using the stand-in drive; the
 -- run stops at the first that does not get what it should. At every 2,500:
 -- its size (VmSize) must not have changed, its resident memory (Rss) must
 -- stay within 64 KiB, and its open descriptors must be as many.
@@ -734,6 +734,45 @@ func chk_args(c, plain, at, port, allowed):
     return a
 end
 
+-- Change every source between two knocks, including making the path for
+-- statfs appear. Only the drive should keep its first reading for a minute.
+-- With a zero interval even that reading must change on the second knock.
+func chk_drive(c, name, immediate):
+    do chk_put(c, "stat", "cpu 10 0 5 85\n")
+    do chk_put(c, "meminfo", "MemTotal: 1000 kB\nMemAvailable: 200 kB\n")
+    do chk_put(c, "hwmon/hwmon0/temp1_input", "35000\n")
+    let disk = concat(name, ".disk")
+    let a = ["--test-all", concat(c.work, "/stat"), concat(c.work, "/meminfo"), concat(c.work, "/hwmon"), concat(c.work, "/", disk)]
+    if immediate:
+        do add(a, "--drive-refresh-ms")
+        do add(a, "0")
+    end
+    c.port = chk_free_port(c, c.at)
+    do add(a, "127.77.0.9")
+    do add(a, concat(c.port))
+    do add(a, "127.77.0.1")
+    do chk_start(c, name, a, 0, 0)
+    let up = chk_up(c)
+    if count(up.0) != 0: return up.0 end
+    let r = c.reply
+    if not chk_line(c, chk_drain(c, up.1, 2000)) or not r.cpu or r.total != 100 or r.busy != 15 or not r.memory or r.mem_total != 1000 or r.mem_available != 200 or r.disk:
+        return "the first reply did not give the starting figures"
+    end
+    do chk_put(c, "stat", "cpu 25 0 10 95\n")
+    do chk_put(c, "meminfo", "MemTotal: 2000 kB\nMemAvailable: 700 kB\n")
+    do chk_put(c, disk, "here")
+    do chk_put(c, "hwmon/hwmon0/temp1_input", "48000\n")
+    let got = chk_ask(c, "127.77.0.1")
+    if got.0 != 0 or not figures.reply_read(r, c.got, got.1) or r.version != 2: return "no second reply" end
+    if not r.cpu or r.total != 130 or r.busy != 35 or not r.memory or r.mem_total != 2000 or r.mem_available != 700 or not r.disk:
+        return "the second reply missed a change to the processor, memory or disk"
+    end
+    if r.drive != 2 or r.limit != 83850: return "the second reply lost the drive or its limit" end
+    if immediate and r.reading != 48000: return "the drive was not read again when due" end
+    if not immediate and r.reading != 35000: return "the drive was read again inside a minute" end
+    return chk_stop(c, name)
+end
+
 -- An argument that must be an absolute path.
 func chk_argument(args, k):
     let s = linux.argument(args, k)
@@ -763,6 +802,13 @@ func chk_tidy(c):
     do add(files, "hwmon/hwmon0/name")
     do add(files, "hwmon/hwmon0/temp1_input")
     do add(files, "hwmon/hwmon0/temp1_max")
+    do add(files, "stat")
+    do add(files, "meminfo")
+    for name in ["minute", "immediate"]:
+        do add(files, concat(name, ".disk"))
+        do add(files, concat(name, ".out"))
+        do add(files, concat(name, ".err"))
+    end
     do add(files, "main.out")
     do add(files, "main.err")
     do add(files, "taken.out")
@@ -804,16 +850,20 @@ func main():
     do chk_folder(c, "hwmon")
     do chk_folder(c, "hwmon/hwmon0")
     do chk_put(c, "hwmon/hwmon0/name", "nvme\n")
-    do chk_put(c, "hwmon/hwmon0/temp1_input", "35000\n")
     do chk_put(c, "hwmon/hwmon0/temp1_max", "83850\n")
     let allowed = new_array(string)
     do add(allowed, "127.77.0.1")
     do add(allowed, "127.77.0.3")
     do add(allowed, "127.77.0.4")
     do add(allowed, "127.77.0.5")
+    c.at = chk_ip("127.77.0.9")
+    do chk_tally(c, "two knocks within a minute refresh everything but the drive", chk_drive(c, "minute", false))
+    do chk_clear(c)
+    do chk_tally(c, "a zero test interval refreshes the drive too", chk_drive(c, "immediate", true))
+    do chk_clear(c)
     -- One helper for most checks, at 127.77.0.9 with four allowed addresses,
     -- reading the stand-in drive.
-    c.at = chk_ip("127.77.0.9")
+    do chk_put(c, "hwmon/hwmon0/temp1_input", "35000\n")
     c.port = chk_free_port(c, c.at)
     do chk_start(c, "main", chk_args(c, false, "127.77.0.9", c.port, allowed), 0, 0)
     let up = chk_up(c)
