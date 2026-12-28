@@ -859,18 +859,28 @@ func chat_browser(c):
     do chat_test(c, "only message 2, from the default sender", has(recent, "Content-Type: application/json") and has(recent, "\"id\":2") and has(recent, "\"from\":\"desk\"") and has(recent, "100% + tea & cake") and not has(recent, "café"))
     let both = chat_get(c, "/")
     do chat_test(c, "newest first", find(both, "100% + tea") >= 0 and find(both, "100% + tea") < find(both, "café"))
+    let query_xss = chat_get(c, "/?from=%20%22%3E%3Cscript%3Ealert(1)%3C/script%3E%27%26%20")
+    do chat_test(c, "query name trimmed and escaped in form attribute and refresh link",
+        has(query_xss, "value=\"&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&#39;&amp;\"") and
+        has(query_xss, "href=\"/?from=%22%3E%3Cscript%3Ealert%281%29%3C%2Fscript%3E%27%26\"") and
+        not has(query_xss, "<script>"))
+    for bad_query in ["/?from=%2", "/?from=%", "/?from=%ZZ", "/?from=%FF%FE", "/%2", "/%FF%FE"]:
+        do chat_ask(c, concat("GET ", bad_query), "", "", 400)
+    end
     do chat_ask(c, "POST /send?message=oops", chat_form(), "", 400)
     do chat_ask(c, "POST /send", kind, "{\"message\":\"one\",\"message\":\"two\"}", 400)
     do chat_ask(c, "GET /messages.json?after=-1", "", "", 400)
     do chat_ask(c, "POST /send", concat(kind, "Origin: http://127.88.0.3\r\n"), "{\"message\":\"no\"}", 403)
-    for wrong in ["{", "[1]", "{\"message\":null}", "{\"from\":7,\"message\":\"no\"}", "{\"message\":\"a\\u0000b\"}"]:
+    for wrong in ["{", "[1]", "{\"message\":null}", "{\"from\":7,\"message\":\"no\"}", "{\"message\":\"a\\u0000b\"}", "{\"message\":\"a\\u202eb\"}"]:
         do chat_ask(c, "POST /send", kind, wrong, 400)
     end
-    for wrong in ["++%09%0A", "bad%1B", "a%00b", "%FF", "%GG", "a%0Db", text.repeat("x", 4097)]:
+    for wrong in ["++%09%0A", "bad%1B", "a%00b", "%2", "%", "%ZZ", "%FF", "%FF%FE", "%GG", "%C0%AF", "%ED%A0%80", "a%0Db", "a%E2%80%8Fb", text.repeat("x", 4097)]:
         do chat_post(c, concat("message=", wrong), 400)
     end
     do chat_post(c, concat("message=no&from=", text.repeat("é", 21)), 400)
     do chat_post(c, "message=no&from=a%0Ab", 400)
+    do chat_post(c, "message=no&from=a%E2%80%A8b", 400)
+    do chat_post(c, "message=no&from=a%E2%80%A9b", 400)
     do chat_test(c, "bad posts left no trace", text.ends(chat_get(c, "/messages.json?after=2"), "\r\n\r\n[]\n"))
 end
 
@@ -895,6 +905,9 @@ func chat_locked(c):
     do chat_test(c, "a wrong key gives a reason and no cookie", has(retry, "Check the room key") and not has(retry, "Set-Cookie:"))
     let remembered = chat_ask(c, "GET /?from=Anna%26Lee", "", "", 403)
     do chat_test(c, "keeps the name while asking for the key", has(remembered, "value=\"Anna&amp;Lee\""))
+    let join_xss = chat_ask(c, "GET /?from=%22+onload%3D%22alert(1)%27%3Cscript%3E", "", "", 403)
+    do chat_test(c, "escapes attributes on the key prompt too",
+        has(join_xss, "value=\"&quot; onload=&quot;alert(1)&#39;&lt;script&gt;\"") and not has(join_xss, "<script>"))
     let joined = chat_ask(c, "POST /join", chat_form(), "key=plum&from=Anna%26Lee", 303)
     do chat_test(c, "goes back to the same name after joining", has(joined, "Location: /?from=Anna%26Lee\r\n"))
     let cookie = ""
@@ -903,6 +916,9 @@ func chat_locked(c):
     end
     do chat_test(c, "a browser gets a session cookie without the passcode", cookie != "" and has(joined, "HttpOnly") and has(joined, "SameSite=Strict") and not has(joined, "plum"))
     do chat_ask(c, "GET /", concat("Cookie: other=x; ", cookie, "\r\n"), "", 200)
+    do chat_ask(c, "GET /messages.json", concat("Cookie: other=x\r\nCookie: ", cookie, "\r\n"), "", 200)
+    do chat_ask(c, "GET /messages.json", "X-Chat-Key: plum\r\nX-Chat-Key: wrong\r\n", "", 403)
+    do chat_ask(c, "GET /messages.json", concat("X-Chat-Key: \r\nCookie: ", cookie, "\r\n"), "", 403)
     let saved = chat_ask(c, "GET /messages.json", key, "", 200)
     do chat_test(c, "restart kept both kinds of posts", has(saved, "café") and has(saved, "first\\n\\tsecond") and not has(saved, "uninvited") and not has(saved, "wrong"))
     do chat_cli(c, ["read", c.url, "--key", "wrong"], "", 1)
@@ -915,6 +931,11 @@ func chat_locked(c):
     do chat_ask(c, "POST /send", concat(chat_form(), browser), "from=Anna%26Lee&message=sixth", 303)
     let next = chat_ask(c, "GET /messages.json?after=5", browser, "", 200)
     do chat_test(c, "a joined browser can post and read", has(next, "sixth") and has(next, "Anna&Lee") and not has(next, "fifth"))
+    do chat_cli(c, ["send", "--key", "plum", "--from", "\" onload=\"x", c.url, "--", "-"], "", 0)
+    let literal_dash = chat_cli(c, ["read", "--last", "1", "--key", "plum", c.url], "", 0)
+    let page_after = chat_ask(c, "GET /", browser, "", 200)
+    do chat_test(c, "options before the address and literal dash after --",
+        text.ends(literal_dash, "] \" onload=\"x: -\n") and has(page_after, "&quot; onload=&quot;x"))
     return browser
 end
 
@@ -946,10 +967,14 @@ func chat_checks(path, under):
         do chat_test(c, "help for all three commands", has(out, "chat serve") and has(out, "chat send") and has(out, "chat read"))
     end
     for args in [["serve", "127.88.0.999:8090", room], ["serve", "127.88.0.9:65536", room], ["serve", site, room, "--allow", "127.88.0.2,"],
-                 ["serve", site, room, "--key", ""], ["read", c.url, "--last", "-1"], ["read", "http://127.88.0.2:0"], ["read", c.url, "--bogus"],
-                 ["send", c.url, "--from", "A", "--bogus"], ["send", c.url, "--from", "A", "-"]]:
+                 ["serve", site, room, "--key", ""], ["serve", site, room, "--key", text.repeat("k", 129)],
+                 ["read", c.url, "--last", "-1"], ["read", "http://127.88.0.2:0"],
+                 ["read", "https://127.88.0.9:8090"], ["read", "http://8.8.8.8:8090"], ["read", concat(c.url, "/extra")],
+                 ["read", c.url, "--bogus"], ["send", c.url, "--from", "A", "--bogus"], ["send", c.url, "--from", "A", "-"]]:
         do chat_cli(c, args, " \n", 2)
     end
+    do chat_cli(c, ["read", c.url], "", 1)
+    do chat_test(c, "unreachable room explains what to check", has(files.read(concat(work, "/err")), "Check the address and that Chat is running."))
     do chat_start(c, ["--name", "desk"])
     do chat_test(c, "listens on the requested address alone", net.knock(net.new(), net.ipv4("127.88.0.8").1, port, 1000) == 1)
     do chat_browser(c)
@@ -964,7 +989,7 @@ func chat_checks(path, under):
     do chat_ask(c, "POST /send", concat(chat_form(), "X-Chat-Key: plum\r\n"), "message=lost", 500)
     do chat_test(c, "the server reported the failed save", has(files.read(concat(work, "/server.err")), "the history file changed"))
     do chat_test(c, "a changed file is left alone", files.read(room) == "someone else's file\n")
-    let still = chat_ask(c, "GET /messages.json?after=6", "X-Chat-Key: plum\r\n", "", 200)
+    let still = chat_ask(c, "GET /messages.json?after=7", "X-Chat-Key: plum\r\n", "", 200)
     do chat_test(c, "a failed save stays out of the room", text.ends(still, "\r\n\r\n[]\n"))
     do chat_stop(c)
     do files.rename(room, concat(work, "/replacement"))
@@ -975,12 +1000,22 @@ func chat_checks(path, under):
     do chat_start(c, ["--allow", "127.88.0.3", "--key", "plum"])
     do chat_ask(c, "GET /messages.json", "X-Chat-Key: plum\r\n", "", 403)
     do chat_stop(c)
+    let max_key = text.repeat("k", 128)
+    do chat_start(c, ["--key", max_key])
+    do chat_ask(c, "GET /messages.json", concat("X-Chat-Key: ", max_key, "x\r\n"), "", 403)
+    do chat_ask(c, "POST /join", chat_form(), concat("key=", max_key, "x"), 403)
+    do chat_ask(c, "GET /messages.json", concat("X-Chat-Key: ", max_key, "\r\n"), "", 200)
+    do chat_stop(c)
     do files.rename(room, concat(work, "/first.json"))
     do chat_full(c, room)
     do files.rename(room, concat(work, "/full.json"))
     do files.save(room, "[{}]\n")
     do chat_cli(c, ["serve", site, room], "", 1)
     do chat_test(c, "a damaged file is left alone", files.read(room) == "[{}]\n")
+    do files.save(room, "not json\n")
+    do chat_cli(c, ["serve", site, room], "", 1)
+    do chat_test(c, "unreadable JSON names the file and leaves it alone",
+        files.read(room) == "not json\n" and has(files.read(concat(work, "/err")), room))
     do print(c.passed + c.failed, " chat checks, ", c.passed, " gave their answers")
     if c.failed > 0:
         do stderr_write(concat("chat checks: what the run left is in ", work, "\n"))

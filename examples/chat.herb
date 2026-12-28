@@ -19,11 +19,15 @@ end
 -- Check before trimming, so a control byte at either end cannot slip through.
 -- A terminal must be able to print even a message from a room it does not know.
 func readable(s, lines):
-    if not text.is_utf8(s): return false end
-    let b = linux.cstring(s)
-    for i, c in s:
-        if lines and (c == '\n' or c == '\t'): continue end
-        if web.sly(b, i) > 0: return false end
+    let at = 0
+    while at < count(s):
+        let c = get(s, at)
+        let next = linux.letter_end(s, at)
+        if next == at: return false end
+        if not (lines and (c == '\n' or c == '\t')) and (c < 32 or c == 127 or linux.obeyed(slice(s, at, next))):
+            return false
+        end
+        at = next
     end
     return true
 end
@@ -97,7 +101,7 @@ end
 -- that is not ours instead of letting the first post write over it.
 func history(source, body):
     let ok, list, why = json.try_within(source, body, 1 + most() * 9, 0)
-    if not ok: do linux.fail(why) end
+    if not ok: do linux.fail(concat(source, ", ", why)) end
     if json.kind(list, "") != "list": do linux.fail(concat(source, " must hold a Chat list. Choose a new file for an empty room.")) end
     let notes = new_array(Note)
     let previous = 0
@@ -245,6 +249,7 @@ func page(s, visit, room):
     if from == "": from = room.name end
     let wrong = wrong_name(from)
     if wrong != "": do refuse(s, 400, wrong) return end
+    from = trimmed(from)
     let b = room.page
     do beginning(b)
     do extend(b, "<a href=\"", back(from), "\">Refresh</a></header>",
@@ -275,9 +280,10 @@ func cookie(port):
     return concat("chat", port, "=", web.word(freeze(random)))
 end
 
--- The first header of this name (in small letters), or "". The head has already
+-- Every header of this name (in small letters). The head has already
 -- been checked by server.read_headers. Its bytes need not be UTF-8.
-func header(s, name):
+func headers(s, name):
+    let found = new_array(string)
     let p = s.current
     let b = p.inward
     let line = text.up_to(b, p.first, p.form, '\r') + 2
@@ -286,21 +292,47 @@ func header(s, name):
         let colon = text.up_to(b, line, stop, ':')
         if server.is(b, line, colon, name):
             let from, end_value = server.trimmed(b, colon + 1, stop)
-            return text.of(b, from, end_value)
+            do add(found, text.of(b, from, end_value))
         end
         line = stop + 2
     end
-    return ""
+    return found
+end
+
+func same_secret(given, secret):
+    let m = count(secret)
+    if m == 0 or m > 128: return false end
+    let a = linux.bytes(128)
+    let b = linux.bytes(128)
+    let n = count(given)
+    if n > 128: n = 128 end
+    do linux.put_text(a, 0, slice(given, 0, n))
+    do linux.put_text(b, 0, secret)
+    let matched = hash.same(a, 0, b, 0, 128)
+    if count(given) != m: return false end
+    return matched
+end
+
+func checked_key(options):
+    if not has(options, "--key"): return "" end
+    let key = get(options, "--key", "")
+    if key == "" or count(key) > 128 or has(key, " ") or not readable(key, false):
+        do mistake("Give --key one word of 1 to 128 bytes without spaces or control characters.")
+    end
+    return key
 end
 
 func admitted(s, room):
     if room.key == "": return true end
-    let key = header(s, "x-chat-key")
-    if key != "": return key == room.key end
-    for part in text.split(header(s, "cookie"), ";"):
-        if text.trim(part) == room.cookie: return true end
+    let keys = headers(s, "x-chat-key")
+    if count(keys) > 0: return count(keys) == 1 and same_secret(get(keys, 0), room.key) end
+    let matched = false
+    for line in headers(s, "cookie"):
+        for part in text.split(line, ";"):
+            if same_secret(text.trim(part), room.cookie): matched = true end
+        end
     end
-    return false
+    return matched
 end
 
 func join_page(s, visit, room):
@@ -311,7 +343,7 @@ func join_page(s, visit, room):
     let from = server.word(visit, "from")
     if wrong_name(from) == "":
         do extend(b, "<input type=\"hidden\" name=\"from\" value=\"")
-        do server.add_shown(b, from)
+        do server.add_shown(b, trimmed(from))
         do extend(b, "\">")
     end
     do extend(b, "<label>Enter the room key<input type=\"password\" name=\"key\" required></label>",
@@ -326,10 +358,10 @@ func answer(s, visit, room):
         do refuse(s, 403, "This address is not on the room's list.")
     elif room.key != "" and path == "/join" and not get_page:
         let keys = server.words(visit, "key")
-        if s.current.query.0 == s.current.query.1 and count(keys) == 1 and get(keys, 0) == room.key:
+        if s.current.query.0 == s.current.query.1 and count(keys) == 1 and same_secret(get(keys, 0), room.key):
             do extend(s.extra, "Set-Cookie: ", room.cookie, "; Path=/; HttpOnly; SameSite=Strict\r\n")
             let from = server.word(visit, "from")
-            if wrong_name(from) == "": do server.go(s, back(from)) else: do server.go(s, "/") end
+            if wrong_name(from) == "": do server.go(s, back(trimmed(from))) else: do server.go(s, "/") end
         else:
             do join_page(s, visit, room)
         end
@@ -366,7 +398,7 @@ func serve(site, path, options):
             do add(allowed, address)
         end
     end
-    let room = Room(path, trimmed(name), allowed, get(options, "--key", ""), "", new_array(Note), new_buffer(), "")
+    let room = Room(path, trimmed(name), allowed, checked_key(options), "", new_array(Note), new_buffer(), "")
     if room.key != "": room.cookie = cookie(port) end
     -- umask 077 for a new file. files.save keeps an existing file's rights.
     do linux_syscall6(95, 63, 0, 0, 0, 0, 0)
@@ -443,7 +475,10 @@ func ask(u, key, body, expected):
     let reply = new_buffer()
     if code == 0 and body == "" and h.status == 200: code = http.page(h, line, reply, file_limit(), until) end
     do wire.close(line)
-    if code != 0: do linux.fail(http.why(h, code)) end
+    if code != 0:
+        if code == 1 or code == 2 or (code >= 150 and code < 200): do linux.fail(http.why(h, code)) end
+        do linux.fail(wire.why(line, code))
+    end
     if h.status == 403: do linux.fail("Access refused (403). Check --key and the room's --allow list.") end
     if body != "" and h.status == 303:
         let found, at, size = http.header(h, "location")
@@ -482,10 +517,10 @@ func snippet():
     return freeze(b)
 end
 
-func send(u, key, from, message):
+func send(u, key, from, message, pipe):
     let wrong = wrong_name(from)
     if wrong != "": do mistake(wrong) end
-    if message == "-": message = snippet() end
+    if pipe: message = snippet() end
     wrong = wrong_message(message)
     if wrong != "": do mistake(wrong) end
     let v = json.of("{}")
@@ -500,13 +535,11 @@ func main():
     let mode = get(args, 0)
     if mode == "-h" or mode == "--help": do help() end
     if not has(["serve", "send", "read"], mode): do mistake("Choose serve, send or read.") end
-    if count(args) < 2: do mistake("Give the address of the room.") end
-    let address = get(args, 1)
-    if address == "-h" or address == "--help": do help() end
     let options = new_map(string, string)
     let rest = new_array(string)
     let taking = true
-    let i = 2
+    let pipe = false
+    let i = 1
     while i < count(args):
         let word = get(args, i)
         i = i + 1
@@ -523,21 +556,21 @@ func main():
             do set(options, word, get(args, i))
             i = i + 1
         else:
+            if taking and word == "-" and count(rest) == 1: pipe = true end
             do add(rest, word)
         end
     end
-    let key = get(options, "--key", "")
-    if has(options, "--key") and (key == "" or count(key) > 128 or has(key, " ") or not readable(key, false)):
-        do mistake("Give --key one word of 1 to 128 bytes without spaces or control characters.")
-    end
+    if count(rest) == 0: do mistake("Give the address of the room.") end
+    let address = get(rest, 0)
+    let key = checked_key(options)
     if mode == "serve":
-        if count(rest) != 1: do mistake("Give one file name for the history.") end
-        do serve(address, get(rest, 0), options)
+        if count(rest) != 2: do mistake("Give the address and one file name for the history.") end
+        do serve(address, get(rest, 1), options)
     elif mode == "send":
-        if not has(options, "--from") or count(rest) != 1: do mistake("Give --from NAME and one message in quotes, or - for standard input.") end
-        do send(destination(address), key, get(options, "--from"), get(rest, 0))
+        if not has(options, "--from") or count(rest) != 2: do mistake("Give --from NAME and one message in quotes, or - for standard input.") end
+        do send(destination(address), key, get(options, "--from"), get(rest, 1), pipe)
     else:
-        if count(rest) != 0: do mistake("After the room address, read takes only --last N and --key WORD.") end
+        if count(rest) != 1: do mistake("Give only the room address, --last N and --key WORD.") end
         do read_room(destination(address), key, options)
     end
 end
