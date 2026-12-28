@@ -5,7 +5,7 @@
 -- typed, keep what is not yet saved in a copy beside the file, ask before it
 -- closes on an edit that is not saved, never save over what it must not, and
 -- close. Rundown must time a sheet, keep edits and earlier copies, hear
--- shortcuts through a menu and recover after a kill. Scope, Maze and First
+-- shortcuts through a menu, rewrap on resize and recover after a kill. Scope, Maze and First
 -- steps must stay up and close. Each check's own function says it in full.
 --
 --   hands NOTES SCOPE MAZE FIRST-STEPS RUNDOWN STAND-IN UNDER [XVFB]
@@ -33,7 +33,7 @@
 -- each press as it takes a press of its own keyboard, and the program under
 -- check cannot tell. From the windows themselves the check reads back
 -- Notes' letters as the text changes, Scope's labels, bars, figures and
--- light, and the character moving in First steps. It also checks the bytes
+-- light, Rundown's script cues and the character moving in First steps. It also checks the bytes
 -- on disk and finds a program that stops, faults, hangs or will not close.
 --
 -- A step's keys are kept and sent together by the hands_expect_ function that
@@ -1625,6 +1625,94 @@ func hands_practice(h, program, limit):
     if hands_stat(h, spare).0: return "a clean close left a spare" end
     let copy = hands_earlier(h, folder, "Practice Show at Six")
     if hands_file(h, copy, first) != 0: return "the original show was not kept" end
+    return ""
+end
+
+-- Find a line of amber script in the window. A smooth letter may
+-- have no solid pixel. Even at half ink its red exceeds its blue by 60.
+func hands_cue_y(h, x, y):
+    if hands_ink(h, x, y, 80, 120, 0) < 0: return -1 end
+    for i in 0 until 80 * 120:
+        let at = 32 + i * 4
+        if buffer_get(h.c.replies, at + 2) > buffer_get(h.c.replies, at) + 60: return y + floor(i / 80) end
+    end
+    return -1
+end
+
+-- Two wide words, the second a cue. Together they fit at 1280 and break at
+-- the space at 820, with both the outline fonts and the fallback letters.
+-- Let the button go at the other end of the line after enlarging the window.
+-- The insertion point must stay at the start of the cue. Then send another
+-- resize and a click together: NOTES at the right was above the old grid.
+func hands_rundown_resize(h, program, limit):
+    do hands_dir(h, "resized-show")
+    let words = "MMMMMMMMMMMMMMMMMMMMMM "
+    let cue = "[MMMMMMMMMMMMMMMMMMMM]"
+    let first = concat("show: Six\ndate: 2026-12-24\nstart: 6:00 PM\nend: 6:30 PM\n",
+        ">>> OPEN\nest: 0:20\nscript:\n", words, cue, "\n\n>>> CLOSE\nest: 0:10\n")
+    let file = hands_put(h, "resized-show/Six.txt", first, 384)
+    let spare = hands_keep(h, hands_path(h.work, "resized-show/.Six.txt.unsaved"), false)
+    let why = hands_show(h, program, file, h.none, limit)
+    if why != "": return why end
+    -- The right edge of the offers, down near the foot. Wait for the
+    -- initial fit to the 1280 by 1024 display before changing it ourselves.
+    let line = 46 * 65536 + 52 * 256 + 62
+    if hands_wait_ink(h, 1191, 840, 1, 32, line, 32, limit) != 32: return "no initial rundown at 1200 by 914" end
+    -- Xvfb has no window manager to enforce WM_NORMAL_HINTS. Ask for the
+    -- hints too, so a window still locked on a desktop cannot pass here.
+    let c = h.c
+    let p = x11.request(c, 20, 0, 24)
+    do linux.put32(c.requests, p + 4, h.window)
+    do linux.put32(c.requests, p + 8, 40)
+    do linux.put32(c.requests, p + 12, 41)
+    do linux.put32(c.requests, p + 20, 18)
+    let answer = hands_answer(h)
+    if not answer.0 or answer.1 < 28 or (linux.u32(c.replies, 32) & 48) != 16: return "the window needs a minimum and no maximum" end
+    if linux.u32(c.replies, 52) != 820 or linux.u32(c.replies, 56) != 500: return "wrong minimum for the desktop" end
+    if not hands_resize(h, 820, 500): return "the display refused the minimum rundown" end
+    if hands_wait_ink(h, 811, 430, 1, 32, line, 32, limit) != 32: return "the offers did not follow the smaller window" end
+    let second = hands_cue_y(h, 22, 355)
+    if second < 0: return "the cue did not wrap to the left" end
+    -- Read the top of the selected row, whose height depends on the font.
+    let chosen = 33 * 65536 + 66 * 256 + 110
+    if hands_ink(h, 795, 130, 1, 70, chosen) <= 0: return "the chosen row did not reach NOTES" end
+    let row = 0
+    while (linux.u32(c.replies, 32 + row * 4) & 16777215) != chosen: row = row + 1 end
+    do hands_point(h, 18, second)
+    do hands_button(h, 1, true)
+    let accent = 92 * 65536 + 162 * 256 + 255
+    let held = hands_wait_ink(h, 8, 430, 1, 32, accent, 32, limit) == 32
+    let larger = held and hands_resize(h, 1280, 960)
+    let drawn = larger and hands_wait_ink(h, 1271, 880, 1, 32, line, 32, limit) == 32
+    do hands_point(h, 850, 730)
+    do hands_button(h, 1, false)
+    if not hands_settled(h): return "the display refused the drag" end
+    if not held: return "the click missed the smaller script" end
+    if not drawn: return "the larger window did not fill" end
+    if hands_cue_y(h, 490, 630) < 0 or hands_cue_y(h, 22, 630) >= 0: return "the cue did not move up beside the first word" end
+    do hands_type(h, "!")
+    do hands_press(h, 's', true)
+    let open = ">>> OPEN\npage: A1\nest: 0:20\n"
+    let script = concat("script:\n", words, "!", cue, "\n\n>>> CLOSE\npage: A2\nest: 0:10\n")
+    why = hands_passage(h, file, concat(open, script), limit)
+    if why != "": return hands_at("saving at the wrap after the interrupted drag", why) end
+    if not hands_halt(h): return hands_how_ended(h) end
+    let smaller = hands_resize(h, 820, 500)
+    do hands_point(h, 795, 130 + row + 4)
+    do hands_button(h, 1, true)
+    do hands_button(h, 1, false)
+    do hands_type(h, "resized\n")
+    do hands_press(h, 's', true)
+    let sent = hands_settled(h)
+    do hands_resume(h)
+    if not smaller or not sent: return "the display refused the queued resize and click" end
+    why = hands_passage(h, file, concat(open, "notes: resized\n", script), limit)
+    if why != "": return hands_at("typing in NOTES on the resized grid", why) end
+    do hands_press(h, 'q', true)
+    why = hands_expect_close(h, limit)
+    if why != "": return hands_at("closing after resizing", why) end
+    if hands_stat(h, spare).0: return "a clean close left a spare" end
+    if hands_file(h, hands_earlier(h, "resized-show", "Six"), first) != 0: return "resizing lost the original show" end
     return ""
 end
 
@@ -3529,6 +3617,7 @@ func main():
     do hands_tally(h, "First steps", hands_first_steps(h, first, xvfb, 20000), "")
     do hands_tally(h, "Rundown --sheet", hands_sheet(h, rundown, 20000), "")
     do hands_tally(h, "Rundown on its first start and during edits", hands_practice(h, rundown, 20000), "")
+    do hands_tally(h, "Rundown resizes, wraps, ends a drag and saves script and grid clicks", hands_rundown_resize(h, rundown, 20000), "")
     do hands_tally(h, "Rundown shortcuts with a menu open", hands_shortcuts(h, rundown, 20000), "")
     do hands_tally(h, "Rundown killed with a read-only show and an unsaved script", hands_spare(h, rundown, 20000), "")
     do hands_tally(h, "nothing left behind", hands_left(h, h.failed == 0), "")
