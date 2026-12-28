@@ -782,6 +782,7 @@ func chat_start(c, options):
         if linux_syscall6(110, 0, 0, 0, 0, 0, 0) != me: do process_exit(127) end
         do linux_syscall6(37, 45, 0, 0, 0, 0, 0)
         do linux_syscall6(33, writer, 1, 0, 0, 0, 0)
+        if not child.point(linux.cstring(concat(c.work, "/server.err")), 1089, 2): do process_exit(127) end
         do linux_syscall6(59, buffer_address(c.path), buffer_address(argv), 0, 0, 0, 0)
         do process_exit(127)
     end
@@ -858,6 +859,8 @@ func chat_browser(c):
     do chat_test(c, "only message 2, from the default sender", has(recent, "Content-Type: application/json") and has(recent, "\"id\":2") and has(recent, "\"from\":\"desk\"") and has(recent, "100% + tea & cake") and not has(recent, "café"))
     let both = chat_get(c, "/")
     do chat_test(c, "newest first", find(both, "100% + tea") >= 0 and find(both, "100% + tea") < find(both, "café"))
+    do chat_ask(c, "POST /send?message=oops", chat_form(), "", 400)
+    do chat_ask(c, "POST /send", kind, "{\"message\":\"one\",\"message\":\"two\"}", 400)
     do chat_ask(c, "GET /messages.json?after=-1", "", "", 400)
     do chat_ask(c, "POST /send", concat(kind, "Origin: http://127.88.0.3\r\n"), "{\"message\":\"no\"}", 403)
     for wrong in ["{", "[1]", "{\"message\":null}", "{\"from\":7,\"message\":\"no\"}", "{\"message\":\"a\\u0000b\"}"]:
@@ -887,7 +890,13 @@ func chat_locked(c):
     do chat_ask(c, "GET /messages.json", "X-Chat-Key: pear\r\n", "", 403)
     do chat_post(c, "message=uninvited", 403)
     do chat_ask(c, "POST /send", concat(chat_form(), "X-Chat-Key: pear\r\n"), "message=wrong", 403)
-    let joined = chat_ask(c, "POST /join", chat_form(), "key=plum", 303)
+    do chat_ask(c, "POST /join?key=plum", chat_form(), "", 403)
+    let retry = chat_ask(c, "POST /join", chat_form(), "key=wrong", 403)
+    do chat_test(c, "a wrong key gives a reason and no cookie", has(retry, "Check the room key") and not has(retry, "Set-Cookie:"))
+    let remembered = chat_ask(c, "GET /?from=Anna%26Lee", "", "", 403)
+    do chat_test(c, "keeps the name while asking for the key", has(remembered, "value=\"Anna&amp;Lee\""))
+    let joined = chat_ask(c, "POST /join", chat_form(), "key=plum&from=Anna%26Lee", 303)
+    do chat_test(c, "goes back to the same name after joining", has(joined, "Location: /?from=Anna%26Lee\r\n"))
     let cookie = ""
     for line in text.split_lines(joined):
         if text.begins(line, "Set-Cookie: "): cookie = text.piece_at(line, 12, ';').0 end
@@ -899,7 +908,13 @@ func chat_locked(c):
     do chat_cli(c, ["read", c.url, "--key", "wrong"], "", 1)
     do chat_cli(c, ["send", c.url, "--key", "plum", "--from", "Mac", "fifth"], "", 0)
     let last = chat_cli(c, ["read", c.url, "--last", "1", "--key", "plum"], "", 0)
+    do chat_ask(c, "GET /messages.json", "", "", 403)
     do chat_test(c, "send and read with a key", text.ends(last, "] Mac: fifth\n") and has(chat_ask(c, "GET /messages.json?after=4", key, "", 200), "\"id\":5"))
+    let browser = concat("Cookie: ", cookie, "\r\n")
+    do chat_ask(c, "POST /send", concat(chat_form(), browser), "from=Anna%26Lee&message=sixth", 303)
+    let next = chat_ask(c, "GET /messages.json?after=5", browser, "", 200)
+    do chat_test(c, "a joined browser can post and read", has(next, "sixth") and has(next, "Anna&Lee") and not has(next, "fifth"))
+    return browser
 end
 
 func chat_full(c, path):
@@ -940,7 +955,21 @@ func chat_checks(path, under):
     do chat_clients(c)
     do chat_stop(c)
     do chat_start(c, ["--key", "plum"])
-    do chat_locked(c)
+    let browser = chat_locked(c)
+    -- An unexpected replacement must survive the next post, and no
+    -- visitor should see a message which never made it to the disk.
+    do files.rename(room, concat(work, "/original.json"))
+    do files.save(room, "someone else's file\n")
+    do chat_ask(c, "POST /send", concat(chat_form(), "X-Chat-Key: plum\r\n"), "message=lost", 500)
+    do chat_test(c, "the server reported the failed save", has(files.read(concat(work, "/server.err")), "the history file changed"))
+    do chat_test(c, "a changed file is left alone", files.read(room) == "someone else's file\n")
+    let still = chat_ask(c, "GET /messages.json?after=6", "X-Chat-Key: plum\r\n", "", 200)
+    do chat_test(c, "a failed save stays out of the room", text.ends(still, "\r\n\r\n[]\n"))
+    do chat_stop(c)
+    do files.rename(room, concat(work, "/replacement"))
+    do files.rename(concat(work, "/original.json"), room)
+    do chat_start(c, ["--key", "plum"])
+    do chat_ask(c, "GET /messages.json", browser, "", 403)
     do chat_stop(c)
     do chat_start(c, ["--allow", "127.88.0.3", "--key", "plum"])
     do chat_ask(c, "GET /messages.json", "X-Chat-Key: plum\r\n", "", 403)

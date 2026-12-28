@@ -124,6 +124,19 @@ record Room:
     cookie: string
     notes: array(Note)
     page: buffer
+    version: string
+end
+
+-- Linux stat on x86-64: device and file number, size, and the times of the
+-- last write and last change. A read may change the access time, so skip it.
+func version(facts):
+    return concat(text.of(facts, 0, 16), text.of(facts, 48, 56), text.of(facts, 88, 120))
+end
+
+func on_disk(path):
+    let facts = linux.bytes(144)
+    if files.look(6, linux.cstring(path), facts) != 0: return "" end
+    return version(facts)
 end
 
 func refuse(s, status, why): do server.send(s, status, "text/plain; charset=utf-8", concat(why, "\n")) end
@@ -133,6 +146,7 @@ func refuse(s, status, why): do server.send(s, status, "text/plain; charset=utf-
 func posted(s, visit, name):
     let p = s.current
     let message = ""
+    if p.query.0 != p.query.1: return ("", "", "Put the message in the form or JSON body, not in the address.") end
     if p.json:
         let body = text.of(p.inward, p.form, p.form + p.size)
         let ok, v, why = json.try_within("the message", body, 16, 0)
@@ -140,10 +154,13 @@ func posted(s, visit, name):
             return ("", "", "Send a JSON object with a message in quotes.")
         end
         let names = json.names(v, "")
+        let fields = 1
         if has(names, "from"):
+            fields = 2
             if not field(v, "from", "text"): return ("", "", "Write the sender's name in quotes.") end
             name = json.as_text(v, "from")
         end
+        if count(names) != fields: return ("", "", "Send only one message and at most one from field.") end
         message = json.as_text(v, "message")
     else:
         let names = server.words(visit, "from")
@@ -171,12 +188,18 @@ func post(s, visit, room):
     let changed = slice(room.notes, start, n)
     do add(changed, note(last + 1, clock.stamp(), from, message))
     do list_after(room.page, changed, 0)
+    if room.version == "" or on_disk(room.path) != room.version:
+        do stderr_write("chat: the history file changed outside Chat. Check the file and restart the room.\n")
+        do refuse(s, 500, "The history file changed. Check the file and restart the room before sending.")
+        return
+    end
     let why = files.try_save(room.path, freeze(room.page))
     if why != "":
         do stderr_write(concat("chat: ", why, "\n"))
         do refuse(s, 500, "Message not saved. Check the computer running Chat and try again.")
         return
     end
+    room.version = on_disk(room.path)
     room.notes = changed
     do server.go(s, concat("/?from=", web.word(from)))
 end
@@ -278,11 +301,18 @@ func admitted(s, room):
     return false
 end
 
-func join_page(s, room):
+func join_page(s, visit, room):
     let b = room.page
     do beginning(b)
-    do extend(b, "</header><form method=\"post\" action=\"/join\">",
-        "<label>Enter the room key<input type=\"password\" name=\"key\" required></label>",
+    do extend(b, "</header><form method=\"post\" action=\"/join\">")
+    if visit.method == "POST": do extend(b, "<p>Check the room key and try again.</p>") end
+    let from = server.word(visit, "from")
+    if wrong_name(from) == "":
+        do extend(b, "<input type=\"hidden\" name=\"from\" value=\"")
+        do server.add_shown(b, from)
+        do extend(b, "\">")
+    end
+    do extend(b, "<label>Enter the room key<input type=\"password\" name=\"key\" required></label>",
         "<button>Join</button></form></html>")
     do server.send(s, 403, "text/html; charset=utf-8", b)
 end
@@ -293,14 +323,16 @@ func answer(s, visit, room):
     if count(room.allowed) > 0 and not has(room.allowed, s.current.peer):
         do refuse(s, 403, "This address is not on the room's list.")
     elif room.key != "" and path == "/join" and not get_page:
-        if server.word(visit, "key") == room.key:
+        let keys = server.words(visit, "key")
+        if s.current.query.0 == s.current.query.1 and count(keys) == 1 and get(keys, 0) == room.key:
             do extend(s.extra, "Set-Cookie: ", room.cookie, "; Path=/; HttpOnly; SameSite=Strict\r\n")
-            do server.go(s, "/")
+            let from = server.word(visit, "from")
+            if wrong_name(from) == "": do server.go(s, concat("/?from=", web.word(from))) else: do server.go(s, "/") end
         else:
-            do join_page(s, room)
+            do join_page(s, visit, room)
         end
     elif not admitted(s, room):
-        if path == "/" and get_page: do join_page(s, room) else: do refuse(s, 403, "Check the room key.") end
+        if path == "/" and get_page: do join_page(s, visit, room) else: do refuse(s, 403, "Check the room key.") end
     elif path == "/" and get_page:
         do page(s, visit, room)
     elif path == "/messages.json" and get_page:
@@ -332,7 +364,7 @@ func serve(site, path, options):
             do add(allowed, address)
         end
     end
-    let room = Room(path, trimmed(name), allowed, get(options, "--key", ""), "", new_array(Note), new_buffer())
+    let room = Room(path, trimmed(name), allowed, get(options, "--key", ""), "", new_array(Note), new_buffer(), "")
     if room.key != "": room.cookie = cookie(port) end
     -- umask 077 for a new file. files.save keeps an existing file's rights.
     do linux_syscall6(95, 63, 0, 0, 0, 0, 0)
@@ -342,10 +374,14 @@ func serve(site, path, options):
     if exists:
         if files.size(facts) > file_limit(): do linux.fail("That file is too large for a Chat room. Check the file name.") end
         room.notes = history(path, files.read(path))
+        room.version = version(facts)
     end
     let s = server.open(site)
     s.accept_json = true
-    if not exists: do files.save(path, "[]\n") end
+    if not exists:
+        do files.save(path, "[]\n")
+        room.version = on_disk(path)
+    end
     if (ip >> 24) != 127 and count(allowed) == 0 and room.key == "":
         do stderr_write("chat: anyone on this network can read and send. Use --key or --allow to limit access.\n")
     end
