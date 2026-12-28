@@ -45,10 +45,20 @@ Ctrl+Home/End move to the beginning/end of the document.
 first line; a number past the last line goes to the end of the text; Escape
 cancels). The view scrolls up and down to follow the cursor,
 never past where Ctrl+End stops (the last row at the bottom).
-**The scroll wheel** moves the view three screen rows a notch without moving the
-cursor, down as far as Ctrl+End would show; the next key, or the next click in
-the text, brings the view back to the cursor before it is handled (the click
-lands on the row it was seen on). Shift+wheel does the same; nothing scrolls sideways.
+**The scroll wheel** moves the view three screen rows a notch. Shift+wheel
+does the same. Nothing scrolls sideways.
+
+**The scroll bar** appears on the right when the text takes more than one
+screen. The size of its handle shows how much of the text fits, counting
+wrapped rows. The handle stays at least 24 pixels tall so you can grab it.
+Drag it up or down, or click above or below it to jump to that part of the
+document. Release the button to stop dragging.
+
+Both ways of scrolling leave the cursor and selection in place, even when
+they go out of view. The last stop is the same as Ctrl+End. The next key
+other than a modifier brings the cursor back into view. A click in the
+text lands on the row you see and the view follows the cursor again.
+
 Tabs advance to the next four-column stop. Backspace/Delete remove a whole grapheme cluster, so accents and joined emoji
 are not split into broken fragments.
 **Ctrl+Z undoes; Ctrl+Y or Ctrl+Shift+Z redoes.** History retains up to 256 edits and 8,388,608 bytes of inserted/deleted text in
@@ -112,16 +122,13 @@ select whole lines. A fourth click starts over as a single click. Each
 press must be within 400 milliseconds and six pixels horizontally and
 vertically of the previous one, without Shift.
 
-Dragging above or below the text scrolls the view one screen row
-every 50 ms while the button is held, so a selection can run past one screen;
-beside the text, it reaches the start or the last place of the row and scrolls
-nothing. Opening the Open, Find or Go to
-line field, Unicode entry or the close prompt (from Ctrl+Q, Escape or the
-window's close button) ends a drag still held, so the cursor and view stay put
-under it and after it. Clicks outside the text, and while the Open, Find or Go to line field,
-Unicode entry or the close prompt is active, do nothing; so does the wheel
-while one of those is up or a drag is held. Keys, clicks and wheel notches are
-handled in the order they happened.
+When selecting text, hold the pointer above or below the text to keep
+extending the selection past the screen. An ordinary drag scrolls one row
+every 50 ms. Dragging to the side reaches the start or the last place of the
+row. Open, Find, Go to line, Unicode entry and the close prompt all end a
+drag, including a scroll bar drag. While a prompt is open, clicks and the
+wheel do nothing. The wheel also waits until you let go of a drag. Keys,
+clicks and wheel notches are handled in the order they happened.
 
 **The clipboard is the desktop's.** Ctrl+C and Ctrl+X offer the selection to other
 applications, with LF newlines, and Ctrl+V pastes from whichever application
@@ -303,7 +310,7 @@ race the final conflict check and rename. A crash can leave an owned
 `.herbert-save-*.tmp` file beside the document.
 
 Current limits include gaps in font and keyboard coverage. There is
-no compose/IME, primary selection (middle-click paste), scroll bar, drag-and-drop,
+no compose/IME, primary selection (middle-click paste), drag-and-drop,
 general save-as dialog, file browser or multi-file tabs. Ctrl+O replaces the open document; to edit two files at
 once, launch another instance with the other path. Two windows on one file do not
 know of each other, and nothing locks the file. When one saves, the other's next
@@ -313,13 +320,13 @@ edits beside the file. The header shows the start of the path and the Open
 field shows its end. At the default width they show up to 130 bytes and
 130 characters respectively. Widen the window to see more of a path, a
 message or the list of shortcuts. Notes always uses the full path for file
-operations. Each edit still moves
-the text after the cursor, in one block since the block copy, and writes the
-whole recovery copy; on the development machine an insertion in the middle of
-a 4 MiB document costs under a millisecond and its checkpoint a few. A very long
-line is slower to edit: each edit re-marks the character boundaries of its whole
-line, so in a single line of 4 MiB a key takes about 70 ms on the development
-machine. The first move to the far end of such a line walks its screen rows once
+operations. Each edit moves the text after the cursor in one block and
+re-marks the character boundaries of the edited lines. Each batch of edits
+writes the whole recovery copy and counts the screen rows again for the
+scroll bar. Counting also happens on opening a file and when the number of
+columns changes. This can take a moment on a large file. Notes remembers
+the start of every 128th screen row so dragging and blinking need no recount.
+The first move to the far end of a 4 MiB line walks its screen rows once
 (about 60 ms); later moves and drawing start from rows Notes remembers, for four
 lines at a time, and a long line keeps its rows while short lines come and go
 around it. An edit in a long line makes the next move past the edit walk from

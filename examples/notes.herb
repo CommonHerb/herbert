@@ -13,7 +13,7 @@
 -- below the text scrolled the view.
 -- Lines wrap to the columns that fit the window. top is the start of the
 -- top screen row, and nothing scrolls sideways.
--- detached is true while the wheel has moved the view away from the cursor;
+-- detached is true while the wheel or scroll bar has moved the view away from the cursor;
 -- the next key (other than a bare modifier), click or drag re-attaches it, and
 -- the view follows the cursor every frame as before. going is the Go to line
 -- field, with the number typed so far and its digit count. scan is the folder
@@ -33,6 +33,16 @@ record NotesClicks:
     y: int
     first: int
     last: int
+end
+
+-- For the scroll bar: the byte offset of every 128th screen row, and the
+-- number of rows (zero until counted). grip is where the button went down
+-- within the thumb, in pixels from its top.
+record NotesBar:
+    starts: buffer
+    total: int
+    dragging: bool
+    grip: int
 end
 
 record NotesState:
@@ -77,12 +87,14 @@ record NotesState:
     cols: int
     rows: int
     clicks: NotesClicks
+    bar: NotesBar
 end
 
 -- The largest document, in bytes on disk. The number appears in the startup refusal, two status messages and the
 -- Bytes line, and the history budget (twice it) in a third message; each writes it from here, so it has one source.
 -- The status messages draw it in place (notes_status), so a frame allocates nothing.
 constant notes_capacity = 4194304
+constant notes_stride = 128
 
 func notes_redraw(s):
     s.needs_draw = true
@@ -107,6 +119,7 @@ func notes_sync_size(c, t, s):
     s.rows = max(1, floor((h - 180) / 20))
     if cols != s.cols:
         s.cols = cols
+        s.bar.total = 0
         do text_buffer.wrap(t, cols, notes_wrap_every(cols))
     end
     -- A click already in the queue needs the new top row too.
@@ -124,6 +137,7 @@ end
 func notes_changed(s):
     s.anchor = -1
     s.dragging = false
+    s.bar.total = 0
     s.dirty = true
     s.checkpoint_pending = true
     do notes_message(s, 1)
@@ -156,6 +170,7 @@ func notes_request_close(c, f, t, s, recovery):
     s.opening = false
     s.going = false
     s.dragging = false
+    s.bar.dragging = false
     s.clicks.count = 0
     do notes_checkpoint(recovery, f, t, s)
     do x11.ack_close(c)
@@ -627,6 +642,7 @@ func notes_open(t, s, recovery):
     do file_io.close(old)
     do session_recovery.reset(recovery)
     s.top = 0
+    s.bar.total = 0
     s.detached = false
     s.confirming = false
     s.save_result = 0
@@ -900,6 +916,88 @@ func notes_drag(t, s, press):
     do notes_redraw(s)
 end
 
+-- Count the wrapped rows once on opening, after edits or a change of
+-- columns. Even a file of nothing but newlines has at most size + 1 rows.
+func notes_count_rows(t, bar):
+    if bar.total != 0: return end
+    let p = 0
+    let slot = 0
+    while true:
+        do linux.put32(bar.starts, slot * 4, p)
+        let next = text_buffer.wrap_ahead(t, p, notes_stride)
+        if next.1 < notes_stride:
+            bar.total = slot * notes_stride + next.1 + 1
+            return
+        end
+        slot = slot + 1
+        p = next.0
+    end
+end
+
+-- The number of the row starting at top, from zero. Search the saved
+-- offsets and walk at most one gap. A drag uses the same table in reverse.
+func notes_row_number(t, bar, top):
+    let low = 0
+    let high = floor((bar.total - 1) / notes_stride) + 1
+    while high - low > 1:
+        let mid = floor((low + high) / 2)
+        if linux.u32(bar.starts, mid * 4) <= top: low = mid else: high = mid end
+    end
+    let row = low * notes_stride
+    let p = linux.u32(bar.starts, low * 4)
+    while p < top:
+        p = notes_row_after(t, text_buffer.wrap_end(t, p, 0))
+        row = row + 1
+    end
+    return row
+end
+
+-- Thumb top and height. Its travel spans exactly the possible first rows.
+func notes_thumb(t, s):
+    let bar = s.bar
+    do notes_count_rows(t, bar)
+    let track = s.height - 180
+    let beyond = bar.total - s.rows
+    if beyond <= 0: return (100, track) end
+    let height = max(24, floor(track * s.rows / bar.total))
+    let row = notes_row_number(t, bar, s.top)
+    return (100 + floor(((track - height) * row + floor(beyond / 2)) / beyond), height)
+end
+
+func notes_bar_move(t, s, y, press):
+    if press: do notes_view(t, s) end
+    let bar = s.bar
+    let top, height = notes_thumb(t, s)
+    let travel = s.height - 180 - height
+    if travel <= 0:
+        bar.dragging = false
+        return
+    end
+    s.detached = true
+    if press:
+        bar.dragging = true
+        bar.grip = y - top
+        -- Grabbing the thumb must not jump when many rows share a pixel.
+        -- Subsequent motion can still reach either end of that last pixel.
+        if bar.grip >= 0 and bar.grip < height: return end
+        bar.grip = floor(height / 2)
+    end
+    let pos = min(travel, max(0, y - 100 - min(bar.grip, height - 1)))
+    let row = floor((pos * (bar.total - s.rows) + floor(travel / 2)) / travel)
+    let start = linux.u32(bar.starts, floor(row / notes_stride) * 4)
+    s.top = text_buffer.wrap_ahead(t, start, row % notes_stride).0
+    do notes_redraw(s)
+end
+
+func notes_draw_bar(c, t, s):
+    let top, height = notes_thumb(t, s)
+    if s.bar.total <= s.rows: return end
+    do x11.color(c, 2767956)
+    do x11.rect(c, s.width - 18, 100, 11, s.height - 180)
+    do x11.color(c, 8820395)
+    do x11.rect(c, s.width - 18, top, 11, height)
+end
+
 -- A left press in the text places the cursor (with Shift, extends the
 -- selection); dragging selects. Fields, Unicode entry and the close prompt
 -- ignore the pointer.
@@ -907,13 +1005,14 @@ func notes_pointer(t, s, symbol, state, code):
     if symbol == 4294967043:
         -- A click (the cursor still where the press put the anchor) leaves no
         -- anchor behind; a drag or Shift+click that covered text keeps its selection.
-        if s.anchor == text_buffer.cursor(t): s.anchor = -1 end
+        if s.dragging and s.anchor == text_buffer.cursor(t): s.anchor = -1 end
         s.dragging = false
+        s.bar.dragging = false
         return
     end
     if notes_prompted(s): return end
     if symbol == 4294967044 or symbol == 4294967045:
-        if s.dragging: return end
+        if s.dragging or s.bar.dragging: return end
         s.clicks.count = 0
         do notes_wheel(t, s, symbol == 4294967044, code)
         return
@@ -923,6 +1022,9 @@ func notes_pointer(t, s, symbol, state, code):
     if symbol == 4294967041:
         if not notes_in_text(s, x, y):
             s.clicks.count = 0
+            if x >= s.width - 18 and x <= s.width - 8 and y >= 100 and y < s.height - 80:
+                do notes_bar_move(t, s, y, true)
+            end
             return
         end
         do notes_attach(s)
@@ -932,6 +1034,9 @@ func notes_pointer(t, s, symbol, state, code):
             do notes_press(s.clicks, s.time, x, y)
         end
         s.dragging = true
+    elif s.bar.dragging:
+        do notes_bar_move(t, s, y, false)
+        return
     end
     if not s.dragging: return end
     s.drag_x = x
@@ -972,7 +1077,7 @@ func notes_bottom(t, s, top):
     return top
 end
 
--- A view the wheel moved away comes back at the next key that is not a bare
+-- A view scrolled away comes back at the next key that is not a bare
 -- modifier, or the next press in the text (notes_pointer), before that input
 -- is handled: whatever it does to the cursor, the next frame follows the
 -- cursor again. A press lands on the row it was seen on, the view as drawn.
@@ -996,6 +1101,7 @@ func notes_keys(c, t, s, recovery, query, event):
         else:
             if not notes_modifier(symbol):
                 s.clicks.count = 0
+                s.bar.dragging = false
                 do notes_attach(s)
             end
             do notes_key(c, t, s, recovery, query, symbol, linux.u32(event, 4))
@@ -1006,7 +1112,7 @@ func notes_keys(c, t, s, recovery, query, event):
     end
 end
 
--- The view follows the cursor every frame, except while the wheel has moved it
+-- The view follows the cursor every frame, except while scrolling has moved it
 -- away; the next key, click or drag re-attaches it (notes_attach). A cursor
 -- above the view puts its row at the top; one below it, at the bottom. The top
 -- is found again as the start of its screen row, since an edit may have moved
@@ -1441,6 +1547,7 @@ func notes_draw(c, f, t, s, recovery, query, blink):
     do x11.rect(c, 24, 96, s.width - 48, s.height - 172)
     do x11.color(c, 1384240)
     do x11.rect(c, 26, 98, s.width - 52, s.height - 176)
+    do notes_draw_bar(c, t, s)
     let first = s.top
     if notes_selected(t, s):
         do x11.color(c, 3033707)
@@ -1490,7 +1597,8 @@ func main():
         do linux.die("notes: expected valid UTF-8 text, TAB and uniform LF or CRLF. Invalid encoding, controls and mixed endings are refused unchanged.\n")
     end
     let f = opened
-    let s = NotesState(f, file_io.new(notes_capacity), 0, false, false, 0, 0, false, false, 0, false, false, 0, false, false, false, 0, 0, false, linux.bytes(4096), 0, 0, -1, linux.bytes(65536), 0, false, 0, 0, 0, false, false, 0, 0, file_io.new_scan(), 0, false, 900, 600, 70, 21, NotesClicks(0, 0, 0, 0, 0, 0))
+    let bar = NotesBar(linux.bytes(4 * (floor(notes_capacity / notes_stride) + 1)), 0, false, 0)
+    let s = NotesState(f, file_io.new(notes_capacity), 0, false, false, 0, 0, false, false, 0, false, false, 0, false, false, false, 0, 0, false, linux.bytes(4096), 0, 0, -1, linux.bytes(65536), 0, false, 0, 0, 0, false, false, 0, 0, file_io.new_scan(), 0, false, 900, 600, 70, 21, NotesClicks(0, 0, 0, 0, 0, 0), bar)
     do text_buffer.wrap(t, s.cols, notes_wrap_every(s.cols))
     do notes_recovery_scan(s)
     let recovery = session_recovery.new(notes_capacity)
