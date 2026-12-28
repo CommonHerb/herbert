@@ -181,10 +181,20 @@ func run_cmd_env(dir, bin_path, args_list, extra_env, stdin_text):
         do child.put_argument(argv, i + 1, linux.cstring(a))
     end
 
-    let env_tmp = linux.env(linux.environment(), "TMPDIR")
     let entries = new_array(string)
-    if env_tmp != "" and text.begins(env_tmp, "/"):
-        do add(entries, concat("TMPDIR=", env_tmp))
+    let has_tmp_override = false
+    for ee in extra_env:
+        if text.begins(ee, "TMPDIR="):
+            has_tmp_override = true
+        end
+    end
+    if not has_tmp_override:
+        let env_tmp = linux.env(linux.environment(), "TMPDIR")
+        if env_tmp != "" and text.begins(env_tmp, "/"):
+            do add(entries, concat("TMPDIR=", env_tmp))
+        elif text.begins(dir, "/"):
+            do add(entries, concat("TMPDIR=", dir))
+        end
     end
     for ee in extra_env:
         do add(entries, ee)
@@ -2158,6 +2168,247 @@ func run_installed_and_toolchain_suite(sc):
 end
 
 -- ---------------------------------------------------------------------------
+-- Suite 9: Cross-Family Adversarial Review r2 Regression Battery
+-- ---------------------------------------------------------------------------
+
+func run_r2_adversarial_regression_suite(sc):
+    do print("[9/9] Cross-family adversarial review r2 regression battery")
+
+    -- 103. Guard `check ... else` cannot fall through when `process_exit` or `stop` is shadowed by a sum variant or record!
+    let r2_check_var = join([
+        "type Exit = process_exit(int) | Keep",
+        "func main():",
+        "    check false else process_exit(1)",
+        "    do print(\"fell through\")",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "r2-1-guard-variant-shadowing-process-exit-refused", false, "check_shadow.walk", r2_check_var, 3, "'check ... else' call must terminate execution")
+
+    -- 104. `remove(arr, i)` and `remove(map, k)` return concrete element/value types: annotated `var r: A = remove([B(...)], 0)` and `let state: First = remove([Paid(4)], 0)` refused in Stage 1!
+    let r2_var_rem = join([
+        "record A(x: int, y: int)",
+        "record B(y: int, x: int)",
+        "func main():",
+        "    var r: A = remove([B(30, 20)], 0)",
+        "    do print(r)",
+        "end"
+    ], "\n")
+    let r2_typed_rem = join([
+        "type First = Yes(int) | No",
+        "type Second = Paid(int) | Pending",
+        "func main():",
+        "    let state: First = remove([Paid(4)], 0)",
+        "    do print(state)",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "r2-2a-remove-preserves-nominal-record-type-in-var-init", false, "var_rem.walk", r2_var_rem, 4, "cannot initialize 'r: A' with value of type 'B'")
+    do expect_refused_at(sc, "r2-2b-remove-preserves-nominal-sum-type-in-let-init", false, "typed_rem.walk", r2_typed_rem, 4, "cannot initialize 'state: First' with value of type 'Second'")
+
+    -- 105. Annotated `let`/`var` and uncalled functions STILL refuse wrong nominal types even through external `.herb` `"any"` passthrough!
+    let r2_poke = join([
+        "func replace(box, next):",
+        "    box.state = next",
+        "end",
+        "func same(x): return x end"
+    ], "\n")
+    let r2_var_poke = join([
+        "use poke",
+        "record A(x: int, y: int)",
+        "record B(y: int, x: int)",
+        "func main():",
+        "    var r: A = poke.same(B(30, 20))",
+        "    do print(r)",
+        "end"
+    ], "\n")
+    let r2_discard_rem = join([
+        "record A(x: int, y: int)",
+        "record B(y: int, x: int)",
+        "func unused():",
+        "    var r = A(1, 2)",
+        "    if false:",
+        "        r = remove([B(30, 20)], 0)",
+        "    end",
+        "end",
+        "func main():",
+        "    do print(\"accepted\")",
+        "end"
+    ], "\n")
+    let r2_discard_poke = join([
+        "use poke",
+        "record A(x: int, y: int)",
+        "record B(y: int, x: int)",
+        "func unused():",
+        "    var r = A(1, 2)",
+        "    if false:",
+        "        r = poke.same(B(30, 20))",
+        "    end",
+        "end",
+        "func main():",
+        "    do print(\"accepted\")",
+        "end"
+    ], "\n")
+    let r_vp = run_walker_multi(sc, "check", ["poke.herb", r2_poke, "var_poke.walk", r2_var_poke], new_array(string), "")
+    let r_dr = run_walker(sc, "check", false, r2_discard_rem, "discard_rem.walk", "")
+    let r_dp = run_walker_multi(sc, "check", ["poke.herb", r2_poke, "discard_poke.walk", r2_discard_poke], new_array(string), "")
+    if r_vp.2.code != 0 and has(r_vp.2.err, "var_poke.walk:5:") and r_dr.1.code != 0 and has(r_dr.1.err, "discard_rem.walk:6:") and r_dp.2.code != 0 and has(r_dp.2.err, "discard_poke.walk:7:"):
+        do pass_case(sc, "r2-3-annotated-init-and-uncalled-func-dead-branch-nominal-soundness")
+    else:
+        do fail_case(sc, "r2-3-annotated-init-and-uncalled-func-dead-branch-nominal-soundness", concat("vp=", r_vp.2.code, ":", linux.one_line(r_vp.2.err), " dr=", r_dr.1.code, ":", linux.one_line(r_dr.1.err), " dp=", r_dp.2.code, ":", linux.one_line(r_dp.2.err)))
+    end
+
+    -- 106. Match-subject locking catches `remove([box], 0)` alias, external `.herb` mutator `poke.replace(box, Off)`, AND unannotated `poke.same(box)` subject!
+    let r2_alias = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var box = Box(On, 1)",
+        "    var alias = remove([box], 0)",
+        "    match alias.state:",
+        "        On =>",
+        "            box.state = Off",
+        "            do print(alias.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r2_locked_herb = join([
+        "use poke",
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var box = Box(On, 1)",
+        "    match box.state:",
+        "        On =>",
+        "            do poke.replace(box, Off)",
+        "            do print(box.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r2_locked_unk = join([
+        "use poke",
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var box = Box(On, 1)",
+        "    var copied = poke.same(box)",
+        "    match copied.state:",
+        "        On =>",
+        "            box.state = Off",
+        "            do print(copied.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r_al = run_walker(sc, "check", false, r2_alias, "alias.walk", "")
+    let r_lh = run_walker_multi(sc, "check", ["poke.herb", r2_poke, "locked.walk", r2_locked_herb], new_array(string), "")
+    let r_lu = run_walker_multi(sc, "check", ["poke.herb", r2_poke, "locked_unk.walk", r2_locked_unk], new_array(string), "")
+    if r_al.1.code != 0 and has(r_al.1.err, "alias.walk:8:") and r_lh.2.code != 0 and has(r_lh.2.err, "locked.walk:8:") and r_lu.2.code != 0 and has(r_lu.2.err, "locked_unk.walk:9:"):
+        do pass_case(sc, "r2-4a-match-lock-catches-remove-alias-herb-mutator-and-unknown-scrutinee")
+    else:
+        do fail_case(sc, "r2-4a-match-lock-catches-remove-alias-herb-mutator-and-unknown-scrutinee", concat("al=", r_al.1.code, ":", linux.one_line(r_al.1.err), " lh=", r_lh.2.code, ":", linux.one_line(r_lh.2.err), " lu=", r_lu.2.code, ":", linux.one_line(r_lu.2.err)))
+    end
+
+    -- 107. Match-subject locking allows mutating a distinct fresh record instance of the same type (`independent.walk` -> `true true`)!
+    let r2_indep = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var first = Box(On, 1)",
+        "    var other = Box(On, 2)",
+        "    match first.state:",
+        "        On =>",
+        "            other.state = Off",
+        "            do print(first.state == On, \" \", other.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "r2-4b-match-lock-allows-disjoint-record-instance-mutation", false, "independent.walk", r2_indep, "", "true true\n")
+
+    -- 108. Indirect `.herb` import shadowing a stdlib unit (`helper.herb` -> `use text` with local `text.herb`) is refused as ambiguous!
+    let r2_shadow_text = "func trim(s): return \"shadow\" end\n"
+    let r2_shadow_helper = "use text\nfunc clean(s):\n    return text.trim(s)\nend\n"
+    let r2_shadow_main = "use helper\nfunc main():\n    do print(helper.clean(\" ok \"))\nend\n"
+    let r_sh = run_walker_multi(sc, "run", ["text.herb", r2_shadow_text, "helper.herb", r2_shadow_helper, "main.walk", r2_shadow_main], new_array(string), "")
+    if r_sh.2.code != 0 and has(r_sh.2.err, "ambiguous module 'text'"):
+        do pass_case(sc, "r2-5a-indirect-herb-stdlib-shadow-ambiguity-refused")
+    else:
+        do fail_case(sc, "r2-5a-indirect-herb-stdlib-shadow-ambiguity-refused", concat("code=", r_sh.2.code, " out=", text.quoted(r_sh.2.out), " err=", linux.one_line(r_sh.2.err)))
+    end
+
+    -- 109. Multi-line `use linux,\n    text` in an imported `.herb` unit loads all continuations cleanly!
+    let r2_multi_herb = "use linux,\n    text\n\nfunc clean(s):\n    return text.trim(linux.one_line(s))\nend\n"
+    let r2_multi_walk = "use both\nfunc main():\n    do print(both.clean(\"  Sale  \"))\nend\n"
+    let r_mu = run_walker_multi(sc, "run", ["both.herb", r2_multi_herb, "client.walk", r2_multi_walk], new_array(string), "")
+    if r_mu.2.code == 0 and r_mu.2.out == "Sale\n":
+        do pass_case(sc, "r2-5b-multiline-herb-use-loads-all-units")
+    else:
+        do fail_case(sc, "r2-5b-multiline-herb-use-loads-all-units", concat("code=", r_mu.2.code, " out=", text.quoted(r_mu.2.out), " err=", linux.one_line(r_mu.2.err)))
+    end
+
+    -- 110. Multi-file `walker emit` writes `.herb` part headers that compile directly with Herbert's `compiler` and execute!
+    let d_em = next_dir(sc, "multifile-emit-compile")
+    let em_tag = "type Tag = Item(int) | Empty\nfunc value(tagged: Tag) -> int = match tagged:\n    Item(n) => n\n    Empty => 0\nend\n"
+    let em_demo = "use tag\nfunc main():\n    do print(tag.value(tag.Item(42)))\nend\n"
+    do files.save(concat(d_em, "/tag.walk"), em_tag)
+    do files.save(concat(d_em, "/demo.walk"), em_demo)
+    let r_em = run_cmd(d_em, sc.walker_bin, ["emit", "demo.walk"], "")
+    let r_em_comp = run_cmd(d_em, sc.compiler_bin, new_array(string), r_em.out)
+    let aout_em = concat(d_em, "/a.out")
+    let r_em_run = RunOut(1, 1, "", "missing a.out")
+    if r_em_comp.code == 0 and files.there(aout_em):
+        do linux_syscall6(90, buffer_address(linux.cstring(aout_em)), 493, 0, 0, 0, 0)
+        r_em_run = run_cmd(d_em, aout_em, new_array(string), "")
+    end
+    if r_em.code == 0 and r_em_comp.code == 0 and r_em_comp.out == "0\n" and r_em_run.code == 0 and r_em_run.out == "42\n":
+        do pass_case(sc, "r2-6-multifile-emit-compiles-directly-through-herbert-compiler")
+    else:
+        do fail_case(sc, "r2-6-multifile-emit-compiles-directly-through-herbert-compiler", concat("emit=", r_em.code, " comp=", r_em_comp.code, ":", text.quoted(r_em_comp.out), " err=", linux.one_line(r_em_comp.err), " run=", text.quoted(r_em_run.out)))
+    end
+
+    -- 111. `PIPE_DO` refuses discarding value from stdlib/external `.herb` function held in a variable (`let fn = text.trim; " ignored " |> fn()`)!
+    let r2_pipe_fn = join([
+        "use text",
+        "func main():",
+        "    let fn = text.trim",
+        "    \" ignored \" |> fn()",
+        "    do print(\"lost value\")",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "r2-7-pipe-do-refuses-stdlib-function-value-in-variable", false, "pipe_fn.walk", r2_pipe_fn, 4, "pipeline statement produces a value of type 'string'")
+
+    -- 112. Statement `match` on a 1-variant sum type where the sole arm returns compiles and executes cleanly (`3`)!
+    let r2_one_match = join([
+        "type Key = Id(int)",
+        "func read(k: Key) -> int:",
+        "    match k:",
+        "        Id(x) => return x",
+        "    end",
+        "end",
+        "func main():",
+        "    do print(read(Id(3)))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "r2-8-single-variant-statement-match-returning-compiles-and-runs", false, "one_match.walk", r2_one_match, "", "3\n")
+
+    -- 113. `walker emit` catches `==` on recursive sum extracted via `remove` in Stage 1!
+    let r2_rec_rem = join([
+        "type Expr = Num(int) | Neg(Expr)",
+        "func main():",
+        "    let p = remove([Neg(Num(1))], 0)",
+        "    do print(p == p)",
+        "end"
+    ], "\n")
+    let r_rec_em = run_walker(sc, "emit", false, r2_rec_rem, "rec_rem.walk", "")
+    if r_rec_em.1.code != 0 and has(r_rec_em.1.err, "recursive sum type 'Expr' cannot be compared directly with '=='"):
+        do pass_case(sc, "r2-9-emit-refuses-recursive-eq-after-remove-in-stage1")
+    else:
+        do fail_case(sc, "r2-9-emit-refuses-recursive-eq-after-remove-in-stage1", concat("code=", r_rec_em.1.code, " out=", text.quoted(r_rec_em.1.out), " err=", linux.one_line(r_rec_em.1.err)))
+    end
+end
+
+-- ---------------------------------------------------------------------------
 -- Main Runner
 -- ---------------------------------------------------------------------------
 
@@ -2176,11 +2427,21 @@ end
 func main():
     let args = read_cmdline_args()
     let plant_c01 = false
-    for a in args:
+    let explicit_tmp = ""
+    let ai = 0
+    while ai < count(args):
+        let a = get(args, ai)
         if a == "--plant-c01":
             plant_c01 = true
+            ai = ai + 1
+        elif a == "--tmpdir":
+            if ai + 1 >= count(args):
+                do die_setup("missing folder path after --tmpdir")
+            end
+            explicit_tmp = get(args, ai + 1)
+            ai = ai + 2
         else:
-            do die_setup(concat("unknown option '", a, "' (supported: --plant-c01)"))
+            do die_setup(concat("unknown option '", a, "' (supported: --plant-c01, --tmpdir DIR)"))
         end
     end
 
@@ -2207,6 +2468,9 @@ func main():
     if text.begins(env_tmp, "/"):
         tmp_base = env_tmp
     end
+    if explicit_tmp != "":
+        tmp_base = abs_path(explicit_tmp)
+    end
 
     let own = folder.own(tmp_base, "herbert-walker")
     if own.0 != 0:
@@ -2229,6 +2493,7 @@ func main():
         do run_examples_suite(sc)
         do run_r1_adversarial_regression_suite(sc)
         do run_installed_and_toolchain_suite(sc)
+        do run_r2_adversarial_regression_suite(sc)
     end
 
     if sc.failed > 0:

@@ -18,8 +18,8 @@ From a Herbert checkout root:
 
 ```sh
 ./build/forge walker          # builds ./build/walker + ./build/wireboard, proves walker-check --plant-c01
-                              # exits RED, runs all 102 Walker checks GREEN, and runs all 31 Wireboard
-                              # CLI, PNG card, and headless Xvfb X11 checks GREEN
+                              # exits RED, runs all Walker checks GREEN, and runs all Wireboard
+                              # CLI, 24-bit RGB PNG card, and headless Xvfb X11 checks GREEN
 ./build/forge wireboard       # builds ./build/wireboard from examples/wireboard/*.walk via ./build/walker
 ./build/forge install         # installs herbert, walker, compiler, and lib/*.herb under ~/.local
                               # (or pass PREFIX=/path; ./build/forge uninstall removes them)
@@ -51,10 +51,11 @@ walker emit  FILE.walk                  # writes lowered nominal Herbert source 
 Every Herbert value type and library works directly in `.walk`:
 - Primitive types: `int` (signed 64-bit), `decimal` (fixed-point decimal, e.g. `2.5`, formatted with `places(d, 2)`),
   `bool` (`true`, `false`), `string` (immutable byte/UTF-8 text; string conversion via `show(x)` or `concat(...)`),
-  `buffer` (`new_buffer()`, `extend(b, ...)`, `freeze(b)`).
+  `buffer` (`new_buffer()`, `extend(b, ...)`, `freeze(b)`). (All five primitive types are built into the language; do not
+  write `use decimal` or `use int`.)
 - Compound types:
-  - `array(T)`: literals `[1, 2]` or empty `new_array(T)`; operations `count(xs)`, `get(xs, i)`, `set(xs, i, v)`, `add(xs, v)`, `has(xs, v)`.
-  - `map(K, V)` (`K` is `int` or `string`): literals `["a": 1, "b": 2]` or empty `new_map(K, V)`; operations `get(m, k)`, `get(m, k, default)`, `set(m, k, v)`, `has(m, k)`, `keys(m)`.
+  - `array(T)`: literals `[1, 2]` or empty `new_array(T)`; operations `count(xs)`, `get(xs, i)`, `set(xs, i, v)`, `add(xs, v)`, `remove(xs, i)` (removes and returns item `i`), `has(xs, v)`.
+  - `map(K, V)` (`K` is `int` or `string`): literals `["a": 1, "b": 2]` or empty `new_map(K, V)`; operations `get(m, k)`, `get(m, k, default)`, `set(m, k, v)`, `remove(m, k)` (removes and returns value for `k`), `has(m, k)`, `keys(m)`.
   - Tuples (2 or more elements): type `(int, string)`, value `(10, "ok")`, fields `.0`, `.1`, or destructured `let a, b = pair`.
   - Records (2 or more fields): block form or inline form:
     ```

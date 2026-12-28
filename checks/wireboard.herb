@@ -7,8 +7,9 @@
 --   2. CLI modes: `--help`, `-h`, `--summary`, `--summary --urgent`, custom RSS 2.0,
 --      Atom 1.0, JSON Feed 1.1, valid 0-item feed, and clean refusal of empty files,
 --      malformed XML, malformed JSON, missing files, bad URLs, and invalid flags.
---   3. 2D RGBA PNG summary card (`--card`): 8-byte PNG signature, `png.read` decode,
---      exact `880x540` dimensions, and multi-region non-blank newsroom badge pixels.
+--   3. 2D 24-bit RGB PNG summary card (`--card`): 8-byte PNG signature, IHDR color
+--      type 2, `png.read` decode, exact `880x540` dimensions, and multi-region
+--      non-blank newsroom badge pixels (including trailing-space path fidelity).
 --   4. Headless `Xvfb` interactive X11 session (never touching `:0` or Wayland):
 --      window startup at `960x620`, non-blank `GetImage` pixels, `Space` show pinning,
 --      `Down` navigation + `C` X11 `CLIPBOARD` (`UTF8_STRING`) rundown copy round-trip,
@@ -334,12 +335,13 @@ func run_cli_and_png_checks(ctx):
     let r_no_disp = run_cli(ctx, new_array(string))
     do require_cond(ctx, r_no_disp.0 != 0 and has(r_no_disp.2, "DISPLAY"), "desktop mode without DISPLAY fails cleanly without crashing", concat("rc=", r_no_disp.0, " err=", text.quoted(r_no_disp.2)))
 
-    -- 8. --card PNG output verification (header signature + full decode + pixel checks)
+    -- 8. --card PNG output verification (header signature + IHDR color type 2 + full decode + pixel checks)
     let card_path = concat(ctx.work_dir, "/cli_card.png")
     let r_card = run_cli(ctx, ["--card", card_path])
     let raw_png = ""
     if files.there(card_path): raw_png = files.read(card_path) end
     let sig_ok = text.begins(raw_png, "\x89PNG\x0d\n\x1a\n")
+    let ihdr_rgb_ok = count(raw_png) > 26 and get(raw_png, 25) == 2
     let dec = png.read(card_path)
     let pic = dec.0
     let bg = canvas.rgb(15, 19, 25)
@@ -349,9 +351,26 @@ func run_cli_and_png_checks(ctx):
     let wx_blue = count_exact_rgba(pic, 20, 90, 120, 320, canvas.rgb(22, 108, 158))
     do require_cond(
         ctx,
-        r_card.0 == 0 and sig_ok and dec.1 == "" and pic.width == 880 and pic.height == 540 and head_ink > 500 and body_ink > 20000 and urgent_red > 300 and wx_blue > 200,
-        "--card writes valid 880x540 RGBA PNG with masthead, URGENT, and WEATHER badge pixels",
-        concat("rc=", r_card.0, " sig=", sig_ok, " why=", dec.1, " w=", pic.width, " h=", pic.height, " head=", head_ink, " body=", body_ink, " red=", urgent_red, " wx=", wx_blue)
+        r_card.0 == 0 and sig_ok and ihdr_rgb_ok and dec.1 == "" and pic.width == 880 and pic.height == 540 and head_ink > 500 and body_ink > 20000 and urgent_red > 300 and wx_blue > 200,
+        "--card writes valid 880x540 24-bit RGB PNG (IHDR type 2) with masthead, URGENT, and WEATHER badge pixels",
+        concat("rc=", r_card.0, " sig=", sig_ok, " ihdr=", ihdr_rgb_ok, " why=", dec.1, " w=", pic.width, " h=", pic.height, " head=", head_ink, " body=", body_ink, " red=", urgent_red, " wx=", wx_blue)
+    )
+
+    -- 9. Exact trailing-space filename fidelity on --card and --file (never trims 'memo ' into 'memo')
+    let memo_plain = concat(ctx.work_dir, "/memo")
+    let memo_spaced = concat(ctx.work_dir, "/memo ")
+    do files.save(memo_plain, "producer's notes\n")
+    let r_spaced_card = run_cli(ctx, ["--card", memo_spaced])
+    let memo_preserved = files.there(memo_plain) and files.read(memo_plain) == "producer's notes\n"
+    let spaced_exists = files.there(memo_spaced) and text.begins(files.read(memo_spaced), "\x89PNG\x0d\n\x1a\n")
+    let zero_plain = concat(ctx.work_dir, "/zero_only.json")
+    do files.save(zero_plain, "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Night\",\"items\":[]}\n")
+    let r_spaced_file = run_cli(ctx, ["--summary", "--file", concat(zero_plain, " ")])
+    do require_cond(
+        ctx,
+        r_spaced_card.0 == 0 and memo_preserved and spaced_exists and r_spaced_file.0 != 0 and has(r_spaced_file.2, "no such file"),
+        "--card 'memo ' preserves 'memo' untouched and --file refuses nonexistent trailing-space filename",
+        concat("card_rc=", r_spaced_card.0, " preserved=", memo_preserved, " spaced=", spaced_exists, " file_rc=", r_spaced_file.0)
     )
 end
 
@@ -1187,6 +1206,66 @@ func run_xvfb_checks(ctx):
         concat("mast2=", mast2, " card_ok=", def_card_ok, " exit2=", exit2.0, "/", exit2.1)
     )
 
+    -- Session 3: JSON Feed with two linkless, dateless stories sharing the same title ("Update")
+    -- Pinning story #1 (`Space`) + filtering to `4` (PINNED) selects ONLY story #1 ("East bridge open"), never story #2 ("West gate closed")!
+    let bulletins_path = concat(ctx.work_dir, "/bulletins.json")
+    do files.save(bulletins_path, "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Wire\",\"items\":[{\"id\":\"east\",\"title\":\"Update\",\"content_text\":\"East bridge open\"},{\"id\":\"west\",\"title\":\"Update\",\"content_text\":\"West gate closed\"}]}\n")
+    let bul_argv = child.new_arguments(3)
+    do child.put_argument(bul_argv, 0, linux.cstring(ctx.wireboard_bin))
+    do child.put_argument(bul_argv, 1, linux.cstring("--file"))
+    do child.put_argument(bul_argv, 2, linux.cstring(bulletins_path))
+    xh.app_win = 0
+    xh.app_pid = xh_spawn_in(xh, ctx.work_dir, ctx.wireboard_bin, bul_argv, app_env, concat(ctx.work_dir, "/wireboard_x11_3.log"), 9, -1)
+    let w3_start = xh_now(xh)
+    while xh.app_win == 0 and xh_now(xh) - w3_start < 5000:
+        if xh_check_pid(xh, xh.app_pid).0 != 0:
+            break
+        end
+        let w3 = xh_find_mapped_window(xh)
+        if w3 != 0 and xh_focus(xh, w3):
+            xh.app_win = w3
+        else:
+            do xh_sleep(xh, 20)
+        end
+    end
+    let clip_bul_first = (false, "")
+    let clip_bul_down = (false, "")
+    if xh.app_win != 0:
+        do wait_for_rgba(xh, 0, 0, 960, 76, canvas.rgb(208, 42, 48), 1500, 3000)
+        -- Pin story #1 (Space), switch to Pinned filter ('4'), copy ('c'), then press Down + copy ('c')
+        do xh_press(xh, 32, false)
+        do wait_for_rgba(xh, 430, 76, 360, 48, canvas.rgb(168, 122, 22), 400, 3000)
+        do xh_press(xh, '4', false)
+        do wait_for_rgba(xh, 268, 41, 86, 21, canvas.rgb(168, 118, 22), 600, 3000)
+        do xh_press(xh, 'c', false)
+        do xh_sleep(xh, 40)
+        clip_bul_first = xh_read_clipboard(xh)
+        do xh_press(xh, 65364, false)
+        do xh_sleep(xh, 40)
+        do xh_press(xh, 'c', false)
+        do xh_sleep(xh, 40)
+        clip_bul_down = xh_read_clipboard(xh)
+        do xh_press(xh, 'q', false)
+    end
+    let q3_start = xh_now(xh)
+    let exit3 = (0, 0)
+    while xh_now(xh) - q3_start < 3000:
+        exit3 = xh_check_pid(xh, xh.app_pid)
+        if exit3.0 != 0:
+            break
+        end
+        do xh_sleep(xh, 20)
+    end
+    if exit3.0 == 0:
+        do xh_stop_pid(xh, xh.app_pid, 9)
+    end
+    do require_cond(
+        ctx,
+        clip_bul_first.0 and has(clip_bul_first.1, "East bridge open") and not has(clip_bul_first.1, "West gate closed") and clip_bul_down.0 and has(clip_bul_down.1, "East bridge open") and not has(clip_bul_down.1, "West gate closed") and exit3.0 == 1 and exit3.1 == 0,
+        "pinning one linkless/dateless story with shared title selects only that story under PINNED filter",
+        concat("first=", text.quoted(clip_bul_first.1), " down=", text.quoted(clip_bul_down.1), " exit3=", exit3.0, "/", exit3.1)
+    )
+
     do x11.close(xh.c)
     do xh_stop_pid(xh, xh.xvfb_pid, 15)
 end
@@ -1200,6 +1279,7 @@ func main():
         "  --source FILE      path to examples/wireboard/wireboard.walk when --walker is given",
         "  --xvfb BIN         path to Xvfb server (default /usr/bin/Xvfb)",
         "  --shots DIR        optional folder to save 960x620 and 640x400 X11 window PNG captures",
+        "  --tmpdir DIR       temporary workspace root (overrides TMPDIR and /tmp)",
         "  --help             show this usage page"
     ])
     if count(asked.rest) > 0:
@@ -1210,6 +1290,10 @@ func main():
     let env_tmp = linux.env(linux.environment(), "TMPDIR")
     if text.begins(env_tmp, "/"):
         tmp_root = env_tmp
+    end
+    let opt_tmp = program.option(asked, "--tmpdir", "")
+    if opt_tmp != "":
+        tmp_root = opt_tmp
     end
     let own = folder.own(tmp_root, "herbert-wireboard")
     if own.0 != 0:

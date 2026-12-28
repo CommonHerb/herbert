@@ -38,7 +38,7 @@ for [Walker](WALKER.md) (`.walk`), Herbert's first sister language, and runs its
 both under your home, with what they need: `herbert` and `walker` in `~/.local/lib/herbert`, beside `compiler` and a copy
 of `lib/`, and links to them in `~/.local/bin`. `./build/forge install PREFIX=/somewhere` puts them there instead, and
 `./build/forge uninstall`, with the same `PREFIX`, takes away again what it put there. In `lib/herbert`, the files
-`herbert`, `walker`, `compiler` and `installed` are its own: `./build/forge install` puts new ones in their place, and
+`herbert`, `compiler` and `installed` (and `walker`, once `bin/walker` points to it) are its own: `./build/forge install` puts new ones in their place, and
 `./build/forge uninstall` deletes them, whatever is in them by then. `installed` lists the files of
 the library, and any other file there that is not in the list, or that you have changed since, is yours: it stays, and
 both name it. When one of yours has the name of a file of the library, `./build/forge install` changes nothing, and names it for

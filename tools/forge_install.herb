@@ -82,14 +82,14 @@ end
 
 -- Compare complete lines with the names we found. No path from a manifest
 -- is ever used to open or delete a file.
-func inventory(verb, home):
+func inventory(verb, home, walker_known):
     let own = new_array(string)
     let ours = new_array(string)
     let contents = names(verb, home)
     let inside = names(verb, concat(home, "/lib"))
     for name in contents:
-        if name == "lib": continue end
-        if has(["herbert", "walker", "compiler", "installed"], name):
+        if name == "lib" or name == "walker": continue end
+        if has(["herbert", "compiler", "installed"], name):
             if kind_of(verb, concat(home, "/", name)) != "file":
                 do fail(concat(verb, ": ", home, "/", name, " must be a plain file; nothing is changed"))
             end
@@ -99,6 +99,19 @@ func inventory(verb, home):
     end
     let lines = new_array(string)
     if has(contents, "installed"): lines = text.split(files.read(concat(home, "/installed")), "\n") end
+    if has(contents, "walker"):
+        let wpath = concat(home, "/walker")
+        if walker_known:
+            if kind_of(verb, wpath) != "file":
+                do fail(concat(verb, ": ", wpath, " must be a plain file; nothing is changed"))
+            end
+            do add(ours, "walker")
+        elif kind_of(verb, wpath) == "file" and linux_syscall6(21, buffer_address(linux.cstring(wpath)), 4, 0, 0, 0, 0) == 0 and has(lines, concat(files.checksum(wpath), "  walker")):
+            do add(ours, "walker")
+        else:
+            do add(own, "walker")
+        end
+    end
     for name in inside:
         let relative = concat("lib/", name)
         let path = concat(home, "/", relative)
@@ -222,12 +235,12 @@ func install(verb, prefix, out):
     if not has(["nothing", "folder"], kind_of(verb, lib)):
         do fail(concat(verb, ": ", lib, " must be a folder, never a link; nothing is changed"))
     end
-    let ours, own = inventory(verb, home)
+    let ours, own = inventory(verb, home, walker_known)
     if verb == "uninstall":
         for file in ours: do remove_file(concat(home, "/", file)) end
-        for name in ["herbert", "walker", "compiler", "installed"]: do remove_file(concat(home, "/", name)) end
+        for name in ["herbert", "compiler", "installed"]: do remove_file(concat(home, "/", name)) end
         do remove_file(command)
-        do remove_file(walker_command)
+        if walker_known: do remove_file(walker_command) end
         -- rmdir can only remove an empty folder.
         for path in [lib, home]:
             let error = linux_syscall6(84, buffer_address(linux.cstring(path)), 0, 0, 0, 0, 0)
@@ -235,6 +248,9 @@ func install(verb, prefix, out):
         end
         do report("uninstall: these are not from forge install, or somebody has changed them, and they stay; delete each that you do not need:", home, own)
         return
+    end
+    if has(own, "walker"):
+        do fail(concat("install: ", home, "/walker is there already and is not from forge install; move it to another place, and type forge install again; nothing is changed"))
     end
     let units = library()
     let taken = new_array(string)
@@ -249,7 +265,11 @@ func install(verb, prefix, out):
     do files.make_folder(lib)
     let work = forge_build.workspace(home, ".install")
     do files.make_folder(concat(work.0, "/lib"))
+    for name in ["herbert", "walker", "compiler"]:
+        do forge_build.executable(concat(work.0, "/", name), files.read(concat(out, "/", name)))
+    end
     let list = new_buffer()
+    do extend(list, files.checksum(concat(work.0, "/walker")), "  walker\n")
     for name in units:
         let path = concat(work.0, "/", name)
         do files.save(path, files.read(name))
@@ -257,10 +277,9 @@ func install(verb, prefix, out):
         do extend(list, files.checksum(path), "  ", name, "\n")
     end
     do files.save(concat(work.0, "/installed"), freeze(list))
-    for name in ["herbert", "walker", "compiler"]:
-        do forge_build.executable(concat(work.0, "/", name), files.read(concat(out, "/", name)))
+    for name in ours:
+        if name != "walker": do remove_file(concat(home, "/", name)) end
     end
-    for name in ours: do remove_file(concat(home, "/", name)) end
     for name in units: do files.rename(concat(work.0, "/", name), concat(home, "/", name)) end
     for name in ["herbert", "walker", "compiler", "installed"]:
         do forge_build.publish(concat(work.0, "/", name), concat(home, "/", name))

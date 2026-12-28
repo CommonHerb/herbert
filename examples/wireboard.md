@@ -31,7 +31,7 @@ Without `--file` or `--url`, Wireboard opens its built-in ten-story winter-storm
 **Terminal modes.**
 - `wireboard --help` (or `-h`) prints plain-English usage and keyboard shortcuts and exits `0`.
 - `wireboard --summary [--file FILE] [--url URL] [--urgent]` reads the feed through [feeds.herb](../lib/README.md#feedsherb), classifies stories into `URGENT`, `WEATHER`, `DESK`, and `WIRE`, builds uppercase broadcast slugs, and prints an aligned wire table.
-- `wireboard --card PATH [--file FILE] [--url URL] [--urgent]` renders an `880x540` 2D RGBA PNG wire board summary card using [canvas.herb](../lib/README.md#canvasherb) and [png.herb](../lib/README.md#pngherb) with no X11 display needed.
+- `wireboard --card PATH [--file FILE] [--url URL] [--urgent]` renders an `880x540` 24-bit RGB PNG wire board summary card using [canvas.herb](../lib/README.md#canvasherb) and [png.herb](../lib/README.md#pngherb) with no X11 display needed.
 
 **The desktop window.** Wireboard opens a dark newsroom window at `960x620` and resizes smoothly down to `640x400` (`x11.allow_resize`). At wide widths the wire list and full-copy reader sit side by side; below `760` pixels wide they stack cleanly so lines stay readable.
 - **Top bar:** Story tallies, source badge, and clickable filter pills: `1` All, `2` Urgent, `3` Weather, `4` Pinned, and `/` for live text search (`Enter` locks the filter in; `Esc` clears the `/` filter without closing the window).
@@ -43,4 +43,4 @@ Without `--file` or `--url`, Wireboard opens its built-in ten-story winter-storm
 **Inside `examples/wireboard/`.** Three Walker modules compile together through `tools/walker.herb` and `bootstrap/seed/gen1.seed` into one freestanding Linux x86-64 ELF binary:
 - `wire_types.walk` — Algebraic sum types (`Category`, `Filter`, `Source`, `InputMode`, `LoadResult`), exhaustive `match` + `when` filter rules, `|>` slug/ASCII pipelines, and rundown/summary formatters.
 - `wire_feed.walk` — The ten-story storm desk and RSS/Atom/JSON Feed loader (`check ... else` guards over `feeds.try`, `feeds.fetch`, `clock.at`, and `linux.read_file`).
-- `wireboard.walk` — The 2D RGBA PNG card renderer (`canvas` + `png`), responsive pure-X11 window (`x11` + `pixel_text` + `x11_clipboard`), and CLI entry point (`program.options`).
+- `wireboard.walk` — The 24-bit RGB PNG card renderer (`canvas` + `png`), responsive pure-X11 window (`x11` + `pixel_text` + `x11_clipboard`), and CLI entry point (`program.options`).

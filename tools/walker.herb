@@ -166,6 +166,13 @@ record Binding:
     mutable: bool
     depth: int
     decl_line: int
+    prov: array(string)
+end
+
+record FieldLock:
+    rec_ty: string
+    field_name: string
+    provs: array(string)
 end
 
 record CheckState:
@@ -179,8 +186,11 @@ record CheckState:
     walk_mods: array(string)
     local_herb_mods: array(string)
     herb_imported_names: array(string)
+    herb_imported_origin: map(string, string)
+    herb_all_funcs: array(string)
     herb_val_funcs: array(string)
     herb_imported_val_funcs: array(string)
+    herb_mutated_fields: map(string, array(string))
     type_aliases: map(string, string)
     sym_emit_alias: map(string, string)
     const_types: map(string, string)
@@ -199,7 +209,7 @@ record CheckState:
     poly_cache: map(string, string)
     poly_active: array(string)
     locked_vars: array(string)
-    locked_fields: array(string)
+    locked_fields: array(FieldLock)
     func_mutated_fields: map(string, array(string))
     cur_func_name: string
     cur_ret_ann: string
@@ -2067,16 +2077,13 @@ func is_diverging_call(cs, env, e):
         if find_binding(env, e.op) >= 0:
             return false
         end
-        if e.op == "process_exit":
-            return not has(cs.func_map, e.op) and not has(cs.herb_imported_names, e.op)
-        end
-        if e.op == "stop":
-            return not has(cs.func_map, e.op) and not has(cs.herb_imported_names, e.op) and not has(cs.var_map, e.op) and not has(cs.rec_map, e.op)
+        if e.op == "process_exit" or e.op == "stop":
+            return not has(cs.func_map, e.op) and not has(cs.herb_imported_names, e.op) and not has(cs.var_map, e.op) and not has(cs.rec_map, e.op) and not has(cs.rec_alias_ctor, e.op) and not has(cs.sum_map, e.op) and not has(cs.type_aliases, e.op) and not has(cs.const_types, e.op)
         end
         return false
     end
     if e.kind == "MOD_CALL":
-        if has(cs.walk_mods, e.mod_name) or has(cs.local_herb_mods, e.mod_name):
+        if has(cs.walk_mods, e.mod_name) or has(cs.local_herb_mods, e.mod_name) or not has(cs.used_mods, e.mod_name):
             return false
         end
         if e.mod_name == "linux" and (e.op == "fail" or e.op == "die" or e.op == "done"):
@@ -2243,6 +2250,18 @@ func builtin_return_type(cs, env, name, args):
             end
         end
     end
+    if name == "remove" and count(args) == 2:
+        let cty = infer_val_expr(cs, env, get(args, 0))
+        if is_array_type(cty):
+            return array_elem_type(cty)
+        end
+        if is_map_type(cty):
+            let kv = split_top_comma(slice(cty, 4, count(cty) - 1))
+            if count(kv) == 2:
+                return get(kv, 1)
+            end
+        end
+    end
     if name == "slice" and count(args) == 3:
         return infer_val_expr(cs, env, get(args, 0))
     end
@@ -2321,7 +2340,130 @@ func map_type_into_mod(mod_owner, own_types, ty):
     return ty
 end
 
-func check_callee_mutated_fields(caller_cs, target_cs, fn_name, call_line, call_col):
+func copy_field_locks(arr):
+    let out = new_array(FieldLock)
+    for fl in arr:
+        do add(out, FieldLock(fl.rec_ty, fl.field_name, copy_str_array(fl.provs)))
+    end
+    return out
+end
+
+func union_provs_into(dst, src):
+    for p in src:
+        if not has(dst, p):
+            do add(dst, p)
+        end
+    end
+end
+
+func provs_overlap(p1, p2):
+    if has(p1, "*") or has(p2, "*"):
+        return true
+    end
+    for x in p1:
+        if has(p2, x):
+            return true
+        end
+    end
+    return false
+end
+
+func field_lock_matches(fl, rec_ty, fname, target_provs):
+    if fl.field_name != fname:
+        return false
+    end
+    if fl.rec_ty != "*" and rec_ty != "*" and rec_ty != "" and rec_ty != "any" and fl.rec_ty != rec_ty:
+        return false
+    end
+    let tp = target_provs
+    if count(tp) == 0:
+        tp = ["*"]
+    end
+    return provs_overlap(fl.provs, tp)
+end
+
+func expr_provenance(cs, env, e):
+    if e.kind == "INT" or e.kind == "CHAR" or e.kind == "DEC" or e.kind == "STR" or e.kind == "BOOL" or e.kind == "NEW_ARRAY" or e.kind == "NEW_MAP" or e.kind == "MOD_VAL":
+        return new_array(string)
+    end
+    if e.kind == "PAREN":
+        return expr_provenance(cs, env, get(e.kids, 0))
+    end
+    if e.kind == "VAR":
+        if has(cs.var_map, e.op) or has(cs.const_types, e.op):
+            return new_array(string)
+        end
+        let bidx = find_binding(env, e.op)
+        if bidx >= 0:
+            return copy_str_array(get(env, bidx).prov)
+        end
+        return new_array(string)
+    end
+    let out = new_array(string)
+    for k in e.kids:
+        do union_provs_into(out, expr_provenance(cs, env, k))
+    end
+    if e.kind == "CALL":
+        if find_binding(env, e.op) < 0:
+            if has(cs.rec_map, e.op) or has(cs.rec_alias_ctor, e.op):
+                let aid = concat("alloc:", cs.path, ":", e.line, ":", e.col)
+                if not has(out, aid):
+                    do add(out, aid)
+                end
+                return out
+            end
+            if has(cs.var_map, e.op):
+                return out
+            end
+        end
+        if count(out) == 0 and not is_known_builtin(e.op):
+            return ["?ext"]
+        end
+        return out
+    end
+    if e.kind == "MOD_CALL":
+        let qn = concat(e.mod_name, ".", e.op)
+        if has(cs.rec_map, qn):
+            let aid = concat("alloc:", cs.path, ":", e.line, ":", e.col)
+            if not has(out, aid):
+                do add(out, aid)
+            end
+            return out
+        end
+        if has(cs.qual_var_map, qn):
+            return out
+        end
+        if count(out) == 0:
+            return ["?ext"]
+        end
+        return out
+    end
+    return out
+end
+
+func check_herb_callee_mutated_fields(cs, env, qfn, args, call_line, call_col):
+    if count(cs.locked_fields) == 0 or not has(cs.herb_mutated_fields, qfn):
+        return
+    end
+    let call_provs = new_array(string)
+    for a in args:
+        do union_provs_into(call_provs, expr_provenance(cs, env, a))
+    end
+    if count(call_provs) == 0:
+        return
+    end
+    let muts = get(cs.herb_mutated_fields, qfn)
+    for mf in muts:
+        for fl in cs.locked_fields:
+            if fl.field_name == mf and provs_overlap(fl.provs, call_provs):
+                do set_chk_err(cs, call_line, call_col, concat("call to '", qfn, "' mutates field '.", mf, "' while it is locked as a 'match' subject"))
+                return
+            end
+        end
+    end
+end
+
+func check_callee_mutated_fields(caller_cs, target_cs, fn_name, call_provs, call_line, call_col):
     if count(caller_cs.locked_fields) == 0:
         return
     end
@@ -2338,24 +2480,21 @@ func check_callee_mutated_fields(caller_cs, target_cs, fn_name, call_line, call_
             if target_cs.mod_name != caller_cs.mod_name and target_cs.mod_name != "":
                 rec_t = qualify_mod_type(own_types, target_cs.mod_name, rec_t)
             end
-            let qmf = concat(rec_t, ".", fld)
-            if has(caller_cs.locked_fields, qmf):
-                do set_chk_err(caller_cs, call_line, call_col, concat("call to '", fn_name, "' mutates field '", qmf, "' while it is locked as a 'match' subject"))
-                return
+            for fl in caller_cs.locked_fields:
+                if field_lock_matches(fl, rec_t, fld, call_provs):
+                    do set_chk_err(caller_cs, call_line, call_col, concat("call to '", fn_name, "' mutates field '", rec_t, ".", fld, "' while it is locked as a 'match' subject"))
+                    return
+                end
             end
         end
     end
 end
 
--- Stage-1 call-site polymorphic specialization for `.walk` functions with unannotated parameter(s).
-func specialize_poly_call(caller_cs, fd, arg_types, static_ret, call_line, call_col):
+-- Stage-1 call-site polymorphic specialization (and alias-sensitive match-lock checking) for `.walk` functions.
+func specialize_poly_call(caller_cs, fd, arg_types, arg_provs, static_ret, call_line, call_col):
     let target_cs = caller_cs
     if fd.mod_owner != "" and has(caller_cs.dep_chks, fd.mod_owner):
         target_cs = get(caller_cs.dep_chks, fd.mod_owner)
-    end
-    do check_callee_mutated_fields(caller_cs, target_cs, fd.name, call_line, call_col)
-    if caller_cs.err != "":
-        return static_ret
     end
     if count(fd.body) == 0 or count(arg_types) != count(fd.params):
         return static_ret
@@ -2375,6 +2514,13 @@ func specialize_poly_call(caller_cs, fd, arg_types, static_ret, call_line, call_
         return get(caller_cs.poly_cache, spec_key)
     end
     if has(caller_cs.poly_active, spec_key):
+        if count(caller_cs.locked_fields) > 0:
+            let flat_p = new_array(string)
+            for ap in arg_provs:
+                do union_provs_into(flat_p, ap)
+            end
+            do check_callee_mutated_fields(caller_cs, target_cs, fd.name, flat_p, call_line, call_col)
+        end
         return static_ret
     end
     do add(caller_cs.poly_active, spec_key)
@@ -2427,7 +2573,7 @@ func specialize_poly_call(caller_cs, fd, arg_types, static_ret, call_line, call_
     let saved_void = target_cs.cur_saw_void_ret
     let saved_err = target_cs.err
     let saved_lvars = copy_str_array(target_cs.locked_vars)
-    let saved_lfields = copy_str_array(target_cs.locked_fields)
+    let saved_lfields = copy_field_locks(target_cs.locked_fields)
     let saved_ptypes = copy_str_array(fd.ptypes)
 
     let orig_fd = fd
@@ -2445,14 +2591,13 @@ func specialize_poly_call(caller_cs, fd, arg_types, static_ret, call_line, call_
     target_cs.err = ""
     target_cs.locked_vars = new_array(string)
 
-    let mapped_lfields = new_array(string)
+    let mapped_lfields = new_array(FieldLock)
     for lf in caller_cs.locked_fields:
-        if fd.mod_owner != "":
-            let lrt = map_type_into_mod(fd.mod_owner, own_types, text.before(lf, "."))
-            do add(mapped_lfields, concat(lrt, ".", text.after(lf, ".")))
-        else:
-            do add(mapped_lfields, lf)
+        let lrt = lf.rec_ty
+        if fd.mod_owner != "" and lrt != "*":
+            lrt = map_type_into_mod(fd.mod_owner, own_types, lrt)
         end
+        do add(mapped_lfields, FieldLock(lrt, lf.field_name, copy_str_array(lf.provs)))
     end
     target_cs.locked_fields = mapped_lfields
 
@@ -2472,7 +2617,11 @@ func specialize_poly_call(caller_cs, fd, arg_types, static_ret, call_line, call_
                 end
             end
         end
-        do add(spec_env, Binding(pn, pty, false, 0, fd.line))
+        let p_prov = ["?param"]
+        if i < count(arg_provs):
+            p_prov = copy_str_array(get(arg_provs, i))
+        end
+        do add(spec_env, Binding(pn, pty, false, 0, fd.line, p_prov))
     end
 
     do check_block(target_cs, spec_env, 0, 0, orig_fd.body)
@@ -2603,8 +2752,19 @@ func infer_herb_mod_call(mod_name, op):
             return "void"
         end
     end
-    if mod_name == "sha256" and op == "hex":
-        return "string"
+    if mod_name == "sha256":
+        if op == "new":
+            return "sha256.Sha256"
+        end
+        if op == "of":
+            return "void"
+        end
+        if op == "hex":
+            return "string"
+        end
+        if op == "byte" or op == "put_hex":
+            return "int"
+        end
     end
     if mod_name == "json":
         if op == "read" or op == "of" or op == "named" or op == "at":
@@ -2770,6 +2930,12 @@ func infer_expr(cs, env, e):
             return concat("fn:", e.op)
         end
         if has(cs.herb_imported_names, e.op):
+            if has(cs.herb_imported_origin, e.op):
+                let qfn = get(cs.herb_imported_origin, e.op)
+                if has(cs.herb_all_funcs, qfn):
+                    return concat("fn:", qfn)
+                end
+            end
             return "any"
         end
         if has(cs.rec_map, e.op) or has(cs.rec_alias_ctor, e.op) or has(cs.sum_map, e.op) or has(cs.type_aliases, e.op):
@@ -2801,6 +2967,13 @@ func infer_expr(cs, env, e):
             end
             do set_chk_err(cs, e.line, e.col, concat("module '", e.mod_name, "' has no constant, zero-arg variant, or function '", e.op, "'"))
             return "any"
+        end
+        if has(cs.rec_map, qname):
+            do set_chk_err(cs, e.line, e.col, concat("type '", qname, "' cannot be used as a value"))
+            return "any"
+        end
+        if has(cs.herb_all_funcs, qname):
+            return concat("fn:", qname)
         end
         return "any"
     end
@@ -2849,6 +3022,7 @@ func infer_expr(cs, env, e):
             if has(cs.qual_func_map, qname):
                 let fd = get(cs.qual_func_map, qname)
                 let arg_tys = new_array(string)
+                let arg_provs = new_array(array(string))
                 if count(e.kids) != count(fd.params):
                     do set_chk_err(cs, e.line, e.col, concat("function '", qname, "' expects ", count(fd.params), " argument(s), got ", count(e.kids)))
                     return get(cs.qual_func_ret, qname, "any")
@@ -2856,6 +3030,7 @@ func infer_expr(cs, env, e):
                     for i, arg in e.kids:
                         let aty = infer_val_expr(cs, env, arg)
                         do add(arg_tys, aty)
+                        do add(arg_provs, expr_provenance(cs, env, arg))
                         let pty = get(fd.ptypes, i)
                         if not types_compatible(pty, aty):
                             do set_chk_err(cs, arg.line, arg.col, concat("function '", qname, "' parameter '", get(fd.params, i), "' expects '", pty, "', got '", aty, "'"))
@@ -2864,7 +3039,7 @@ func infer_expr(cs, env, e):
                 end
                 let sret = get(cs.qual_func_ret, qname, "any")
                 if cs.err == "":
-                    return specialize_poly_call(cs, fd, arg_tys, sret, e.line, e.col)
+                    return specialize_poly_call(cs, fd, arg_tys, arg_provs, sret, e.line, e.col)
                 end
                 return sret
             end
@@ -2891,6 +3066,7 @@ func infer_expr(cs, env, e):
         for a in e.kids:
             do infer_val_expr(cs, env, a)
         end
+        do check_herb_callee_mutated_fields(cs, env, qname, e.kids, e.line, e.col)
         return infer_herb_mod_call(e.mod_name, e.op)
     end
     if e.kind == "CALL":
@@ -2899,10 +3075,12 @@ func infer_expr(cs, env, e):
         if local_idx >= 0:
             let lb_ty = get(env, local_idx).ty
             if is_func_val_type(lb_ty):
+                let fn_target = slice(lb_ty, 3, count(lb_ty))
                 let sig = lookup_fn_val_sig(cs, lb_ty)
                 if sig.0:
                     let fd = sig.1
                     let arg_tys = new_array(string)
+                    let arg_provs = new_array(array(string))
                     if count(e.kids) != count(fd.params):
                         do set_chk_err(cs, e.line, e.col, concat("function value '", e.op, "' expects ", count(fd.params), " argument(s), got ", count(e.kids)))
                         return sig.2
@@ -2910,6 +3088,7 @@ func infer_expr(cs, env, e):
                         for i, arg in e.kids:
                             let aty = infer_val_expr(cs, env, arg)
                             do add(arg_tys, aty)
+                            do add(arg_provs, expr_provenance(cs, env, arg))
                             let pty = get(fd.ptypes, i)
                             if not types_compatible(pty, aty):
                                 do set_chk_err(cs, arg.line, arg.col, concat("function value '", e.op, "' parameter ", i + 1, " expects '", pty, "', got '", aty, "'"))
@@ -2917,12 +3096,16 @@ func infer_expr(cs, env, e):
                         end
                     end
                     if cs.err == "":
-                        return specialize_poly_call(cs, fd, arg_tys, sig.2, e.line, e.col)
+                        return specialize_poly_call(cs, fd, arg_tys, arg_provs, sig.2, e.line, e.col)
                     end
                     return sig.2
                 end
                 for a in e.kids:
                     do infer_val_expr(cs, env, a)
+                end
+                if has(cs.herb_all_funcs, fn_target) and has(fn_target, "."):
+                    do check_herb_callee_mutated_fields(cs, env, fn_target, e.kids, e.line, e.col)
+                    return infer_herb_mod_call(text.before(fn_target, "."), text.after(fn_target, "."))
                 end
                 return "any"
             end
@@ -2999,6 +3182,7 @@ func infer_expr(cs, env, e):
             end
             let fd = get(cs.func_map, e.op)
             let arg_tys = new_array(string)
+            let arg_provs = new_array(array(string))
             if count(e.kids) != count(fd.params):
                 do set_chk_err(cs, e.line, e.col, concat("function '", e.op, "' expects ", count(fd.params), " argument(s), got ", count(e.kids)))
                 return get(cs.func_ret, e.op, "any")
@@ -3006,6 +3190,7 @@ func infer_expr(cs, env, e):
                 for i, arg in e.kids:
                     let aty = infer_val_expr(cs, env, arg)
                     do add(arg_tys, aty)
+                    do add(arg_provs, expr_provenance(cs, env, arg))
                     let pty = get(fd.ptypes, i)
                     if not types_compatible(pty, aty):
                         do set_chk_err(cs, arg.line, arg.col, concat("function '", e.op, "' parameter '", get(fd.params, i), "' expects '", pty, "', got '", aty, "'"))
@@ -3014,13 +3199,23 @@ func infer_expr(cs, env, e):
             end
             let sret = get(cs.func_ret, e.op, "any")
             if cs.err == "":
-                return specialize_poly_call(cs, fd, arg_tys, sret, e.line, e.col)
+                return specialize_poly_call(cs, fd, arg_tys, arg_provs, sret, e.line, e.col)
             end
             return sret
         end
 
         for a in e.kids:
             do infer_val_expr(cs, env, a)
+        end
+        if (e.op == "add" or e.op == "insert" or e.op == "set") and count(e.kids) >= 2:
+            let c_e = get(e.kids, 0)
+            let val_e = get(e.kids, count(e.kids) - 1)
+            if c_e.kind == "VAR":
+                let c_bi = find_binding(env, c_e.op)
+                if c_bi >= 0:
+                    do union_provs_into(get(env, c_bi).prov, expr_provenance(cs, env, val_e))
+                end
+            end
         end
         if e.op == "add" and count(e.kids) == 2:
             let arr_ty = infer_val_expr(cs, env, get(e.kids, 0))
@@ -3034,10 +3229,53 @@ func infer_expr(cs, env, e):
             end
             return "void"
         end
+        if e.op == "insert" and count(e.kids) == 3:
+            let arr_ty = infer_val_expr(cs, env, get(e.kids, 0))
+            let val_e = get(e.kids, 2)
+            let val_ty = infer_val_expr(cs, env, val_e)
+            if is_array_type(arr_ty):
+                let elem_ty = array_elem_type(arr_ty)
+                if not types_compatible(elem_ty, val_ty):
+                    do set_chk_err(cs, val_e.line, val_e.col, concat("cannot insert '", val_ty, "' into array of '", elem_ty, "'"))
+                end
+            end
+            return "void"
+        end
+        if e.op == "set" and count(e.kids) == 3:
+            let c_ty = infer_val_expr(cs, env, get(e.kids, 0))
+            let k_e = get(e.kids, 1)
+            let k_ty = infer_val_expr(cs, env, k_e)
+            let val_e = get(e.kids, 2)
+            let val_ty = infer_val_expr(cs, env, val_e)
+            if is_array_type(c_ty):
+                let elem_ty = array_elem_type(c_ty)
+                if not types_compatible(elem_ty, val_ty):
+                    do set_chk_err(cs, val_e.line, val_e.col, concat("cannot set '", val_ty, "' in array of '", elem_ty, "'"))
+                end
+            elif is_map_type(c_ty):
+                let kv = split_top_comma(slice(c_ty, 4, count(c_ty) - 1))
+                if count(kv) == 2:
+                    if not types_compatible(get(kv, 0), k_ty):
+                        do set_chk_err(cs, k_e.line, k_e.col, concat("map key expects '", get(kv, 0), "', got '", k_ty, "'"))
+                    end
+                    if not types_compatible(get(kv, 1), val_ty):
+                        do set_chk_err(cs, val_e.line, val_e.col, concat("map value expects '", get(kv, 1), "', got '", val_ty, "'"))
+                    end
+                end
+            end
+            return "void"
+        end
         if is_known_builtin(e.op):
             return builtin_return_type(cs, env, e.op, e.kids)
         end
         if has(cs.herb_imported_names, e.op):
+            if has(cs.herb_imported_origin, e.op):
+                let qfn = get(cs.herb_imported_origin, e.op)
+                do check_herb_callee_mutated_fields(cs, env, qfn, e.kids, e.line, e.col)
+                if has(qfn, "."):
+                    return infer_herb_mod_call(text.before(qfn, "."), text.after(qfn, "."))
+                end
+            end
             return "any"
         end
         do set_chk_err(cs, e.line, e.col, concat("unknown function or variant '", e.op, "'"))
@@ -3341,6 +3579,7 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
                 return (unified, sum_name)
             end
 
+            let scrut_provs = expr_provenance(cs, env, scrut)
             let arm_names = new_array(string)
             for bi, bname in arm.bindings:
                 let bln = get(arm.bind_lines, bi)
@@ -3351,7 +3590,7 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
                         let _skip = 0
                     else:
                         do add(arm_names, bname)
-                        do add(env, Binding(bname, get(vd.payloads, bi).canon, false, cur_depth + 1, bln))
+                        do add(env, Binding(bname, get(vd.payloads, bi).canon, false, cur_depth + 1, bln, copy_str_array(scrut_provs)))
                     end
                 end
             end
@@ -3416,13 +3655,17 @@ func lock_scrutinee_paths(cs, env, scrut):
     let cur = scrut
     while cur.kind == "PAREN" or cur.kind == "FIELD" or cur.kind == "TUPLE_IDX":
         if cur.kind == "FIELD":
-            let bty = infer_val_expr(cs, env, get(cur.kids, 0))
-            if bty != "" and bty != "any":
-                let fkey = concat(bty, ".", cur.op)
-                if not has(cs.locked_fields, fkey):
-                    do add(cs.locked_fields, fkey)
-                end
+            let base_e = get(cur.kids, 0)
+            let bty = infer_val_expr(cs, env, base_e)
+            let rty = bty
+            if rty == "" or rty == "any":
+                rty = "*"
             end
+            let bprovs = expr_provenance(cs, env, base_e)
+            if count(bprovs) == 0:
+                bprovs = ["*"]
+            end
+            do add(cs.locked_fields, FieldLock(rty, cur.op, bprovs))
         end
         cur = get(cur.kids, 0)
     end
@@ -3494,6 +3737,49 @@ func record_func_return_ty(cs, line_no, col_no, rty):
     end
 end
 
+func prepropagate_loop_provs(cs, env, stmts):
+    for st in stmts:
+        if st.kind == "ASSIGN":
+            let bidx = find_binding(env, get(st.names, 0))
+            if bidx >= 0:
+                do union_provs_into(get(env, bidx).prov, expr_provenance(cs, env, get(st.exprs, 0)))
+            end
+        elif st.kind == "ASSIGN_MATCH":
+            let bidx = find_binding(env, get(st.names, 0))
+            if bidx >= 0:
+                for arm in st.arms:
+                    if count(arm.expr_val) == 1:
+                        do union_provs_into(get(env, bidx).prov, expr_provenance(cs, env, get(arm.expr_val, 0)))
+                    end
+                end
+            end
+        elif st.kind == "DO" or st.kind == "PIPE_DO":
+            let ce = get(st.exprs, 0)
+            if ce.kind == "CALL" and (ce.op == "add" or ce.op == "insert" or ce.op == "set") and count(ce.kids) >= 2:
+                let c_e = get(ce.kids, 0)
+                if c_e.kind == "VAR":
+                    let c_bi = find_binding(env, c_e.op)
+                    if c_bi >= 0:
+                        do union_provs_into(get(env, c_bi).prov, expr_provenance(cs, env, get(ce.kids, count(ce.kids) - 1)))
+                    end
+                end
+            end
+        elif st.kind == "IF":
+            do prepropagate_loop_provs(cs, env, st.body)
+            for ea in st.elifs:
+                do prepropagate_loop_provs(cs, env, ea.body)
+            end
+            do prepropagate_loop_provs(cs, env, st.else_body)
+        elif st.kind == "MATCH":
+            for arm in st.arms:
+                do prepropagate_loop_provs(cs, env, arm.body)
+            end
+        elif st.kind == "WHILE" or st.kind == "FOR_UNTIL" or st.kind == "FOR_IN":
+            do prepropagate_loop_provs(cs, env, st.body)
+        end
+    end
+end
+
 func check_stmt(cs, env, cur_depth, loop_depth, st):
     if cs.err != "":
         return
@@ -3504,7 +3790,8 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
         if not check_local_name_free(cs, env, vname, st.line, st.col):
             return
         end
-        let rhs_ty = infer_val_expr(cs, env, get(st.exprs, 0))
+        let rhs_e = get(st.exprs, 0)
+        let rhs_ty = infer_val_expr(cs, env, rhs_e)
         if is_func_val_type(rhs_ty) and (is_known_builtin(vname) or has(cs.rec_map, vname) or has(cs.sum_map, vname) or vname == "main"):
             do set_chk_err(cs, st.line, st.col, concat("function-holding variable cannot use reserved/type name '", vname, "'"))
             return
@@ -3519,12 +3806,14 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             end
             final_ty = resolved_ann
         end
-        do add(env, Binding(vname, final_ty, st.is_mut, cur_depth, st.line))
+        do add(env, Binding(vname, final_ty, st.is_mut, cur_depth, st.line, expr_provenance(cs, env, rhs_e)))
         return
     end
 
     if st.kind == "LET_TUPLE":
-        let rhs_ty = infer_val_expr(cs, env, get(st.exprs, 0))
+        let rhs_e = get(st.exprs, 0)
+        let rhs_ty = infer_val_expr(cs, env, rhs_e)
+        let rhs_provs = expr_provenance(cs, env, rhs_e)
         let elem_tys = new_array(string)
         if is_tuple_type(rhs_ty):
             elem_tys = split_top_comma(slice(rhs_ty, 1, count(rhs_ty) - 1))
@@ -3545,7 +3834,7 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
                 if idx < count(elem_tys):
                     et = get(elem_tys, idx)
                 end
-                do add(env, Binding(nm, et, st.is_mut, cur_depth, st.line))
+                do add(env, Binding(nm, et, st.is_mut, cur_depth, st.line, copy_str_array(rhs_provs)))
             end
         end
         return
@@ -3579,8 +3868,14 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             do set_chk_err(cs, st.line, st.col, concat("cannot synthesize default initializer for external '.herb' type '", final_ty, "' in 'let/var ... = match'; extract a helper function using '= match' or 'return match'"))
             return
         end
+        let arm_provs = new_array(string)
+        for arm in st.arms:
+            if count(arm.expr_val) == 1:
+                do union_provs_into(arm_provs, expr_provenance(cs, env, get(arm.expr_val, 0)))
+            end
+        end
         st.type_ann = final_ty
-        do add(env, Binding(vname, final_ty, st.is_mut, cur_depth, st.line))
+        do add(env, Binding(vname, final_ty, st.is_mut, cur_depth, st.line, arm_provs))
         return
     end
 
@@ -3604,7 +3899,9 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             do set_chk_err(cs, st.line, st.col, concat("cannot reassign '", vname, "' while it is locked as a 'match' subject; update it after 'end'"))
             return
         end
-        let rhs_ty = infer_val_expr(cs, env, get(st.exprs, 0))
+        let rhs_e = get(st.exprs, 0)
+        let rhs_ty = infer_val_expr(cs, env, rhs_e)
+        do union_provs_into(b.prov, expr_provenance(cs, env, rhs_e))
         if not cs.plant_c01 and (b.ty == "any" or rhs_ty == "any"):
             st.type_herb = "CHECK_SAME"
         end
@@ -3637,6 +3934,11 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
         let mres = check_match(cs, env, cur_depth, loop_depth, get(st.exprs, 0), st.arms, st.line, true, b.ty)
         let mty = mres.0
         st.type_herb = mres.1
+        for arm in st.arms:
+            if count(arm.expr_val) == 1:
+                do union_provs_into(b.prov, expr_provenance(cs, env, get(arm.expr_val, 0)))
+            end
+        end
         if b.ty == "any" and mty != "any":
             b.ty = mty
         elif b.ty != "any" and mty != "any" and b.ty != mty:
@@ -3668,26 +3970,24 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
                 do set_chk_err(cs, st.line, st.col, concat("cannot mutate field '.", fname, "' on sum type '", cur_ty, "'"))
                 return
             end
-            if cur_ty != "" and cur_ty != "any":
+            if cur_ty != "" and cur_ty != "any" and cs.cur_func_name != "":
                 let fkey = concat(cur_ty, ".", fname)
-                if cs.cur_func_name != "":
-                    if not has(cs.func_mutated_fields, cs.cur_func_name):
-                        do set(cs.func_mutated_fields, cs.cur_func_name, new_array(string))
-                    end
-                    let mf_list = get(cs.func_mutated_fields, cs.cur_func_name)
-                    if not has(mf_list, fkey):
-                        do add(mf_list, fkey)
-                    end
+                if not has(cs.func_mutated_fields, cs.cur_func_name):
+                    do set(cs.func_mutated_fields, cs.cur_func_name, new_array(string))
                 end
-                if has(cs.locked_fields, fkey):
-                    do set_chk_err(cs, st.line, st.col, concat("cannot mutate field '.", fname, "' on '", cur_ty, "' while that field is locked as a 'match' subject"))
-                    return
+                let mf_list = get(cs.func_mutated_fields, cs.cur_func_name)
+                if not has(mf_list, fkey):
+                    do add(mf_list, fkey)
                 end
-            elif count(cs.locked_fields) > 0:
-                let fsuf = concat(".", fname)
+            end
+            if count(cs.locked_fields) > 0:
                 for lf in cs.locked_fields:
-                    if text.ends(lf, fsuf):
-                        do set_chk_err(cs, st.line, st.col, concat("cannot mutate field '.", fname, "' on unannotated value while '", lf, "' is locked as a 'match' subject"))
+                    if field_lock_matches(lf, cur_ty, fname, rb.prov):
+                        let disp_ty = cur_ty
+                        if disp_ty == "" or disp_ty == "any":
+                            disp_ty = "unannotated value"
+                        end
+                        do set_chk_err(cs, st.line, st.col, concat("cannot mutate field '.", fname, "' on '", disp_ty, "' while that field is locked as a 'match' subject"))
                         return
                     end
                 end
@@ -3794,8 +4094,9 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
                 if lb_i >= 0:
                     let lb_t = get(env, lb_i).ty
                     if is_func_val_type(lb_t):
+                        let fn_target = slice(lb_t, 3, count(lb_t))
                         let sig = lookup_fn_val_sig(cs, lb_t)
-                        if sig.0 and sig.2 != "void":
+                        if (sig.0 and sig.2 != "void") or has(cs.herb_val_funcs, fn_target):
                             do set_chk_err(cs, st.line, st.col, concat("pipeline statement calls value-returning function '", ce.op, "(...)'; bind its value with 'let', 'return' it, or wrap in 'do (...)'"))
                             return
                         end
@@ -3803,7 +4104,7 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
                 elif has(cs.func_map, ce.op) and get(cs.func_ret, ce.op, "void") != "void":
                     do set_chk_err(cs, st.line, st.col, concat("pipeline statement calls value-returning function '", ce.op, "(...)'; bind its value with 'let', 'return' it, or wrap in 'do (...)'"))
                     return
-                elif has(cs.herb_imported_val_funcs, ce.op) or has(["get", "slice", "min", "max", "abs"], ce.op):
+                elif has(cs.herb_imported_val_funcs, ce.op) or has(["get", "remove", "slice", "min", "max", "abs"], ce.op):
                     do set_chk_err(cs, st.line, st.col, concat("pipeline statement calls value-returning function '", ce.op, "(...)'; bind its value with 'let', 'return' it, or wrap in 'do (...)'"))
                     return
                 end
@@ -3883,6 +4184,8 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
         if cty != "any" and cty != "bool":
             do set_chk_err(cs, cond.line, cond.col, concat("'while' condition must be bool, got '", cty, "'"))
         end
+        do prepropagate_loop_provs(cs, env, st.body)
+        do prepropagate_loop_provs(cs, env, st.body)
         do check_block(cs, env, cur_depth + 1, loop_depth + 1, st.body)
         do pop_bindings_above(env, cur_depth)
         return
@@ -3901,14 +4204,18 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
         if t2 != "any" and t2 != "int":
             do set_chk_err(cs, st.line, st.col, concat("'for ... until' stop must be int, got '", t2, "'"))
         end
-        do add(env, Binding(vname, "int", false, cur_depth + 1, st.line))
+        do add(env, Binding(vname, "int", false, cur_depth + 1, st.line, new_array(string)))
+        do prepropagate_loop_provs(cs, env, st.body)
+        do prepropagate_loop_provs(cs, env, st.body)
         do check_block(cs, env, cur_depth + 1, loop_depth + 1, st.body)
         do pop_bindings_above(env, cur_depth)
         return
     end
 
     if st.kind == "FOR_IN":
-        let coll_ty = infer_val_expr(cs, env, get(st.exprs, 0))
+        let coll_e = get(st.exprs, 0)
+        let coll_ty = infer_val_expr(cs, env, coll_e)
+        let coll_provs = expr_provenance(cs, env, coll_e)
         let item_ty = "any"
         let key_ty = "int"
         if coll_ty == "string" or coll_ty == "buffer":
@@ -3934,7 +4241,7 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             if not check_local_name_free(cs, env, vn, st.line, st.col):
                 return
             end
-            do add(env, Binding(vn, item_ty, false, cur_depth + 1, st.line))
+            do add(env, Binding(vn, item_ty, false, cur_depth + 1, st.line, copy_str_array(coll_provs)))
         else:
             let kn = get(st.names, 0)
             let vn = get(st.names, 1)
@@ -3948,9 +4255,11 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             if not check_local_name_free(cs, env, vn, st.line, st.col):
                 return
             end
-            do add(env, Binding(kn, key_ty, false, cur_depth + 1, st.line))
-            do add(env, Binding(vn, item_ty, false, cur_depth + 1, st.line))
+            do add(env, Binding(kn, key_ty, false, cur_depth + 1, st.line, new_array(string)))
+            do add(env, Binding(vn, item_ty, false, cur_depth + 1, st.line, copy_str_array(coll_provs)))
         end
+        do prepropagate_loop_provs(cs, env, st.body)
+        do prepropagate_loop_provs(cs, env, st.body)
         do check_block(cs, env, cur_depth + 1, loop_depth + 1, st.body)
         do pop_bindings_above(env, cur_depth)
         return
@@ -4126,7 +4435,7 @@ func is_herb_block_opener(t):
     return t.kind == "KW" and (t.val == "record" or t.val == "func" or t.val == "if" or t.val == "while" or t.val == "for")
 end
 
-func scan_one_herb_file(cs, mod_name, hpath, hsrc):
+func scan_one_herb_file(cs, mod_name, hpath, hsrc, herb_calls):
     let ls = lex_walk_mode(hpath, hsrc, true)
     if ls.err != "":
         return
@@ -4151,7 +4460,36 @@ func scan_one_herb_file(cs, mod_name, hpath, hsrc):
         end
     end
 
+    let imported_from = new_map(string, string)
     let ps = ParseState(hpath, ls.lines, toks, 0, new_array(string), "")
+    while cur_tok(ps).kind == "IDENT" and cur_tok(ps).val == "use":
+        do advance_tok(ps)
+        let syms = new_array(string)
+        let more_u = true
+        while more_u and cur_tok(ps).kind != "EOF":
+            let ut = cur_tok(ps)
+            if ut.kind == "IDENT" or ut.kind == "KW":
+                do add(syms, ut.val)
+                do advance_tok(ps)
+            else:
+                more_u = false
+            end
+            if more_u:
+                more_u = match_op(ps, ",")
+            end
+        end
+        if cur_tok(ps).kind == "IDENT" and cur_tok(ps).val == "from":
+            do advance_tok(ps)
+            let mt = cur_tok(ps)
+            if mt.kind == "IDENT" or mt.kind == "KW":
+                for sym in syms:
+                    do set(imported_from, sym, mt.val)
+                end
+                do advance_tok(ps)
+            end
+        end
+    end
+
     while cur_tok(ps).kind != "EOF":
         let t = cur_tok(ps)
         let prev_dot = ps.pos > 0 and is_op(peek_tok(ps, -1), ".")
@@ -4200,12 +4538,43 @@ func scan_one_herb_file(cs, mod_name, hpath, hsrc):
         elif not prev_dot and is_kw(t, "func"):
             do advance_tok(ps)
             let fn_tok = advance_tok(ps)
+            let qfn = ""
+            if fn_tok.kind == "IDENT" or fn_tok.kind == "KW":
+                qfn = concat(mod_name, ".", fn_tok.val)
+                if not has(cs.herb_all_funcs, qfn):
+                    do add(cs.herb_all_funcs, qfn)
+                end
+            end
+            -- Skip parameter list `(...)` before scanning function body
+            if is_op(cur_tok(ps), "("):
+                let pdepth = 1
+                do advance_tok(ps)
+                while cur_tok(ps).kind != "EOF" and pdepth > 0:
+                    if is_op(cur_tok(ps), "("):
+                        pdepth = pdepth + 1
+                    elif is_op(cur_tok(ps), ")"):
+                        pdepth = pdepth - 1
+                    end
+                    do advance_tok(ps)
+                end
+            end
+            do match_op(ps, ":")
             let fdepth = 1
             let saw_val_ret = false
+            let muts = new_array(string)
+            let callees = new_array(string)
             while cur_tok(ps).kind != "EOF" and fdepth > 0:
                 let bt = cur_tok(ps)
                 let bdot = ps.pos > 0 and is_op(peek_tok(ps, -1), ".")
-                if not bdot:
+                if is_op(bt, "."):
+                    let fld_t = peek_tok(ps, 1)
+                    let eq_t = peek_tok(ps, 2)
+                    if (fld_t.kind == "IDENT" or fld_t.kind == "KW") and is_op(eq_t, "="):
+                        if not has(muts, fld_t.val):
+                            do add(muts, fld_t.val)
+                        end
+                    end
+                elif not bdot:
                     if is_herb_block_opener(bt):
                         fdepth = fdepth + 1
                     elif is_kw(bt, "end"):
@@ -4215,14 +4584,34 @@ func scan_one_herb_file(cs, mod_name, hpath, hsrc):
                         if nxt.kind != "EOF" and nxt.line == bt.line and not is_kw(nxt, "end") and not is_kw(nxt, "elif") and not is_kw(nxt, "else"):
                             saw_val_ret = true
                         end
+                    elif bt.kind == "IDENT" or bt.kind == "KW":
+                        if is_op(peek_tok(ps, 1), "(") and not is_known_builtin(bt.val):
+                            let target_q = concat(mod_name, ".", bt.val)
+                            if has(imported_from, bt.val):
+                                target_q = concat(get(imported_from, bt.val), ".", bt.val)
+                            end
+                            if not has(callees, target_q):
+                                do add(callees, target_q)
+                            end
+                        elif is_op(peek_tok(ps, 1), ".") and (peek_tok(ps, 2).kind == "IDENT" or peek_tok(ps, 2).kind == "KW") and is_op(peek_tok(ps, 3), "("):
+                            let target_q = concat(bt.val, ".", peek_tok(ps, 2).val)
+                            if not has(callees, target_q):
+                                do add(callees, target_q)
+                            end
+                        end
                     end
                 end
                 do advance_tok(ps)
             end
-            if saw_val_ret and (fn_tok.kind == "IDENT" or fn_tok.kind == "KW"):
-                let qfn = concat(mod_name, ".", fn_tok.val)
-                if not has(cs.herb_val_funcs, qfn):
+            if qfn != "":
+                if saw_val_ret and not has(cs.herb_val_funcs, qfn):
                     do add(cs.herb_val_funcs, qfn)
+                end
+                if count(muts) > 0:
+                    do set(cs.herb_mutated_fields, qfn, muts)
+                end
+                if count(callees) > 0:
+                    do set(herb_calls, qfn, callees)
                 end
             end
         else:
@@ -4234,40 +4623,92 @@ end
 func scan_herb_units_for_module(cs, loaded_mods, dir_part, lib_dir):
     let queue_mod = new_array(string)
     let queue_dir = new_array(string)
+    let queue_user = new_array(string)
+    let queue_line = new_array(int)
     for u in cs.ast.uses:
         for m in u.modules:
-            if not has(loaded_mods, m) and not has(queue_mod, m):
+            if not has(loaded_mods, m):
                 do add(queue_mod, m)
                 do add(queue_dir, dir_part)
-                if files.there(concat(dir_part, m, ".herb")) and not has(cs.local_herb_mods, m):
+                do add(queue_user, cs.path)
+                do add(queue_line, u.line)
+                if is_file(concat(dir_part, m, ".herb")) and not has(cs.local_herb_mods, m):
                     do add(cs.local_herb_mods, m)
                 end
             end
         end
     end
-    let visited = new_array(string)
+    let visited_paths = new_map(string, string)
+    let herb_calls = new_map(string, array(string))
     let qi = 0
     while qi < count(queue_mod):
         let m = get(queue_mod, qi)
         let sdir = get(queue_dir, qi)
+        let user_p = get(queue_user, qi)
+        let use_ln = get(queue_line, qi)
         qi = qi + 1
-        if not has(visited, m):
-            do add(visited, m)
-            let local_p = concat(sdir, m, ".herb")
-            let chosen = ""
-            if files.there(local_p):
-                chosen = local_p
-            elif lib_dir != "" and files.there(concat(lib_dir, "/", m, ".herb")):
-                chosen = concat(lib_dir, "/", m, ".herb")
+        let local_p = concat(sdir, m, ".herb")
+        let has_local = is_file(local_p)
+        let lib_p = ""
+        let has_lib = false
+        if lib_dir != "":
+            lib_p = concat(lib_dir, "/", m, ".herb")
+            has_lib = is_file(lib_p)
+        end
+        if has_local and has_lib and file_dev_ino(local_p) != file_dev_ino(lib_p):
+            if user_p == cs.path:
+                do set_chk_err(cs, use_ln, 1, concat("ambiguous module '", m, "': both ", local_p, " and ", lib_p, " exist"))
+            else:
+                cs.err = concat(user_p, ":", use_ln, ": ambiguous module '", m, "': both ", local_p, " and ", lib_p, " exist\n")
             end
-            if chosen != "":
+            return
+        end
+        let chosen = ""
+        if has_local:
+            chosen = local_p
+        elif has_lib:
+            chosen = lib_p
+        end
+        if chosen != "":
+            if has(visited_paths, m):
+                let prev_p = get(visited_paths, m)
+                if file_dev_ino(prev_p) != file_dev_ino(chosen):
+                    cs.err = concat(user_p, ":", use_ln, ": conflicting Herbert units named '", m, "': ", prev_p, " vs ", chosen, "\n")
+                    return
+                end
+            else:
+                do set(visited_paths, m, chosen)
                 let utext = files.read(chosen)
-                do scan_one_herb_file(cs, m, chosen, utext)
+                do scan_one_herb_file(cs, m, chosen, utext, herb_calls)
                 let udir = folder_part(chosen)
-                for dep in herb_unit_uses(utext):
-                    if not has(visited, dep) and not has(queue_mod, dep) and not has(loaded_mods, dep):
+                for dep_pair in herb_unit_uses_with_lines(utext):
+                    let dep = dep_pair.0
+                    if not has(loaded_mods, dep):
                         do add(queue_mod, dep)
                         do add(queue_dir, udir)
+                        do add(queue_user, chosen)
+                        do add(queue_line, dep_pair.1)
+                    end
+                end
+            end
+        end
+    end
+
+    let changed = true
+    while changed:
+        changed = false
+        for caller_q, callees in herb_calls:
+            for callee_q in callees:
+                if has(cs.herb_mutated_fields, callee_q):
+                    if not has(cs.herb_mutated_fields, caller_q):
+                        do set(cs.herb_mutated_fields, caller_q, new_array(string))
+                    end
+                    let cmuts = get(cs.herb_mutated_fields, caller_q)
+                    for mf in get(cs.herb_mutated_fields, callee_q):
+                        if not has(cmuts, mf):
+                            do add(cmuts, mf)
+                            changed = true
+                        end
                     end
                 end
             end
@@ -4312,8 +4753,11 @@ func check_module(mod_name, is_entry, path, lines, ast, used_mods, loaded_mods, 
         new_array(string),
         new_array(string),
         new_array(string),
+        new_map(string, string),
         new_array(string),
         new_array(string),
+        new_array(string),
+        new_map(string, array(string)),
         new_map(string, string),
         new_map(string, string),
         new_map(string, string),
@@ -4332,14 +4776,17 @@ func check_module(mod_name, is_entry, path, lines, ast, used_mods, loaded_mods, 
         new_map(string, string),
         new_array(string),
         new_array(string),
-        new_array(string),
+        new_array(FieldLock),
         new_map(string, array(string)),
         "", "", "any", false, false,
         ""
     )
 
-    -- Scan imported `.herb` units (local sibling `.herb` and `lib/*.herb`) for records & value functions.
+    -- Scan imported `.herb` units (local sibling `.herb` and `lib/*.herb`) for records, functions, & field mutations.
     do scan_herb_units_for_module(cs, loaded_mods, dir_part, lib_dir)
+    if cs.err != "":
+        return cs
+    end
 
     let top_names = new_array(string)
 
@@ -4416,6 +4863,7 @@ func check_module(mod_name, is_entry, path, lines, ast, used_mods, loaded_mods, 
                         if not has(cs.herb_imported_names, im):
                             do add(cs.herb_imported_names, im)
                         end
+                        do set(cs.herb_imported_origin, im, qim)
                         if has(cs.herb_val_funcs, qim) and not has(cs.herb_imported_val_funcs, im):
                             do add(cs.herb_imported_val_funcs, im)
                         end
@@ -4550,7 +4998,7 @@ func check_module(mod_name, is_entry, path, lines, ast, used_mods, loaded_mods, 
             if not check_local_name_free(cs, env, pn, f.line, 1):
                 return cs
             end
-            do add(env, Binding(pn, get(f.ptypes, i), false, 0, f.line))
+            do add(env, Binding(pn, get(f.ptypes, i), false, 0, f.line, ["?param"]))
         end
         do check_block(cs, env, 0, 0, f.body)
         if cs.err != "":
@@ -5080,6 +5528,10 @@ func emit_match_ladder(em, indent, rec_env, locals_in_scope, scrut, arms, match_
             let ind2 = concat(indent, "    ")
             do emit_arm_bindings(em, ind2, tmp, arm0)
             do emit_stmts(em, ind2, copy_str_map(rec_env), arm0_locals, arm0.body)
+            if block_always_diverges(em.chk, arm0.body):
+                do emit_body_ln(em, arm0.line, concat(indent, "else:"))
+                do emit_body_ln(em, arm0.line, concat(ind2, "do stop(\"unreachable\")"))
+            end
             do emit_body_ln(em, arm0.line, concat(indent, "end"))
         end
         return
@@ -5128,7 +5580,12 @@ func emit_stmt(em, indent, rec_env, locals_in_scope, st):
     if st.kind == "LET":
         let vn = get(st.names, 0)
         let rhs = get(st.exprs, 0)
-        do emit_body_ln(em, st.line, concat(indent, "let ", vn, " = ", emit_expr_on(em, st.line, rec_env, locals_in_scope, rhs)))
+        let rhs_s = emit_expr_on(em, st.line, rec_env, locals_in_scope, rhs)
+        if not em.plant_c01 and st.type_ann != "" and st.type_ann != "any" and not is_func_val_type(st.type_ann) and can_synthesize_default(em.chk, st.type_ann):
+            em.need_same_type_fn = true
+            rhs_s = concat("__same_type(", default_expr_for_canon(em, st.type_ann), ", ", rhs_s, ")")
+        end
+        do emit_body_ln(em, st.line, concat(indent, "let ", vn, " = ", rhs_s))
         do add(locals_in_scope, vn)
         if em.plant_c01:
             let rcls = classify_planted_rec(em, rec_env, rhs)
@@ -5406,6 +5863,24 @@ func emit_module(ast, chk, plant_c01):
             end
             if f.ret_ann != "" and not is_func_val_type(f.ret_ann) and can_synthesize_default(chk, f.ret_ann):
                 do emit_body_ln(em, f.line, concat("    if false: return ", default_expr_for_canon(em, f.ret_ann), " end"))
+            end
+        end
+        if not plant_c01 and f.name == "main":
+            for uf in ast.funcs:
+                if uf.name != "main":
+                    let all_concrete = true
+                    let def_args = new_array(string)
+                    for pt in uf.ptypes:
+                        if pt == "" or pt == "any" or is_func_val_type(pt) or not can_synthesize_default(chk, pt):
+                            all_concrete = false
+                        else:
+                            do add(def_args, default_expr_for_canon(em, pt))
+                        end
+                    end
+                    if all_concrete:
+                        do emit_body_ln(em, uf.line, concat("    if false: do ", uf.name, "(", join(def_args, ", "), ") end"))
+                    end
+                end
             end
         end
         do emit_stmts(em, "    ", rec_env, copy_str_array(f.params), f.body)
@@ -5755,46 +6230,101 @@ func dummy_walk_module():
     let empty_ast = ProgramAST(new_array(UseDef), new_array(ConstDef), new_array(RecDef), new_array(SumDef), new_array(FuncDef))
     let empty_chk = CheckState(
         "", false, "", new_array(string), empty_ast, false,
-        new_array(string), new_array(string), new_array(string), new_array(string), new_array(string), new_array(string),
+        new_array(string), new_array(string), new_array(string), new_array(string),
+        new_map(string, string), new_array(string), new_array(string), new_array(string), new_map(string, array(string)),
         new_map(string, string), new_map(string, string), new_map(string, string), new_map(string, string),
         new_map(string, RecDef), new_map(string, string), new_map(string, SumDef),
         new_map(string, VariantDef), new_map(string, VariantDef), new_map(string, VariantDef),
         new_map(string, FuncDef), new_map(string, string), new_map(string, FuncDef), new_map(string, string),
         new_map(string, CheckState), new_map(string, string), new_array(string),
-        new_array(string), new_array(string), new_map(string, array(string)),
+        new_array(string), new_array(FieldLock), new_map(string, array(string)),
         "", "", "any", false, false, ""
     )
     return WalkModule("", "", "", new_array(string), empty_ast, empty_chk, "", new_array(int))
 end
 
+func herb_is_glued(s, at):
+    return not text.gap(get(s, at - 1)) or (at + 2 < count(s) and not text.gap(get(s, at + 2)))
+end
+
+func herb_is_name(word):
+    let taken = ["func", "let", "return", "do", "if", "elif", "else", "end", "while", "for", "break", "continue", "and", "or", "not", "true", "false", "int", "bool", "string", "buffer", "array"]
+    return count(word) > 0 and is_ident_char(get(word, 0)) and not text.is_digit(get(word, 0)) and not has(taken, word)
+end
+
+func herb_next_word(s, at):
+    let behind = at > 0 and is_ident_char(get(s, at - 1))
+    while at < count(s):
+        let c = get(s, at)
+        let to = at
+        while to < count(s) and is_ident_char(get(s, to)):
+            to = to + 1
+        end
+        if to > at:
+            return (at, to)
+        end
+        if c == '-' and at + 1 < count(s) and get(s, at + 1) == '-' and not (behind and herb_is_glued(s, at)):
+            while at < count(s) and get(s, at) != '\n':
+                at = at + 1
+            end
+        elif text.gap(c):
+            if c == '\n':
+                behind = false
+            end
+            at = at + 1
+        else:
+            return (at, at + 1)
+        end
+    end
+    return (at, at)
+end
+
+func herb_unit_uses_with_lines(s):
+    let found = new_array((string, int))
+    let seen = new_array(string)
+    let word = herb_next_word(s, 0)
+    while slice(s, word.0, word.1) == "use":
+        let names = new_array((string, int))
+        let last = 0
+        let more = true
+        while more:
+            word = herb_next_word(s, word.1)
+            let wtext = slice(s, word.0, word.1)
+            if not herb_is_name(wtext):
+                return found
+            end
+            last = word.1
+            do add(names, (wtext, count(text.split_lines(slice(s, 0, last)))))
+            word = herb_next_word(s, last)
+            more = slice(s, word.0, word.1) == ","
+        end
+        if slice(s, word.0, word.1) == "from":
+            word = herb_next_word(s, word.1)
+            let mtext = slice(s, word.0, word.1)
+            if not herb_is_name(mtext):
+                return found
+            end
+            last = word.1
+            names = [(mtext, count(text.split_lines(slice(s, 0, last))))]
+            word = herb_next_word(s, last)
+        end
+        if word.0 < count(s) and not has(slice(s, last, word.0), "\n"):
+            return found
+        end
+        for pair in names:
+            if not has(seen, pair.0):
+                do add(seen, pair.0)
+                do add(found, pair)
+            end
+        end
+    end
+    return found
+end
+
 func herb_unit_uses(src):
     let mods = new_array(string)
-    for raw_ln in text.split_lines(src):
-        let ln = text.trim(raw_ln)
-        if ln == "" or text.begins(ln, "--"):
-            continue
-        end
-        if not text.begins(ln, "use "):
-            return mods
-        end
-        let rest = text.trim(slice(ln, 4, count(ln)))
-        let comment_at = find(rest, " --")
-        if comment_at >= 0:
-            rest = text.trim(slice(rest, 0, comment_at))
-        end
-        if has(rest, " from "):
-            let m = text.trim(text.after(rest, " from "))
-            if m != "" and not has(mods, m):
-                do add(mods, m)
-            end
-        else:
-            for item in text.split(rest, ","):
-                let m = text.trim(item)
-                if m != "" and not has(mods, m):
-                    do add(mods, m)
-                end
-            end
-        end
+    for pair in herb_unit_uses_with_lines(src):
+        do add(mods, pair.0)
     end
     return mods
 end
@@ -5802,6 +6332,8 @@ end
 func gather_parted_source(prj, entry_mod):
     let queue_mod = new_array(string)
     let queue_dir = new_array(string)
+    let queue_user = new_array(string)
+    let queue_line = new_array(int)
 
     let all_walk = new_array(WalkModule)
     for m in prj.order:
@@ -5811,15 +6343,17 @@ func gather_parted_source(prj, entry_mod):
 
     for sm in all_walk:
         let sdir = folder_part(sm.walk_path)
-        for dep in herb_unit_uses(sm.herb):
-            if not has(prj.loaded, dep) and not has(queue_mod, dep):
-                do add(queue_mod, dep)
+        for dep_pair in herb_unit_uses_with_lines(sm.herb):
+            if not has(prj.loaded, dep_pair.0):
+                do add(queue_mod, dep_pair.0)
                 do add(queue_dir, sdir)
+                do add(queue_user, sm.walk_path)
+                do add(queue_line, dep_pair.1)
             end
         end
     end
 
-    let visited_herb = new_array(string)
+    let visited_herb = new_map(string, string)
     let unit_paths = new_array(string)
     let unit_texts = new_array(string)
 
@@ -5827,26 +6361,45 @@ func gather_parted_source(prj, entry_mod):
     while qi < count(queue_mod):
         let m = get(queue_mod, qi)
         let sdir = get(queue_dir, qi)
+        let user_p = get(queue_user, qi)
+        let use_ln = get(queue_line, qi)
         qi = qi + 1
-        if not has(visited_herb, m):
-            do add(visited_herb, m)
-            let local_p = concat(sdir, m, ".herb")
-            let chosen = ""
-            if is_file(local_p):
-                chosen = local_p
-            elif prj.tc.lib_dir != "" and is_file(concat(prj.tc.lib_dir, "/", m, ".herb")):
-                chosen = concat(prj.tc.lib_dir, "/", m, ".herb")
-            else:
-                return (false, concat(entry_mod.walk_path, ": cannot find used Herbert unit '", m, ".herb'\n"))
+        let local_p = concat(sdir, m, ".herb")
+        let has_local = is_file(local_p)
+        let lib_p = ""
+        let has_lib = false
+        if prj.tc.lib_dir != "":
+            lib_p = concat(prj.tc.lib_dir, "/", m, ".herb")
+            has_lib = is_file(lib_p)
+        end
+        if has_local and has_lib and file_dev_ino(local_p) != file_dev_ino(lib_p):
+            return (false, concat(user_p, ":", use_ln, ": ambiguous module '", m, "': both ", local_p, " and ", lib_p, " exist\n"))
+        end
+        let chosen = ""
+        if has_local:
+            chosen = local_p
+        elif has_lib:
+            chosen = lib_p
+        else:
+            return (false, concat(user_p, ":", use_ln, ": cannot find used Herbert unit '", m, ".herb'\n"))
+        end
+        if has(visited_herb, m):
+            let prev_p = get(visited_herb, m)
+            if file_dev_ino(prev_p) != file_dev_ino(chosen):
+                return (false, concat(user_p, ":", use_ln, ": conflicting Herbert units named '", m, "': ", prev_p, " vs ", chosen, "\n"))
             end
+        else:
+            do set(visited_herb, m, chosen)
             let utext = files.read(chosen)
             do add(unit_paths, chosen)
             do add(unit_texts, utext)
             let udir = folder_part(chosen)
-            for dep in herb_unit_uses(utext):
-                if not has(visited_herb, dep) and not has(queue_mod, dep) and not has(prj.loaded, dep):
-                    do add(queue_mod, dep)
+            for dep_pair in herb_unit_uses_with_lines(utext):
+                if not has(prj.loaded, dep_pair.0):
+                    do add(queue_mod, dep_pair.0)
                     do add(queue_dir, udir)
+                    do add(queue_user, chosen)
+                    do add(queue_line, dep_pair.1)
                 end
             end
         end
@@ -6251,9 +6804,11 @@ func main():
             let b = new_buffer()
             for m in prj.order:
                 let sm = get(prj.loaded, m)
-                do extend(b, "-- part: ", sm.walk_path, "\n", sm.herb)
+                let hpart = concat(slice(sm.walk_path, 0, count(sm.walk_path) - count(lang_ext)), ".herb")
+                do extend(b, "-- part: ", hpart, "\n", sm.herb)
             end
-            do extend(b, "-- part: ", entry_mod.walk_path, "\n", entry_mod.herb)
+            let entry_hpart = concat(slice(entry_mod.walk_path, 0, count(entry_mod.walk_path) - count(lang_ext)), ".herb")
+            do extend(b, "-- part: ", entry_hpart, "\n", entry_mod.herb)
             do write(freeze(b))
         end
         return

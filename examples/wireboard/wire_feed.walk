@@ -1,7 +1,7 @@
 -- wire_feed.walk: Built-in 10-story TV newsroom winter-storm desk and RSS / Atom /
 -- JSON Feed ingestion via lib/feeds.herb.
 
-use clock, feeds, files, linux, text, web, wire_types
+use clock, feeds, files, linux, sha256, text, web, wire_types
 use Category, Urgent, Weather, Desk, Wire from wire_types
 use Source, BuiltIn, FeedFile, LiveUrl from wire_types
 use WireStory, WireDeck, LoadResult, Loaded, Failed from wire_types
@@ -139,16 +139,19 @@ func derive_summary(headline: string, raw_body: string) -> string:
     return body |> text.cut(120)
 end
 
-func stable_story_id(st: feeds.Story, headline: string, idx: int) -> string:
-    let link = clean_line(st.link)
-    if link != "":
-        return link
+func stable_story_id(hasher: sha256.Sha256, link_clean: string, unique_link: bool, headline: string, full_body: string, moment: int) -> string:
+    if link_clean != "" and unique_link:
+        return link_clean
     end
-    let key = headline |> ascii_text() |> text.lower()
-    if key != "":
-        return concat("item:", key, ":", st.moment)
+    let head_key = headline |> ascii_text() |> text.lower()
+    let data = new_buffer()
+    do extend(data, head_key, "\0", full_body, "\0", moment)
+    do sha256.of(hasher, data, 0, buffer_length(data))
+    let digest = sha256.hex(hasher)
+    if link_clean != "":
+        return concat("item:", link_clean, ":", digest)
     end
-    return concat("item-idx:", idx)
+    return concat("item:", digest)
 end
 
 func convert_feed(parsed: feeds.Feed, fallback_label: string) -> WireDeck:
@@ -158,6 +161,15 @@ func convert_feed(parsed: feeds.Feed, fallback_label: string) -> WireDeck:
     end
     let desk_title = concat("WIREBOARD // ", feed_title |> ascii_text() |> text.upper() |> ascii_cut(38))
     let origin_default = feed_title |> ascii_text() |> text.upper() |> ascii_cut(18)
+    let link_counts = new_map(string, int)
+    for raw_item in parsed.stories:
+        let lk = clean_line(raw_item.link)
+        if lk != "":
+            do set(link_counts, lk, get(link_counts, lk, 0) + 1)
+        end
+    end
+    let hasher = sha256.new()
+    let seen_ids = new_map(string, int)
     let out = new_array(WireStory)
     for idx, item in parsed.stories:
         var head = clean_line(item.title)
@@ -183,7 +195,15 @@ func convert_feed(parsed: feeds.Feed, fallback_label: string) -> WireDeck:
             origin = "WIRE FEED"
         end
         let cat = classify_story(head, full_body)
-        let sid = stable_story_id(item, head, idx)
+        let link_clean = clean_line(item.link)
+        let unique_link = link_clean != "" and get(link_counts, link_clean, 0) == 1
+        let base_id = stable_story_id(hasher, link_clean, unique_link, head, full_body, item.moment)
+        let seen_n = get(seen_ids, base_id, 0) + 1
+        do set(seen_ids, base_id, seen_n)
+        var sid = base_id
+        if seen_n > 1:
+            sid = concat(base_id, "#", seen_n)
+        end
         do add(out, WireStory(
             sid,
             slug,
@@ -192,7 +212,7 @@ func convert_feed(parsed: feeds.Feed, fallback_label: string) -> WireDeck:
             full_body,
             stamp,
             origin,
-            clean_line(item.link),
+            link_clean,
             cat,
             item.moment
         ))
@@ -231,12 +251,12 @@ func try_load_source(src: Source) -> LoadResult:
 end
 
 func load_feed_file(path: string) -> LoadResult:
-    let clean_p = clean_line(path)
-    let rd = read_file_safe(clean_p)
+    let rd = read_file_safe(path)
     check rd.0 else return Failed(rd.1)
+    let shown_p = linux.one_line(path)
     let parsed = feeds.try(rd.1)
-    check parsed.0 else return Failed(concat("cannot read ", clean_p, " as RSS, Atom, or JSON Feed: ", parsed.2))
-    let label = concat("FILE: ", clean_p)
+    check parsed.0 else return Failed(concat("cannot read ", shown_p, " as RSS, Atom, or JSON Feed: ", parsed.2))
+    let label = concat("FILE: ", shown_p)
     return Loaded(convert_feed(parsed.1, label))
 end
 
