@@ -7,7 +7,7 @@ owner's other computers, each with whether it answers, checked every 5 seconds, 
 and how warm its drive is.
 
 ```sh
-make scope
+./build/forge scope
 ./build/scope
 ```
 
@@ -283,12 +283,12 @@ graphics library is linked in.
 ## Verification
 
 ```sh
-make hands
-make answers
-make player
+./build/forge hands
+./build/forge answers
+./build/forge player
 ```
 
-`make hands` runs Scope on a display nobody sees, with a home of the check's own so it never reads its owner's list,
+`./build/forge hands` runs Scope on a display nobody sees, with a home of the check's own so it never reads its owner's list,
 and every knock on this computer ([VERIFYING.md](../VERIFYING.md)). Scope must open, stay up and close with status 0
 as its owner starts it; with no list, a folder where the list should be, no HOME, a pipe nothing writes into, a list
 of 65,537 bytes and a list of every kind of line; knocking on six stand-in computers (a version-2 helper making the
@@ -296,13 +296,13 @@ widest row, one sending 257 bytes, one sending an SSH greeting, one dripping a b
 that never answers), where it must never send a byte, give the silent one up at its limit and close within a second of
 Escape; and for half a minute reading every 10 ms through files the check turns among the real `/proc`, short,
 missing and malformed ones, stand-in temperatures and the disk, while knocking every 20 ms, with the same size, its
-memory within 64 KiB, at most one file open and no knock left open. The cases of `make answers`
+memory within 64 KiB, at most one file open and no knock left open. The cases of `./build/forge answers`
 (`checks/libraries.cases`) hold its arithmetic: the processor and memory figures, percents and sizes rounded at their
 edges, the disk, the drive's temperature and shade, the sensors found by name, the helper's line written and read back,
-the reply reader's verdicts, an empty reply, and the knock library. `make player` holds the sizes it shows, by
+the reply reader's verdicts, an empty reply, and the knock library. `./build/forge player` holds the sizes it shows, by
 `--sample` and `--disk-figures`, to a tenth that is rounded once.
 
-`make hands` reads pixels back from the window. It looks for the title and panel, the labels, the processor's dash
+`./build/forge hands` reads pixels back from the window. It looks for the title and panel, the labels, the processor's dash
 giving way to a percent, the memory and disk figures and bars, and both colours of the light. With known readings
 it measures the green bar at 40 % and the blue one at 80 %. Look at the whole layout and the letters yourself.
 

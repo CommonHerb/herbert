@@ -3,7 +3,7 @@
 Adds up precinct results and prints a table for each race: who is ahead, by how much, and how much of the vote is in.
 
 ```sh
-make election
+./build/forge election
 ./build/election examples/election.csv
 ./build/election examples/election.csv Bell
 ```
@@ -78,5 +78,5 @@ were joined.
 each a map of its candidates and one of its precincts, whose key is `show((county, precinct))`: a comma or anything else
 in the names never makes one precinct of two. `rising` puts the rows in order. 1,700 precincts, a small state, take a
 quarter of a second for two races of ten candidates (34,000 lines); 9,000 take a second for three races of five (135,000
-lines) and two and a half seconds for ten races of three (270,000). The cases of `make answers`
-(`checks/first.cases`) hold its table and its refusals, and `make player` its files and its arguments.
+lines) and two and a half seconds for ten races of three (270,000). The cases of `./build/forge answers`
+(`checks/first.cases`) hold its table and its refusals, and `./build/forge player` its files and its arguments.

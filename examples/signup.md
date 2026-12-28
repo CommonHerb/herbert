@@ -3,7 +3,7 @@
 A sign-up sheet that people fill in on their phones, and that a spreadsheet opens.
 
 ```sh
-make signup
+./build/forge signup
 ./build/signup christmas.csv 8080 Thursday Friday Saturday
 ```
 

@@ -21,7 +21,7 @@ source composition; the compiler's own source has no part lines and no `use`.
 | `explain.herb` | What the compiler says when it refuses a program: the table of words, the file, the line and its mark, blocks and their ends, near names |
 | `driver.herb` | `main`: reads stdin and calls `nc_drive` |
 
-The order is declared once by `COMPILER_SOURCES` in the Makefile. Concatenation
+The order is declared once by `stages` in `tools/forge.herb`. Concatenation
 adds no separators, banners or rewritten newlines. The initial split reproduces
 the prior complete source exactly. This matters: compiler source locations can
 be embedded in emitted diagnostic paths, so even moving unchanged code can
@@ -31,8 +31,8 @@ maintainable boundaries without claiming that the whole compiler is modular.
 
 ## Editing and qualification
 
-Edit the appropriate stage file, `stack/core.herb` or `stack/heap.herb`, then run `make compiler-source`
-to refresh `core_text.herb`, `heap_text.herb` and the assembled source. `make compiler-source-check` rejects any mismatch; `make check`
+Edit the appropriate stage file, `stack/core.herb` or `stack/heap.herb`, then run `./build/forge compiler-source`
+to refresh `core_text.herb`, `heap_text.herb` and the assembled source. `./build/forge compiler-source-check` rejects any mismatch; `./build/forge check`
 includes it. Membership checking also rejects missing, duplicate or unlisted
 `.herb` stage files and symlinks within the stage directory; declared units must
 be regular non-symlink files. Checks never silently regenerate the artifact and hide a stale or
@@ -40,39 +40,39 @@ manually edited copy. `compiler-source` retains the previous assembled file in a
 `stack/.compiler-source.*` directory when it changes that file, and reports the
 path. Inspect both sets of edits before rebuilding; this preserves a mistaken
 direct edit for recovery. Failed composition candidates are retained and named.
-The seed remains independently pinned by its checksum. `make check` checks
-composition, and so does the aggregate `make verify-local`.
+The seed remains independently pinned by its checksum. `./build/forge check` checks
+composition, and so does the aggregate `./build/forge verify-local`.
 
 For a real compiler change, follow `VERIFYING.md`: qualify behavior and faults,
-run `make reseed` (which proves the self-hosting fixpoint and gives every
-case of `make answers`), then `make verify-local`, and then `make stress`, a quarter of an hour,
-which every change to the compiler or the collector needs and `make verify-local` runs only a part
-of; `make cli` holds the compiler's peak memory, time and stack on the shapes it was once too greedy
+run `./build/forge reseed` (which proves the self-hosting fixpoint and gives every
+case of `./build/forge answers`), then `./build/forge verify-local`, and then `./build/forge stress`, a quarter of an hour,
+which every change to the compiler or the collector needs and `./build/forge verify-local` runs only a part
+of; `./build/forge cli` holds the compiler's peak memory, time and stack on the shapes it was once too greedy
 on. When a change should leave
 the programs that do not use it byte for byte as they were, show that with
-`make answers COMPILER=/absolute/new SAME=/absolute/old` (the committed seed may
+`./build/forge answers COMPILER=/absolute/new SAME=/absolute/old` (the committed seed may
 be named as the old): its last line counts the programs both compilers built
-and those that differed. `make reseed` cannot show this: its fixpoint holds
+and those that differed. `./build/forge reseed` cannot show this: its fixpoint holds
 only the machine code the compiler's own program is made of, so emitter code
 written only for other programs (a rewrite of the emitter's bytes included) is
 held by this comparison and by what the cases' programs do. Expected output changes
 require independently justified expectations: a case's answer is written from
 the guide, never regenerated from the compiler being checked.
 
-`make reseed` runs the seed maker, the Herbert program `tools/reseed.herb`, which
+`./build/forge reseed` runs the seed maker, the Herbert program `tools/reseed.herb`, which
 the committed seed builds. It checks the seed against its checksum before running
 it, has the seed compile the source and the new compiler compile it again,
 requires both compiles to end cleanly (status 0, the `0` marker, nothing on
 standard error, a Linux x86-64 program) and to give the same bytes, the new
 compiler's within 128 MiB, and holds a changed compiler to every case of
-`make answers` outside `checks/rebuild.cases` (whose one case, building the
+`./build/forge answers` outside `checks/rebuild.cases` (whose one case, building the
 committed seed, a new compiler cannot pass) before it replaces anything. It refuses when the seed,
 its checksum or the source changed while it ran; after a refusal it keeps its
 work folder and says where it is. The seed and its checksum are replaced one
 after the other; a run cut off between the two leaves a mismatch every build
 detects, with the new checksum in `bootstrap/seed/.reseed.new-*` and the old pair
-in the work folder. Use one writer. This does not replace `make verify-local` or
-establish independent seed provenance. `make seeds` checks the seed maker itself
+in the work folder. Use one writer. This does not replace `./build/forge verify-local` or
+establish independent seed provenance. `./build/forge seeds` checks the seed maker itself
 ([VERIFYING.md](../VERIFYING.md)). The steps are set out at the top of
 `tools/reseed.herb`.
 
@@ -122,7 +122,7 @@ To add a message:
    name asked of a file of the library, `random.choice`. A new builtin
    or word goes into `say_builtins` too, written as it is called: near names and the refusals of a wrong call are read
    from there. A function that comes to `lib/`, or to a table of `lib/README.md`, goes into `say_pages`, which no hint names
-   a step from (`make command` holds it, and says the row it wants). What a word takes, when more than one type will do, is a number of its own beside the types
+   a step from (`./build/forge command` holds it, and says the row it wants). What a word takes, when more than one type will do, is a number of its own beside the types
    (`nc_core_wants`), with its name and, in `say_kinds`, its kinds. For a word of the core that is not all:
    `nc_core_takes` says how many values it takes, `nc_core_only_answers` whether it only gives an answer (left out there,
    it escapes both 472 and 477 without a sign), and `say_takes` which kinds of value show that a mistake is the caller's.
@@ -285,7 +285,7 @@ none of these instructions takes heap. The sums are one block of machine code in
 7), and only in a program that has one. In `nc_emit_decimal_code` each run of bytes stands under the instructions it is,
 by their names in Intel's notation; whoever changes one writes both, and then `nc_decimal_at`, which says where each
 routine starts, and `nc_decimal_block_len`. The compiler's own source works on decimals in one place alone, for those of
-constants (`decimal_work`), so `make reseed` says next to nothing of the block: `checks/decimals.cases` does.
+constants (`decimal_work`), so `./build/forge reseed` says next to nothing of the block: `checks/decimals.cases` does.
 
 **A byte of text** is an int, but for one use: as a piece it is refused (473). `decimal(n)` as a
 piece has words of its own for one (492), so it is refused once the type of `n` is known (`nc_infer_needless`). Only a name can be known to hold one
@@ -345,7 +345,7 @@ For whoever changes this:
 - **Input** is read into what was never handed out, so it never collects (`heap_rest`).
 - **A program that ends out of memory** names the line that asked: the table has the line of each place, and `heap_line`
   goes up the frames to the first that is not in the core's own text (`nc_emit_heap_full`).
-- `make stress` builds a compiler with `checks/heap_stress.herb` in place of `stack/heap_pace.herb`: its programs collect at
+- `./build/forge stress` builds a compiler with `checks/heap_stress.herb` in place of `stack/heap_pace.herb`: its programs collect at
   every request while little is in use, and overwrite what they free. It is the check that finds a root left out. There no
   block leaves room for the next, so a second one, with `checks/heap_tight.herb`, holds what becomes of a room.
 

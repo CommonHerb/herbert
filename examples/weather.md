@@ -3,7 +3,7 @@
 A station observation and a forecast from the US weather service, as sentences to read on the air.
 
 ```sh
-make weather
+./build/forge weather
 ./build/weather https://api.weather.gov/stations/KNYC/observations/latest https://api.weather.gov/gridpoints/OKX/33,37/forecast
 ./build/weather examples/weather_now.json examples/weather_forecast.json
 ```
@@ -28,4 +28,4 @@ Celsius, 8.9 here, and is turned into whole degrees Fahrenheit in one rounding, 
 and so 36. That holds for a number with up to 16 places behind its point. One with more is first rounded to 16. At 922.3373
 degrees and more, above zero or below, it is no weather and stops the program.
 
-`make player` holds the program to the page above, to one without a word for the sky, to degrees close under a half, and to that limit.
+`./build/forge player` holds the program to the page above, to one without a word for the sky, to degrees close under a half, and to that limit.

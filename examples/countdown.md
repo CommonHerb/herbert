@@ -4,7 +4,7 @@ The time left, as large as the terminal's window allows, for the wall of a contr
 seconds, red for the last 10, and then how far over you are.
 
 ```sh
-make countdown
+./build/forge countdown
 ./build/countdown 2:30
 ```
 
@@ -20,5 +20,5 @@ A larger window or a smaller font makes the figures larger at once. Where the wi
 stands there as text.
 
 `countdown.herb` is 84 lines of code on [the everyday library](../lib/README.md#the-everyday-library); the shapes of the
-figures are in its `digits`. `make player` holds it to its keys and to the terminal it leaves, but how it looks nobody has
+figures are in its `digits`. `./build/forge player` holds it to its keys and to the terminal it leaves, but how it looks nobody has
 checked.

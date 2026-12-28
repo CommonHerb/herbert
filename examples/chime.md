@@ -3,7 +3,7 @@
 Write a mono WAVE file or inspect one. Chime never plays audio.
 
 ```sh
-make chime
+./build/forge chime
 ./build/chime cue.wav
 ./build/chime --info cue.wav
 ```

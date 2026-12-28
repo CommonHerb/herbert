@@ -3,7 +3,7 @@
 From the Herbert repository:
 
 ```sh
-make first-steps && ./build/first-steps
+./build/forge first-steps && ./build/first-steps
 ```
 
 Run this in a terminal inside your graphical Linux session. A 640×480 window
@@ -20,8 +20,8 @@ or audio. [The maze](maze.md) and [the notes editor](notes.md) followed.
 
 The build joins `lib/linux.herb`, `lib/x11.herb`, `lib/pixel_text.herb` and
 `examples/first_steps.herb` as source and compiles them with the committed
-Herbert compiler. Make, a shell, `cat` and permission/checksum utilities are build
-tools; no C compiler, assembler, foreign runtime or graphics library is linked
+Herbert compiler. [Forge](../docs/BUILDING.md) does the build in Herbert.
+No C compiler, assembler, foreign runtime or graphics library is linked
 into the program. The resulting static Linux/x86-64 executable runs directly.
 
 Herbert performs the application logic, request encoding, input processing and
@@ -67,10 +67,10 @@ library checks its buffer spans before passing pointers to Linux.
 ## Verification
 
 ```sh
-make hands
+./build/forge hands
 ```
 
-`make hands` opens First steps on a display nobody sees (Xvfb) and presses its
+`./build/forge hands` opens First steps on a display nobody sees (Xvfb) and presses its
 keys there ([VERIFYING.md](../VERIFYING.md)): an arrow held, then Escape, must
 close it within 3 seconds with status 0; a second run closes by the close
 button; and on a second display stopped under it, First steps must end by

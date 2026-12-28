@@ -4,7 +4,7 @@ A broadcast news rundown for one person at one computer, in the line of ENPS and
 No server, no logins, nothing to set up.
 
 **Start it** on an X11 or XWayland desktop. From the top of this checkout, run
-`make rundown && ./build/rundown`. With the Herbert command installed, you can also run
+`./build/forge rundown && ./build/rundown`. With the Herbert command installed, you can also run
 `herbert build examples/rundown/rundown.herb` and then `./rundown`. The first time
 it makes `Rundowns/Practice Show at Six.txt` in your home and opens that made-up half hour to try things on.
 After that it opens the show you worked on last. F1 shows every key, and the line at the foot says what the keys do where you are.

@@ -3,7 +3,7 @@
 Rolls a script up the terminal's window, for whoever reads it aloud.
 
 ```sh
-make prompter
+./build/forge prompter
 ./build/prompter script.txt
 ```
 
@@ -20,4 +20,4 @@ terminal's font larger (Ctrl and `+` in most terminals). A letter of Chinese, Ja
 the two columns that they take.
 
 `prompter.herb` is 50 lines of code on [the everyday library](../lib/README.md#the-everyday-library): `text.wrapped` parts
-the lines, and `terminal.key_until` keeps it rolling while keys are pressed. `make player` holds it to that.
+the lines, and `terminal.key_until` keeps it rolling while keys are pressed. `./build/forge player` holds it to that.

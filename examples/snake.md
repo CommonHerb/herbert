@@ -4,7 +4,7 @@ The old game, in a terminal. Steer the snake to the red `()`; each one makes it 
 It ends at the wall, or at the snake itself.
 
 ```sh
-make snake
+./build/forge snake
 ./build/snake
 ```
 
@@ -28,5 +28,5 @@ The terminal is put back as it was when you leave, when the game is stopped from
 [lib/terminal.herb](../lib/README.md#terminalherb) sees to it. If a terminal ever stays strange (a `kill -9` of the game
 does that), type `reset` and press Enter.
 
-`snake.herb` stands on [the everyday library](../lib/README.md#the-everyday-library). `make player`
+`snake.herb` stands on [the everyday library](../lib/README.md#the-everyday-library). `./build/forge player`
 plays it through a terminal of its own and holds it to its score, its way out and the terminal it leaves.

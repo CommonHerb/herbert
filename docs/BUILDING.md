@@ -1,5 +1,28 @@
 # Building a Herbert program
 
+## Start in a fresh checkout
+
+On Linux x86-64, open a terminal in the folder that holds `README.md`. Paste this one line once.
+
+```sh
+(cd bootstrap/seed && sha256sum -c gen1.seed.sha256) && cp bootstrap/seed/gen1.seed build-boot && chmod +x build-boot && ./build-boot < tools/forge_boot.herb > /dev/null && chmod +x a.out && mv a.out forge && ./forge all
+```
+
+The first step checks the committed compiler against its SHA-256 file. The copy called `build-boot` builds
+`tools/forge_boot.herb` from standard input. That launcher, `./forge`, combines the files of the full tool and
+starts `./build/forge` with your arguments. Both programs are Herbert. Keep `build-boot` and `forge` here.
+The tool checks the seed in Herbert before using it and rebuilds itself when the seed or a Herbert file
+in `tools/` or `lib/` is newer. Run one build at a time in a checkout.
+
+- `./build/forge help` lists the targets. `all` builds the scanner. Name one or more targets, for example
+  `./build/forge notes maze`, or use `./build/forge hosted-apps` for every hosted example.
+- `./build/forge clean` removes the checkout's `build/`, including the tool there and any work kept under it.
+  Use `./forge all` to build it again. A link inside `build/` goes away with the folder and its destination stays.
+- `./build/forge check` checks the tracked files and compiler source. [Verifying Herbert](../VERIFYING.md)
+  describes the longer checks. Both `check` and `program` need a Git checkout and `/usr/bin/git`.
+- Give settings like `PREFIX` and `SOURCE` on the command line or in the environment. A command-line value wins.
+  Quote a name with spaces as one argument. `-C FOLDER` selects another checkout.
+
 ## The herbert command
 
 ```sh
@@ -9,13 +32,13 @@ herbert build show.herb to bin/s  # the same, bin/s
 herbert check show.herb           # only looks for mistakes
 ```
 
-`make herbert` in this checkout makes it: `./build/herbert`. `make install` puts it under your home, with what it needs:
+`./build/forge herbert` in this checkout makes it: `./build/herbert`. `./build/forge install` puts it under your home, with what it needs:
 the command in `~/.local/lib/herbert`, beside the compiler and a copy of `lib/`, and a link to it in `~/.local/bin`.
-`make install PREFIX=/somewhere` puts it there instead, and `make uninstall`, with the same `PREFIX`, takes away again
-what it put there. In `lib/herbert`, the files `herbert`, `compiler` and `installed` are its own: `make install` puts
-new ones in their place, and `make uninstall` deletes them, whatever is in them by then. `installed` lists the files of
+`./build/forge install PREFIX=/somewhere` puts it there instead, and `./build/forge uninstall`, with the same `PREFIX`, takes away again
+what it put there. In `lib/herbert`, the files `herbert`, `compiler` and `installed` are its own: `./build/forge install` puts
+new ones in their place, and `./build/forge uninstall` deletes them, whatever is in them by then. `installed` lists the files of
 the library, and any other file there that is not in the list, or that you have changed since, is yours: it stays, and
-both name it. When one of yours has the name of a file of the library, `make install` changes nothing, and names it for
+both name it. When one of yours has the name of a file of the library, `./build/forge install` changes nothing, and names it for
 you to move; and when what is there cannot be listed, both change nothing and say so. The folders `bin` and `lib` stay
 too, empty or not. Neither touches a `herbert` that is somebody else's.
 
@@ -52,34 +75,35 @@ too, empty or not. Neither touches a `herbert` that is somebody else's.
 
 ## Without the command
 
-`make program` builds one file and units of the library from a Git checkout, with the committed seed and nothing that was
-built before (it uses Make, Bash, coreutils, `cmp`, awk and Git):
+`./build/forge program` builds one file and units of the library from a Git checkout, with the committed seed.
+Forge asks Git which files and folders it must protect.
 
 ```sh
-make program SOURCE=my.herb SUPPORT=everyday          # writes build/program, with the everyday library
-make program SOURCE=my.herb OUTPUT='build/my program' SUPPORT=everyday
-make program SOURCE='my program.herb'                 # the language alone
-make program SOURCE=my.herb SUPPORT='linux text'      # with lib/linux.herb and lib/text.herb
+./build/forge program SOURCE=my.herb SUPPORT=everyday          # writes build/program, with the everyday library
+./build/forge program SOURCE=my.herb OUTPUT='build/my program' SUPPORT=everyday
+./build/forge program SOURCE='my program.herb'                 # the language alone
+./build/forge program SOURCE=my.herb SUPPORT='linux text'      # with lib/linux.herb and lib/text.herb
 ```
 
 `SUPPORT` names [library units](../lib/README.md), which the compiler is given with the source, in any order. `everyday`
 stands for all of [the everyday library](../lib/README.md#the-everyday-library), and others may be named beside it.
-Nothing works out what a unit needs: list that too, or the compiler says which file is missing (`ERR 483`).
+On its own, `web`, `pictures` or `sound` includes the everyday library and that group of units.
+For individual names, also list each unit they need. The compiler names a missing file (`ERR 483`).
 Notes, the longest list:
 
 ```sh
-make program SOURCE=examples/notes.herb OUTPUT=build/my-notes \
+./build/forge program SOURCE=examples/notes.herb OUTPUT=build/my-notes \
   SUPPORT='linux x11 x11_clipboard pixel_text utf8 unicode_tables unicode_grapheme unicode_display file_io text_buffer session_recovery'
 ```
 
 What the compiler refuses names the file, by its path, and the line in it. So does a program that stops, by the file's
 name alone: `herbert: my.herb line 5: division by zero`.
 
-Each build leaves a new folder `.herbert-build.*` beside the output and names it at the end. It holds the source as the
+Each build leaves a new folder `.herbert-build.*` beside the output and names it on standard error. It holds the source as the
 compiler got it, each file behind a line `-- part: PATH` ([the language guide](LANGUAGE.md), section 8), the compiler's
-own words, and the program. Git ignores these folders and nothing removes them.
+own words, and the program. Git ignores these folders. Those under `build/` go with `clean`.
 
 The output is replaced in one step, and only by a program the compiler wrote without complaint: a failed build leaves
-the earlier one as it was. The recipe will not write over a source, the seed, a tracked file, the repository's records,
+the earlier one as it was. Forge will not write over a source, the seed, a tracked file, the repository's records,
 a link or a folder. Quote names with spaces. Tabs and line breaks in a path are refused.
-`make command` checks the builds and refusals in a checkout of its own, including a linked worktree.
+`./build/forge command` checks the builds and refusals in a checkout of its own, including a linked worktree.

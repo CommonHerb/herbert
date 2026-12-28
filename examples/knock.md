@@ -5,7 +5,7 @@ networking in Herbert. Its library, `lib/net.herb`, is also what [Scope](scope.m
 owner's other computers answers.
 
 ```sh
-make knock
+./build/forge knock
 ./build/knock 127.0.0.1 22
 ./build/knock 127.0.0.1 22 250
 ```
@@ -101,7 +101,7 @@ the committed Herbert compiler. It talks to Linux with system calls; no foreign 
 ## Verification
 
 ```sh
-make answers
+./build/forge answers
 ```
 
 The knock library's cases are in `checks/libraries.cases` ([VERIFYING.md](../VERIFYING.md)). They knock only on this
@@ -112,7 +112,7 @@ line and ends, or sends two bytes and resets, ends the knock answered with its s
 8,000 rounds on a listener, a refused port and the full queue, then 8,000 with every connect failed at once, leave the
 open files, the size and the memory as they were; and a connect failed at once with EHOSTUNREACH, EACCES or EBADMSG
 (made by `lib/fault.herb`) ends unreachable, error and error, its socket closed. Address, port and limit parsing are
-held there too. `make hands` has Scope knock on six stand-in computers for real.
+held there too. `./build/forge hands` has Scope knock on six stand-in computers for real.
 
 Not checked: the exact system calls of a knock and its waits (that needs the calls watched), `net.knock` and
 `net.start` in a long run, limits other than 300 ms, and a real firewall drop, which takes the full queue's path.

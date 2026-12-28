@@ -5,7 +5,7 @@ and bitmap lettering, with Linux and the desktop providing the host services.
 The resulting program links no foreign language runtime or graphics library.
 
 ```sh
-make notes
+./build/forge notes
 ./build/notes ~/my-notes.txt
 ```
 

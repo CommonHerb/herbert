@@ -7,7 +7,7 @@ available separately.
 From the Herbert repository:
 
 ```bash
-make maze
+./build/forge maze
 ./build/maze
 ```
 

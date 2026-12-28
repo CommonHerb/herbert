@@ -22,8 +22,14 @@ func main():
 end
 ```
 
-Type `make install` in this checkout, once (it says so when the folder it puts the command in is not in your `PATH`), and
-from then on, in the folder where the file is:
+In a fresh checkout, open a terminal in the folder that holds this page. Paste this line once to check the
+compiler and build Forge, Herbert's own build tool.
+
+```sh
+(cd bootstrap/seed && sha256sum -c gen1.seed.sha256) && cp bootstrap/seed/gen1.seed build-boot && chmod +x build-boot && ./build-boot < tools/forge_boot.herb > /dev/null && chmod +x a.out && mv a.out forge && ./forge all
+```
+
+Run `./build/forge install` there. Follow its advice if it mentions `PATH`. Then, in the folder where you saved the file, type
 
 ```sh
 herbert run hello.herb
@@ -39,7 +45,7 @@ longest first: [9, 8, 6]
 ```
 
 `herbert build hello.herb` makes a program of it that stays, `hello`, and `herbert check hello.herb` only looks for
-mistakes. `make install` puts the command in `~/.local/bin`; without it, `make herbert` makes `./build/herbert`, which does
+mistakes. `./build/forge install` puts the command in `~/.local/bin`; without it, `./build/forge herbert` makes `./build/herbert`, which does
 the same. [docs/BUILDING.md](docs/BUILDING.md) has the rest of it, and [the language guide](docs/LANGUAGE.md) starts with
 programs like this one. A program may be made of several files, and use those in `lib/`
 ([lib/README.md](lib/README.md)): for a small tool of your own start with
@@ -49,11 +55,11 @@ JSON, the terminal's window and chance.
 ## The programs here
 
 ```sh
-make notes && ./build/notes ~/my-notes.txt
-make rundown && ./build/rundown
-make maze && ./build/maze
-make first-steps && ./build/first-steps
-make scope && ./build/scope
+./build/forge notes && ./build/notes ~/my-notes.txt
+./build/forge rundown && ./build/rundown
+./build/forge maze && ./build/maze
+./build/forge first-steps && ./build/first-steps
+./build/forge scope && ./build/scope
 ```
 
 - [Notes](examples/notes.md) is a plain-text editor for UTF-8 files up to 4 MiB: selection, the desktop clipboard,
@@ -68,9 +74,9 @@ make scope && ./build/scope
   checked every 5 seconds.
 - [The word counter](examples/wordcount.md) counts lines, words and bytes on standard input, and is a good first
   program to read.
-- [Snake](examples/snake.md) is the old game, in a terminal: `make snake && ./build/snake`.
+- [Snake](examples/snake.md) is the old game, in a terminal: `./build/forge snake && ./build/snake`.
 - [Election](examples/election.md) adds up precinct results and prints who leads each race, by how much, and how much
-  of the vote is in: `make election && ./build/election examples/election.csv`.
+  of the vote is in: `./build/forge election && ./build/election examples/election.csv`.
 - Small tools for a newsroom: [overdue](examples/overdue.md) says which records requests nobody has answered yet,
   [feedsheet](examples/feedsheet.md) makes a spreadsheet of a news feed, [weather](examples/weather.md) makes sentences of
   the weather service's files, [countdown](examples/countdown.md) fills a terminal with the time left, and
@@ -108,9 +114,9 @@ people hit first. The editor's own limits are in [the Notes guide](examples/note
 - `lib/` and `examples/`: the support libraries and the programs.
 - `bootstrap/seed/`: the committed compiler and its checksum.
 - `checks/`: the checks, written in Herbert, and their cases: programs with their right answers.
-- `tools/`: `herbert.herb`, the command, `scan.herb`, the allowlist scanner, `reseed.herb`, the seed maker, and
+- `tools/`: `forge_boot.herb` and `forge.herb`, the build tool, `herbert.herb`, the command, `scan.herb`, the allowlist scanner, `reseed.herb`, the seed maker, and
   `core_text.herb`, which makes a part of the compiler's source of another. No C, Python or shell source is left.
-- `BOOTSTRAP-ALLOWLIST`: every tracked file that is not `.herb`, checked by `make check`.
+- `BOOTSTRAP-ALLOWLIST`: every tracked file that is not `.herb`, checked by `./build/forge check`.
 
 A claim about Herbert counts when a check shows it; start with
 [VERIFYING.md](VERIFYING.md) before changing behavior.

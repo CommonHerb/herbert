@@ -42,13 +42,16 @@ Take two.
 You'll need a 64-bit Intel or AMD computer that runs Linux. Open
 https://github.com/CommonHerb/herbert in your browser, choose **Code**,
 then **Download ZIP**, and unpack the file. In your file manager, open
-the folder that holds `Makefile` and `README.md`. Right-click an empty
+the folder that holds `README.md` and the `bootstrap` folder. Right-click an empty
 spot and choose **Open in Terminal**. A terminal is a window where you
 type a command and press Enter to carry it out.
 
-Type `make install` and press Enter. If the terminal finds no `make`,
-type `sudo apt install make` first. That is for Ubuntu, Mint and Debian,
-and it asks for your password. Look at the last line. If it mentions
+Copy this whole line into that window and press Enter. It checks the
+compiler that came in the download and builds Forge.
+
+`(cd bootstrap/seed && sha256sum -c gen1.seed.sha256) && cp bootstrap/seed/gen1.seed build-boot && chmod +x build-boot && ./build-boot < tools/forge_boot.herb > /dev/null && chmod +x a.out && mv a.out forge && ./forge all`
+
+Then type `./build/forge install` and press Enter. Look at the last line. If it mentions
 `PATH`, type this once, exactly as it stands:
 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc`. It tells
 every terminal you open from now on where `herbert` is. Close this one.

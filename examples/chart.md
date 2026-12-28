@@ -14,7 +14,7 @@ Friday,57
 ```
 
 ```sh
-make chart
+./build/forge chart
 ./build/chart --title "Library visits" visits.csv visits.png
 ```
 

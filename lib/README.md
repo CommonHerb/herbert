@@ -51,12 +51,12 @@ chance, in calls that stop by themselves and say why.
   exchanges pixels with X11. It needs `linux.herb` and `text.herb`.
 - [`png.herb`](#pngherb) reads and saves PNG pictures using `canvas`, `files` and `inflate`.
   See [chart](../examples/chart.md) for a spreadsheet turned into a picture.
-  `make program SOURCE=examples/chart.herb SUPPORT=pictures` includes the everyday and picture libraries.
+  `./build/forge program SOURCE=examples/chart.herb SUPPORT=pictures` includes the everyday and picture libraries.
 - [`sound.herb`](#soundherb) makes, shapes, filters and mixes mono and stereo samples in memory.
   It needs `linux.herb` and `text.herb`.
 - [`wav.herb`](#wavherb) reads and saves WAVE files using `files`, `linux`, `sound` and `text`.
   See [chime](../examples/chime.md) for a cue made from note names.
-  `make program SOURCE=examples/chime.herb SUPPORT=sound` includes the everyday and sound libraries.
+  `./build/forge program SOURCE=examples/chime.herb SUPPORT=sound` includes the everyday and sound libraries.
 - [`web.herb`](#webherb) fetches pages and JSON over HTTPS or HTTP. Use `web.page` and `web.page_json`
   for a single request, or keep a `web.new()` client to reuse its buffers. See [weather](../examples/weather.md)
   and [feedsheet](../examples/feedsheet.md).
@@ -67,7 +67,7 @@ chance, in calls that stop by themselves and say why.
 - The client uses [DNS](#dnsherb), [HTTP](#httpherb), [gzip and zlib](#inflateherb), [TCP](#wireherb),
   [TLS](#tlsherb), [certificates](#certsherb), [hashes](#hashherb), [authenticated encryption](#aeadherb)
   and [elliptic curves](#curvesherb). The `herbert` command follows `use` lines. For a manual build,
-  `make program SOURCE=examples/weather.herb SUPPORT=web` includes the everyday and web libraries.
+  `./build/forge program SOURCE=examples/weather.herb SUPPORT=web` includes the everyday and web libraries.
 - `sha256.herb`: SHA-256 (FIPS 180-4), the checksum that pins the compiler's seed, [tabled below](#sha256herb): the 32
   bytes worked out from any span of a buffer, and their 64 hex digits as the tool `sha256sum` prints them. A `Sha256`
   record (`sha256.new()`, once) holds the standard's tables and the room one checksum needs. Requires `linux.herb`. Used

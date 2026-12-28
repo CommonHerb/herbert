@@ -4,7 +4,7 @@ The newest stories of your news feeds on a phone, each to be tapped and read. Th
 on the same home or office network shows its page, which looks again by itself once a minute.
 
 ```sh
-make headlines
+./build/forge headlines
 ./build/headlines 8080 https://feeds.npr.org/1001/rss.xml https://feeds.bbci.co.uk/news/rss.xml
 ```
 

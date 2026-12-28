@@ -23,7 +23,7 @@ The program reports failed input reads on standard error and exits with status 1
 
 This is a useful exercise of the hosted compiler's supported operating model:
 checked input, decisions and one `for` loop over every byte. The loop rebinds
-its counters in place, so the scan uses no stack per byte. It creates no per-byte buffers, arrays or strings. The cases of `make answers`
+its counters in place, so the scan uses no stack per byte. It creates no per-byte buffers, arrays or strings. The cases of `./build/forge answers`
 (`checks/language.cases`) check its counts on seven inputs, binary ones among them;
 a closed input descriptor and 3 MiB through a pipe are held for input in general.
 

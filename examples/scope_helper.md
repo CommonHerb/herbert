@@ -5,7 +5,7 @@ that computer's processor is, how much of its memory is in use, how full its dis
 then shows those figures in that computer's row, where it would otherwise say `answers`.
 
 ```sh
-make scope-helper
+./build/forge scope-helper
 ./build/scope-helper 192.0.2.5 47400 192.0.2.10
 ```
 
@@ -160,7 +160,7 @@ The build joins `lib/linux.herb`, `lib/text.herb`, `lib/net.herb`, `lib/figures.
 ## Verification
 
 ```sh
-make helper
+./build/forge helper
 ```
 
 `checks/helper.herb` starts the helper on this computer only, at 127.77.0.9, with every client bound to an address of
@@ -172,8 +172,8 @@ fails, it keeps running on next to no processor time, then answers once the limi
 failed as when a client gives up first. A client that resets while the helper is stopped does not end it. 64 clients
 that never read hold nothing up. 20,000 connections, one in five refused, leave its size, its memory (within 64 KiB)
 and its open files as they were. Asked to stop, it ends within a second, and at a port another program holds it ends
-with status 1. The line's figures and the drive's readings are held by the cases of `make answers`
-(`checks/libraries.cases`), and `make hands` has Scope read a version-2 helper's line.
+with status 1. The line's figures and the drive's readings are held by the cases of `./build/forge answers`
+(`checks/libraries.cases`), and `./build/forge hands` has Scope read a version-2 helper's line.
 
 Not checked: the flags of each accept and send and that a connection is never read (those need the system calls
 watched), an accept failed by a signal, the command lines it refuses, and Scope's window showing the helper's figures.

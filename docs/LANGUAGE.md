@@ -207,7 +207,7 @@ For array and map calls, `435` means the collection is of the wrong kind. For ex
 
 Checked input failure prints `compiler: stdin read failed (errno N)\n`; output-publication failure prints `compiler: output publication failed\n`. Both use stderr, empty stdout and status 1, and preserve the previous output before publication. A refusal whose words could not all be written, to a file on a full disk, say, ends with status 2 in place of 1.
 
-Distinguish the two processes when reading faults. If **the compiler** (`seedbin`) emits `herbert: line N: get: position ... out of range` on stderr while compiling, that is an internal compiler fault; `N` can refer to the compiler's own source. So is a refusal that says `the compiler broke a rule of its own`. If **your compiled program** (`a.out`) emits the same-shaped message while running, it is an ordinary runtime bounds fault, with the line of the offending call: the file and its line there in a program made of files, as `make program` builds every one, and the line alone when the compiler was given one text. Report the former as a compiler defect; investigate your own indexing or appended byte value for the latter. `herbert: line N: out of memory (no room in the 3.5 GiB heap)` can come from either process too: from the compiler it means the source is too large for it, whatever `N` says (the `herbert` command says just that), from your program that your program used up its own heap.
+Distinguish the two processes when reading faults. If **the compiler** (`seedbin`) emits `herbert: line N: get: position ... out of range` on stderr while compiling, that is an internal compiler fault; `N` can refer to the compiler's own source. So is a refusal that says `the compiler broke a rule of its own`. If **your compiled program** (`a.out`) emits the same-shaped message while running, it is an ordinary runtime bounds fault, with the line of the offending call: the file and its line there in a program made of files, as `./build/forge program` builds every one, and the line alone when the compiler was given one text. Report the former as a compiler defect; investigate your own indexing or appended byte value for the latter. `herbert: line N: out of memory (no room in the 3.5 GiB heap)` can come from either process too: from the compiler it means the source is too large for it, whatever `N` says (the `herbert` command says just that), from your program that your program used up its own heap.
 
 This guide describes the production hosted compiler, not the separate older Klondike semantic driver's error vocabulary.
 
@@ -638,9 +638,9 @@ herbert build show.herb            # makes a program that stays, show; or: herbe
 herbert check show.herb            # only looks for mistakes
 ```
 
-`make install` in the checkout puts the command in `~/.local/bin`, and `make herbert` makes `./build/herbert`, which does the
+`./build/forge install` in the checkout puts the command in `~/.local/bin`, and `./build/forge herbert` makes `./build/herbert`, which does the
 same from there. `herbert` alone says its three uses. The [build guide](BUILDING.md) has the rest: where files are looked
-for, what is written over, and `make program`, which builds without the command. The direct compiler interface follows.
+for, what is written over, and `./build/forge program`, which builds without the command. The direct compiler interface follows.
 
 The seed reads all of its source on **stdin** before parsing or choosing an emit route (a filename argument is IGNORED — passing a filename with empty stdin gives ERR 429), writes the ELF to **`./a.out` in the cwd** exactly as `fwriter` publishes (§4(e)), and on success prints just `0` and a newline to stdout and exits 0. It writes that marker after publication, with SIGPIPE blocked (G9 says what happens when the marker cannot be written). **`a.out` is created with mode 0644 subject to umask (for example 0600 under umask 077), without execute permission; use `chmod +x` before running it.** Never modify the committed seed; always work on a copy.
 
@@ -661,7 +661,7 @@ chmod u+x "$HERB_WORK/a.out" &&
 # Source, compiler and compiler streams remain in HERB_WORK for inspection.
 ```
 
-**"Did it compile?"** Require **all** of: a fresh ELF `a.out` in the clean directory, compiler exit status 0, exactly `0\n` on compiler stdout, and empty compiler stderr. Neither exit status nor absence of the word `ERR` alone proves success. `make answers` checks that envelope for every case and runs the accepted programs. `make cli` additionally checks preservation of prior output, links and publication failures.
+**"Did it compile?"** Require **all** of: a fresh ELF `a.out` in the clean directory, compiler exit status 0, exactly `0\n` on compiler stdout, and empty compiler stderr. Neither exit status nor absence of the word `ERR` alone proves success. `./build/forge answers` checks that envelope for every case and runs the accepted programs. `./build/forge cli` additionally checks preservation of prior output, links and publication failures.
 
 The compiler checks input errors before generating any output. The complete envelope is still useful when invoking a candidate compiler or diagnosing a damaged toolchain. A preserved old output must never be run after a failed invocation.
 

@@ -4,7 +4,7 @@ The stories of a news feed as a table that a spreadsheet opens: when each went u
 how many words it has, and its address.
 
 ```sh
-make feedsheet
+./build/forge feedsheet
 ./build/feedsheet https://www.jsonfeed.org/feed.json > live.csv
 ./build/feedsheet examples/feed.json > stories.csv
 ```
@@ -32,4 +32,4 @@ The titles and addresses come from the feed. Import these columns as text in a s
 title cannot be treated as a formula.
 
 See [web.page_json](../lib/README.md#webherb) for how the program fetches the feed.
-`make player` holds the saved example to the table above.
+`./build/forge player` holds the saved example to the table above.
