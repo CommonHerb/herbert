@@ -17,8 +17,10 @@ clauses.
 From a Herbert checkout root:
 
 ```sh
-./build/forge walker          # builds ./build/walker + ./build/compiler + ./build/lib,
-                              # proves walker-check --plant-c01 exits RED, and runs all 102 checks GREEN
+./build/forge walker          # builds ./build/walker + ./build/wireboard, proves walker-check --plant-c01
+                              # exits RED, runs all 102 Walker checks GREEN, and runs all 31 Wireboard
+                              # CLI, PNG card, and headless Xvfb X11 checks GREEN
+./build/forge wireboard       # builds ./build/wireboard from examples/wireboard/*.walk via ./build/walker
 ./build/forge install         # installs herbert, walker, compiler, and lib/*.herb under ~/.local
                               # (or pass PREFIX=/path; ./build/forge uninstall removes them)
 ```
@@ -222,3 +224,8 @@ end
    this gate ever exits `0`).
 2. `./build/walker-check` verifies the `C-01` bite witness automatically and runs all **102** language, multi-file,
    Stage-2 line-remapping, seed-checksum, example, adversarial regression, and installed-mode checks (`GREEN`, exit `0`).
+3. `./build/wireboard-check` (`checks/wireboard.herb`) compiles [Wireboard](../examples/wireboard.md)
+   (`examples/wireboard/wire_types.walk`, `wire_feed.walk`, `wireboard.walk`) with `./build/walker` and runs all **31**
+   end-to-end CLI (`--help`, `--summary`, RSS/Atom/JSON Feed parsing, malformed-input refusals), `880x540` RGBA PNG
+   summary card (`--card`), and headless `Xvfb` X11 desktop checks (`960x620` window drawing, `640x400` adaptive resize,
+   category and `/` live filters, show pinning, X11 `CLIPBOARD` rundown copy, `R` live reload, and clean exit).

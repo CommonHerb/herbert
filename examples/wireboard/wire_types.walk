@@ -1,0 +1,329 @@
+-- wire_types.walk: Algebraic types, classification rules, and broadcast rundown
+-- formatting for Wireboard (Newsroom Wire & Storm Desk).
+
+use linux, text
+
+type Category = Urgent | Weather | Desk | Wire
+
+type Filter = All | Only(Category) | Matching(string)
+
+type Source = BuiltIn | FeedFile(string) | LiveUrl(string)
+
+type InputMode = Browse | FilterEntry
+
+record WireStory:
+    id: string
+    slug: string
+    headline: string
+    summary: string
+    body: string
+    stamp: string
+    origin: string
+    link: string
+    category: Category
+    moment: int
+end
+
+record WireDeck:
+    desk_title: string
+    source_label: string
+    stories: array(WireStory)
+end
+
+type LoadResult = Loaded(WireDeck) | Failed(string)
+
+record DeckTally(total: int, urgent: int, weather: int, pinned: int)
+
+func category_tag(cat: Category) -> string = match cat:
+    Urgent => "URGENT"
+    Weather => "WEATHER"
+    Desk => "DESK"
+    Wire => "WIRE"
+end
+
+func category_badge(cat: Category) -> string = match cat:
+    Urgent => "[URGENT]"
+    Weather => "[WEATHER]"
+    Desk => "[DESK]"
+    Wire => "[WIRE]"
+end
+
+func clean_line(raw: string) -> string = raw |> text.trim() |> linux.one_line()
+
+-- Fold common newsroom UTF-8 punctuation and accented Latin letters into
+-- crisp printable ASCII (32..126) for 5x7 bitmap rendering in X11 and PNG.
+func ascii_letter_fallback(letter: string) -> string:
+    if letter == "\xe2\x80\x93": return "-" end
+    if letter == "\xe2\x80\x94": return " -- " end
+    if letter == "\xe2\x80\x98" or letter == "\xe2\x80\x99": return "'" end
+    if letter == "\xe2\x80\x9c" or letter == "\xe2\x80\x9d": return "\"" end
+    if letter == "\xe2\x80\xa6": return "..." end
+    if letter == "\xe2\x80\xa2": return "*" end
+    if letter == "\xc2\xa0": return " " end
+    if letter == "\xc2\xb0": return " deg " end
+    let folded = text.lower(letter)
+    if has(["\xc3\xa0", "\xc3\xa1", "\xc3\xa2", "\xc3\xa3", "\xc3\xa4", "\xc3\xa5"], folded): return "a" end
+    if has(["\xc3\xa8", "\xc3\xa9", "\xc3\xaa", "\xc3\xab"], folded): return "e" end
+    if has(["\xc3\xac", "\xc3\xad", "\xc3\xae", "\xc3\xaf"], folded): return "i" end
+    if has(["\xc3\xb2", "\xc3\xb3", "\xc3\xb4", "\xc3\xb5", "\xc3\xb6", "\xc3\xb8"], folded): return "o" end
+    if has(["\xc3\xb9", "\xc3\xba", "\xc3\xbb", "\xc3\xbc"], folded): return "u" end
+    if folded == "\xc3\xb1": return "n" end
+    if folded == "\xc3\xa7": return "c" end
+    if folded == "\xc5\x99": return "r" end
+    if folded == "\xc5\xa1": return "s" end
+    if folded == "\xc5\xbe": return "z" end
+    if folded == "\xc4\x8d": return "c" end
+    return "?"
+end
+
+func ascii_text(raw: string) -> string:
+    let out = new_buffer()
+    var last_space = true
+    for ch_s in text.letters(raw):
+        if count(ch_s) == 1:
+            let b = get(ch_s, 0)
+            if b <= 32 or b == 127:
+                if not last_space:
+                    do append(out, ' ')
+                    last_space = true
+                end
+            else:
+                do append(out, b)
+                last_space = false
+            end
+        else:
+            let mapped = ascii_letter_fallback(ch_s)
+            var repl = mapped
+            if count(mapped) == 1 and text.upper(ch_s) == ch_s and text.lower(ch_s) != ch_s:
+                repl = text.upper(mapped)
+            end
+            for rb in repl:
+                if rb == ' ':
+                    if not last_space:
+                        do append(out, ' ')
+                        last_space = true
+                    end
+                else:
+                    do append(out, rb)
+                    last_space = false
+                end
+            end
+        end
+    end
+    return freeze(out) |> text.trim()
+end
+
+func ascii_cut(raw: string, max_chars: int) -> string:
+    let clean = ascii_text(raw)
+    if max_chars <= 0: return "" end
+    if count(clean) <= max_chars: return clean end
+    if max_chars <= 3: return slice(clean, 0, max_chars) end
+    return concat(slice(clean, 0, max_chars - 3) |> text.trim_end(), "...")
+end
+
+-- Build a broadcast rundown slug (up to 4 punchy uppercase words, max 26 chars).
+func make_slug(headline: string) -> string:
+    let ascii = headline |> ascii_text() |> text.upper()
+    let out = new_buffer()
+    var words_added = 0
+    for w in text.words(ascii):
+        let token = new_buffer()
+        for c in w:
+            if (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-':
+                do append(token, c)
+            end
+        end
+        let clean_w = freeze(token)
+        check clean_w != "" else continue
+        if words_added == 0 and has(["THE", "A", "AN", "BREAKING", "URGENT", "ALERT", "UPDATE"], clean_w):
+            continue
+        end
+        let sep = 0
+        if buffer_length(out) > 0:
+            if buffer_length(out) + 1 + count(clean_w) > 26:
+                break
+            end
+            do append(out, ' ')
+        elif count(clean_w) > 26:
+            do extend(out, slice(clean_w, 0, 26))
+            words_added = words_added + 1
+            break
+        end
+        do extend(out, clean_w)
+        words_added = words_added + 1
+        if words_added >= 4:
+            break
+        end
+    end
+    let res = freeze(out)
+    if res == "":
+        return "UNTITLED WIRE"
+    end
+    return res
+end
+
+func has_any_keyword(haystack: string, words: array(string)) -> bool:
+    for kw in words:
+        if has(haystack, kw):
+            return true
+        end
+    end
+    return false
+end
+
+-- Classify incoming RSS/Atom/JSON feed items into newsroom desk categories.
+func classify_story(headline: string, body: string) -> Category:
+    let combined = concat(headline, " ", body) |> text.lower()
+    if has_any_keyword(combined, [
+        "urgent", "breaking", "emergency", "blizzard warning", "evacuat",
+        "outage", "power out", "fatal", "boil water", "warming shelter",
+        "curb ban", "flash flood", "derail", "amber alert"
+    ]):
+        return Urgent
+    end
+    if has_any_keyword(combined, [
+        "snow", "storm", "weather", "wind", "chill", "freeze", "frost",
+        "ice", "radar", "forecast", "squall", "nws", "plow", "blizzard",
+        "temperature", "rain", "flood"
+    ]):
+        return Weather
+    end
+    if has_any_keyword(combined, [
+        "council", "mayor", "school", "county", "vote", "bridge", "transit",
+        "budget", "court", "police", "patrol", "board", "city hall", "highway"
+    ]):
+        return Desk
+    end
+    return Wire
+end
+
+func source_short_label(src: Source) -> string = match src:
+    BuiltIn => "BUILT-IN STORM DESK"
+    FeedFile(path) => concat("FILE: ", path |> clean_line() |> ascii_cut(34))
+    LiveUrl(url) => concat("LIVE: ", url |> clean_line() |> ascii_cut(34))
+end
+
+func category_pill_name(cat: Category) -> string = match cat:
+    Urgent => "2:URGENT"
+    Weather => "3:WEATHER"
+    Desk => "DESK"
+    Wire => "WIRE"
+end
+
+func filter_pill_label(flt: Filter, pinned_only: bool, mode: InputMode) -> string:
+    match mode:
+        FilterEntry =>
+            return match flt:
+                Matching(q) => concat("FILTER: /", ascii_cut(q, 20), "_")
+                else => "FILTER: /_"
+            end
+        Browse => pass
+    end
+    if pinned_only:
+        return "4:PINNED"
+    end
+    return match flt:
+        All => "1:ALL"
+        Only(cat) => category_pill_name(cat)
+        Matching(q) when text.trim(q) == "" => "1:ALL"
+        Matching(q) => concat("/", q |> ascii_text() |> text.upper() |> ascii_cut(18))
+    end
+end
+
+func story_matches_query(story: WireStory, raw_query: string) -> bool:
+    let needle = raw_query |> text.trim() |> text.lower()
+    if needle == "":
+        return true
+    end
+    let hay = concat(
+        category_tag(story.category), " ",
+        story.slug, " ",
+        story.headline, " ",
+        story.summary, " ",
+        story.body, " ",
+        story.origin
+    ) |> text.lower()
+    return has(hay, needle)
+end
+
+func matches_filter(story: WireStory, flt: Filter, pinned_only: bool, pinned_ids: array(string)) -> bool:
+    if pinned_only and not has(pinned_ids, story.id):
+        return false
+    end
+    return match flt:
+        All => true
+        Only(want) => story.category == want
+        Matching(q) when text.trim(q) == "" => true
+        Matching(q) => story_matches_query(story, q)
+    end
+end
+
+func matching_indices(deck: WireDeck, flt: Filter, pinned_only: bool, pinned_ids: array(string)) -> array(int):
+    let out = new_array(int)
+    for idx, st in deck.stories:
+        if matches_filter(st, flt, pinned_only, pinned_ids):
+            do add(out, idx)
+        end
+    end
+    return out
+end
+
+func tally_deck(deck: WireDeck, pinned_ids: array(string)) -> DeckTally:
+    var n_urgent = 0
+    var n_weather = 0
+    var n_pinned = 0
+    for st in deck.stories:
+        match st.category:
+            Urgent => n_urgent = n_urgent + 1
+            Weather => n_weather = n_weather + 1
+            else => pass
+        end
+        if has(pinned_ids, st.id):
+            n_pinned = n_pinned + 1
+        end
+    end
+    return DeckTally(count(deck.stories), n_urgent, n_weather, n_pinned)
+end
+
+-- Ready-to-paste broadcast rundown line for X11 clipboard (`[URGENT] SLUG — summary`).
+func rundown_copy(story: WireStory) -> string:
+    let badge = category_badge(story.category)
+    let slug = story.slug |> clean_line()
+    let sum = story.summary |> clean_line()
+    return concat(badge, " ", slug, " \xe2\x80\x94 ", sum)
+end
+
+func format_summary_row(story: WireStory, is_pinned: bool) -> string:
+    let badge = category_badge(story.category) |> text.left(10)
+    let stamp = story.stamp |> ascii_cut(5) |> text.left(5)
+    let slug = story.slug |> ascii_cut(26) |> text.left(26)
+    var mark = ""
+    if is_pinned:
+        mark = "* "
+    end
+    let sum = story.summary |> clean_line() |> text.cut(68)
+    return concat(mark, badge, stamp, "  ", slug, "  ", sum)
+end
+
+func format_summary_table(deck: WireDeck, flt: Filter, pinned_only: bool, pinned_ids: array(string)) -> string:
+    let indices = matching_indices(deck, flt, pinned_only, pinned_ids)
+    let tally = tally_deck(deck, pinned_ids)
+    let out = new_buffer()
+    let title = deck.desk_title |> clean_line()
+    let src = deck.source_label |> clean_line()
+    do extend(
+        out,
+        title, "  (", count(indices), " of ", tally.total, " stories; ",
+        tally.urgent, " urgent, ", tally.weather, " weather)  [", src, "]\n"
+    )
+    do extend(out, text.repeat("-", 96), "\n")
+    if count(indices) == 0:
+        do extend(out, "(no matching wire stories)\n")
+        return freeze(out)
+    end
+    for idx in indices:
+        let st = get(deck.stories, idx)
+        do extend(out, format_summary_row(st, has(pinned_ids, st.id)), "\n")
+    end
+    return freeze(out)
+end

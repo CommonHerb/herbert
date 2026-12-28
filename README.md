@@ -59,13 +59,16 @@ that lowers `.walk` files to Herbert and compiles them through Herbert's one com
 It shares every Herbert type and `lib/*.herb` unit, and adds tagged sum types (`type`), exhaustive `match` with `when`
 guards, immutable `let` alongside mutable `var`, `= expr` and `= match` functions, `|>` pipelines, and `check ... else`
 guards. `./build/forge install` installs `walker` right beside `herbert` (and `./build/forge walker` builds `./build/walker`
-and runs its check suite); [examples/walker.md](examples/walker.md) walks through six `.walk` programs in `examples/walker/`.
+and `./build/wireboard` and runs their check suites); [examples/walker.md](examples/walker.md) walks through six `.walk`
+programs in `examples/walker/`, and [Wireboard](examples/wireboard.md) (`examples/wireboard/*.walk`) is a full desktop and
+terminal newsroom wire desk written in Walker.
 
 ## The programs here
 
 ```sh
 ./build/forge notes && ./build/notes ~/my-notes.txt
 ./build/forge rundown && ./build/rundown
+./build/forge wireboard && ./build/wireboard
 ./build/forge maze && ./build/maze
 ./build/forge first-steps && ./build/first-steps
 ./build/forge scope && ./build/scope
@@ -76,6 +79,10 @@ and runs its check suite); [examples/walker.md](examples/walker.md) walks throug
   its recovery and rescue copies beside the file it opens (`.herbert-notes-*/`, `herbert-rescue-*.txt`); the
   repository ignores those names in case you do not.
 - [Rundown](examples/rundown.md) lets a news producer plan a show, time the scripts, rehearse and take each row on air.
+- [Wireboard](examples/wireboard.md) is a newsroom wire and winter-storm desk written in [Walker](docs/WALKER.md): it reads
+  RSS, Atom and JSON feeds (or opens its built-in ten-story storm desk offline), filters by category or `/` search, stars
+  stories for the show, copies rundown slugs to the X11 clipboard, and prints terminal `--summary` tables or `--card` PNG
+  wire cards.
 - [Maze](examples/maze.md) is a small game played on an editable text map.
 - [First steps](examples/first_steps.md) is the first, smallest window: one character to move.
 - [Scope](examples/scope.md) is a window to leave open: this computer's name, how busy its processor is and

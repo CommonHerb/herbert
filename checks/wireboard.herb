@@ -1,0 +1,1273 @@
+-- wireboard_checks.herb: Standalone 100% pure-Herbert end-to-end verification
+-- suite for Wireboard (examples/wireboard/*.walk).
+--
+-- Verifies:
+--   1. Multi-file Walker compilation (`walker build examples/wireboard/wireboard.walk`)
+--      or pre-built `wireboard` binary execution.
+--   2. CLI modes: `--help`, `-h`, `--summary`, `--summary --urgent`, custom RSS 2.0,
+--      Atom 1.0, JSON Feed 1.1, valid 0-item feed, and clean refusal of empty files,
+--      malformed XML, malformed JSON, missing files, bad URLs, and invalid flags.
+--   3. 2D RGBA PNG summary card (`--card`): 8-byte PNG signature, `png.read` decode,
+--      exact `880x540` dimensions, and multi-region non-blank newsroom badge pixels.
+--   4. Headless `Xvfb` interactive X11 session (never touching `:0` or Wayland):
+--      window startup at `960x620`, non-blank `GetImage` pixels, `Space` show pinning,
+--      `Down` navigation + `C` X11 `CLIPBOARD` (`UTF8_STRING`) rundown copy round-trip,
+--      `2` Urgent filter pill, `4` Pinned filter pill, `/` live text filter + `Esc`
+--      filter clear without closing, `R` live feed reload preserving pinned story IDs,
+--      `ConfigureWindow` resize down to `640x400` adaptive layout, `P` PNG snapshot
+--      export, and clean `Q` exit with status 0.
+
+use canvas, child, files, folder, linux, png, program, text, x11
+
+record CheckCtx:
+    wireboard_bin: string
+    xvfb_bin: string
+    shots_dir: string
+    work_dir: string
+    passed: int
+    failed: int
+    child_runner: child.Child
+end
+
+record XHarness:
+    c: x11.X11
+    xtest_op: int
+    shift_code: int
+    ctrl_code: int
+    wm_protocols: int
+    wm_delete: int
+    atom_clipboard: int
+    atom_utf8: int
+    atom_prop: int
+    req_win: int
+    xvfb_pid: int
+    app_pid: int
+    app_win: int
+    display_num: string
+    status_buf: buffer
+    nap_buf: buffer
+    clock_buf: buffer
+    pipe_buf: buffer
+    got_buf: buffer
+    kids_buf: buffer
+    clip_notify: bool
+    clip_prop: int
+end
+
+func check_ok(ctx, label):
+    ctx.passed = ctx.passed + 1
+    do print("  [PASS] ", label)
+end
+
+func check_fail(ctx, label, detail):
+    ctx.failed = ctx.failed + 1
+    do stderr_write(concat("  [FAIL] ", label, ": ", detail, "\n"))
+end
+
+func require_cond(ctx, cond, label, detail):
+    if cond:
+        do check_ok(ctx, label)
+    else:
+        do check_fail(ctx, label, detail)
+    end
+end
+
+func high_cli_fd(fd):
+    if fd > 2: return fd end
+    let up = linux_syscall6(72, fd, 1030, 3, 0, 0, 0)
+    do linux.close(fd)
+    return up
+end
+
+func point_cli_fd(path, flags, number):
+    let fd = linux.open(path, flags, 384)
+    if linux.is_error(fd): return false end
+    if fd != number:
+        do linux_syscall6(33, fd, number, 0, 0, 0, 0)
+        do linux.close(fd)
+    end
+    return true
+end
+
+-- Run `wireboard` CLI synchronously inside `ctx.work_dir` with a clean
+-- DISPLAY-free environment (never touching `:0` or Wayland) and return `(exit_code, stdout, stderr)`.
+func run_cli(ctx, args):
+    let out_name = "cli.stdout"
+    let err_name = "cli.stderr"
+    let out_path = concat(ctx.work_dir, "/", out_name)
+    let err_path = concat(ctx.work_dir, "/", err_name)
+    let argv = child.new_arguments(count(args) + 1)
+    do child.put_argument(argv, 0, linux.cstring(ctx.wireboard_bin))
+    for i, a in args:
+        do child.put_argument(argv, i + 1, linux.cstring(a))
+    end
+    let envp = child.new_arguments(3)
+    do child.put_argument(envp, 0, linux.cstring(concat("HOME=", ctx.work_dir)))
+    do child.put_argument(envp, 1, linux.cstring(concat("TMPDIR=", ctx.work_dir)))
+    do child.put_argument(envp, 2, linux.cstring("PATH=/usr/bin:/bin"))
+
+    let c = ctx.child_runner
+    if linux.is_error(linux_syscall6(293, buffer_address(c.pipe), 524288, 0, 0, 0, 0)):
+        return (-104, "", "")
+    end
+    let reader = high_cli_fd(linux.u32(c.pipe, 0))
+    let writer = high_cli_fd(linux.u32(c.pipe, 4))
+    let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux.is_error(pid):
+        do linux.close(reader)
+        do linux.close(writer)
+        return (-104, "", "")
+    end
+    let folder_b = linux.cstring(ctx.work_dir)
+    let path_b = linux.cstring(ctx.wireboard_bin)
+    let out_b = linux.cstring(out_name)
+    let err_b = linux.cstring(err_name)
+    if pid == 0:
+        do buffer_set(c.pipe, 0, 3)
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+        let ready = linux_syscall6(110, 0, 0, 0, 0, 0, 0) == me
+        if ready: ready = not linux.is_error(linux_syscall6(80, buffer_address(folder_b), 0, 0, 0, 0, 0)) end
+        if ready: ready = point_cli_fd(c.null, 0, 0) end
+        if ready: ready = point_cli_fd(out_b, 577, 1) end
+        if ready: ready = point_cli_fd(err_b, 577, 2) end
+        if ready:
+            do linux_syscall6(160, 4, buffer_address(c.core), 0, 0, 0, 0)
+            do linux_syscall6(37, linux.timeout(30), 0, 0, 0, 0, 0)
+            do linux_syscall6(59, buffer_address(path_b), buffer_address(argv), buffer_address(envp), 0, 0, 0)
+            do buffer_set(c.pipe, 0, 2)
+        end
+        do linux_syscall6(1, writer, buffer_address(c.pipe), 1, 0, 0, 0)
+        do process_exit(127)
+    end
+    do linux.close(writer)
+    let told = linux_syscall6(0, reader, buffer_address(c.pipe), 1, 0, 0, 0)
+    while told == -4:
+        told = linux_syscall6(0, reader, buffer_address(c.pipe), 1, 0, 0, 0)
+    end
+    do linux.close(reader)
+    let w = linux_syscall6(61, pid, buffer_address(c.status), 0, buffer_address(c.usage), 0, 0)
+    while w == -4:
+        w = linux_syscall6(61, pid, buffer_address(c.status), 0, buffer_address(c.usage), 0, 0)
+    end
+    let out_s = ""
+    let err_s = ""
+    if files.there(out_path): out_s = files.read(out_path) end
+    if files.there(err_path): err_s = files.read(err_path) end
+    if linux.is_error(w) or told == 1:
+        return (-104, out_s, err_s)
+    end
+    let st = linux.u32(c.status, 0)
+    if (st & 127) != 0:
+        return (-101, out_s, err_s)
+    end
+    return (((st >> 8) & 255), out_s, err_s)
+end
+
+-- Count pixels in a rectangle of a `canvas.Canvas` that differ from `bg_rgba`.
+func count_non_bg(pic, x0, y0, w, h, bg_rgba):
+    let hits = 0
+    for y in y0 until min(pic.height, y0 + h):
+        for x in x0 until min(pic.width, x0 + w):
+            if canvas.at(pic, x, y) != bg_rgba:
+                hits = hits + 1
+            end
+        end
+    end
+    return hits
+end
+
+-- Count pixels matching an exact `target_rgba` inside a rectangle of `pic`.
+func count_exact_rgba(pic, x0, y0, w, h, target_rgba):
+    let hits = 0
+    for y in y0 until min(pic.height, y0 + h):
+        for x in x0 until min(pic.width, x0 + w):
+            if canvas.at(pic, x, y) == target_rgba:
+                hits = hits + 1
+            end
+        end
+    end
+    return hits
+end
+
+-- ---------------------------------------------------------------------------
+-- Part 1: CLI, Feed Formats (RSS / Atom / JSON), Refusals, & PNG Card Checks
+-- ---------------------------------------------------------------------------
+
+func run_cli_and_png_checks(ctx):
+    -- 1. --help and -h
+    let h1 = run_cli(ctx, ["--help"])
+    do require_cond(
+        ctx,
+        h1.0 == 0 and h1.2 == "" and has(h1.1, "wireboard:") and has(h1.1, "--summary") and has(h1.1, "--card"),
+        "--help prints usage cleanly and exits 0",
+        concat("status=", h1.0, " stderr=", text.quoted(h1.2))
+    )
+    let h2 = run_cli(ctx, ["-h"])
+    do require_cond(ctx, h2.0 == 0 and h2.1 == h1.1, "-h matches --help and exits 0", concat("status=", h2.0))
+
+    -- 2. Built-in --summary & --summary --urgent
+    let s_all = run_cli(ctx, ["--summary"])
+    do require_cond(
+        ctx,
+        s_all.0 == 0 and has(s_all.1, "10 of 10 stories") and has(s_all.1, "DOWNTOWN PLOW OPERATIONS") and has(s_all.1, "[URGENT]") and has(s_all.1, "[WEATHER]") and has(s_all.1, "[DESK]") and has(s_all.1, "[WIRE]"),
+        "--summary prints built-in 10-story storm & wire table",
+        concat("status=", s_all.0, " out=", text.quoted(s_all.1))
+    )
+
+    let s_urg = run_cli(ctx, ["--summary", "--urgent"])
+    do require_cond(
+        ctx,
+        s_urg.0 == 0 and has(s_urg.1, "3 of 10 stories") and has(s_urg.1, "DOWNTOWN PLOW OPERATIONS") and not has(s_urg.1, "[WEATHER]") and not has(s_urg.1, "[DESK]") and not has(s_urg.1, "[WIRE]"),
+        "--summary --urgent filters strictly to 3 URGENT stories",
+        concat("status=", s_urg.0, " out=", text.quoted(s_urg.1))
+    )
+
+    -- 3. Custom RSS 2.0 XML feed
+    let rss_path = concat(ctx.work_dir, "/sample_rss.xml")
+    do files.save(rss_path, concat(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<rss version=\"2.0\"><channel>\n",
+        "  <title>Channel 7 Storm Wire</title>\n",
+        "  <item>\n",
+        "    <title>Breaking: Harbor bridge closed for ice</title>\n",
+        "    <link>https://ch7.example/bridge-ice</link>\n",
+        "    <description><![CDATA[<p><b>State Police</b> closed all harbor lanes due to sheet ice.</p>]]></description>\n",
+        "    <pubDate>Mon, 28 Dec 2026 22:15:00 +0000</pubDate>\n",
+        "  </item>\n",
+        "  <item>\n",
+        "    <title>Lake snow band shifts south toward valley</title>\n",
+        "    <link>https://ch7.example/snow-band</link>\n",
+        "    <description>Radar shows 2 inches per hour through midnight.</description>\n",
+        "    <pubDate>Mon, 28 Dec 2026 21:45:00 +0000</pubDate>\n",
+        "  </item>\n",
+        "</channel></rss>\n"
+    ))
+    let s_rss = run_cli(ctx, ["--summary", "--file", rss_path])
+    do require_cond(
+        ctx,
+        s_rss.0 == 0 and has(s_rss.1, "CHANNEL 7 STORM WIRE") and has(s_rss.1, "[URGENT]") and has(s_rss.1, "[WEATHER]") and has(s_rss.1, "State Police closed all harbor lanes") and not has(s_rss.1, "<b>"),
+        "--summary parses RSS 2.0 XML, strips HTML tags, and classifies categories",
+        concat("status=", s_rss.0, " out=", text.quoted(s_rss.1))
+    )
+
+    -- 4. Custom Atom 1.0 XML feed
+    let atom_path = concat(ctx.work_dir, "/sample_atom.xml")
+    do files.save(atom_path, concat(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
+        "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n",
+        "  <title>Metro Transit Atom</title>\n",
+        "  <entry>\n",
+        "    <title>City council approves transit overtime budget</title>\n",
+        "    <link rel=\"alternate\" href=\"https://metro.example/budget-1\"/>\n",
+        "    <updated>2026-12-28T20:10:00Z</updated>\n",
+        "    <summary>Overtime mechanics funded through March.</summary>\n",
+        "  </entry>\n",
+        "</feed>\n"
+    ))
+    let s_atom = run_cli(ctx, ["--summary", "--file", atom_path])
+    do require_cond(
+        ctx,
+        s_atom.0 == 0 and has(s_atom.1, "METRO TRANSIT ATOM") and has(s_atom.1, "[DESK]") and has(s_atom.1, "CITY COUNCIL APPROVES"),
+        "--summary parses Atom 1.0 XML feed cleanly",
+        concat("status=", s_atom.0, " out=", text.quoted(s_atom.1))
+    )
+
+    -- 5. Custom JSON Feed 1.1 (including missing title + null date + smart quotes)
+    let jf_path = concat(ctx.work_dir, "/sample_feed.json")
+    do files.save(jf_path, concat(
+        "{\n",
+        "  \"version\": \"https://jsonfeed.org/version/1.1\",\n",
+        "  \"title\": \"Evening Wire JSON\",\n",
+        "  \"items\": [\n",
+        "    {\"id\": \"1\", \"url\": \"https://wire.example/1\", \"title\": \"Urgent boil water notice in Eastside\", \"content_text\": \"Main break on 4th \\u2014 crews on site.\", \"date_published\": \"2026-12-28T23:00:00Z\"},\n",
+        "    {\"id\": \"2\", \"url\": \"https://wire.example/2\", \"content_text\": \"Snow plows clear county hospital hill.\", \"date_published\": null}\n",
+        "  ]\n",
+        "}\n"
+    ))
+    let s_jf = run_cli(ctx, ["--summary", "--file", jf_path])
+    do require_cond(
+        ctx,
+        s_jf.0 == 0 and has(s_jf.1, "EVENING WIRE JSON") and has(s_jf.1, "BOIL WATER NOTICE IN") and has(s_jf.1, "--:--") and has(s_jf.1, "SNOW PLOWS CLEAR COUNTY"),
+        "--summary parses JSON Feed 1.1 including titleless and timeless items",
+        concat("status=", s_jf.0, " out=", text.quoted(s_jf.1))
+    )
+
+    -- 6. Valid 0-item JSON Feed (no out-of-bounds indexing)
+    let empty_items_path = concat(ctx.work_dir, "/zero_items.json")
+    let zero_card_path = concat(ctx.work_dir, "/zero_card.png")
+    do files.save(empty_items_path, "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Quiet Wire\",\"items\":[]}\n")
+    let s_zero = run_cli(ctx, ["--summary", "--file", empty_items_path])
+    let c_zero = run_cli(ctx, ["--card", zero_card_path, "--file", empty_items_path])
+    do require_cond(
+        ctx,
+        s_zero.0 == 0 and has(s_zero.1, "no matching wire stories") and c_zero.0 == 0 and files.there(zero_card_path),
+        "0-item feed succeeds cleanly in both --summary and --card",
+        concat("sum_rc=", s_zero.0, " card_rc=", c_zero.0)
+    )
+
+    -- 7. Refusals: empty file, truncated XML, malformed JSON, missing file, bad flags
+    let empty_file = concat(ctx.work_dir, "/empty.xml")
+    do files.save(empty_file, "   \n")
+    let r_empty = run_cli(ctx, ["--summary", "--file", empty_file])
+    do require_cond(ctx, r_empty.0 != 0 and has(r_empty.2, "empty"), "empty feed file is refused cleanly", concat("rc=", r_empty.0, " err=", text.quoted(r_empty.2)))
+
+    let bad_xml = concat(ctx.work_dir, "/broken.xml")
+    do files.save(bad_xml, "<rss><channel><item><title>Truncated wire")
+    let r_bxml = run_cli(ctx, ["--summary", "--file", bad_xml])
+    do require_cond(ctx, r_bxml.0 != 0 and has(r_bxml.2, "cannot read"), "truncated/malformed XML feed is refused cleanly", concat("rc=", r_bxml.0, " err=", text.quoted(r_bxml.2)))
+
+    let bad_json = concat(ctx.work_dir, "/broken.json")
+    do files.save(bad_json, "{\"title\": \"No items array\"}")
+    let r_bjson = run_cli(ctx, ["--summary", "--file", bad_json])
+    do require_cond(ctx, r_bjson.0 != 0 and has(r_bjson.2, "items"), "JSON without items array is refused cleanly", concat("rc=", r_bjson.0, " err=", text.quoted(r_bjson.2)))
+
+    let r_missing = run_cli(ctx, ["--summary", "--file", concat(ctx.work_dir, "/does_not_exist.xml")])
+    do require_cond(ctx, r_missing.0 != 0 and has(r_missing.2, "no such file"), "missing feed file is refused cleanly", concat("rc=", r_missing.0))
+
+    let r_conflict = run_cli(ctx, ["--summary", "--file", rss_path, "--url", "https://example.com/feed.xml"])
+    do require_cond(ctx, r_conflict.0 != 0 and has(r_conflict.2, "not both"), "simultaneous --file and --url is refused cleanly", concat("rc=", r_conflict.0))
+
+    let r_bad_url = run_cli(ctx, ["--summary", "--url", "ftp://example.com/feed.xml"])
+    do require_cond(ctx, r_bad_url.0 != 0 and has(r_bad_url.2, "https://"), "non-HTTP(S) URL scheme is refused cleanly", concat("rc=", r_bad_url.0))
+
+    let r_no_disp = run_cli(ctx, new_array(string))
+    do require_cond(ctx, r_no_disp.0 != 0 and has(r_no_disp.2, "DISPLAY"), "desktop mode without DISPLAY fails cleanly without crashing", concat("rc=", r_no_disp.0, " err=", text.quoted(r_no_disp.2)))
+
+    -- 8. --card PNG output verification (header signature + full decode + pixel checks)
+    let card_path = concat(ctx.work_dir, "/cli_card.png")
+    let r_card = run_cli(ctx, ["--card", card_path])
+    let raw_png = ""
+    if files.there(card_path): raw_png = files.read(card_path) end
+    let sig_ok = text.begins(raw_png, "\x89PNG\x0d\n\x1a\n")
+    let dec = png.read(card_path)
+    let pic = dec.0
+    let bg = canvas.rgb(15, 19, 25)
+    let head_ink = count_non_bg(pic, 20, 12, 420, 50, canvas.rgb(24, 30, 40))
+    let body_ink = count_non_bg(pic, 20, 90, 820, 400, bg)
+    let urgent_red = count_exact_rgba(pic, 20, 90, 120, 220, canvas.rgb(196, 36, 44))
+    let wx_blue = count_exact_rgba(pic, 20, 90, 120, 320, canvas.rgb(22, 108, 158))
+    do require_cond(
+        ctx,
+        r_card.0 == 0 and sig_ok and dec.1 == "" and pic.width == 880 and pic.height == 540 and head_ink > 500 and body_ink > 20000 and urgent_red > 300 and wx_blue > 200,
+        "--card writes valid 880x540 RGBA PNG with masthead, URGENT, and WEATHER badge pixels",
+        concat("rc=", r_card.0, " sig=", sig_ok, " why=", dec.1, " w=", pic.width, " h=", pic.height, " head=", head_ink, " body=", body_ink, " red=", urgent_red, " wx=", wx_blue)
+    )
+end
+
+-- ---------------------------------------------------------------------------
+-- Part 2: Headless Xvfb Interactive X11 Desktop Window Verification
+-- ---------------------------------------------------------------------------
+
+func xh_now(xh): return linux.clock_ms(xh.clock_buf) end
+
+func xh_sleep(xh, ms):
+    do linux.put64(xh.nap_buf, 0, floor(ms / 1000))
+    do linux.put64(xh.nap_buf, 8, (ms % 1000) * 1000000)
+    do linux.sleep(xh.nap_buf)
+end
+
+func xh_spawn_in(xh, cwd_path, bin_path, argv, envp, log_path, death_sig, keep_fd):
+    let parent_pid = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux.is_error(pid):
+        return -1
+    end
+    if pid == 0:
+        do linux_syscall6(157, 1, death_sig, 0, 0, 0, 0)
+        if linux_syscall6(110, 0, 0, 0, 0, 0, 0) != parent_pid:
+            do process_exit(127)
+        end
+        if cwd_path != "":
+            if linux.is_error(linux_syscall6(80, buffer_address(linux.cstring(cwd_path)), 0, 0, 0, 0, 0)):
+                do process_exit(126)
+            end
+        end
+        let core = linux.bytes(16)
+        do linux.put64(core, 0, 1)
+        do linux.put64(core, 8, 1)
+        do linux_syscall6(160, 4, buffer_address(core), 0, 0, 0, 0)
+        let null_fd = linux.open(linux.cstring("/dev/null"), 0, 0)
+        let log_fd = linux.open(linux.cstring(log_path), 1089, 384)
+        if not linux.is_error(null_fd) and not linux.is_error(log_fd):
+            do linux_syscall6(33, null_fd, 0, 0, 0, 0, 0)
+            do linux_syscall6(33, log_fd, 1, 0, 0, 0, 0)
+            do linux_syscall6(33, log_fd, 2, 0, 0, 0, 0)
+            do linux.close(null_fd)
+            do linux.close(log_fd)
+            if keep_fd == -1:
+                do linux_syscall6(436, 3, 4294967295, 0, 0, 0, 0)
+            else:
+                if keep_fd > 3: do linux_syscall6(436, 3, keep_fd - 1, 0, 0, 0, 0) end
+                do linux_syscall6(436, keep_fd + 1, 4294967295, 0, 0, 0, 0)
+            end
+            do linux_syscall6(59, buffer_address(linux.cstring(bin_path)), buffer_address(argv), buffer_address(envp), 0, 0, 0)
+        end
+        do process_exit(127)
+    end
+    return pid
+end
+
+func xh_spawn(xh, bin_path, argv, envp, log_path, death_sig, keep_fd):
+    return xh_spawn_in(xh, "", bin_path, argv, envp, log_path, death_sig, keep_fd)
+end
+
+func xh_check_pid(xh, pid):
+    if pid <= 0:
+        return (1, 0)
+    end
+    let w = linux_syscall6(61, pid, buffer_address(xh.status_buf), 1, 0, 0, 0)
+    while w == -4:
+        w = linux_syscall6(61, pid, buffer_address(xh.status_buf), 1, 0, 0, 0)
+    end
+    if w == 0:
+        return (0, 0)
+    end
+    if linux.is_error(w):
+        return (2, -w)
+    end
+    let st = linux.u32(xh.status_buf, 0)
+    if (st & 127) != 0:
+        return (2, st & 127)
+    end
+    return (1, (st >> 8) & 255)
+end
+
+func xh_stop_pid(xh, pid, sig):
+    if pid >= 2 and pid <= 4194304:
+        do linux_syscall6(62, pid, sig, 0, 0, 0, 0)
+        let w = linux_syscall6(61, pid, buffer_address(xh.status_buf), 0, 0, 0, 0)
+        while w == -4:
+            w = linux_syscall6(61, pid, buffer_address(xh.status_buf), 0, 0, 0, 0)
+        end
+    end
+end
+
+func xh_start_xvfb(ctx, xh):
+    if linux.is_error(linux_syscall6(293, buffer_address(xh.pipe_buf), 0, 0, 0, 0, 0)):
+        return false
+    end
+    let reader = linux.u32(xh.pipe_buf, 0)
+    let writer = linux.u32(xh.pipe_buf, 4)
+    do linux_syscall6(72, reader, 2, 1, 0, 0, 0)
+
+    let argv = child.new_arguments(8)
+    do child.put_argument(argv, 0, linux.cstring(ctx.xvfb_bin))
+    do child.put_argument(argv, 1, linux.cstring("-displayfd"))
+    do child.put_argument(argv, 2, linux.cstring(concat(writer)))
+    do child.put_argument(argv, 3, linux.cstring("-screen"))
+    do child.put_argument(argv, 4, linux.cstring("0"))
+    do child.put_argument(argv, 5, linux.cstring("1280x1024x24"))
+    do child.put_argument(argv, 6, linux.cstring("-nolisten"))
+    do child.put_argument(argv, 7, linux.cstring("tcp"))
+
+    let envp = child.new_arguments(1)
+    do child.put_argument(envp, 0, linux.cstring("PATH=/usr/bin:/bin"))
+
+    let pid = xh_spawn(xh, ctx.xvfb_bin, argv, envp, concat(ctx.work_dir, "/xvfb.log"), 15, writer)
+    do linux.close(writer)
+    if pid < 2:
+        do linux.close(reader)
+        return false
+    end
+    xh.xvfb_pid = pid
+
+    let used = 0
+    let started = xh_now(xh)
+    while used == 0 or buffer_get(xh.got_buf, used - 1) != 10:
+        let left = 15000 - (xh_now(xh) - started)
+        if left <= 0 or used >= 16:
+            do linux.close(reader)
+            return false
+        end
+        let ready = linux.poll(reader, xh.pipe_buf, 1, left)
+        if ready != 0 and ready != -4:
+            let r = linux.read(reader, xh.got_buf, used, 16 - used)
+            if r == 0 or (linux.is_error(r) and r != -4):
+                do linux.close(reader)
+                return false
+            end
+            if not linux.is_error(r):
+                used = used + r
+            end
+        end
+    end
+    do linux.close(reader)
+    let parsed = text.read_whole_at(xh.got_buf, 0, used - 1)
+    if not parsed.0 or parsed.2 != used - 1:
+        return false
+    end
+    xh.display_num = text.of(xh.got_buf, 0, used - 1)
+    return true
+end
+
+func xh_connect(ctx, xh):
+    let idle = x11.Clip(false, false, 0, 0, 0, 0, 0, 0, 0, 0, new_buffer(), 0, new_buffer(), 0, false, 0, false, 0, 0, 0, 0, 0, 0, new_buffer(), 0, 0, false)
+    -- 4 MiB replies buffer so full-window 960x620 GetImage fits in one X11 reply!
+    let c = x11.X11(
+        x11.State(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, false, false, 0, 0, 0, false, idle, false),
+        linux.bytes(131072),
+        linux.bytes(4194304),
+        linux.bytes(8),
+        linux.bytes(16),
+        linux.bytes(256),
+        linux.bytes(1024),
+        linux.bytes(1024),
+        linux.bytes(4096)
+    )
+    let fake_env = linux.cstring(concat("HOME=", ctx.work_dir, "/xhome"))
+    c.state.fd = x11.connect(xh.display_num, c.poll, c.clock)
+    do x11.setup(c, fake_env, xh.display_num)
+    do x11.keyboard(c)
+    xh.c = c
+
+    -- Create an unmapped requestor window on our harness connection for clipboard tests
+    xh.req_win = (c.state.id_base | 5)
+    let p = x11.request(c, 1, 24, 32)
+    do linux.put32(c.requests, p + 4, xh.req_win)
+    do linux.put32(c.requests, p + 8, c.state.root)
+    do linux.put16(c.requests, p + 16, 16)
+    do linux.put16(c.requests, p + 18, 16)
+    do linux.put16(c.requests, p + 22, 1)
+    do linux.put32(c.requests, p + 24, c.state.visual)
+    do x11.flush(c)
+end
+
+func xh_handle_event(xh):
+    let r = xh.c.replies
+    let kind = buffer_get(r, 0) & 127
+    if kind == 31 and linux.u32(r, 8) == xh.req_win:
+        xh.clip_notify = true
+        xh.clip_prop = linux.u32(r, 20)
+    end
+end
+
+func xh_reply(xh):
+    let c = xh.c
+    do x11.flush(c)
+    let want = c.state.sequence
+    while true:
+        if linux.read_exact(c.state.fd, c.replies, 0, 32, c.poll, c.clock) != 0:
+            return (false, 0)
+        end
+        let kind = buffer_get(c.replies, 0)
+        if kind == 1:
+            if linux.u16(c.replies, 2) != want:
+                return (false, 0)
+            end
+            let extra = linux.u32(c.replies, 4) * 4
+            if extra > buffer_length(c.replies) - 32:
+                return (false, 0)
+            end
+            if linux.read_exact(c.state.fd, c.replies, 32, extra, c.poll, c.clock) != 0:
+                return (false, 0)
+            end
+            return (true, extra)
+        end
+        if kind == 0:
+            return (false, buffer_get(c.replies, 1))
+        end
+        do xh_handle_event(xh)
+    end
+end
+
+func xh_drain_events(xh):
+    let c = xh.c
+    let ready = linux.poll(c.state.fd, c.poll, 1, 0)
+    while ready != 0 and ready != -4:
+        if linux.read_exact(c.state.fd, c.replies, 0, 32, c.poll, c.clock) != 0:
+            return
+        end
+        let kind = buffer_get(c.replies, 0)
+        if kind > 1:
+            do xh_handle_event(xh)
+        end
+        ready = linux.poll(c.state.fd, c.poll, 1, 0)
+    end
+end
+
+func xh_sync(xh):
+    do x11.request(xh.c, 43, 0, 4)
+    return xh_reply(xh).0
+end
+
+func xh_atom(xh, name):
+    let c = xh.c
+    let p = x11.request(c, 16, 0, 8 + x11.pad(count(name)))
+    do linux.put16(c.requests, p + 4, count(name))
+    do linux.put_text(c.requests, p + 8, name)
+    let r = xh_reply(xh)
+    if not r.0: return 0 end
+    return linux.u32(c.replies, 8)
+end
+
+func xh_extension(xh, name):
+    let c = xh.c
+    let p = x11.request(c, 98, 0, 8 + x11.pad(count(name)))
+    do linux.put16(c.requests, p + 4, count(name))
+    do linux.put_text(c.requests, p + 8, name)
+    let r = xh_reply(xh)
+    if not r.0 or buffer_get(c.replies, 8) == 0: return 0 end
+    return buffer_get(c.replies, 9)
+end
+
+func xh_find_key(xh, sym):
+    let c = xh.c
+    for code in c.state.min_keycode until c.state.max_keycode + 1:
+        if linux.u32(c.keymap, code * 4) == sym:
+            return (code, false)
+        end
+    end
+    for code in c.state.min_keycode until c.state.max_keycode + 1:
+        if linux.u32(c.shifted, code * 4) == sym:
+            return (code, true)
+        end
+    end
+    return (0, false)
+end
+
+func xh_xtest_key(xh, code, down):
+    let c = xh.c
+    let p = x11.request(c, xh.xtest_op, 2, 36)
+    let ev_type = 3
+    if down: ev_type = 2 end
+    do buffer_set(c.requests, p + 4, ev_type)
+    do buffer_set(c.requests, p + 5, code)
+end
+
+func xh_press(xh, sym, with_ctrl):
+    let k = xh_find_key(xh, sym)
+    if k.0 == 0: return end
+    if with_ctrl: do xh_xtest_key(xh, xh.ctrl_code, true) end
+    if k.1: do xh_xtest_key(xh, xh.shift_code, true) end
+    do xh_xtest_key(xh, k.0, true)
+    do xh_xtest_key(xh, k.0, false)
+    if k.1: do xh_xtest_key(xh, xh.shift_code, false) end
+    if with_ctrl: do xh_xtest_key(xh, xh.ctrl_code, false) end
+    do xh_sync(xh)
+end
+
+func xh_type_text(xh, s):
+    for ch in s:
+        do xh_press(xh, ch, false)
+    end
+end
+
+func xh_click(xh, x, y):
+    let c = xh.c
+    -- XTEST motion (type 6) relative to root
+    let m = x11.request(c, xh.xtest_op, 2, 36)
+    do buffer_set(c.requests, m + 4, 6)
+    do linux.put32(c.requests, m + 12, c.state.root)
+    do linux.put16(c.requests, m + 24, x)
+    do linux.put16(c.requests, m + 26, y)
+    -- Button 1 press (type 4, button 1) + release (type 5, button 1)
+    let dn = x11.request(c, xh.xtest_op, 2, 36)
+    do buffer_set(c.requests, dn + 4, 4)
+    do buffer_set(c.requests, dn + 5, 1)
+    let up = x11.request(c, xh.xtest_op, 2, 36)
+    do buffer_set(c.requests, up + 4, 5)
+    do buffer_set(c.requests, up + 5, 1)
+    do xh_sync(xh)
+end
+
+func xh_find_mapped_window(xh):
+    let c = xh.c
+    let p = x11.request(c, 15, 0, 8)
+    do linux.put32(c.requests, p + 4, c.state.root)
+    let r = xh_reply(xh)
+    if not r.0: return 0 end
+    let n = linux.u16(c.replies, 16)
+    if n > 64 or r.1 < n * 4: return 0 end
+    do linux.copy(xh.kids_buf, 0, c.replies, 32, n * 4)
+    for i in 0 until n:
+        let w = linux.u32(xh.kids_buf, i * 4)
+        if w != xh.req_win:
+            let q = x11.request(c, 3, 0, 8)
+            do linux.put32(c.requests, q + 4, w)
+            let a = xh_reply(xh)
+            if a.0 and buffer_get(c.replies, 26) == 2:
+                return w
+            end
+        end
+    end
+    return 0
+end
+
+func xh_focus(xh, w):
+    let c = xh.c
+    let p = x11.request(c, 42, 1, 12)
+    do linux.put32(c.requests, p + 4, w)
+    return xh_sync(xh)
+end
+
+func xh_geometry(xh, w):
+    let c = xh.c
+    let p = x11.request(c, 14, 0, 8)
+    do linux.put32(c.requests, p + 4, w)
+    let r = xh_reply(xh)
+    if not r.0: return (false, 0, 0) end
+    return (true, linux.u16(c.replies, 16), linux.u16(c.replies, 18))
+end
+
+func xh_resize(xh, w, new_w, new_h):
+    let c = xh.c
+    let p = x11.request(c, 12, 0, 20)
+    do linux.put32(c.requests, p + 4, w)
+    do linux.put16(c.requests, p + 8, 12)
+    do linux.put32(c.requests, p + 12, new_w)
+    do linux.put32(c.requests, p + 16, new_h)
+    return xh_sync(xh)
+end
+
+-- Capture a rectangle `(x, y, w, h)` from `xh.app_win` via X11 `GetImage` into a `canvas.Canvas`.
+func xh_capture(xh, x, y, w, h):
+    let c = xh.c
+    let p = x11.request(c, 73, 2, 20)
+    do linux.put32(c.requests, p + 4, xh.app_win)
+    do linux.put16(c.requests, p + 8, x)
+    do linux.put16(c.requests, p + 10, y)
+    do linux.put16(c.requests, p + 12, w)
+    do linux.put16(c.requests, p + 14, h)
+    do linux.put32(c.requests, p + 16, 4294967295)
+    let r = xh_reply(xh)
+    if not r.0 or r.1 != w * h * 4 or buffer_get(c.replies, 1) != 24:
+        return (false, canvas.new(1, 1, 0))
+    end
+    let raw = linux.bytes(w * h * 4)
+    do linux.copy(raw, 0, c.replies, 32, w * h * 4)
+    return (true, canvas.from_x11(raw, w, h))
+end
+
+-- Ask the current X11 `CLIPBOARD` owner (Wireboard!) for `UTF8_STRING` and read back the bytes.
+func xh_read_clipboard(xh):
+    let c = xh.c
+    xh.clip_notify = false
+    xh.clip_prop = 0
+    -- DeleteProperty first
+    let d = x11.request(c, 19, 0, 12)
+    do linux.put32(c.requests, d + 4, xh.req_win)
+    do linux.put32(c.requests, d + 8, xh.atom_prop)
+    -- ConvertSelection (CurrentTime = 0)
+    let p = x11.request(c, 24, 0, 24)
+    do linux.put32(c.requests, p + 4, xh.req_win)
+    do linux.put32(c.requests, p + 8, xh.atom_clipboard)
+    do linux.put32(c.requests, p + 12, xh.atom_utf8)
+    do linux.put32(c.requests, p + 16, xh.atom_prop)
+    do linux.put32(c.requests, p + 20, 0)
+    do x11.flush(c)
+
+    let started = xh_now(xh)
+    while not xh.clip_notify and xh_now(xh) - started < 3000:
+        do xh_drain_events(xh)
+        if not xh.clip_notify:
+            do xh_sleep(xh, 15)
+        end
+    end
+    if not xh.clip_notify or xh.clip_prop == 0:
+        return (false, "")
+    end
+    -- GetProperty
+    let gp = x11.request(c, 20, 1, 24)
+    do linux.put32(c.requests, gp + 4, xh.req_win)
+    do linux.put32(c.requests, gp + 8, xh.atom_prop)
+    do linux.put32(c.requests, gp + 20, 16376)
+    let r = xh_reply(xh)
+    if not r.0 or buffer_get(c.replies, 1) != 8:
+        return (false, "")
+    end
+    let n = linux.u32(c.replies, 16)
+    if n > r.1:
+        return (false, "")
+    end
+    return (true, text.of(c.replies, 32, 32 + n))
+end
+
+func wait_for_rgba(xh, x, y, w, h, target_rgba, min_hits, limit_ms):
+    let started = xh_now(xh)
+    while xh_now(xh) - started < limit_ms:
+        if xh_check_pid(xh, xh.app_pid).0 != 0:
+            return 0
+        end
+        let cap = xh_capture(xh, x, y, w, h)
+        if cap.0:
+            let hits = count_exact_rgba(cap.1, 0, 0, w, h, target_rgba)
+            if hits >= min_hits:
+                return hits
+            end
+        end
+        do xh_sleep(xh, 20)
+    end
+    return 0
+end
+
+func run_xvfb_checks(ctx):
+    if not files.there(ctx.xvfb_bin):
+        do check_fail(ctx, "Xvfb binary present", concat("missing ", ctx.xvfb_bin))
+        return
+    end
+    do files.make_folder(concat(ctx.work_dir, "/xhome"))
+    do files.make_folder(concat(ctx.work_dir, "/xdesk"))
+
+    let live_feed_path = concat(ctx.work_dir, "/xdesk/live.xml")
+    do files.save(live_feed_path, concat(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<rss version=\"2.0\"><channel>\n",
+        "  <title>Storm Desk Live</title>\n",
+        "  <item>\n",
+        "    <title>Urgent downtown plow operations under way</title>\n",
+        "    <link>https://storm.example/item-1</link>\n",
+        "    <description>Metro DOT deploys 140 heavy tandem plows across snow arteries.</description>\n",
+        "    <pubDate>Mon, 28 Dec 2026 23:02:00 +0000</pubDate>\n",
+        "  </item>\n",
+        "  <item>\n",
+        "    <title>Lakefront snow squall warning posted</title>\n",
+        "    <link>https://storm.example/item-2</link>\n",
+        "    <description>Visibility dropping below quarter mile on the beltway.</description>\n",
+        "    <pubDate>Mon, 28 Dec 2026 22:50:00 +0000</pubDate>\n",
+        "  </item>\n",
+        "  <item>\n",
+        "    <title>County schools close Tuesday for freeze</title>\n",
+        "    <link>https://storm.example/item-3</link>\n",
+        "    <description>Fourteen districts cancel classes ahead of sub-zero wind chill.</description>\n",
+        "    <pubDate>Mon, 28 Dec 2026 22:30:00 +0000</pubDate>\n",
+        "  </item>\n",
+        "</channel></rss>\n"
+    ))
+
+    let dummy_idle = x11.Clip(false, false, 0, 0, 0, 0, 0, 0, 0, 0, new_buffer(), 0, new_buffer(), 0, false, 0, false, 0, 0, 0, 0, 0, 0, new_buffer(), 0, 0, false)
+    let dummy_x11 = x11.X11(
+        x11.State(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, false, false, 0, 0, 0, false, dummy_idle, false),
+        new_buffer(), new_buffer(), new_buffer(), new_buffer(), new_buffer(), new_buffer(), new_buffer(), new_buffer()
+    )
+    let xh = XHarness(
+        dummy_x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "",
+        linux.bytes(8), linux.bytes(16), linux.bytes(16), linux.bytes(8), linux.bytes(32), linux.bytes(256),
+        false, 0
+    )
+
+    if not xh_start_xvfb(ctx, xh):
+        do check_fail(ctx, "headless Xvfb server startup", "Xvfb failed to start or report display number")
+        return
+    end
+
+    do xh_connect(ctx, xh)
+    xh.xtest_op = xh_extension(xh, "XTEST")
+    xh.shift_code = xh_find_key(xh, 65505).0
+    xh.ctrl_code = xh_find_key(xh, 65507).0
+    xh.wm_protocols = xh_atom(xh, "WM_PROTOCOLS")
+    xh.wm_delete = xh_atom(xh, "WM_DELETE_WINDOW")
+    xh.atom_clipboard = xh_atom(xh, "CLIPBOARD")
+    xh.atom_utf8 = xh_atom(xh, "UTF8_STRING")
+    xh.atom_prop = xh_atom(xh, "WB_TEST_CLIP")
+
+    if xh.xtest_op == 0:
+        do check_fail(ctx, "Xvfb XTEST extension", "XTEST missing on Xvfb")
+        do x11.close(xh.c)
+        do xh_stop_pid(xh, xh.xvfb_pid, 15)
+        return
+    end
+
+    -- Launch `wireboard --file live.xml` in `xdesk` on the isolated Xvfb display
+    let snap_png = concat(ctx.work_dir, "/xdesk/wireboard-card.png")
+    let launcher_sh_free = ctx.wireboard_bin
+    let app_argv = child.new_arguments(5)
+    do child.put_argument(app_argv, 0, linux.cstring(launcher_sh_free))
+    do child.put_argument(app_argv, 1, linux.cstring("--file"))
+    do child.put_argument(app_argv, 2, linux.cstring(live_feed_path))
+    do child.put_argument(app_argv, 3, linux.cstring("--window"))
+    do child.put_argument(app_argv, 4, linux.cstring("--card"))
+    -- Wait: let's test default `wireboard-card.png` or explicit `--card`! Passing `--card snap_png` with `--window`
+    -- or changing cwd! Let's pass `--card snap_png` with `--window` so it writes straight to `snap_png`!
+    let app_argv2 = child.new_arguments(6)
+    do child.put_argument(app_argv2, 0, linux.cstring(launcher_sh_free))
+    do child.put_argument(app_argv2, 1, linux.cstring("--file"))
+    do child.put_argument(app_argv2, 2, linux.cstring(live_feed_path))
+    do child.put_argument(app_argv2, 3, linux.cstring("--window"))
+    do child.put_argument(app_argv2, 4, linux.cstring("--card"))
+    do child.put_argument(app_argv2, 5, linux.cstring(snap_png))
+
+    let app_env = child.new_arguments(3)
+    do child.put_argument(app_env, 0, linux.cstring(concat("DISPLAY=:", xh.display_num)))
+    do child.put_argument(app_env, 1, linux.cstring(concat("HOME=", ctx.work_dir, "/xhome")))
+    do child.put_argument(app_env, 2, linux.cstring("PATH=/usr/bin:/bin"))
+
+    xh.app_pid = xh_spawn(xh, launcher_sh_free, app_argv2, app_env, concat(ctx.work_dir, "/wireboard_x11.log"), 9, -1)
+
+    let wait_start = xh_now(xh)
+    while xh.app_win == 0 and xh_now(xh) - wait_start < 5000:
+        if xh_check_pid(xh, xh.app_pid).0 != 0:
+            break
+        end
+        let w = xh_find_mapped_window(xh)
+        if w != 0 and xh_focus(xh, w):
+            xh.app_win = w
+        else:
+            do xh_sleep(xh, 20)
+        end
+    end
+
+    if xh.app_win == 0:
+        let log_msg = ""
+        if files.there(concat(ctx.work_dir, "/wireboard_x11.log")):
+            log_msg = files.read(concat(ctx.work_dir, "/wireboard_x11.log"))
+        end
+        do check_fail(ctx, "Wireboard X11 window mapped on headless Xvfb", concat("no window; log=", text.quoted(log_msg)))
+        do xh_stop_pid(xh, xh.app_pid, 9)
+        do x11.close(xh.c)
+        do xh_stop_pid(xh, xh.xvfb_pid, 15)
+        return
+    end
+
+    let geom0 = xh_geometry(xh, xh.app_win)
+    do require_cond(
+        ctx,
+        geom0.0 and geom0.1 == 960 and geom0.2 == 620,
+        "Wireboard X11 window opens at 960x620",
+        concat("w=", geom0.1, " h=", geom0.2)
+    )
+
+    -- Wait for initial frame render (`WIREBOARD` white header pixels + crimson accent bar)
+    let mast_hits = wait_for_rgba(xh, 0, 0, 960, 76, canvas.rgb(208, 42, 48), 1500, 3000)
+    let full0 = xh_capture(xh, 0, 0, 960, 620)
+    let list_ink = 0
+    let reader_ink = 0
+    if full0.0:
+        list_ink = count_non_bg(full0.1, 16, 80, 410, 480, canvas.rgb(20, 24, 32))
+        reader_ink = count_non_bg(full0.1, 445, 80, 490, 480, canvas.rgb(22, 27, 36))
+        if ctx.shots_dir != "":
+            do files.make_folder(ctx.shots_dir)
+            do png.save(concat(ctx.shots_dir, "/wireboard-960x620.png"), full0.1)
+        end
+    end
+    do require_cond(
+        ctx,
+        mast_hits >= 1500 and list_ink > 4000 and reader_ink > 4000,
+        "initial 960x620 X11 frame renders non-blank masthead, story list, and reader pane",
+        concat("mast=", mast_hits, " list_ink=", list_ink, " reader_ink=", reader_ink)
+    )
+
+    -- Pin story #1 with Space, verify gold `* SHOW PINNED` badge (`rgb(168, 122, 22)`) in reader pane
+    do xh_press(xh, 32, false)
+    let pin_badge_hits = wait_for_rgba(xh, 430, 76, 360, 48, canvas.rgb(168, 122, 22), 400, 3000)
+    do require_cond(
+        ctx,
+        pin_badge_hits >= 400,
+        "Space stars/pins selected story and renders gold SHOW PINNED badge",
+        concat("pin_badge_hits=", pin_badge_hits)
+    )
+
+    -- Copy story #1 to X11 clipboard (`C`), then fetch via `ConvertSelection` (`UTF8_STRING`)
+    do xh_press(xh, 'c', false)
+    do xh_sleep(xh, 40)
+    let clip1 = xh_read_clipboard(xh)
+    do require_cond(
+        ctx,
+        clip1.0 and text.begins(clip1.1, "[URGENT] DOWNTOWN PLOW OPERATIONS \xe2\x80\x94 ") and has(clip1.1, "140 heavy tandem plows"),
+        "C copies broadcast rundown slug + summary to X11 CLIPBOARD (UTF8_STRING)",
+        concat("ok=", clip1.0, " clip=", text.quoted(clip1.1))
+    )
+
+    -- Navigate Down to story #2 (`Down` = 65364) and copy (`Ctrl+C`) to confirm selection moved!
+    do xh_press(xh, 65364, false)
+    do xh_press(xh, 'c', true)
+    do xh_sleep(xh, 40)
+    let clip2 = xh_read_clipboard(xh)
+    do require_cond(
+        ctx,
+        clip2.0 and text.begins(clip2.1, "[WEATHER] LAKEFRONT SNOW SQUALL \xe2\x80\x94 ") and has(clip2.1, "beltway"),
+        "Down + Ctrl+C selects story #2 and updates X11 CLIPBOARD",
+        concat("ok=", clip2.0, " clip=", text.quoted(clip2.1))
+    )
+
+    -- Mouse click on `3 WEATHER` filter pill (x=210, y=50), verify cyan `rgb(22, 108, 158)` active pill!
+    do xh_click(xh, 210, 50)
+    let wx_pill_hits = wait_for_rgba(xh, 172, 41, 92, 21, canvas.rgb(22, 108, 158), 600, 3000)
+    do require_cond(
+        ctx,
+        wx_pill_hits >= 600,
+        "mouse click activates '3 WEATHER' filter pill",
+        concat("wx_pill_hits=", wx_pill_hits)
+    )
+
+    -- Filter `2` (Urgent): pill `2 URGENT` at (82..168, 41..62) lights up crimson `rgb(196, 36, 44)`
+    do xh_press(xh, '2', false)
+    let urg_pill_hits = wait_for_rgba(xh, 82, 41, 86, 21, canvas.rgb(196, 36, 44), 600, 3000)
+    do require_cond(
+        ctx,
+        urg_pill_hits >= 600,
+        "key '2' activates URGENT filter pill",
+        concat("urg_pill_hits=", urg_pill_hits)
+    )
+
+    -- Filter `4` (Pinned): pill `4 PINNED` at (268..354, 41..62) lights up amber `rgb(168, 118, 22)`
+    do xh_press(xh, '4', false)
+    let pin_pill_hits = wait_for_rgba(xh, 268, 41, 86, 21, canvas.rgb(168, 118, 22), 600, 3000)
+    do require_cond(
+        ctx,
+        pin_pill_hits >= 600,
+        "key '4' activates PINNED filter pill showing starred show stories",
+        concat("pin_pill_hits=", pin_pill_hits)
+    )
+
+    -- Live `/` text filter + `Esc` inside `/` filter clears filter WITHOUT closing window!
+    do xh_press(xh, '/', false)
+    do xh_type_text(xh, "beltway")
+    let search_border = wait_for_rgba(xh, 358, 41, 240, 21, canvas.rgb(88, 158, 245), 100, 3000)
+    do xh_press(xh, 65307, false)
+    let all_pill_after_esc = wait_for_rgba(xh, 14, 41, 64, 21, canvas.rgb(54, 98, 168), 400, 3000)
+    let still_alive = xh_check_pid(xh, xh.app_pid).0 == 0
+    do require_cond(
+        ctx,
+        search_border >= 100 and all_pill_after_esc >= 400 and still_alive,
+        "'/' enters live text filter and Esc clears filter without closing window",
+        concat("border=", search_border, " all_pill=", all_pill_after_esc, " alive=", still_alive)
+    )
+
+    -- Live `R` reload: update `live.xml` on disk, press `R`, verify pinned story ID survives!
+    do files.save(live_feed_path, concat(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<rss version=\"2.0\"><channel>\n",
+        "  <title>Storm Desk Reloaded</title>\n",
+        "  <item>\n",
+        "    <title>Breaking flash freeze on river viaduct</title>\n",
+        "    <link>https://storm.example/item-new</link>\n",
+        "    <description>Emergency salt crews dispatched to river viaduct.</description>\n",
+        "    <pubDate>Mon, 28 Dec 2026 23:10:00 +0000</pubDate>\n",
+        "  </item>\n",
+        "  <item>\n",
+        "    <title>Urgent downtown plow operations under way</title>\n",
+        "    <link>https://storm.example/item-1</link>\n",
+        "    <description>Metro DOT deploys 140 heavy tandem plows across snow arteries.</description>\n",
+        "    <pubDate>Mon, 28 Dec 2026 23:02:00 +0000</pubDate>\n",
+        "  </item>\n",
+        "</channel></rss>\n"
+    ))
+    do xh_press(xh, 'r', false)
+    let reload_green = wait_for_rgba(xh, 14, 590, 20, 25, canvas.rgb(72, 206, 128), 30, 3000)
+    -- Press `4` (Pinned) and `c` (Copy) to prove `item-1` remained pinned across reload!
+    do xh_press(xh, '4', false)
+    do xh_sleep(xh, 40)
+    do xh_press(xh, 'c', false)
+    do xh_sleep(xh, 40)
+    let clip_reloaded = xh_read_clipboard(xh)
+    do xh_press(xh, '1', false)
+    do xh_sleep(xh, 40)
+    do require_cond(
+        ctx,
+        reload_green >= 30 and clip_reloaded.0 and has(clip_reloaded.1, "DOWNTOWN PLOW"),
+        "key 'R' reloads feed source without losing pinned story IDs",
+        concat("green=", reload_green, " clip=", text.quoted(clip_reloaded.1))
+    )
+
+    -- Resize window down to minimum `640x400` and verify non-blank adaptive stacked layout
+    do xh_resize(xh, xh.app_win, 640, 400)
+    let resized_ok = false
+    let r_start = xh_now(xh)
+    while xh_now(xh) - r_start < 3000:
+        let g = xh_geometry(xh, xh.app_win)
+        if g.0 and g.1 == 640 and g.2 == 400:
+            resized_ok = true
+            break
+        end
+        do xh_sleep(xh, 20)
+    end
+    -- Wait for redraw at 640x400 (status bar now sits at y = 370..400!)
+    let bot_bar_hits = wait_for_rgba(xh, 0, 370, 640, 30, canvas.rgb(18, 22, 30), 8000, 3000)
+    let full_small = xh_capture(xh, 0, 0, 640, 400)
+    let small_top_list_ink = 0
+    let small_bot_read_ink = 0
+    if full_small.0:
+        small_top_list_ink = count_non_bg(full_small.1, 16, 78, 600, 120, canvas.rgb(20, 24, 32))
+        small_bot_read_ink = count_non_bg(full_small.1, 16, 220, 600, 140, canvas.rgb(22, 27, 36))
+        if ctx.shots_dir != "":
+            do png.save(concat(ctx.shots_dir, "/wireboard-640x400.png"), full_small.1)
+        end
+    end
+    do require_cond(
+        ctx,
+        resized_ok and bot_bar_hits >= 8000 and small_top_list_ink > 2000 and small_bot_read_ink > 2000,
+        "ConfigureWindow resize to 640x400 reflows cleanly into non-blank stacked layout",
+        concat("resized=", resized_ok, " bot=", bot_bar_hits, " list=", small_top_list_ink, " read=", small_bot_read_ink)
+    )
+
+    -- Export PNG snapshot from X11 window via `'p'`
+    do xh_press(xh, 'p', false)
+    let p_start = xh_now(xh)
+    while not files.there(snap_png) and xh_now(xh) - p_start < 4000:
+        do xh_sleep(xh, 25)
+    end
+    let snap_ok = false
+    if files.there(snap_png):
+        let sdec = png.read(snap_png)
+        let pin_gold = count_exact_rgba(sdec.0, 20, 90, 300, 160, canvas.rgb(168, 122, 20))
+        snap_ok = sdec.1 == "" and sdec.0.width == 880 and sdec.0.height == 540 and pin_gold > 100
+    end
+    do require_cond(
+        ctx,
+        snap_ok,
+        "key 'P' exports valid 880x540 PNG snapshot card showing pinned story badge",
+        concat("there=", files.there(snap_png))
+    )
+
+    -- Quit cleanly with `'q'`
+    do xh_press(xh, 'q', false)
+    let q_start = xh_now(xh)
+    let exit_info = (0, 0)
+    while xh_now(xh) - q_start < 3000:
+        exit_info = xh_check_pid(xh, xh.app_pid)
+        if exit_info.0 != 0:
+            break
+        end
+        do xh_sleep(xh, 20)
+    end
+    if exit_info.0 == 0:
+        do xh_stop_pid(xh, xh.app_pid, 9)
+    end
+    do require_cond(
+        ctx,
+        exit_info.0 == 1 and exit_info.1 == 0,
+        "key 'Q' closes Wireboard X11 window cleanly with exit status 0",
+        concat("ended=", exit_info.0, " code=", exit_info.1)
+    )
+
+    -- Session 2: Zero-argument `wireboard` (built-in 10-story storm desk),
+    -- `'s'` pin, `'p'` default `./wireboard-card.png`, and `Esc` (in Browse mode) close!
+    let cwd2 = concat(ctx.work_dir, "/xdesk2")
+    do files.make_folder(cwd2)
+    let def_argv = child.new_arguments(1)
+    do child.put_argument(def_argv, 0, linux.cstring(launcher_sh_free))
+    xh.app_win = 0
+    xh.app_pid = xh_spawn_in(xh, cwd2, launcher_sh_free, def_argv, app_env, concat(ctx.work_dir, "/wireboard_x11_2.log"), 9, -1)
+    let w2_start = xh_now(xh)
+    while xh.app_win == 0 and xh_now(xh) - w2_start < 5000:
+        if xh_check_pid(xh, xh.app_pid).0 != 0:
+            break
+        end
+        let w2 = xh_find_mapped_window(xh)
+        if w2 != 0 and xh_focus(xh, w2):
+            xh.app_win = w2
+        else:
+            do xh_sleep(xh, 20)
+        end
+    end
+    let mast2 = 0
+    if xh.app_win != 0:
+        mast2 = wait_for_rgba(xh, 0, 0, 960, 76, canvas.rgb(208, 42, 48), 1500, 3000)
+        do xh_press(xh, 's', false)
+        do xh_press(xh, 'p', false)
+    end
+    let def_card = concat(cwd2, "/wireboard-card.png")
+    let p2_start = xh_now(xh)
+    while not files.there(def_card) and xh_now(xh) - p2_start < 4000:
+        do xh_sleep(xh, 25)
+    end
+    let def_card_ok = false
+    if files.there(def_card):
+        let d2 = png.read(def_card)
+        def_card_ok = d2.1 == "" and d2.0.width == 880 and d2.0.height == 540
+    end
+    do xh_press(xh, 65307, false)
+    let q2_start = xh_now(xh)
+    let exit2 = (0, 0)
+    while xh_now(xh) - q2_start < 3000:
+        exit2 = xh_check_pid(xh, xh.app_pid)
+        if exit2.0 != 0:
+            break
+        end
+        do xh_sleep(xh, 20)
+    end
+    if exit2.0 == 0:
+        do xh_stop_pid(xh, xh.app_pid, 9)
+    end
+    do require_cond(
+        ctx,
+        mast2 >= 1500 and def_card_ok and exit2.0 == 1 and exit2.1 == 0,
+        "zero-arg built-in desk opens, pins with 'S', writes ./wireboard-card.png on 'P', and exits 0 on Esc",
+        concat("mast2=", mast2, " card_ok=", def_card_ok, " exit2=", exit2.0, "/", exit2.1)
+    )
+
+    do x11.close(xh.c)
+    do xh_stop_pid(xh, xh.xvfb_pid, 15)
+end
+
+func main():
+    let asked = program.options([
+        "wireboard-checks: pure-Herbert CLI, PNG, and headless Xvfb verification for Wireboard",
+        "",
+        "  --wireboard BIN    path to compiled wireboard binary (default ./build/wireboard)",
+        "  --walker BIN       optional walker compiler binary to compile wireboard.walk first",
+        "  --source FILE      path to examples/wireboard/wireboard.walk when --walker is given",
+        "  --xvfb BIN         path to Xvfb server (default /usr/bin/Xvfb)",
+        "  --shots DIR        optional folder to save 960x620 and 640x400 X11 window PNG captures",
+        "  --help             show this usage page"
+    ])
+    if count(asked.rest) > 0:
+        do linux.fail(concat("unexpected argument: ", get(asked.rest, 0)))
+    end
+
+    let tmp_root = "/tmp"
+    let env_tmp = linux.env(linux.environment(), "TMPDIR")
+    if text.begins(env_tmp, "/"):
+        tmp_root = env_tmp
+    end
+    let own = folder.own(tmp_root, "herbert-wireboard")
+    if own.0 != 0:
+        do linux.fail(concat("cannot create temporary folder under ", tmp_root, ": ", files.new_reason(own.0)))
+    end
+
+    let wb_bin = program.option(asked, "--wireboard", "./build/wireboard")
+    let walker_bin = program.option(asked, "--walker", "")
+    let walk_src = program.option(asked, "--source", "examples/wireboard/wireboard.walk")
+    let xvfb_bin = program.option(asked, "--xvfb", "/usr/bin/Xvfb")
+    let shots_dir = program.option(asked, "--shots", "")
+
+    let ctx = CheckCtx(wb_bin, xvfb_bin, shots_dir, own.1, 0, 0, child.new())
+
+    do print("=== Wireboard Pure-Herbert Verification Suite ===")
+
+    if walker_bin != "":
+        let built_bin = concat(own.1, "/wireboard-built")
+        let argv = child.new_arguments(5)
+        do child.put_argument(argv, 0, linux.cstring(walker_bin))
+        do child.put_argument(argv, 1, linux.cstring("build"))
+        do child.put_argument(argv, 2, linux.cstring(walk_src))
+        do child.put_argument(argv, 3, linux.cstring("to"))
+        do child.put_argument(argv, 4, linux.cstring(built_bin))
+        let ran = child.run(
+            ctx.child_runner,
+            ctx.child_runner.none,
+            linux.cstring(walker_bin),
+            argv,
+            ctx.child_runner.none,
+            linux.cstring(concat(own.1, "/walker.out")),
+            linux.cstring(concat(own.1, "/walker.err")),
+            60
+        )
+        let ok = ran.0 == 0 and ran.1 == 0 and files.there(built_bin)
+        let werr = ""
+        if files.there(concat(own.1, "/walker.err")): werr = files.read(concat(own.1, "/walker.err")) end
+        do require_cond(ctx, ok, "walker compiles multi-file wireboard.walk to standalone native ELF", concat("ran=", ran.0, "/", ran.1, " err=", text.quoted(werr)))
+        if ok:
+            ctx.wireboard_bin = built_bin
+        end
+    end
+
+    if not files.there(ctx.wireboard_bin):
+        do folder.delete(own.3, linux.cstring(own.2))
+        do linux.close(own.3)
+        do linux.fail(concat("wireboard binary not found at ", ctx.wireboard_bin))
+    end
+
+    do run_cli_and_png_checks(ctx)
+    do run_xvfb_checks(ctx)
+
+    if ctx.failed > 0:
+        do linux.close(own.3)
+        do print("=== Summary: ", ctx.passed, " passed, ", ctx.failed, " failed (evidence in ", own.1, ") ===")
+        do process_exit(1)
+    end
+    do folder.delete(own.3, linux.cstring(own.2))
+    do linux.close(own.3)
+    do print("=== Summary: ", ctx.passed, " passed, ", ctx.failed, " failed ===")
+end

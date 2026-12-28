@@ -1,0 +1,1082 @@
+-- wireboard.walk: Flagship Walker Newsroom Wire & Storm Desk.
+-- Runs headlessly at the terminal (--help, --summary, --card) and as a live
+-- resizable pure-X11 desktop window with keyboard/mouse navigation, category
+-- and live `/` text filtering, show pinning, X11 clipboard rundown copy, and
+-- PNG summary card snapshots.
+
+use canvas, files, linux, pixel_text, png, program, text, x11, x11_clipboard
+use wire_types, wire_feed
+use Category, Urgent, Weather, Desk, Wire from wire_types
+use Filter, All, Only, Matching from wire_types
+use Source, BuiltIn, FeedFile, LiveUrl from wire_types
+use InputMode, Browse, FilterEntry from wire_types
+use WireStory, WireDeck, LoadResult, Loaded, Failed, DeckTally from wire_types
+use category_tag, category_badge, clean_line, ascii_text, ascii_cut from wire_types
+use source_short_label, filter_pill_label, matching_indices, tally_deck from wire_types
+use rundown_copy, format_summary_table from wire_types
+
+-- ---------------------------------------------------------------------------
+-- Palette Helpers (X11 24-bit 0xRRGGBB and Canvas 32-bit 0xRRGGBBAA)
+-- ---------------------------------------------------------------------------
+
+func xrgb(r: int, g: int, b: int) -> int = r * 65536 + g * 256 + b
+
+func category_bg_x11(cat: Category) -> int = match cat:
+    Urgent => xrgb(196, 36, 44)
+    Weather => xrgb(22, 108, 158)
+    Desk => xrgb(138, 92, 22)
+    Wire => xrgb(54, 64, 80)
+end
+
+func category_fg_x11(cat: Category) -> int = match cat:
+    Urgent => xrgb(255, 242, 242)
+    Weather => xrgb(224, 246, 255)
+    Desk => xrgb(255, 236, 196)
+    Wire => xrgb(212, 220, 232)
+end
+
+func category_bg_rgba(cat: Category) -> int = match cat:
+    Urgent => canvas.rgb(196, 36, 44)
+    Weather => canvas.rgb(22, 108, 158)
+    Desk => canvas.rgb(138, 92, 22)
+    Wire => canvas.rgb(54, 64, 80)
+end
+
+func category_fg_rgba(cat: Category) -> int = match cat:
+    Urgent => canvas.rgb(255, 242, 242)
+    Weather => canvas.rgb(224, 246, 255)
+    Desk => canvas.rgb(255, 236, 196)
+    Wire => canvas.rgb(212, 220, 232)
+end
+
+-- ---------------------------------------------------------------------------
+-- 2D RGBA PNG Summary Card Renderer (lib/canvas.herb + lib/png.herb)
+-- ---------------------------------------------------------------------------
+
+func render_card_canvas(deck: WireDeck, flt: Filter, pinned_only: bool, pinned_ids: array(string)) -> canvas.Canvas:
+    let w = 880
+    let h = 540
+    let c = canvas.new(w, h, canvas.rgb(15, 19, 25))
+
+    -- Outer frame and top newsroom masthead
+    do canvas.rect(c, 0, 0, w, 74, canvas.rgb(24, 30, 40))
+    do canvas.rect(c, 0, 74, w, 3, canvas.rgb(208, 42, 48))
+    do canvas.frame(c, 0, 0, w, h, 2, canvas.rgb(44, 54, 68))
+
+    let title = deck.desk_title |> ascii_cut(42)
+    do canvas.draw_text(c, title, 22, 16, 2, canvas.rgb(242, 246, 250))
+
+    let indices = matching_indices(deck, flt, pinned_only, pinned_ids)
+    let tally = tally_deck(deck, pinned_ids)
+    let pill = filter_pill_label(flt, pinned_only, Browse)
+    let sub = concat(
+        "SHOWING ", count(indices), " OF ", tally.total,
+        "  |  URGENT: ", tally.urgent,
+        "  |  WEATHER: ", tally.weather,
+        "  |  PINNED: ", tally.pinned,
+        "  |  FILTER: ", pill
+    ) |> ascii_cut(136)
+    do canvas.draw_text(c, sub, 22, 48, 1, canvas.rgb(156, 170, 190))
+
+    -- Story rows (up to 8 visible on the summary card)
+    let row_y0 = 90
+    let row_h = 50
+    if count(indices) == 0:
+        do canvas.rect(c, 20, row_y0, w - 40, 96, canvas.rgb(22, 27, 35))
+        do canvas.frame(c, 20, row_y0, w - 40, 96, 1, canvas.rgb(48, 58, 72))
+        do canvas.draw_text(c, "NO MATCHING WIRE STORIES", 40, row_y0 + 26, 2, canvas.rgb(232, 180, 68))
+        do canvas.draw_text(c, "Adjust the active category or text filter to view stories.", 40, row_y0 + 56, 1, canvas.rgb(148, 160, 178))
+    else:
+        var shown = count(indices)
+        if shown > 8:
+            shown = 8
+        end
+        for r in 0 until shown:
+            let st = get(deck.stories, get(indices, r))
+            let y = row_y0 + r * row_h
+            var row_bg = canvas.rgb(22, 27, 35)
+            if r % 2 == 1:
+                row_bg = canvas.rgb(26, 32, 42)
+            end
+            do canvas.rect(c, 20, y, w - 40, row_h - 6, row_bg)
+            do canvas.rect(c, 20, y, 5, row_h - 6, category_bg_rgba(st.category))
+
+            -- Category badge pill
+            let ctag = category_tag(st.category)
+            let pill_w = count(ctag) * 6 + 12
+            do canvas.rect(c, 34, y + 7, pill_w, 15, category_bg_rgba(st.category))
+            do canvas.draw_text(c, ctag, 40, y + 11, 1, category_fg_rgba(st.category))
+
+            var meta_x = 34 + pill_w + 10
+            if has(pinned_ids, st.id):
+                do canvas.rect(c, meta_x, y + 7, 46, 15, canvas.rgb(168, 122, 20))
+                do canvas.draw_text(c, "* PIN", meta_x + 8, y + 11, 1, canvas.rgb(255, 248, 220))
+                meta_x = meta_x + 54
+            end
+
+            let meta = concat(st.stamp |> ascii_cut(5), "  ", st.slug |> ascii_cut(28), "  //  ", st.origin |> ascii_cut(20))
+            do canvas.draw_text(c, meta, meta_x, y + 11, 1, canvas.rgb(238, 242, 248))
+
+            let sum_line = st.summary |> ascii_cut(132)
+            do canvas.draw_text(c, sum_line, 34, y + 29, 1, canvas.rgb(164, 178, 198))
+        end
+    end
+
+    -- Footer bar
+    do canvas.rect(c, 0, h - 30, w, 30, canvas.rgb(20, 25, 34))
+    do canvas.rect(c, 0, h - 31, w, 1, canvas.rgb(44, 54, 68))
+    let foot = concat("SOURCE: ", deck.source_label |> ascii_cut(84), "   |   PURE WALKER + HERBERT NATIVE PNG")
+    do canvas.draw_text(c, foot, 22, h - 18, 1, canvas.rgb(132, 146, 166))
+    return c
+end
+
+func try_export_card(path: string, deck: WireDeck, flt: Filter, pinned_only: bool, pinned_ids: array(string)) -> string:
+    let clean_p = clean_line(path)
+    check clean_p != "" else return "cannot save PNG card: output path is empty"
+    let pic = render_card_canvas(deck, flt, pinned_only, pinned_ids)
+    return png.try_save(clean_p, pic)
+end
+
+-- ---------------------------------------------------------------------------
+-- Interactive X11 Desktop Layout & State
+-- ---------------------------------------------------------------------------
+
+record Layout:
+    stacked: bool
+    list_x: int
+    list_y: int
+    list_w: int
+    list_h: int
+    row_h: int
+    vis_rows: int
+    read_x: int
+    read_y: int
+    read_w: int
+    read_h: int
+end
+
+record DeskState:
+    deck: WireDeck
+    source: Source
+    filter: Filter
+    pinned_only: bool
+    mode: InputMode
+    query: string
+    pinned_ids: array(string)
+    visible: array(int)
+    selected: int
+    scroll_top: int
+    card_path: string
+    status: string
+    status_kind: int
+    win_w: int
+    win_h: int
+    needs_draw: bool
+    quitting: bool
+end
+
+func compute_layout(win_w: int, win_h: int) -> Layout:
+    let top_y = 76
+    let bot_h = 32
+    let avail_h = max(120, win_h - top_y - bot_h - 8)
+    if win_w < 760:
+        let list_h = max(96, floor(avail_h * 46 / 100))
+        let row_h = 32
+        let vis = max(1, floor((list_h - 8) / row_h))
+        let read_y = top_y + list_h + 8
+        let read_h = max(80, win_h - bot_h - 6 - read_y)
+        return Layout(true, 14, top_y, win_w - 28, list_h, row_h, vis, 14, read_y, win_w - 28, read_h)
+    end
+    let list_w = floor((win_w - 40) * 45 / 100)
+    let row_h = 44
+    let vis = max(1, floor((avail_h - 8) / row_h))
+    let read_x = 14 + list_w + 12
+    let read_w = win_w - read_x - 14
+    return Layout(false, 14, top_y, list_w, avail_h, row_h, vis, read_x, top_y, read_w, avail_h)
+end
+
+func sync_visible(desk_in: DeskState, keep_id: string):
+    var desk = desk_in
+    let next_vis = matching_indices(desk.deck, desk.filter, desk.pinned_only, desk.pinned_ids)
+    desk.visible = next_vis
+    if count(next_vis) == 0:
+        desk.selected = 0
+        desk.scroll_top = 0
+        return
+    end
+    var chosen = desk.selected
+    if keep_id != "":
+        for pos, story_idx in next_vis:
+            if get(desk.deck.stories, story_idx).id == keep_id:
+                chosen = pos
+                break
+            end
+        end
+    end
+    if chosen >= count(next_vis):
+        chosen = count(next_vis) - 1
+    end
+    if chosen < 0:
+        chosen = 0
+    end
+    desk.selected = chosen
+    do ensure_scroll_visible(desk)
+end
+
+func ensure_scroll_visible(desk_in: DeskState):
+    var desk = desk_in
+    let lay = compute_layout(desk.win_w, desk.win_h)
+    let total = count(desk.visible)
+    if total <= lay.vis_rows:
+        desk.scroll_top = 0
+        return
+    end
+    if desk.selected < desk.scroll_top:
+        desk.scroll_top = desk.selected
+    elif desk.selected >= desk.scroll_top + lay.vis_rows:
+        desk.scroll_top = desk.selected - lay.vis_rows + 1
+    end
+    let max_top = total - lay.vis_rows
+    if desk.scroll_top > max_top:
+        desk.scroll_top = max_top
+    end
+    if desk.scroll_top < 0:
+        desk.scroll_top = 0
+    end
+end
+
+func current_story_id(desk: DeskState) -> string:
+    if count(desk.visible) == 0 or desk.selected < 0 or desk.selected >= count(desk.visible):
+        return ""
+    end
+    let idx = get(desk.visible, desk.selected)
+    return get(desk.deck.stories, idx).id
+end
+
+func set_status(desk_in: DeskState, kind: int, msg: string):
+    var desk = desk_in
+    desk.status = ascii_text(msg)
+    desk.status_kind = kind
+    desk.needs_draw = true
+end
+
+func move_selection(desk_in: DeskState, delta: int):
+    var desk = desk_in
+    let n = count(desk.visible)
+    check n > 0 else return
+    var next_sel = desk.selected + delta
+    if next_sel < 0:
+        next_sel = 0
+    end
+    if next_sel >= n:
+        next_sel = n - 1
+    end
+    desk.selected = next_sel
+    do ensure_scroll_visible(desk)
+    desk.needs_draw = true
+end
+
+func toggle_pin_selected(desk_in: DeskState):
+    var desk = desk_in
+    if count(desk.visible) == 0:
+        do set_status(desk, 2, "NO STORY SELECTED TO PIN")
+        return
+    end
+    let story_idx = get(desk.visible, desk.selected)
+    let st = get(desk.deck.stories, story_idx)
+    let existing = find(desk.pinned_ids, st.id)
+    var action_word = "PINNED FOR SHOW: "
+    if existing >= 0:
+        do remove(desk.pinned_ids, existing)
+        action_word = "UNPINNED: "
+    else:
+        do add(desk.pinned_ids, st.id)
+    end
+    do sync_visible(desk, st.id)
+    do set_status(desk, 1, concat(action_word, st.slug, " (", count(desk.pinned_ids), " PINNED)"))
+end
+
+func apply_preset_filter(desk_in: DeskState, flt: Filter, pinned_only: bool, label: string):
+    var desk = desk_in
+    let keep = current_story_id(desk)
+    desk.mode = Browse
+    desk.filter = flt
+    desk.pinned_only = pinned_only
+    do sync_visible(desk, keep)
+    do set_status(desk, 0, concat("FILTER ", label, "  |  SHOWING ", count(desk.visible), " OF ", count(desk.deck.stories)))
+end
+
+func copy_selected_to_clipboard(win: x11.X11, desk_in: DeskState, ev_time: int):
+    var desk = desk_in
+    if count(desk.visible) == 0:
+        do set_status(desk, 2, "NOTHING TO COPY: NO MATCHING STORY")
+        return
+    end
+    let st = get(desk.deck.stories, get(desk.visible, desk.selected))
+    let line = rundown_copy(st)
+    let buf = new_buffer()
+    do extend(buf, line)
+    if buffer_length(buf) > 16384:
+        do shorten(buf, 16384)
+    end
+    var stamp = ev_time
+    if stamp == 0:
+        stamp = 1
+    end
+    do x11_clipboard.own(win, buf, 0, buffer_length(buf), stamp)
+    do set_status(desk, 1, concat("COPIED TO CLIPBOARD: [", category_tag(st.category), "] ", st.slug))
+end
+
+func save_snapshot_card(desk_in: DeskState):
+    var desk = desk_in
+    let err = try_export_card(desk.card_path, desk.deck, desk.filter, desk.pinned_only, desk.pinned_ids)
+    if err != "":
+        do set_status(desk, 3, err)
+        return
+    end
+    do set_status(desk, 1, concat("SAVED PNG SNAPSHOT: ", desk.card_path, " (880x540)"))
+end
+
+func reload_desk_source(desk_in: DeskState):
+    var desk = desk_in
+    let keep = current_story_id(desk)
+    let outcome = wire_feed.try_load_source(desk.source)
+    match outcome:
+        Loaded(fresh_deck) =>
+            desk.deck = fresh_deck
+            do sync_visible(desk, keep)
+            do set_status(desk, 1, concat("RELOADED ", source_short_label(desk.source), " (", count(fresh_deck.stories), " STORIES, ", count(desk.pinned_ids), " PINNED KEPT)"))
+        Failed(why) =>
+            do set_status(desk, 3, concat("RELOAD FAILED: ", why))
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- X11 Keyboard & Mouse Event Dispatch
+-- ---------------------------------------------------------------------------
+
+func handle_pointer_press(desk_in: DeskState, px: int, py: int):
+    var desk = desk_in
+    -- Top filter pills row: y in 40..66
+    if py >= 38 and py <= 68:
+        if px >= 14 and px < 78:
+            do apply_preset_filter(desk, All, false, "ALL")
+            return
+        elif px >= 82 and px < 168:
+            do apply_preset_filter(desk, Only(Urgent), false, "URGENT")
+            return
+        elif px >= 172 and px < 264:
+            do apply_preset_filter(desk, Only(Weather), false, "WEATHER")
+            return
+        elif px >= 268 and px < 354:
+            do apply_preset_filter(desk, All, true, "PINNED")
+            return
+        elif px >= 358:
+            desk.mode = FilterEntry
+            desk.pinned_only = false
+            desk.filter = Matching(desk.query)
+            do sync_visible(desk, current_story_id(desk))
+            do set_status(desk, 0, "TYPE TO FILTER LIVE  |  ENTER:KEEP  ESC:CLEAR")
+            return
+        end
+    end
+
+    -- Story list row click
+    let lay = compute_layout(desk.win_w, desk.win_h)
+    if px >= lay.list_x and px < lay.list_x + lay.list_w and py >= lay.list_y + 4 and py < lay.list_y + lay.list_h - 4:
+        let rel_row = floor((py - (lay.list_y + 4)) / lay.row_h)
+        let target = desk.scroll_top + rel_row
+        if target >= 0 and target < count(desk.visible):
+            let was_selected = target == desk.selected
+            desk.selected = target
+            desk.needs_draw = true
+            -- Clicking the left star gutter (first 34 px) or re-clicking toggles pin
+            if px < lay.list_x + 34:
+                do toggle_pin_selected(desk)
+            elif was_selected and desk.mode == FilterEntry:
+                desk.mode = Browse
+            end
+        end
+    end
+end
+
+func handle_filter_entry_key(desk_in: DeskState, key: int, mods: int):
+    var desk = desk_in
+    let ctrl = (mods & 4) != 0
+    if key == 65307:
+        -- Esc inside `/` live filter exits filter entry and clears to All without closing!
+        let keep = current_story_id(desk)
+        desk.mode = Browse
+        desk.query = ""
+        desk.filter = All
+        do sync_visible(desk, keep)
+        do set_status(desk, 0, "CLEARED LIVE FILTER")
+        return
+    end
+    if key == 65293 or key == 65421:
+        -- Enter locks in the current live filter and returns to Browse shortcuts
+        desk.mode = Browse
+        if text.trim(desk.query) == "":
+            desk.filter = All
+            do sync_visible(desk, current_story_id(desk))
+            do set_status(desk, 0, "FILTER ALL")
+        else:
+            do set_status(desk, 0, concat("FILTER LOCKED: /", ascii_cut(desk.query, 24), " (", count(desk.visible), " MATCH)"))
+        end
+        return
+    end
+    if key == 65362:
+        do move_selection(desk, -1)
+        return
+    end
+    if key == 65364:
+        do move_selection(desk, 1)
+        return
+    end
+    if key == 65288:
+        if count(desk.query) > 0:
+            let keep = current_story_id(desk)
+            desk.query = slice(desk.query, 0, count(desk.query) - 1)
+            desk.filter = Matching(desk.query)
+            do sync_visible(desk, keep)
+            desk.needs_draw = true
+        end
+        return
+    end
+    if ctrl and (key == 'u' or key == 'U'):
+        let keep = current_story_id(desk)
+        desk.query = ""
+        desk.filter = Matching("")
+        do sync_visible(desk, keep)
+        desk.needs_draw = true
+        return
+    end
+    if ctrl or (mods & 8) != 0:
+        return
+    end
+    let scalar = x11.text_scalar(key)
+    if scalar >= 32 and scalar <= 126 and count(desk.query) < 40:
+        let keep = current_story_id(desk)
+        let b = new_buffer()
+        do extend(b, desk.query)
+        do append(b, scalar)
+        desk.query = freeze(b)
+        desk.filter = Matching(desk.query)
+        do sync_visible(desk, keep)
+        desk.needs_draw = true
+    end
+end
+
+func handle_event(win: x11.X11, desk_in: DeskState, ev_buf: buffer):
+    var desk = desk_in
+    let key = linux.u32(ev_buf, 0)
+    let mods = linux.u32(ev_buf, 4)
+    let detail = linux.u32(ev_buf, 8)
+    let ev_time = linux.u32(ev_buf, 12)
+
+    if key == 0:
+        return
+    end
+    if key == 4294967041:
+        let px = detail % 65536
+        let py = floor(detail / 65536)
+        do handle_pointer_press(desk, px, py)
+        return
+    end
+    if key == 4294967042 or key == 4294967043:
+        return
+    end
+    if key == 4294967044:
+        do move_selection(desk, -max(1, detail))
+        return
+    end
+    if key == 4294967045:
+        do move_selection(desk, max(1, detail))
+        return
+    end
+
+    let in_entry = match desk.mode:
+        FilterEntry => true
+        Browse => false
+    end
+    if in_entry:
+        do handle_filter_entry_key(desk, key, mods)
+        return
+    end
+
+    let ctrl = (mods & 4) != 0
+    if ctrl and (key == 'c' or key == 'C'):
+        do copy_selected_to_clipboard(win, desk, ev_time)
+        return
+    end
+    if ctrl and (key == 'p' or key == 'P'):
+        do save_snapshot_card(desk)
+        return
+    end
+    if ctrl and (key == 'q' or key == 'Q'):
+        desk.quitting = true
+        return
+    end
+    if ctrl or (mods & 8) != 0:
+        return
+    end
+
+    if key == 'q' or key == 'Q' or key == 65307:
+        desk.quitting = true
+        return
+    end
+    if key == 65362 or key == 'k' or key == 'K':
+        do move_selection(desk, -1)
+        return
+    end
+    if key == 65364 or key == 'j' or key == 'J':
+        do move_selection(desk, 1)
+        return
+    end
+    if key == 65365:
+        let lay = compute_layout(desk.win_w, desk.win_h)
+        do move_selection(desk, -max(1, lay.vis_rows - 1))
+        return
+    end
+    if key == 65366:
+        let lay = compute_layout(desk.win_w, desk.win_h)
+        do move_selection(desk, max(1, lay.vis_rows - 1))
+        return
+    end
+    if key == 65360:
+        do move_selection(desk, -count(desk.visible))
+        return
+    end
+    if key == 65367:
+        do move_selection(desk, count(desk.visible))
+        return
+    end
+    if key == 32 or key == 's' or key == 'S':
+        do toggle_pin_selected(desk)
+        return
+    end
+    if key == '1':
+        do apply_preset_filter(desk, All, false, "ALL")
+        return
+    end
+    if key == '2':
+        do apply_preset_filter(desk, Only(Urgent), false, "URGENT")
+        return
+    end
+    if key == '3':
+        do apply_preset_filter(desk, Only(Weather), false, "WEATHER")
+        return
+    end
+    if key == '4':
+        do apply_preset_filter(desk, All, true, "PINNED")
+        return
+    end
+    if key == '/':
+        desk.mode = FilterEntry
+        desk.pinned_only = false
+        desk.filter = Matching(desk.query)
+        do sync_visible(desk, current_story_id(desk))
+        do set_status(desk, 0, "TYPE TO FILTER LIVE  |  ENTER:KEEP  ESC:CLEAR")
+        return
+    end
+    if key == 'c' or key == 'C':
+        do copy_selected_to_clipboard(win, desk, ev_time)
+        return
+    end
+    if key == 'p' or key == 'P':
+        do save_snapshot_card(desk)
+        return
+    end
+    if key == 'r' or key == 'R':
+        do reload_desk_source(desk)
+        return
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Pure-X11 Newsroom Desk Renderer
+-- ---------------------------------------------------------------------------
+
+func draw_pill(win: x11.X11, x: int, y: int, w: int, h: int, label: string, active: bool, active_bg: int):
+    var bg = xrgb(32, 39, 50)
+    var fg = xrgb(164, 178, 198)
+    if active:
+        bg = active_bg
+        fg = xrgb(250, 252, 255)
+    end
+    do x11.color(win, bg)
+    do x11.rect(win, x, y, w, h)
+    do x11.color(win, fg)
+    let tx = x + max(6, floor((w - count(label) * 6) / 2))
+    do pixel_text.draw(win, label, tx, y + 7, 1)
+end
+
+func draw_top_bar(win: x11.X11, desk: DeskState):
+    let w = desk.win_w
+    do x11.color(win, xrgb(23, 28, 37))
+    do x11.rect(win, 0, 0, w, 70)
+    do x11.color(win, xrgb(208, 42, 48))
+    do x11.rect(win, 0, 70, w, 2)
+
+    -- Live accent block + desk title + counts
+    do x11.color(win, xrgb(214, 44, 48))
+    do x11.rect(win, 14, 11, 6, 16)
+    do x11.color(win, xrgb(242, 246, 250))
+    do pixel_text.draw(win, "WIREBOARD", 28, 12, 2)
+
+    let tally = tally_deck(desk.deck, desk.pinned_ids)
+    let counts_txt = concat(
+        count(desk.visible), "/", tally.total, " STORIES  (",
+        tally.urgent, " URGENT  ", tally.weather, " WX  ", tally.pinned, " PINNED)"
+    )
+    let max_counts = max(12, floor((w - 160) / 6))
+    do x11.color(win, xrgb(154, 168, 188))
+    do pixel_text.draw(win, ascii_cut(counts_txt, max_counts), 150, 15, 1)
+
+    let src_txt = source_short_label(desk.source)
+    let src_room = floor((w - 160 - count(counts_txt) * 6 - 24) / 6)
+    if src_room >= 14:
+        let cut_src = ascii_cut(src_txt, src_room)
+        do x11.color(win, xrgb(112, 128, 148))
+        do pixel_text.draw(win, cut_src, w - 14 - count(cut_src) * 6, 15, 1)
+    end
+
+    -- Filter pills row (1 All, 2 Urgent, 3 Weather, 4 Pinned, / live filter)
+    let in_entry = match desk.mode:
+        FilterEntry => true
+        Browse => false
+    end
+    let is_all = not in_entry and not desk.pinned_only and (desk.filter == All)
+    let is_urg = not in_entry and not desk.pinned_only and (desk.filter == Only(Urgent))
+    let is_wx = not in_entry and not desk.pinned_only and (desk.filter == Only(Weather))
+    let is_pin = not in_entry and desk.pinned_only
+    let has_text_filter = match desk.filter:
+        Matching(q) => text.trim(q) != ""
+        else => false
+    end
+    let is_match = in_entry or (not desk.pinned_only and has_text_filter)
+
+    do draw_pill(win, 14, 41, 64, 21, "1 ALL", is_all, xrgb(54, 98, 168))
+    do draw_pill(win, 82, 41, 86, 21, "2 URGENT", is_urg, xrgb(196, 36, 44))
+    do draw_pill(win, 172, 41, 92, 21, "3 WEATHER", is_wx, xrgb(22, 108, 158))
+    do draw_pill(win, 268, 41, 86, 21, "4 PINNED", is_pin, xrgb(168, 118, 22))
+
+    let search_x = 358
+    let search_w = max(140, min(320, w - search_x - 14))
+    var search_bg = xrgb(16, 20, 27)
+    var border_col = xrgb(48, 58, 74)
+    if in_entry:
+        search_bg = xrgb(14, 24, 38)
+        border_col = xrgb(88, 158, 245)
+    elif is_match:
+        border_col = xrgb(68, 128, 204)
+    end
+    do x11.color(win, border_col)
+    do x11.rect(win, search_x, 41, search_w, 21)
+    do x11.color(win, search_bg)
+    do x11.rect(win, search_x + 1, 42, search_w - 2, 19)
+
+    let max_q_chars = max(8, floor((search_w - 16) / 6))
+    var search_txt = "/ FILTER"
+    var search_fg = xrgb(116, 130, 150)
+    if in_entry:
+        search_txt = ascii_cut(concat("/ ", desk.query, "_"), max_q_chars)
+        search_fg = xrgb(236, 244, 255)
+    elif is_match:
+        search_txt = ascii_cut(concat("/ ", desk.query), max_q_chars)
+        search_fg = xrgb(184, 218, 255)
+    end
+    do x11.color(win, search_fg)
+    do pixel_text.draw(win, search_txt, search_x + 8, 48, 1)
+end
+
+func draw_story_list(win: x11.X11, desk: DeskState, lay: Layout):
+    -- Panel frame
+    do x11.color(win, xrgb(38, 46, 58))
+    do x11.rect(win, lay.list_x, lay.list_y, lay.list_w, lay.list_h)
+    do x11.color(win, xrgb(20, 24, 32))
+    do x11.rect(win, lay.list_x + 1, lay.list_y + 1, lay.list_w - 2, lay.list_h - 2)
+
+    let total = count(desk.visible)
+    if total == 0:
+        do x11.color(win, xrgb(232, 180, 68))
+        do pixel_text.draw(win, "NO MATCHING STORIES", lay.list_x + 16, lay.list_y + 20, 1)
+        do x11.color(win, xrgb(132, 146, 166))
+        let hint = ascii_cut("Press 1 for ALL or Esc to clear filter.", max(10, floor((lay.list_w - 32) / 6)))
+        do pixel_text.draw(win, hint, lay.list_x + 16, lay.list_y + 38, 1)
+        return
+    end
+
+    for slot in 0 until lay.vis_rows:
+        let vis_pos = desk.scroll_top + slot
+        check vis_pos < total else break
+        let st = get(desk.deck.stories, get(desk.visible, vis_pos))
+        let ry = lay.list_y + 4 + slot * lay.row_h
+        let rh = lay.row_h - 2
+        let is_sel = vis_pos == desk.selected
+        let is_pin = has(desk.pinned_ids, st.id)
+
+        if is_sel:
+            do x11.color(win, xrgb(33, 52, 80))
+            do x11.rect(win, lay.list_x + 3, ry, lay.list_w - 6, rh)
+            do x11.color(win, xrgb(92, 164, 255))
+            do x11.rect(win, lay.list_x + 3, ry, 4, rh)
+        elif slot % 2 == 1:
+            do x11.color(win, xrgb(24, 29, 38))
+            do x11.rect(win, lay.list_x + 3, ry, lay.list_w - 6, rh)
+        end
+
+        let rx = lay.list_x + 12
+        -- Star / Pin indicator
+        if is_pin:
+            do x11.color(win, xrgb(244, 188, 48))
+            do pixel_text.draw(win, "[*]", rx, ry + 6, 1)
+        else:
+            do x11.color(win, xrgb(92, 104, 122))
+            do pixel_text.draw(win, "[ ]", rx, ry + 6, 1)
+        end
+
+        -- Category badge pill
+        let ctag = category_tag(st.category)
+        let badge_x = rx + 24
+        let badge_w = count(ctag) * 6 + 10
+        do x11.color(win, category_bg_x11(st.category))
+        do x11.rect(win, badge_x, ry + 3, badge_w, 13)
+        do x11.color(win, category_fg_x11(st.category))
+        do pixel_text.draw(win, ctag, badge_x + 5, ry + 6, 1)
+
+        if lay.stacked:
+            -- Compact single-row layout for stacked narrow mode (640x400)
+            let after_x = badge_x + badge_w + 8
+            let rem_chars = max(8, floor((lay.list_x + lay.list_w - after_x - 10) / 6))
+            let line1 = ascii_cut(concat(st.stamp, "  ", st.slug, "  -  ", st.headline), rem_chars)
+            var fg1 = xrgb(218, 226, 238)
+            if is_sel:
+                fg1 = xrgb(250, 252, 255)
+            end
+            do x11.color(win, fg1)
+            do pixel_text.draw(win, line1, after_x, ry + 6, 1)
+            let sub_chars = max(8, floor((lay.list_w - 28) / 6))
+            do x11.color(win, xrgb(142, 156, 176))
+            do pixel_text.draw(win, ascii_cut(st.summary, sub_chars), rx, ry + 19, 1)
+        else:
+            -- Spacious 2-line producer row for side-by-side layout (960x620+)
+            let meta_x = badge_x + badge_w + 8
+            let meta_chars = max(6, floor((lay.list_x + lay.list_w - meta_x - 10) / 6))
+            let meta_txt = ascii_cut(concat(st.stamp, "  ", st.origin), meta_chars)
+            do x11.color(win, xrgb(152, 166, 186))
+            do pixel_text.draw(win, meta_txt, meta_x, ry + 6, 1)
+
+            let slug_chars = max(10, floor((lay.list_w - 24) / 6))
+            var slug_fg = xrgb(226, 232, 242)
+            if is_sel:
+                slug_fg = xrgb(255, 255, 255)
+            end
+            do x11.color(win, slug_fg)
+            do pixel_text.draw(win, ascii_cut(concat(st.slug, "  |  ", st.headline), slug_chars), rx, ry + 24, 1)
+        end
+    end
+end
+
+func draw_story_reader(win: x11.X11, desk: DeskState, lay: Layout):
+    do x11.color(win, xrgb(38, 46, 58))
+    do x11.rect(win, lay.read_x, lay.read_y, lay.read_w, lay.read_h)
+    do x11.color(win, xrgb(22, 27, 36))
+    do x11.rect(win, lay.read_x + 1, lay.read_y + 1, lay.read_w - 2, lay.read_h - 2)
+
+    let pad_x = lay.read_x + 16
+    let inner_w = max(120, lay.read_w - 32)
+    let bottom_y = lay.read_y + lay.read_h - 14
+
+    if count(desk.visible) == 0:
+        do x11.color(win, xrgb(148, 162, 182))
+        do pixel_text.draw(win, "READER PANE IDLE", pad_x, lay.read_y + 20, 2)
+        do pixel_text.draw(win, "Select a filter with matching wire stories.", pad_x, lay.read_y + 48, 1)
+        return
+    end
+
+    let st = get(desk.deck.stories, get(desk.visible, desk.selected))
+    let is_pin = has(desk.pinned_ids, st.id)
+
+    -- Reader metadata top strip
+    var cy = lay.read_y + 14
+    let ctag = category_tag(st.category)
+    let bw = count(ctag) * 6 + 12
+    do x11.color(win, category_bg_x11(st.category))
+    do x11.rect(win, pad_x, cy - 3, bw, 15)
+    do x11.color(win, category_fg_x11(st.category))
+    do pixel_text.draw(win, ctag, pad_x + 6, cy + 1, 1)
+
+    var mx = pad_x + bw + 10
+    if is_pin:
+        do x11.color(win, xrgb(168, 122, 22))
+        do x11.rect(win, mx, cy - 3, 96, 15)
+        do x11.color(win, xrgb(255, 248, 224))
+        do pixel_text.draw(win, "* SHOW PINNED", mx + 9, cy + 1, 1)
+        mx = mx + 106
+    end
+
+    let meta_cols = max(8, floor((lay.read_x + lay.read_w - mx - 14) / 6))
+    let meta = ascii_cut(concat(st.stamp, "  //  ", st.origin), meta_cols)
+    do x11.color(win, xrgb(162, 176, 196))
+    do pixel_text.draw(win, meta, mx, cy + 1, 1)
+    cy = cy + 22
+
+    -- Wrapped Headline (scale 2 in wide layout, scale 1/2 adaptive in compact layout)
+    var head_scale = 2
+    var head_step = 19
+    var max_head_lines = 3
+    if lay.read_h < 210:
+        head_scale = 1
+        head_step = 11
+        max_head_lines = 2
+    end
+    let head_cols = max(16, floor(inner_w / (6 * head_scale)))
+    let head_lines = text.wrapped(ascii_text(st.headline), head_cols)
+    do x11.color(win, xrgb(246, 248, 252))
+    var hl_drawn = 0
+    for hl in head_lines:
+        if hl_drawn >= max_head_lines or cy + head_step > bottom_y:
+            break
+        end
+        do pixel_text.draw(win, hl, pad_x, cy, head_scale)
+        cy = cy + head_step
+        hl_drawn = hl_drawn + 1
+    end
+
+    -- Rundown slug line + rule
+    let body_cols = max(20, floor(inner_w / 6))
+    if cy + 22 < bottom_y:
+        cy = cy + 4
+        let slug_banner = ascii_cut(concat("RUNDOWN SLUG: ", st.slug), body_cols)
+        do x11.color(win, xrgb(106, 184, 255))
+        do pixel_text.draw(win, slug_banner, pad_x, cy, 1)
+        cy = cy + 13
+        do x11.color(win, xrgb(44, 54, 68))
+        do x11.rect(win, pad_x, cy, inner_w, 1)
+        cy = cy + 9
+    end
+
+    -- Summary lead (warm amber-white)
+    let sum_clean = ascii_text(st.summary)
+    let body_clean = ascii_text(st.body)
+    if sum_clean != "" and sum_clean != body_clean:
+        for sl in text.wrapped(concat("SUMMARY: ", sum_clean), body_cols):
+            if cy + 11 > bottom_y - 14:
+                break
+            end
+            do x11.color(win, xrgb(236, 214, 158))
+            do pixel_text.draw(win, sl, pad_x, cy, 1)
+            cy = cy + 12
+        end
+        cy = cy + 6
+    end
+
+    -- Full wrapped story copy
+    do x11.color(win, xrgb(206, 216, 230))
+    for bl in text.wrapped(body_clean, body_cols):
+        if cy + 11 > bottom_y - 14:
+            break
+        end
+        do pixel_text.draw(win, bl, pad_x, cy, 1)
+        cy = cy + 13
+    end
+
+    -- Source link / wire id footer inside reader
+    if st.link != "" and bottom_y - 4 > cy:
+        let link_line = ascii_cut(concat("LINK: ", st.link), body_cols)
+        do x11.color(win, xrgb(112, 128, 148))
+        do pixel_text.draw(win, link_line, pad_x, bottom_y - 4, 1)
+    end
+end
+
+func draw_status_bar(win: x11.X11, desk: DeskState):
+    let w = desk.win_w
+    let h = desk.win_h
+    let by = h - 30
+    do x11.color(win, xrgb(18, 22, 30))
+    do x11.rect(win, 0, by, w, 30)
+    do x11.color(win, xrgb(42, 52, 66))
+    do x11.rect(win, 0, by, w, 1)
+
+    var dot_col = xrgb(88, 162, 248)
+    var msg_col = xrgb(196, 210, 228)
+    if desk.status_kind == 1:
+        dot_col = xrgb(72, 206, 128)
+        msg_col = xrgb(164, 238, 192)
+    elif desk.status_kind == 2:
+        dot_col = xrgb(240, 180, 54)
+        msg_col = xrgb(248, 214, 134)
+    elif desk.status_kind == 3:
+        dot_col = xrgb(224, 64, 68)
+        msg_col = xrgb(255, 170, 172)
+    end
+
+    do x11.color(win, dot_col)
+    do x11.rect(win, 14, by + 11, 7, 7)
+
+    let hint = "SPACE:PIN  C:COPY  P:PNG  R:RELOAD  Q:QUIT"
+    var msg_budget = max(20, floor((w - 36) / 6))
+    let show_hint = w >= 780
+    if show_hint:
+        msg_budget = max(20, floor((w - 48 - count(hint) * 6) / 6))
+        do x11.color(win, xrgb(112, 126, 146))
+        do pixel_text.draw(win, hint, w - 14 - count(hint) * 6, by + 11, 1)
+    end
+    do x11.color(win, msg_col)
+    do pixel_text.draw(win, ascii_cut(desk.status, msg_budget), 28, by + 11, 1)
+end
+
+func draw_desk(win: x11.X11, desk: DeskState):
+    do x11.color(win, xrgb(14, 17, 23))
+    do x11.rect(win, 0, 0, desk.win_w, desk.win_h)
+    let lay = compute_layout(desk.win_w, desk.win_h)
+    do draw_top_bar(win, desk)
+    do draw_story_list(win, desk, lay)
+    do draw_story_reader(win, desk, lay)
+    do draw_status_bar(win, desk)
+end
+
+func run_desktop(initial_deck: WireDeck, src: Source, card_out: string):
+    let win = x11.open(960, 620, "Wireboard - Newsroom Wire & Storm Desk")
+    do x11.allow_resize(win, 640, 400)
+    do x11.enable_text(win)
+    do x11.enable_pointer(win)
+    do x11_clipboard.enable(win, 16384)
+
+    let init_vis = matching_indices(initial_deck, All, false, new_array(string))
+    let ready_msg = concat("READY  |  ", source_short_label(src), "  (", count(initial_deck.stories), " STORIES)")
+    var desk = DeskState(
+        initial_deck,
+        src,
+        All,
+        false,
+        Browse,
+        "",
+        new_array(string),
+        init_vis,
+        0,
+        0,
+        card_out,
+        ready_msg,
+        0,
+        960,
+        620,
+        true,
+        false
+    )
+
+    let ev_buf = linux.bytes(16)
+    let poll_buf = linux.bytes(8)
+
+    while not desk.quitting:
+        do x11.events(win)
+        do x11_clipboard.serve(win)
+        if x11.closed(win):
+            do x11.ack_close(win)
+            desk.quitting = true
+            break
+        end
+        if x11.resized(win):
+            do x11.ack_resize(win)
+            desk.win_w = x11.width(win)
+            desk.win_h = x11.height(win)
+            do ensure_scroll_visible(desk)
+            desk.needs_draw = true
+        end
+        if x11.exposed(win):
+            do x11.ack_expose(win)
+            desk.needs_draw = true
+        end
+        while x11.next_key(win, ev_buf):
+            do handle_event(win, desk, ev_buf)
+            if desk.quitting:
+                break
+            end
+        end
+        do x11_clipboard.serve(win)
+        if desk.quitting:
+            break
+        end
+        if desk.needs_draw:
+            do draw_desk(win, desk)
+            do x11.present(win)
+            desk.needs_draw = false
+        end
+        do linux.poll(win.state.fd, poll_buf, 1, 50)
+    end
+    do x11.close(win)
+end
+
+-- ---------------------------------------------------------------------------
+-- CLI Entry Point
+-- ---------------------------------------------------------------------------
+
+func resolve_source(asked: program.Options) -> Source:
+    let has_file = program.given(asked, "--file")
+    let has_url = program.given(asked, "--url")
+    check not (has_file and has_url) else linux.fail("give either --file or --url, not both")
+    if has_file:
+        return program.option(asked, "--file", "") |> FeedFile()
+    end
+    if has_url:
+        return program.option(asked, "--url", "") |> LiveUrl()
+    end
+    return BuiltIn
+end
+
+func main():
+    let asked = program.options([
+        "wireboard: newsroom wire & storm desk (terminal CLI and resizable X11 desktop)",
+        "",
+        "  --summary      print a formatted wire table to standard output and exit",
+        "  --urgent       show only URGENT wire stories in --summary or --card",
+        "  --card PATH    render an 880x540 PNG wire summary card to PATH and exit",
+        "  --file FILE    read an RSS, Atom, or JSON Feed file instead of built-in desk",
+        "  --url URL      fetch a live HTTPS/HTTP RSS, Atom, or JSON Feed",
+        "  --window       open the X11 desktop window (keeping --card PATH for P snapshots)",
+        "  --help         show this usage page and exit",
+        "",
+        "Desktop keys:",
+        "  Up/Down, click   select wire story        1/2/3/4   All / Urgent / Weather / Pinned",
+        "  Space or S       star/pin story for show  /         live text filter (Esc clears)",
+        "  C or Ctrl+C      copy rundown slug+line   P/Ctrl+P  save PNG snapshot card",
+        "  R                reload feed source       Q or Esc  close window cleanly"
+    ])
+    if count(asked.rest) > 0:
+        do linux.fail(concat("unexpected argument ", text.quoted(get(asked.rest, 0)), "; try wireboard --help"))
+    end
+
+    let src = resolve_source(asked)
+    let deck = wire_feed.load_source_or_fail(src)
+
+    var cli_filter: Filter = All
+    if program.given(asked, "--urgent"):
+        cli_filter = Only(Urgent)
+    end
+
+    let want_summary = program.given(asked, "--summary")
+    let want_card = program.given(asked, "--card")
+    let want_window = program.given(asked, "--window")
+    let card_out = program.option(asked, "--card", "wireboard-card.png")
+
+    if want_summary:
+        format_summary_table(deck, cli_filter, false, new_array(string)) |> write()
+    end
+
+    if want_card and not want_window:
+        let err = try_export_card(card_out, deck, cli_filter, false, new_array(string))
+        check err == "" else linux.fail(err)
+        let shown = count(matching_indices(deck, cli_filter, false, new_array(string)))
+        if not want_summary:
+            do print("wrote ", card_out, " (880x540, ", text.counted(shown, "story", "stories"), ")")
+        end
+        return
+    end
+
+    if want_summary and not want_window:
+        return
+    end
+
+    do run_desktop(deck, src, card_out)
+end
