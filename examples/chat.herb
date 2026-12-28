@@ -174,6 +174,8 @@ func posted(s, visit, name):
     return (trimmed(name), trimmed(message), wrong)
 end
 
+func back(from): return concat("/?from=", web.word(from)) end
+
 func post(s, visit, room):
     let from, message, wrong = posted(s, visit, room.name)
     if wrong != "": do refuse(s, 400, wrong) return end
@@ -201,7 +203,7 @@ func post(s, visit, room):
     end
     room.version = on_disk(room.path)
     room.notes = changed
-    do server.go(s, concat("/?from=", web.word(from)))
+    do server.go(s, back(from))
 end
 
 func messages(s, visit, room):
@@ -245,7 +247,7 @@ func page(s, visit, room):
     if wrong != "": do refuse(s, 400, wrong) return end
     let b = room.page
     do beginning(b)
-    do extend(b, "<a href=\"/?from=", web.word(from), "\">Refresh</a></header>",
+    do extend(b, "<a href=\"", back(from), "\">Refresh</a></header>",
         "<main><form method=\"post\" action=\"/send\"><label>From<input name=\"from\" required value=\"")
     do server.add_shown(b, from)
     do extend(b, "\"></label><label>Message<textarea name=\"message\" rows=\"3\" required></textarea></label>",
@@ -327,7 +329,7 @@ func answer(s, visit, room):
         if s.current.query.0 == s.current.query.1 and count(keys) == 1 and get(keys, 0) == room.key:
             do extend(s.extra, "Set-Cookie: ", room.cookie, "; Path=/; HttpOnly; SameSite=Strict\r\n")
             let from = server.word(visit, "from")
-            if wrong_name(from) == "": do server.go(s, concat("/?from=", web.word(from))) else: do server.go(s, "/") end
+            if wrong_name(from) == "": do server.go(s, back(from)) else: do server.go(s, "/") end
         else:
             do join_page(s, visit, room)
         end
@@ -425,7 +427,7 @@ end
 
 -- One request and one reply. A completed send is a 303, not the page a
 -- browser reads afterwards. No retry here could tell if the first one arrived.
-func ask(u, key, body):
+func ask(u, key, body, expected):
     let until = linux.clock_ms(linux.bytes(16)) + 10000
     let line = connect(u, until)
     let h = http.new()
@@ -443,7 +445,11 @@ func ask(u, key, body):
     do wire.close(line)
     if code != 0: do linux.fail(http.why(h, code)) end
     if h.status == 403: do linux.fail("Access refused (403). Check --key and the room's --allow list.") end
-    if body != "" and h.status == 303: return "" end
+    if body != "" and h.status == 303:
+        let found, at, size = http.header(h, "location")
+        if found and text.is_exactly(h.head, at, at + size, expected) and not http.find_header(h, "location", at).0: return "" end
+        do linux.fail("The reply did not confirm this send. Read the room before trying again.")
+    end
     if body == "" and h.status == 200 and not h.loose: return freeze(reply) end
     if h.status == 500: do linux.fail("The room reported an error (500). Check its history file and free disk space.") end
     do linux.fail(concat("Did not get a complete Chat answer (HTTP ", h.status, "). Check the room address."))
@@ -456,7 +462,7 @@ func read_room(u, key, options):
         if not good or n == 0: do mistake("Give --last a positive whole number.") end
         last = n
     end
-    let notes = history("the room's answer", ask(u, key, ""))
+    let notes = history("the room's answer", ask(u, key, "", ""))
     for i, n in notes:
         if i >= count(notes) - last: do print("[", slice(n.time, 11, 16), "] ", n.from, ": ", n.message) end
     end
@@ -485,7 +491,7 @@ func send(u, key, from, message):
     let v = json.of("{}")
     do json.put_text(v, "from", trimmed(from))
     do json.put_text(v, "message", trimmed(message))
-    do ask(u, key, json.written(v))
+    do ask(u, key, json.written(v), back(trimmed(from)))
 end
 
 func main():
