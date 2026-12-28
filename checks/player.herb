@@ -2,6 +2,7 @@
 -- started at a terminal with arguments and keys.
 --
 --   player BUILD EXAMPLES
+--   player --chat CHAT UNDER    the Chat program on 127.88.0.9, in a new folder under UNDER
 --
 -- BUILD is the folder the built programs are in and EXAMPLES the one with their
 -- files, both absolute paths. The check asks Linux for a terminal of its own
@@ -14,12 +15,12 @@
 -- together with the one that starts it. The programs are told that they are where
 -- the clocks are five hours behind Greenwich in winter (TZ). Scope only prints
 -- here, what its window would show of sizes no computer has (scope.md, Test
--- modes). Nothing is left on the disk.
+-- modes). Only the Chat checks write files. Their folder stays after a failure.
 --
 -- Exit status 0 when every check gave its answer, 1 when one did not, 2 when
 -- the check could not do its own work.
 
-use files, linux, program, text
+use child, clock, files, folder, json, linux, net, program, text
 
 -- The terminal and the program on it. ours and theirs are the terminal's two
 -- ends, before its settings when the program started, and flags how it is open (whether
@@ -714,8 +715,257 @@ end
 -- What is wrong once this program, as another stand-in, has written codes.
 func player_codes(p, codes): return player_run(p, "/proc/self/exe", concat("--write|", codes), 0, "") end
 
+-- Chat, with real connections from this computer only. The server announces itself
+-- on a pipe after listen. No request goes to a port we haven't seen it open.
+record ChatCheck:
+    path: buffer
+    work: string
+    port: int
+    site: string
+    url: string
+    pid: int
+    passed: int
+    failed: int
+end
+
+func chat_test(c, name, right):
+    let why = ""
+    if not right: why = "the answer was wrong" end
+    do player_tally(c, concat("chat: ", name), why, "")
+end
+
+func chat_args(c, args):
+    let argv = child.new_arguments(count(args) + 1)
+    do child.put_argument(argv, 0, c.path)
+    for i, word in args: do child.put_argument(argv, i + 1, linux.cstring(word)) end
+    return argv
+end
+
+func chat_pipe():
+    let ends = linux.bytes(8)
+    if linux_syscall6(293, buffer_address(ends), 524288, 0, 0, 0, 0) != 0: do player_lost("no pipe for chat") end
+    return (linux.u32(ends, 0), linux.u32(ends, 4))
+end
+
+-- The input really is a pipe. Only short examples go into it before the reader starts.
+func chat_cli(c, args, input, status):
+    let reader, writer = chat_pipe()
+    if linux.write_all(writer, linux.cstring(input), 0, count(input)) != 0: do player_lost("could not fill chat's pipe") end
+    do linux.close(writer)
+    let ran = child.run(child.new(), linux.cstring(c.work), c.path, chat_args(c, args),
+        linux.cstring(concat("/proc/self/fd/", reader)), linux.cstring("out"), linux.cstring("err"), 10)
+    do linux.close(reader)
+    let out = ""
+    let err = ""
+    if ran.0 == 0:
+        out = files.read(concat(c.work, "/out"))
+        err = files.read(concat(c.work, "/err"))
+    end
+    let right = ran == (0, status)
+    if status == 0: right = right and err == "" else: right = right and out == "" and text.begins(err, "chat: ") end
+    let why = ""
+    if not right: why = concat("wanted exit ", status, ", got ", show(ran), " ", err) end
+    do player_tally(c, concat("chat ", join(args, " ")), why, "")
+    return out
+end
+
+func chat_start(c, options):
+    let args = ["serve", c.site, concat(c.work, "/room.json")]
+    for word in options: do add(args, word) end
+    let argv = chat_args(c, args)
+    let reader, writer = chat_pipe()
+    let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0:
+        -- Stop with the check, even on a fault in the check itself.
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+        if linux_syscall6(110, 0, 0, 0, 0, 0, 0) != me: do process_exit(127) end
+        do linux_syscall6(37, 45, 0, 0, 0, 0, 0)
+        do linux_syscall6(33, writer, 1, 0, 0, 0, 0)
+        do linux_syscall6(59, buffer_address(c.path), buffer_address(argv), 0, 0, 0, 0)
+        do process_exit(127)
+    end
+    if pid < 2: do player_lost("could not start chat") end
+    do linux.close(writer)
+    c.pid = pid
+    let b = linux.bytes(1024)
+    let n = 0
+    while n < 1024 and linux.poll(reader, linux.bytes(8), 1, 5000) > 0:
+        let more = linux.read(reader, b, n, 1024 - n)
+        if more <= 0: break end
+        n = n + more
+        if text.up_to(b, 0, n, '\n') < n: break end
+    end
+    do linux.close(reader)
+    if not has(text.of(b, 0, n), c.url): do player_lost(concat("chat did not announce ", c.url, ", see ", c.work)) end
+end
+
+func chat_stop(c):
+    if c.pid < 2 or c.pid > 4194304: do player_lost("no chat process to stop") end
+    do linux_syscall6(62, c.pid, 15, 0, 0, 0, 0)
+    let status = linux.bytes(4)
+    let got = linux_syscall6(61, c.pid, buffer_address(status), 0, 0, 0, 0)
+    while got == -4: got = linux_syscall6(61, c.pid, buffer_address(status), 0, 0, 0, 0) end
+    if got != c.pid or linux.u32(status, 0) != 15: do player_lost("chat did not stay up until stopped") end
+    c.pid = 0
+end
+
+-- The browser's side, independent of the HTTP and server libraries.
+func chat_ask(c, first, headers, body, status):
+    let request = concat(first, " HTTP/1.1\r\nHost: ", c.site, "\r\n", headers, "Content-Length: ", count(body), "\r\n\r\n", body)
+    let fd = linux.socket(linux.af_inet(), linux.sock_stream(), 0)
+    let a = linux.bytes(16)
+    do net.sockaddr(a, net.ipv4("127.88.0.2").1, 0)
+    if fd < 0 or linux.bind(fd, a, 16) != 0: do player_lost("no local address for chat's visitor") end
+    do net.sockaddr(a, net.ipv4("127.88.0.9").1, c.port)
+    let poll = linux.bytes(8)
+    if linux.connect(fd, a, 16) != 0 or linux.send_all(fd, linux.cstring(request), 0, count(request), poll, linux.bytes(16)) != 0:
+        do player_lost("chat did not take the request")
+    end
+    let b = linux.bytes(65536)
+    let n = 0
+    while true:
+        if n == 65536 or linux.poll(fd, poll, 1, 5000) <= 0: do player_lost("chat did not finish the answer") end
+        let more = linux.read(fd, b, n, 65536 - n)
+        if more < 0: do player_lost("chat broke off the answer") end
+        if more == 0: break end
+        n = n + more
+    end
+    do linux.close(fd)
+    let reply = text.of(b, 0, n)
+    let line = text.line_at(reply, 0).0
+    let why = ""
+    if not text.begins(line, concat("HTTP/1.1 ", status, " ")): why = concat("wanted ", status, ", got ", line) end
+    do player_tally(c, concat("chat ", first, " ", text.first(body, 55)), why, "")
+    return reply
+end
+
+func chat_get(c, path): return chat_ask(c, concat("GET ", path), "", "", 200) end
+func chat_form(): return "Content-Type: application/x-www-form-urlencoded\r\n" end
+func chat_post(c, body, status): return chat_ask(c, "POST /send", chat_form(), body, status) end
+
+func chat_browser(c):
+    let home = chat_get(c, "/")
+    do chat_test(c, "mobile page and form", has(home, "name=\"viewport\"") and has(home, "action=\"/send\"") and has(home, "value=\"desk\"") and has(home, "<textarea") and has(home, ">Send<") and has(home, ">Refresh<"))
+    let sent = chat_post(c, "from=A%2BB+%26+%22D%22&message=caf%C3%A9+%3Cscript%3E%26%22%27%0D%0A%09x%2By", 303)
+    let back = "/?from=A%2BB%20%26%20%22D%22"
+    do chat_test(c, "redirect with a name safe in an address", has(sent, "303 See Other\r\n") and has(sent, concat("Location: ", back, "\r\n")))
+    let page = chat_get(c, back)
+    do chat_test(c, "escaped name and message, line break, tab and literal plus", has(page, "value=\"A+B &amp; &quot;D&quot;\"") and has(page, "café &lt;script&gt;&amp;&quot;&#39;\n\tx+y") and not has(page, "<script>"))
+    let kind = "Content-Type: application/json; charset=UTF-8\r\n"
+    do chat_ask(c, "POST /send", kind, "{\"message\":\"100% + tea & cake\"}", 303)
+    let recent = chat_get(c, "/messages.json?after=1")
+    do chat_test(c, "only message 2, from the default sender", has(recent, "Content-Type: application/json") and has(recent, "\"id\":2") and has(recent, "\"from\":\"desk\"") and has(recent, "100% + tea & cake") and not has(recent, "café"))
+    let both = chat_get(c, "/")
+    do chat_test(c, "newest first", find(both, "100% + tea") >= 0 and find(both, "100% + tea") < find(both, "café"))
+    do chat_ask(c, "GET /messages.json?after=-1", "", "", 400)
+    do chat_ask(c, "POST /send", concat(kind, "Origin: http://127.88.0.3\r\n"), "{\"message\":\"no\"}", 403)
+    for wrong in ["{", "[1]", "{\"message\":null}", "{\"from\":7,\"message\":\"no\"}", "{\"message\":\"a\\u0000b\"}"]:
+        do chat_ask(c, "POST /send", kind, wrong, 400)
+    end
+    for wrong in ["++%09%0A", "bad%1B", "a%00b", "%FF", "%GG", "a%0Db", text.repeat("x", 4097)]:
+        do chat_post(c, concat("message=", wrong), 400)
+    end
+    do chat_post(c, concat("message=no&from=", text.repeat("é", 21)), 400)
+    do chat_post(c, "message=no&from=a%0Ab", 400)
+    do chat_test(c, "bad posts left no trace", text.ends(chat_get(c, "/messages.json?after=2"), "\r\n\r\n[]\n"))
+end
+
+func chat_clients(c):
+    do chat_cli(c, ["send", c.url, "--from", "Linux", "A & B + 50%"], "", 0)
+    do chat_cli(c, ["send", c.url, "--from", "Pipe", "-"], "first\n\tsecond\n", 0)
+    let one = chat_cli(c, ["read", c.url, "--last", "1"], "", 0)
+    do chat_test(c, "the last message alone with its time", count(one) >= 8 and get(one, 0) == '[' and clock.is_time(slice(one, 1, 6)) and slice(one, 6, count(one)) == "] Pipe: first\n\tsecond\n")
+    let all = chat_cli(c, ["read", c.url], "", 0)
+    do chat_test(c, "terminal reads oldest first", has(all, "] A+B & \"D\": café <script>&\"'\n\tx+y\n") and has(all, "] desk: 100% + tea & cake\n") and has(all, "] Linux: A & B + 50%\n") and text.ends(all, one))
+end
+
+func chat_locked(c):
+    let key = "X-Chat-Key: plum\r\n"
+    let locked = chat_ask(c, "GET /", "", "", 403)
+    do chat_test(c, "the locked page offers a password box and no messages", has(locked, "type=\"password\"") and not has(locked, "café"))
+    do chat_ask(c, "GET /messages.json", "X-Chat-Key: pear\r\n", "", 403)
+    do chat_post(c, "message=uninvited", 403)
+    do chat_ask(c, "POST /send", concat(chat_form(), "X-Chat-Key: pear\r\n"), "message=wrong", 403)
+    let joined = chat_ask(c, "POST /join", chat_form(), "key=plum", 303)
+    let cookie = ""
+    for line in text.split_lines(joined):
+        if text.begins(line, "Set-Cookie: "): cookie = text.piece_at(line, 12, ';').0 end
+    end
+    do chat_test(c, "a browser gets a session cookie without the passcode", cookie != "" and has(joined, "HttpOnly") and has(joined, "SameSite=Strict") and not has(joined, "plum"))
+    do chat_ask(c, "GET /", concat("Cookie: other=x; ", cookie, "\r\n"), "", 200)
+    let saved = chat_ask(c, "GET /messages.json", key, "", 200)
+    do chat_test(c, "restart kept both kinds of posts", has(saved, "café") and has(saved, "first\\n\\tsecond") and not has(saved, "uninvited") and not has(saved, "wrong"))
+    do chat_cli(c, ["read", c.url, "--key", "wrong"], "", 1)
+    do chat_cli(c, ["send", c.url, "--key", "plum", "--from", "Mac", "fifth"], "", 0)
+    let last = chat_cli(c, ["read", c.url, "--last", "1", "--key", "plum"], "", 0)
+    do chat_test(c, "send and read with a key", text.ends(last, "] Mac: fifth\n") and has(chat_ask(c, "GET /messages.json?after=4", key, "", 200), "\"id\":5"))
+end
+
+func chat_full(c, path):
+    let b = new_buffer()
+    do extend(b, "[")
+    for id in 1 until 501:
+        if id > 1: do extend(b, ",") end
+        do extend(b, "{\"id\":", id, ",\"time\":\"2026-12-01 12:00:00\",\"from\":\"Desk\",\"message\":\"note ", id, "\"}")
+    end
+    do extend(b, "]\n")
+    do files.save(path, freeze(b))
+    do chat_start(c, ["--allow", "127.88.0.3,127.88.0.2"])
+    do chat_post(c, concat("from=", text.repeat("a", 40), "&message=", text.repeat("é", 2048)), 303)
+    do chat_stop(c)
+    let notes = json.items(json.read(path), "")
+    do chat_test(c, "a full room drops just the oldest note", count(notes) == 500 and json.whole(get(notes, 0), "id") == 2 and json.whole(get(notes, 499), "id") == 501 and json.as_text(get(notes, 499), "message") == text.repeat("é", 2048))
+end
+
+func chat_checks(path, under):
+    let made, work, leaf, parent = folder.own(under, "herbert-chat")
+    if made != 0: do player_lost("cannot make a folder for chat") end
+    let port = 48000 + linux_syscall6(39, 0, 0, 0, 0, 0, 0) % 10000
+    let site = concat("127.88.0.9:", port)
+    let c = ChatCheck(linux.cstring(path), work, port, site, concat("http://", site), 0, 0, 0)
+    let room = concat(work, "/room.json")
+    for flag in ["-h", "--help"]:
+        let out = chat_cli(c, [flag], "", 0)
+        do chat_test(c, "help for all three commands", has(out, "chat serve") and has(out, "chat send") and has(out, "chat read"))
+    end
+    for args in [["serve", "127.88.0.999:8090", room], ["serve", "127.88.0.9:65536", room], ["serve", site, room, "--allow", "127.88.0.2,"],
+                 ["serve", site, room, "--key", ""], ["read", c.url, "--last", "-1"], ["read", "http://127.88.0.2:0"], ["read", c.url, "--bogus"],
+                 ["send", c.url, "--from", "A", "--bogus"], ["send", c.url, "--from", "A", "-"]]:
+        do chat_cli(c, args, " \n", 2)
+    end
+    do chat_start(c, ["--name", "desk"])
+    do chat_test(c, "listens on the requested address alone", net.knock(net.new(), net.ipv4("127.88.0.8").1, port, 1000) == 1)
+    do chat_browser(c)
+    do chat_clients(c)
+    do chat_stop(c)
+    do chat_start(c, ["--key", "plum"])
+    do chat_locked(c)
+    do chat_stop(c)
+    do chat_start(c, ["--allow", "127.88.0.3", "--key", "plum"])
+    do chat_ask(c, "GET /messages.json", "X-Chat-Key: plum\r\n", "", 403)
+    do chat_stop(c)
+    do files.rename(room, concat(work, "/first.json"))
+    do chat_full(c, room)
+    do files.rename(room, concat(work, "/full.json"))
+    do files.save(room, "[{}]\n")
+    do chat_cli(c, ["serve", site, room], "", 1)
+    do chat_test(c, "a damaged file is left alone", files.read(room) == "[{}]\n")
+    do print(c.passed + c.failed, " chat checks, ", c.passed, " gave their answers")
+    if c.failed > 0:
+        do stderr_write(concat("chat checks: what the run left is in ", work, "\n"))
+        do process_exit(1)
+    end
+    if folder.delete(parent, linux.cstring(leaf)) != 0: do player_lost("cannot remove the chat check's folder") end
+    do linux.close(parent)
+end
+
 func main():
     let given = program.arguments()
+    if count(given) == 3 and get(given, 0) == "--chat":
+        do chat_checks(get(given, 1), get(given, 2))
+        return
+    end
     if count(given) == 1 and get(given, 0) == "--settings": do player_stand_in() end
     if count(given) == 1 and get(given, 0) == "--unwaiting": do player_unwaiting() end
     if count(given) == 1 and get(given, 0) == "--behind": do player_behind() end
