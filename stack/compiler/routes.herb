@@ -63,12 +63,75 @@ func nc_heap_join(prog, metas, heap):
     return calls + 1
 end
 
--- The place in the code of the collector's function name, one of those from from on.
-func nc_heap_find(prog, layouts, name, from):
+-- The number of the collector's function name, one of those from from on.
+func nc_heap_find(prog, name, from):
     for i in from until count(prog.0):
-        if get(prog.0, i).0 == name: return get(layouts, i).0 end
+        if get(prog.0, i).0 == name: return i end
     end
     return nc_fail(498, 0, name)
+end
+
+-- The whole program, in one go (hosted_emitter.herb): own is the number of the collector's first
+-- function, or 0 for a program that takes no heap. func_lines holds (run_line, place_line) for
+-- each function for stack-overflow reporting.
+func nc_write_program_lines(prog, metas, heap, own, pool, func_lines):
+    let funcs = prog.0
+    let out = nc_out_new(heap)
+    let buf = out.hand.buf
+    out.faults = count(prog.1)
+    do nc_add_fault_texts(prog.1)
+    if own != 0:
+        heap.need = nc_heap_find(prog, "heap_need", own)
+        heap.rest = nc_heap_find(prog, "heap_rest", own)
+        heap.pin = nc_heap_find(prog, "heap_pin", own)
+    end
+    for fn in funcs: do add(out.starts, 0) end
+    let align_hi = 0
+    if not nc_funcs_have_call(funcs):
+        align_hi = 129
+    end
+    -- The size of the file stands in the header twice, at 96 and 104: it is written there last.
+    buf = nc_emit_ehdr(buf)
+    buf = nc_emit_phdr(buf, 0, align_hi)
+    -- A jump over the texts and the pieces to the way in.
+    do append_str(buf, "\xe9\x00\x00\x00\x00")
+    for text in prog.1:
+        do add(out.texts, 4194304 + buffer_length(buf))
+        buf = append_str(buf, text)
+    end
+    do add(out.texts, 4194304 + buffer_length(buf))
+    let main_ret = get(metas, prog.2).ret
+    let main_rplan = nc_build_render_plan(pool, main_ret)
+    let has_decimals = nc_prog_has_decimals(funcs, main_ret, main_rplan)
+    do nc_emit_fault_block(out, names_has_files(pool), has_decimals)
+    if own != 0:
+        do nc_emit_heap_doorway(out)
+        do nc_emit_grow(out)
+        do nc_emit_pin_call(out)
+    end
+    do nc_emit_entry(out, prog.2, main_ret, main_rplan, own != 0)
+    let ways = nc_ways_new()
+    for i, fn in funcs: do nc_emit_function(out, ways, funcs, metas, i) end
+    for call in out.calls: do put_far_at(buf, call.0, get(out.starts, call.1)) end
+    let code_end = buffer_length(buf)
+    -- The function table and, behind it, the collector's table stand behind the code, on a word.
+    do buffer_fill(buf, (-buffer_length(buf)) % 8, 0)
+    do put_far_at(buf, out.func_table_ref, buffer_length(buf))
+    buf = append_str(buf, nc_func_table(out.starts, func_lines, code_end))
+    if own != 0:
+        do put_far_at(buf, heap.table, buffer_length(buf))
+        for word in nc_heap_table(pool, heap): buf = nc_append_le64(buf, word) end
+    end
+    let img = nc_roundup_page(buffer_length(buf))
+    if img > 2143289344: do nc_fail(427, 0, "") end
+    do buffer_fill(buf, img - buffer_length(buf), 0)
+    let sizes = nc_append_le64(nc_append_le64(new_buffer(), img), img)
+    do buffer_copy(buf, 96, sizes, 0, 16)
+    do fwriter(freeze(buf))
+end
+
+func nc_write_program(prog, metas, heap, own, pool):
+    do nc_write_program_lines(prog, metas, heap, own, pool, new_array((int, int)))
 end
 
 func nc_drive(source):
@@ -96,7 +159,6 @@ func nc_drive(source):
     let prog = lower_program_poly(nodes, program, type_pool, typed.0)
     let analyzed = nc_analyze_program(type_pool, prog, typed.1)
     let metas = analyzed.1
-    let has_clogger = analyzed.2
     let has_heap = analyzed.3
     do run_lines(type_pool, prog.0)
     let heap = nc_heap_maps_new(type_pool)
@@ -106,72 +168,7 @@ func nc_drive(source):
     else:
         heap.may = nc_heap_may(prog.0, metas)
     end
-    let main_ret = get(metas, prog.2).ret
-    -- link11/link12: if main returns a renderable AGGREGATE (int/bool/string/tuple,
-    -- recursively; width 2..15), linearize it into a render plan carried through the
-    -- entry layout/emit. An empty plan = the single-word int/bool (kringle) path.
-    let main_rplan = nc_build_render_plan(type_pool, main_ret)
-    -- Which instructions work on decimals the analysis has decided.
-    let has_faultable = nc_prog_has_faultable(prog, names_has_files(type_pool), main_ret, main_rplan)
-    if has_faultable != 0:
-        do nc_append_fault_rodata(prog.1)
-    end
-    if has_faultable >= 2:
-        do nc_append_set_fault_rodata(prog.1)
-    end
-    let pass1 = nc_pass1_program(prog, metas, has_clogger, has_heap, has_faultable, main_rplan)
-    let layouts = pass1.1
-    let planned = pass1.2
-    let funcs = prog.0
-    let main_layout = get(layouts, prog.2)
-    let diag_base = 0
-    if has_faultable != 0:
-        diag_base = nc_fault_helper_start(has_heap, has_faultable, main_ret, main_rplan)
-    end
-    -- The function table and, behind it, the collector's table stand behind the
-    -- code and the texts, on a word.
-    let func_table = nc_func_table(layouts, nc_func_lines(type_pool, nodes, program, typed.0, funcs), planned)
-    let ro_len = nc_rodata_len(prog.1)
-    let table_gap = (120 - planned - ro_len) % 8
-    if has_heap != 0:
-        heap.doorway = nc_entry_layout(has_heap, has_faultable, main_ret, main_rplan).7
-        heap.full = heap.doorway + nc_heap_doorway_len
-        heap.need = nc_heap_find(prog, layouts, "heap_need", own)
-        heap.rest = nc_heap_find(prog, layouts, "heap_rest", own)
-        heap.pin = nc_heap_find(prog, layouts, "heap_pin", own)
-        heap.table = planned + ro_len + table_gap + count(func_table)
-    end
-    let cbuf = new_buffer()
-    cbuf = nc_emit_entry_stub(cbuf, main_layout.0, has_clogger, has_heap, has_faultable, main_ret, planned, prog.1, main_rplan, heap)
-    for i, fn in funcs:
-        cbuf = nc_emit_function(cbuf, fn, funcs, get(metas, i), metas, get(layouts, i), layouts, prog.1, planned, diag_base, heap)
-    end
-    let frozen_code = freeze(cbuf)
-    let code_len = count(frozen_code)
-    if code_len != planned:
-        do nc_fail(418, 0, "program-length")
-    end
-    let table = new_buffer()
-    do buffer_fill(table, table_gap, 0)
-    do extend(table, func_table)
-    if has_heap != 0:
-        for word in nc_heap_table(type_pool, heap): table = nc_append_le64(table, word) end
-    end
-    let used = 120 + code_len + ro_len + buffer_length(table)
-    let img = nc_roundup_page(used)
-    let align_hi = 0
-    if not nc_funcs_have_call(funcs):
-        align_hi = 129
-    end
-    let buf = new_buffer()
-    buf = nc_emit_ehdr(buf)
-    buf = nc_emit_phdr(buf, img, align_hi)
-    buf = append_str(buf, frozen_code)
-    buf = nc_emit_rodata(buf, prog.1)
-    buf = append_str(buf, freeze(table))
-    for i in used until img:
-        do append(buf, 0)
-    end
-    do fwriter(freeze(buf))
+    let func_lines = nc_func_lines(type_pool, nodes, program, typed.0, prog.0)
+    do nc_write_program_lines(prog, metas, heap, own, type_pool, func_lines)
     do nc_publish_marker()
 end

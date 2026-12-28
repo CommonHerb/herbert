@@ -1,0 +1,588 @@
+-- ====================================================================
+-- THE HAND: what a straight piece of code holds in registers
+-- ====================================================================
+--
+-- The bytecode works on a stack. Written out as it stands, each value would go to memory and
+-- come straight back. So while a piece of code runs on with nothing jumping into it, the
+-- emitter keeps in mind what the program's stack holds instead of storing it: the hand. An
+-- entry is a pair, how it is held and what:
+--
+--   (0, 0)  in memory, where the stack machine has it. These are always the lowest entries.
+--   (1, r)  in register r, which is this entry's alone
+--   (2, n)  the number n, not written anywhere yet
+--   (3, s)  what word s of the frame holds, not fetched yet
+--   (4, c)  true when the processor's flags say c; only the top entry can be one
+--
+-- Three rules make it safe, and all of the emitter rests on them:
+--
+-- 1. A word of the frame is always up to date. A name's new value goes to its word in the
+--    frame at once, whatever register has it too: so registers hold copies of the frame, which
+--    may be dropped at any time.
+-- 2. Before anything else can look at the stack, all of the hand goes to memory (hand_flush):
+--    where paths meet, at a call, and at whatever may lead to a collection. So the collector
+--    finds each reference where its table says, and no reference is in a register alone. A call's
+--    own arguments go in registers, and storing them is the first thing the function does.
+-- 3. A register is free when no entry has it (mine) and the instruction being written does not
+--    work with it (used). Its copy of a word of the frame (copies, holds) is no reason to keep it.
+--
+-- A register is its number: 0 rax, 1 rcx, 2 rdx, 3 rbx, 4 rsp, 5 rbp, 6 rsi, 7 rdi, 8 to 15 r8
+-- to r15. r14 and r15 are the heap's, and rbp is the frame. r12, r13 and rbx are homes: a function
+-- with a loop keeps the three words it uses most there from beginning to end (nc_choose_homes).
+-- The nine others are for the hand, and a call leaves none of them as it was.
+
+record Hand:
+    buf: buffer                             -- the program so far
+    cold: buffer                            -- what the function does seldom, or once: it goes behind the function
+    links: array((int, int, int, int))      -- distances in cold: where, what they lead to, the last root
+                                            -- if a collection can begin there (or -1), and its run_line
+    exits: array((int, int))                -- distances in buf that lead into cold: where, and to which place in it
+    stack: array((int, int))
+    low: int                                -- how many entries are in memory
+    mine: int                               -- a bit for each register that an entry has
+    used: int                               -- and for each that this instruction works with
+    copies: int                             -- and for each that holds a copy of a word of the frame, homes among them
+    homes: int                              -- and for each home that this function uses
+    holds: array(int)                       -- for each register, the word it has a copy of
+    place: array(int)                       -- for each word, the register that had a copy last, or -1
+    next: int                               -- the register whose copy goes next
+    params: int                             -- how many words of the frame are parameters that lie where the caller pushed them
+    arguments: array(int)                   -- the registers for a call's arguments, up to six words of them
+    results: array(int)                     -- and for what a function gives back, up to four
+end
+
+func hand_new():
+    let holds = new_array(int)
+    for i in 0 until 16: do add(holds, 0) end
+    let arguments = [7, 6, 8, 9, 10, 11]
+    let results = [0, 2, 1, 6]
+    return Hand(new_buffer(), new_buffer(), new_array((int, int, int, int)), new_array((int, int)), new_array((int, int)), 0, 0, 0, 0, 0, holds, new_array(int), 0, 0, arguments, results)
+end
+
+-- A new function, whose frame has so many words, the first of them parameters that were pushed.
+func hand_begin(hand, words, params):
+    do shorten(hand.stack, 0)
+    do shorten(hand.place, 0)
+    for i in 0 until words: do add(hand.place, -1) end
+    hand.low = 0
+    hand.mine = 0
+    hand.used = 0
+    hand.copies = 0
+    hand.homes = 0
+    hand.params = params
+end
+
+-- --------------------------------------------------------------------
+-- The bytes of one instruction
+-- --------------------------------------------------------------------
+-- op is the operation's byte, or two for one that starts with 0F: 1 add, 9 or, 33 and, 41 sub,
+-- 49 xor, 57 cmp, 133 test, 137 mov to memory, 139 mov from it, 141 lea, 4015 imul, 4022 movzx
+-- of a byte. wide is 72 for one on 64 bits, 64 for one on a byte, 0 where neither matters.
+
+func put_op(buf, wide, op, reg, base):
+    let rex = wide + ((reg >> 3) << 2) + (base >> 3)
+    if rex != 0: do append(buf, (rex | 64)) end
+    if op > 255: do append(buf, 15) end
+    do append(buf, (op & 255))
+end
+
+func put_le32(buf, n):
+    do append(buf, (n & 255))
+    do append(buf, ((n >> 8) & 255))
+    do append(buf, ((n >> 16) & 255))
+    do append(buf, ((n >> 24) & 255))
+end
+
+-- op on the registers rm and reg. For add and its like, rm = rm op reg.
+func put_rr(buf, op, rm, reg):
+    do put_op(buf, 72, op, reg, rm)
+    do append(buf, 192 + ((reg & 7) << 3) + (rm & 7))
+end
+
+-- op on reg and the word at base + disp.
+func put_rm(buf, wide, op, reg, base, disp):
+    do put_op(buf, wide, op, reg, base)
+    let low = (base & 7)
+    let mode = ((reg & 7) << 3) + low
+    let short = disp >= -128 and disp <= 127
+    if short and (disp != 0 or low == 5): mode = mode + 64 end
+    if not short: mode = mode + 128 end
+    do append(buf, mode)
+    if low == 4: do append(buf, 36) end
+    if not short:
+        do put_le32(buf, disp)
+    elif disp != 0 or low == 5:
+        do append(buf, (disp & 255))
+    end
+end
+
+-- op on reg and what lies at base + index * 2^scale.
+func put_rx(buf, wide, op, reg, base, index, scale):
+    let rex = wide + ((reg >> 3) << 2) + ((index >> 3) << 1) + (base >> 3)
+    if rex != 0: do append(buf, (rex | 64)) end
+    if op > 255: do append(buf, 15) end
+    do append(buf, (op & 255))
+    let far = 0
+    if (base & 7) == 5: far = 64 end
+    do append(buf, far + ((reg & 7) << 3) + 4)
+    do append(buf, (scale << 6) + ((index & 7) << 3) + (base & 7))
+    if far != 0: do append(buf, 0) end
+end
+
+-- rm = rm op n, for a number of 32 bits: kind 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp.
+func put_rn(buf, kind, rm, n):
+    if n >= -128 and n <= 127:
+        do put_op(buf, 72, 131, 0, rm)
+        do append(buf, 192 + (kind << 3) + (rm & 7))
+        do append(buf, (n & 255))
+        return
+    end
+    do put_op(buf, 72, 129, 0, rm)
+    do append(buf, 192 + (kind << 3) + (rm & 7))
+    do put_le32(buf, n)
+end
+
+-- Shifts rm by n: kind 4 left, 5 right, 7 right with the sign.
+func put_shift(buf, kind, rm, n):
+    if n == 0: return end
+    do put_op(buf, 72, 193, 0, rm)
+    do append(buf, 192 + (kind << 3) + (rm & 7))
+    do append(buf, n)
+end
+
+func put_move(buf, to, from):
+    if to != from: do put_rr(buf, 137, to, from) end
+end
+
+-- Register r becomes n. The flags are lost.
+func put_number(buf, r, n):
+    if n == 0:
+        do put_op(buf, 0, 49, r, r)
+        do append(buf, 192 + ((r & 7) << 3) + (r & 7))
+    elif n > 0 and n < 4294967296:
+        do put_op(buf, 0, 184 + (r & 7), 0, r)
+        do put_le32(buf, n)
+    elif fits32(n):
+        do put_op(buf, 72, 199, 0, r)
+        do append(buf, 192 + (r & 7))
+        do put_le32(buf, n)
+    else:
+        do put_op(buf, 72, 184 + (r & 7), 0, r)
+        do put_le32(buf, n)
+        do put_le32(buf, n >> 32)
+    end
+end
+
+func fits32(n): return n >= -2147483648 and n <= 2147483647 end
+
+func put_push(buf, r): do put_op(buf, 0, 80 + (r & 7), 0, r) end
+
+func put_pop(buf, r): do put_op(buf, 0, 88 + (r & 7), 0, r) end
+
+func put_push_number(buf, n):
+    if n >= -128 and n <= 127:
+        do append(buf, 106)
+        do append(buf, (n & 255))
+        return
+    end
+    do append(buf, 104)
+    do put_le32(buf, n)
+    -- The processor carries the sign on into the upper half: mov dword [rsp + 4], what belongs there.
+    if not fits32(n):
+        do append_str(buf, "\xc7\x44\x24\x04")
+        do put_le32(buf, n >> 32)
+    end
+end
+
+-- Drops n words of the stack. The flags are lost.
+func put_drop(buf, n):
+    if n > 0: do put_rn(buf, 0, 4, 8 * n) end
+end
+
+-- A distance of 32 bits, the last thing in its instruction, to the place target in the same buffer.
+func put_far(buf, target): do put_le32(buf, target - buffer_length(buf) - 4) end
+
+-- Writes such a distance again, at the place at.
+func put_far_at(buf, at, target):
+    let n = target - at - 4
+    do buffer_set(buf, at, (n & 255))
+    do buffer_set(buf, at + 1, ((n >> 8) & 255))
+    do buffer_set(buf, at + 2, ((n >> 16) & 255))
+    do buffer_set(buf, at + 3, ((n >> 24) & 255))
+end
+
+-- A jump when the flags say c, but for its distance. c is the processor's own number for a
+-- comparison: 2 below and 3 not below, 4 equal and 5 not, 6 not above and 7 above, for sizes; 12
+-- less and 13 not less, 14 not greater and 15 greater, for numbers. c ^ 1 is the opposite.
+func put_jump_if(buf, c):
+    do append(buf, 15)
+    do append(buf, 128 + c)
+end
+
+-- --------------------------------------------------------------------
+-- Registers
+-- --------------------------------------------------------------------
+
+-- The first, second and third home.
+func hand_home(n):
+    if n == 2: return 3 end
+    return 12 + n
+end
+
+-- Where word s of the frame is, counted from rbp. Parameters that the caller pushed lie above
+-- the frame and the address to go back to; the others below.
+func hand_word(hand, s):
+    if s < hand.params: return 8 * (hand.params - s) + 8 end
+    return 8 * (hand.params - s) - 8
+end
+
+-- The register with a copy of word s, or -1.
+func hand_copy(hand, s):
+    let r = get(hand.place, s)
+    if r >= 0:
+        if ((hand.copies >> r) & 1) == 1 and get(hand.holds, r) == s: return r end
+    end
+    return -1
+end
+
+-- Register r has a copy of word s from now on, and no other register has: a second one would
+-- be forgotten when the word changes.
+func hand_note(hand, r, s):
+    let old = hand_copy(hand, s)
+    if old >= 0: hand.copies = (hand.copies ^ (1 << old)) end
+    do set(hand.holds, r, s)
+    do set(hand.place, s, r)
+    hand.copies = (hand.copies | (1 << r))
+end
+
+-- A register for this instruction to work with. One without a copy, or else they take turns:
+-- 4039 has a bit for each of the nine. The copies are only a saving, so any may go;
+-- when an entry has every one of them, the lowest entries go to memory.
+func hand_register(hand):
+    let free = (4039 & ~(hand.mine | hand.used))
+    while free == 0:
+        if hand.mine == 0: do nc_fail(418, 0, "registers") end
+        do hand_flush(hand, hand.low + 1)
+        free = (4039 & ~(hand.mine | hand.used))
+    end
+    let best = (free & ~hand.copies)
+    if best == 0:
+        best = (free & (-1 << hand.next))
+        if best == 0: best = free end
+    end
+    let r = 0
+    while ((best >> r) & 1) == 0: r = r + 1 end
+    if ((hand.copies >> r) & 1) == 1:
+        hand.copies = (hand.copies ^ (1 << r))
+        hand.next = r + 1
+    end
+    hand.used = (hand.used | (1 << r))
+    return r
+end
+
+-- Makes sure that register r, which this instruction needs, is no entry's, and holds no copy.
+func hand_clear(hand, r):
+    hand.used = (hand.used | (1 << r))
+    if ((hand.mine >> r) & 1) == 1:
+        let k = count(hand.stack) - 1
+        while get(hand.stack, k).0 != 1 or get(hand.stack, k).1 != r: k = k - 1 end
+        let other = hand_register(hand)
+        -- Looking for one may have sent the entry to memory.
+        if ((hand.mine >> r) & 1) == 1:
+            do put_move(hand.buf, other, r)
+            do set(hand.stack, k, (1, other))
+            hand.mine = ((hand.mine ^ (1 << r)) | (1 << other))
+        end
+    end
+    hand.copies = (hand.copies & ~(1 << r))
+end
+
+-- --------------------------------------------------------------------
+-- Entries
+-- --------------------------------------------------------------------
+
+func hand_push(hand, r):
+    do add(hand.stack, (1, r))
+    hand.mine = (hand.mine | (1 << r))
+    hand.copies = (hand.copies & ~(1 << r))
+end
+
+func hand_push_number(hand, n): do add(hand.stack, (2, n)) end
+
+func hand_push_word(hand, s): do add(hand.stack, (3, s)) end
+
+-- n words that an instruction has left on the stack in memory.
+func hand_push_memory(hand, n):
+    for i in 0 until n: do add(hand.stack, (0, 0)) end
+    hand.low = hand.low + n
+end
+
+-- Pushes the value of an entry, whatever it is but a bool in the flags. The flags stay as they are.
+func hand_send(hand, entry):
+    let how, what = entry
+    if how == 1:
+        do put_push(hand.buf, what)
+    elif how == 2:
+        do put_push_number(hand.buf, what)
+    else:
+        let r = hand_copy(hand, what)
+        if r >= 0: do put_push(hand.buf, r) else: do put_rm(hand.buf, 0, 255, 6, 5, hand_word(hand, what)) end
+    end
+end
+
+-- Sends the lowest entries to memory, until upto of them are there. The flags stay as they are.
+func hand_flush(hand, upto):
+    let stack = hand.stack
+    while hand.low < upto:
+        let entry = get(stack, hand.low)
+        do hand_send(hand, entry)
+        if entry.0 == 1: hand.mine = (hand.mine ^ (1 << entry.1)) end
+        do set(stack, hand.low, (0, 0))
+        hand.low = hand.low + 1
+    end
+end
+
+-- Takes the top entry off. One that was in memory comes back in a register.
+func hand_take(hand):
+    let at = count(hand.stack) - 1
+    let entry = get(hand.stack, at)
+    do shorten(hand.stack, at)
+    if entry.0 == 1:
+        hand.mine = (hand.mine ^ (1 << entry.1))
+        hand.used = (hand.used | (1 << entry.1))
+    elif entry.0 == 0:
+        hand.low = at
+        let r = hand_register(hand)
+        do put_pop(hand.buf, r)
+        return (1, r)
+    end
+    return entry
+end
+
+-- Drops the top n entries. The flags are lost.
+func hand_drop(hand, n):
+    let at = count(hand.stack)
+    let words = 0
+    for i in 0 until n:
+        at = at - 1
+        let how, what = get(hand.stack, at)
+        if how == 1: hand.mine = (hand.mine ^ (1 << what)) end
+        if how == 0: words = words + 1 end
+    end
+    do shorten(hand.stack, at)
+    hand.low = hand.low - words
+    do put_drop(hand.buf, words)
+end
+
+-- The value of an entry in a register to look at and not to change, which stays this
+-- instruction's until it is done.
+func hand_in(hand, entry):
+    if entry.0 == 1:
+        hand.used = (hand.used | (1 << entry.1))
+        return entry.1
+    end
+    if entry.0 == 3:
+        let r = hand_copy(hand, entry.1)
+        if r >= 0:
+            hand.used = (hand.used | (1 << r))
+            return r
+        end
+    end
+    let r = hand_own(hand, entry)
+    if entry.0 == 3: do hand_note(hand, r, entry.1) end
+    return r
+end
+
+-- The same in a register that may be changed.
+func hand_own(hand, entry):
+    if entry.0 == 1: return entry.1 end
+    let r = hand_register(hand)
+    do hand_fetch(hand, r, entry)
+    return r
+end
+
+-- r = r op the value of an entry that has been taken off: kind as for put_rn. A word that no
+-- register has a copy of is read where it is.
+func hand_op(hand, kind, r, entry):
+    if entry.0 == 2 and fits32(entry.1):
+        do put_rn(hand.buf, kind, r, entry.1)
+        return
+    end
+    if entry.0 == 3:
+        if hand_copy(hand, entry.1) < 0:
+            do put_rm(hand.buf, 72, 8 * kind + 3, r, 5, hand_word(hand, entry.1))
+            return
+        end
+    end
+    do put_rr(hand.buf, 8 * kind + 1, r, hand_in(hand, entry))
+end
+
+-- Brings the value of an entry that has been taken off into register r, which is free for it.
+func hand_fetch(hand, r, entry):
+    if entry.0 == 1:
+        do put_move(hand.buf, r, entry.1)
+    elif entry.0 == 2:
+        do put_number(hand.buf, r, entry.1)
+    else:
+        let from = hand_copy(hand, entry.1)
+        if from >= 0: do put_move(hand.buf, r, from) else: do put_rm(hand.buf, 72, 139, r, 5, hand_word(hand, entry.1)) end
+    end
+end
+
+-- The value of the entry under the top n, which stays where it is, in a register to look at.
+func hand_peek(hand, n):
+    let at = count(hand.stack) - 1 - n
+    let entry = get(hand.stack, at)
+    if entry.0 != 0: return hand_in(hand, entry) end
+    let r = hand_register(hand)
+    do put_rm(hand.buf, 72, 139, r, 4, 8 * (hand.low - 1 - at))
+    return r
+end
+
+-- Takes the top entry off and stores it at base + disp.
+func hand_store(hand, base, disp):
+    let at = count(hand.stack) - 1
+    let how, what = get(hand.stack, at)
+    if how == 0:
+        do shorten(hand.stack, at)
+        hand.low = at
+        do put_rm(hand.buf, 0, 143, 0, base, disp)
+        return
+    end
+    let used = hand.used
+    let entry = hand_take(hand)
+    if how == 2 and fits32(what):
+        do put_rm(hand.buf, 72, 199, 0, base, disp)
+        do put_le32(hand.buf, what)
+    else:
+        do put_rm(hand.buf, 72, 137, hand_in(hand, entry), base, disp)
+    end
+    hand.used = used
+end
+
+-- Takes the top entry off and makes it the value of word s of the frame. Each entry that still
+-- means the old value gets it first, in a register that is the entry's from then on and no longer
+-- this instruction's: more of them can wait than there are registers, and then the lowest go to memory.
+func hand_assign(hand, s):
+    let used = hand.used
+    let entry = hand_take(hand)
+    let taken = hand.used
+    if entry.0 != 3 or entry.1 != s:
+        for k in hand.low until count(hand.stack):
+            if get(hand.stack, k).0 == 3 and get(hand.stack, k).1 == s:
+                let r = hand_own(hand, (3, s))
+                -- Looking for a register may have sent it to memory.
+                if k >= hand.low:
+                    do set(hand.stack, k, (1, r))
+                    hand.mine = (hand.mine | (1 << r))
+                end
+                hand.used = taken
+            end
+        end
+        do hand_keep(hand, s, entry)
+    end
+    hand.used = used
+end
+
+-- Word s of the frame gets the value of entry, and so does its home, or else a register for as
+-- long as it is free.
+func hand_keep(hand, s, entry):
+    let r = hand_copy(hand, s)
+    if r >= 0:
+        if ((hand.homes >> r) & 1) == 1:
+            do hand_fetch(hand, r, entry)
+            do put_rm(hand.buf, 72, 137, r, 5, hand_word(hand, s))
+            return
+        end
+        hand.copies = (hand.copies ^ (1 << r))
+    end
+    if entry.0 == 2 and fits32(entry.1):
+        do put_rm(hand.buf, 72, 199, 0, 5, hand_word(hand, s))
+        do put_le32(hand.buf, entry.1)
+        return
+    end
+    r = hand_own(hand, entry)
+    do put_rm(hand.buf, 72, 137, r, 5, hand_word(hand, s))
+    do hand_note(hand, r, s)
+end
+
+-- Takes the top n entries off, each into its register of those given, the lowest into the first.
+func hand_deal(hand, registers, n):
+    let dealt = 0
+    while n > 0:
+        n = n - 1
+        let r = get(registers, n)
+        let entry = hand_take(hand)
+        do hand_clear(hand, r)
+        do hand_fetch(hand, r, entry)
+        dealt = (dealt | (1 << r))
+        hand.used = dealt
+    end
+end
+
+-- What the flags say becomes a 1 or a 0 in a register, before something else changes them.
+func hand_settle(hand):
+    let at = count(hand.stack) - 1
+    if at < hand.low: return end
+    let how, c = get(hand.stack, at)
+    if how != 4: return end
+    do shorten(hand.stack, at)
+    let r = hand_register(hand)
+    do put_op(hand.buf, 64, 3984 + c, 0, r)
+    do append(hand.buf, 192 + (r & 7))
+    do put_op(hand.buf, 64, 4022, r, r)
+    do append(hand.buf, 192 + ((r & 7) << 3) + (r & 7))
+    do hand_push(hand, r)
+end
+
+-- --------------------------------------------------------------------
+-- What is done seldom
+-- --------------------------------------------------------------------
+-- A piece of cold code is written where it is needed, when the hand is known, but into a buffer
+-- of its own: hand_aside turns to it, and back again. Its registers are those of the place that
+-- jumps to it, and when it comes back it leaves them as they were.
+
+func hand_aside(hand):
+    let other = hand.cold
+    hand.cold = hand.buf
+    hand.buf = other
+end
+
+-- A jump out of the code into the cold piece that is written next.
+func hand_exit_if(hand, c):
+    do put_jump_if(hand.buf, c)
+    do add(hand.exits, (buffer_length(hand.buf), buffer_length(hand.cold)))
+    do put_le32(hand.buf, 0)
+end
+
+-- In a cold piece, a jump (233) or a call (232) to a place in the code that is written already.
+-- root is the last root of the place in the collector's table, or -1; line is its run_line.
+func hand_link(hand, op, target, root, line):
+    do append(hand.buf, op)
+    do add(hand.links, (buffer_length(hand.buf), target, root, line))
+    do put_le32(hand.buf, 0)
+end
+
+-- In a cold piece: puts the hand where the collector looks, and gives how many words that takes.
+-- The hand stays as it is, since the cold piece is not on the way of what follows.
+func hand_show(hand):
+    let words = count(hand.stack) - hand.low
+    for k in hand.low until count(hand.stack): do hand_send(hand, get(hand.stack, k)) end
+    return words
+end
+
+-- Behind a function: its cold code, with every distance to it and from it.
+func hand_end(hand, places):
+    let buf = hand.buf
+    let start = buffer_length(buf)
+    let size = buffer_length(hand.cold)
+    do buffer_fill(buf, size, 0)
+    do buffer_copy(buf, start, hand.cold, 0, size)
+    for exit in hand.exits: do put_far_at(buf, exit.0, start + exit.1) end
+    for link in hand.links:
+        do put_far_at(buf, start + link.0, link.1)
+        if link.2 >= 0: do add(places, (4194304 + start + link.0 + 4, link.2, link.3)) end
+    end
+    do shorten(hand.cold, 0)
+    do shorten(hand.exits, 0)
+    do shorten(hand.links, 0)
+end

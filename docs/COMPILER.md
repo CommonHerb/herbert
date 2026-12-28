@@ -15,7 +15,8 @@ source composition; the compiler's own source has no part lines and no `use`.
 | `core_text.herb` | The functions that do them, as text; made of `stack/core.herb` by `tools/core_text.herb`, never edited |
 | `heap_text.herb` | The collector, as text; made by the same tool of `stack/heap.herb` and `stack/heap_pace.herb`, never edited |
 | `metadata.herb` | Bytecode validation, typed stack analysis and per-instruction metadata |
-| `hosted_emitter.herb` | Hosted instruction layout, native runtime and ELF emission |
+| `hand.herb` | Register-tracked operand hand, callee-saved loop homes, cold-code splitting and x86-64 instruction encoding |
+| `hosted_emitter.herb` | Single-pass native code generation, runtime helpers and ELF emission |
 | `decimals.herb` | Numbers with a point: how one is read, what an operator on numbers works in, the `DECIMAL_` instructions, and the block of machine code that does their sums |
 | `routes.herb` | Top-level dispatch (`nc_drive`): the `ast-dump` route, the refusal of any other `-- emit:` route by name (ERR 443), and the hosted compile |
 | `explain.herb` | What the compiler says when it refuses a program: the table of words, the file, the line and its mark, blocks and their ends, near names |
