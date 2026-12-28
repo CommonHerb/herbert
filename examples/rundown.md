@@ -16,6 +16,15 @@ them. F3 puts the whole show on the screen at once. EST is the length you type, 
 amber when the two are five seconds apart; ACTUAL is what it ran on the air (ENPS calls READ "Actual"). FRONT is when a
 row will start as things stand, BACK when it must.
 
+**Resize the window** by dragging an edge or corner, or maximize it. It opens at 1760 × 960, smaller if needed
+to fit the screen. You can go down to 820 × 500. All the grid columns stay available. The script wraps to fit
+without adding line breaks to the file. Drag the bar between the grid and script to give either more room.
+
+In a small window the letters may shrink, then return to your chosen size as you enlarge it. The menus still
+have the commands when the shortcut buttons disappear. The float suggestions stay beside the script.
+Widen the window for the reading speed controls and the larger READ and EST figures. Resizing ends a drag
+and closes an open menu. You can keep typing in the same cell or script.
+
 **Try this first.**
 1. Ctrl+N, type `bridge toll vosot mara 45`, Enter. A row is one line, and Enter opens the next; an empty line ends.
    `break 2:30` is a break. In a new show (Ctrl+Shift+N) just type: the cursor stands on its first empty row.
@@ -37,4 +46,4 @@ page of each show as it ran. If the disk is full or the folder refuses, a red ba
 is safe.
 
 **What it does not do.** No prompter, no printing (Show > Write a sheet to print makes a text page), no wires, no
-second user. The first things to try on your own desktop: resizing the window, and copy and paste with other programs.
+second user. Try copying and pasting with the other programs on your desktop.
