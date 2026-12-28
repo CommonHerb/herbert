@@ -82,6 +82,8 @@ JSON, the terminal's window and chance.
   the weather service's files, [countdown](examples/countdown.md) fills a terminal with the time left, and
   [prompter](examples/prompter.md) rolls a script up it.
 - [Knock](examples/knock.md) asks whether a computer answers at an IPv4 address and port (`./build/knock 127.0.0.1 22`).
+- [Chat](examples/chat.md) shares a room for messages and snippets between browsers and Linux terminals on a
+  trusted home network. Try it on this computer with `./build/forge chat && ./build/chat serve 127.0.0.1:8090 ~/desk-chat.json`.
 - [The rundown sheet](examples/rundown_sheet.herb) times a show, story by story; its first comment says how to run it.
 
 The windowed programs need an X11 or XWayland desktop: Herbert speaks the X11 protocol itself, and no graphics library or
