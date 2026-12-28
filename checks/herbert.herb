@@ -957,6 +957,26 @@ func check_installing(c, root, forge):
         why = check_judge(c, 2, "", concat(verb, ": ", sym_link, " must be a folder, never a link; nothing is changed\n"), none)
         if why == "" and count(files.names(sym_real)) != 0: why = "it wrote through a trailing-slash symlink PREFIX" end
         do check_tally(c, concat("a symlink PREFIX with a trailing slash is refused by forge ", verb), why, "")
+        do check_start(c, ["-C", root, verb, concat("PREFIX=", sym_link, "/.")])
+        why = check_judge(c, 2, "", concat(verb, ": ", sym_link, " must be a folder, never a link; nothing is changed\n"), none)
+        if why == "" and count(files.names(sym_real)) != 0: why = "it wrote through a trailing-dot symlink PREFIX" end
+        do check_tally(c, concat("a symlink PREFIX ending in /. is refused by forge ", verb), why, "")
+    end
+    let other_place = concat(c.work, "/other-herbert")
+    for part in ["", "/lib", "/lib/herbert", "/existing"]: do check_make_folder(concat(other_place, part)) end
+    do files.save(concat(other_place, "/lib/herbert/herbert"), "unrelated program\n")
+    let other_before = show(check_state(other_place))
+    for suffix in ["/missing/..", "/existing/.."]:
+        for verb in ["install", "uninstall"]:
+            do check_start(c, ["-C", root, verb, concat("PREFIX=", other_place, suffix)])
+            why = ""
+            if c.ran != (0, 2) or files.read(concat(c.work, "/out")) != "" or files.read(concat(c.work, "/err")) == "":
+                why = "it did not refuse with status 2"
+            elif show(check_state(other_place)) != other_before or files.read(concat(other_place, "/lib/herbert/herbert")) != "unrelated program\n":
+                why = "it changed the unrelated tree or created a missing folder"
+            end
+            do check_tally(c, concat("forge ", verb, " refuses PREFIX ending in ", suffix, " over an unrelated tree"), why, "")
+        end
     end
     let prog = concat(c.work, "/chime-prog")
     let build = concat(c.work, "/chime-build")
@@ -1277,6 +1297,80 @@ func check_program_mends(c, repo, second, forge):
         why = check_judge(c, 0, "A9223372036854775807\n", "", new_array(string))
     end
     do check_tally(c, "forge program from a subdirectory builds with SUPPORT and runs", why, "")
+
+    c.folder = repo
+    let guarded = concat(c.work, "/guarded")
+    do check_make_folder(guarded)
+    do check_program_git(c, guarded, ["init", "-q"])
+    do files.save(concat(guarded, "/keep"), "tracked contents\n")
+    do check_program_git(c, guarded, ["add", "keep"])
+    do files.save(concat(guarded, "/keep"), "local edits\n")
+    let guarded_names = rising(files.names(guarded))
+    do check_permit(concat(guarded, "/.git"), 0)
+    do check_forge_program(c, repo, forge, "plain.herb", concat(guarded, "/keep"), "")
+    let closed_keep_ran = c.ran
+    let closed_keep_out = files.read(concat(c.work, "/out"))
+    let closed_keep_err = files.read(concat(c.work, "/err"))
+    do check_forge_program(c, repo, forge, "plain.herb", concat(guarded, "/.git/hooks/x"), "")
+    let closed_meta_ran = c.ran
+    let closed_meta_out = files.read(concat(c.work, "/out"))
+    let closed_meta_err = files.read(concat(c.work, "/err"))
+    do check_permit(concat(guarded, "/.git"), 448)
+    why = ""
+    if closed_keep_ran != (0, 2) or closed_keep_out != "" or closed_keep_err != "program: cannot establish tracked-file protection\n":
+        why = "it did not refuse when the second checkout's .git was unsearchable"
+    elif files.read(concat(guarded, "/keep")) != "local edits\n" or join(rising(files.names(guarded)), "\0") != join(guarded_names, "\0"):
+        why = "it lost local edits or left an evidence folder in the second checkout"
+    end
+    do check_tally(c, "forge program refuses when a second checkout's .git cannot be searched", why, "")
+    why = ""
+    if closed_meta_ran != (0, 2) or closed_meta_out != "" or closed_meta_err != concat("program: cannot resolve ", guarded, "/.git/hooks/x: you are not allowed to\n"):
+        why = "it did not refuse metadata replacement under an unsearchable .git"
+    elif join(rising(files.names(guarded)), "\0") != join(guarded_names, "\0"):
+        why = "it left an evidence folder beside an unsearchable .git"
+    end
+    do check_tally(c, "forge program refuses metadata output under an unsearchable .git", why, "")
+
+    let second_facts = linux.bytes(144)
+    do files.look(6, linux.cstring(concat(second, "/.git")), second_facts)
+    let second_mode = linux.u32(second_facts, 24) & 4095
+    let second_tracked = check_program_kept(concat(second, "/tracked.herb"))
+    let second_git = check_program_kept(concat(second, "/.git"))
+    let second_before = rising(files.names(second))
+    do check_permit(concat(second, "/.git"), 0)
+    do check_forge_program(c, repo, forge, "plain.herb", concat(second, "/tracked.herb"), "")
+    let second_closed_ran = c.ran
+    let second_closed_out = files.read(concat(c.work, "/out"))
+    let second_closed_err = files.read(concat(c.work, "/err"))
+    do check_forge_program(c, repo, forge, "plain.herb", concat(second, "/.git"), "")
+    let second_meta_ran = c.ran
+    let second_meta_out = files.read(concat(c.work, "/out"))
+    let second_meta_err = files.read(concat(c.work, "/err"))
+    do check_permit(concat(second, "/.git"), second_mode)
+    why = ""
+    if second_closed_ran != (0, 2) or second_closed_out != "" or second_closed_err != "program: cannot establish tracked-file protection\n":
+        why = "it did not refuse when a linked worktree's .git file could not be read"
+    elif second_meta_ran != (0, 2) or second_meta_out != "" or second_meta_err != "program: output would replace repository metadata\n":
+        why = "it did not refuse replacing an unreadable linked-worktree .git file"
+    elif check_program_kept(concat(second, "/tracked.herb")) != second_tracked or check_program_kept(concat(second, "/.git")) != second_git or join(rising(files.names(second)), "\0") != join(second_before, "\0"):
+        why = "it changed the linked worktree or left an evidence folder"
+    end
+    do check_tally(c, "forge program refuses when a linked worktree's .git file cannot be read", why, "")
+
+    let outside = concat(c.work, "/outside-git/hello-prog")
+    do check_forge_program(c, repo, forge, "plain.herb", outside, "")
+    why = ""
+    if c.ran != (0, 0) or files.read(concat(c.work, "/out")) != concat("Built ", outside, "\n") or not files.there(outside):
+        why = "it did not build into an ordinary non-Git folder"
+    else:
+        why = check_program_evidence(c, repo, outside, "plain.herb", "")
+        if why == "":
+            c.command = outside
+            do check_start(c, new_array(string))
+            why = check_judge(c, 0, "hello\n", "", new_array(string))
+        end
+    end
+    do check_tally(c, "forge program builds cleanly into an ordinary folder outside Git", why, "")
 end
 
 -- Each program in examples/ builds in a folder of its own, by its name alone: its use lines

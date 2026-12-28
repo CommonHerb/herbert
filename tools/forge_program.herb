@@ -79,12 +79,19 @@ end
 -- Ask Git itself, including in linked worktrees. A failed query never
 -- counts as an empty answer. Capture its words in an unnamed file (319).
 func try_git(words):
-    let fd = linux_syscall6(319, buffer_address(linux.cstring("forge")), 1, 0, 0, 0, 0)
-    if fd < 0: do refuse("cannot open a file for Git's answer") end
-    let path = concat("/proc/self/fd/", fd)
-    let status = forge_build.run("", words, "", path, "", 60)
-    let answer = files.read(path)
-    do linux.close(fd)
+    let out_fd = linux_syscall6(319, buffer_address(linux.cstring("forge-out")), 1, 0, 0, 0, 0)
+    if out_fd < 0: do refuse("cannot open a file for Git's answer") end
+    let err_fd = linux_syscall6(319, buffer_address(linux.cstring("forge-err")), 1, 0, 0, 0, 0)
+    if err_fd < 0:
+        do linux.close(out_fd)
+        do refuse("cannot open a file for Git's answer")
+    end
+    let out_path = concat("/proc/self/fd/", out_fd)
+    let err_path = concat("/proc/self/fd/", err_fd)
+    let status = forge_build.run("", words, "", out_path, err_path, 60)
+    let answer = files.read(out_path)
+    do linux.close(out_fd)
+    do linux.close(err_fd)
     return (status, answer)
 end
 
@@ -127,9 +134,45 @@ func protect_tree(tree, git_dir, common_dir, output):
     end
 end
 
+func present_or_blocked(path):
+    let facts = linux.bytes(144)
+    let looked = files.look(6, files.path("look at", path), facts)
+    if looked == -2 or looked == -20: return false end
+    if linux.is_error(looked): do refuse("cannot establish tracked-file protection") end
+    return true
+end
+
+func nearest_repo(dir):
+    let here = dir
+    while true:
+        let dot = concat(here, "/.git")
+        if here == "/": dot = "/.git" end
+        if present_or_blocked(dot): return (here, dot) end
+        let head = concat(here, "/HEAD")
+        let objects = concat(here, "/objects")
+        let refs = concat(here, "/refs")
+        if here == "/":
+            head = "/HEAD"
+            objects = "/objects"
+            refs = "/refs"
+        end
+        if present_or_blocked(head) and kind_of(objects) == "folder" and kind_of(refs) == "folder":
+            return (here, here)
+        end
+        if here == "/": return ("", "") end
+        here = files.folder_of(here)
+        while count(here) > 1 and text.ends(here, "/"): here = slice(here, 0, count(here) - 1) end
+    end
+    return ("", "")
+end
+
 func protect(top, git_dir, common_dir, output):
     do protect_tree(top, git_dir, common_dir, output)
     let dir = existing_parent(output)
+    let found_root, found_meta = nearest_repo(dir)
+    if found_meta != "" and (output == found_meta or text.begins(output, concat(found_meta, "/"))):
+        do refuse("output would replace repository metadata")
+    end
     let status, answer = try_git(["/usr/bin/git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])
     if status == 0:
         let meta = text.split(answer, "\n")
@@ -144,11 +187,17 @@ func protect(top, git_dir, common_dir, output):
             let lines = text.split(top_answer, "\n")
             if count(lines) != 2 or get(lines, 1) != "": do refuse("cannot establish repository metadata protection") end
             let other_top = resolved(get(lines, 0))
+            if found_root != "" and found_root != found_meta and other_top != found_root:
+                do refuse("cannot establish tracked-file protection")
+            end
+            if found_root != "" and found_root == found_meta and other_git != found_root and other_common != found_root:
+                do refuse("cannot establish tracked-file protection")
+            end
             if other_top != top: do protect_tree(other_top, other_git, other_common, output) end
-        elif top_status != 128:
+        elif top_status != 128 or (found_root != "" and found_root != found_meta):
             do refuse("cannot establish tracked-file protection")
         end
-    elif status != 128:
+    elif status != 128 or found_root != "":
         do refuse("cannot establish tracked-file protection")
     end
 end

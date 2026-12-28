@@ -118,13 +118,76 @@ func report(message, home, names):
     for name in names: do stderr_write(concat("  ", home, "/", linux.one_line(name), "\n")) end
 end
 
+func resolved_folder(verb, path, raw):
+    let fd = linux.open(linux.cstring(path), 2621440, 0)
+    if fd < 0: do fail(concat(verb, ": cannot resolve ", raw, ": ", files.reason(fd), "; nothing is changed")) end
+    let b = linux.bytes(4096)
+    let n = linux_syscall6(89, buffer_address(files.self(fd)), buffer_address(b), 4096, 0, 0, 0)
+    do linux.close(fd)
+    if n < 1 or n == 4096: do fail(concat(verb, ": cannot resolve ", raw, "; nothing is changed")) end
+    do shorten(b, n)
+    let real = freeze(b)
+    if not text.begins(real, "/") or kind_of(verb, real) != "folder":
+        do fail(concat(verb, ": ", path, " must be a folder, never a link; nothing is changed"))
+    end
+    return real
+end
+
+func clean_prefix(verb, raw):
+    if has(raw, "\n"): do fail(concat(verb, ": PREFIX cannot have a line break in it; nothing is changed")) end
+    let parts = text.split(forge_build.absolute(raw), "/")
+    let here = "/"
+    let missing = false
+    let facts = linux.bytes(144)
+    for name in parts:
+        if name == "": continue end
+        if name == "." or name == "..":
+            if missing:
+                do fail(concat(verb, ": cannot resolve ", raw, ": there is no such file or folder; nothing is changed"))
+            end
+            let kind = kind_of(verb, here)
+            if kind == "nothing":
+                do fail(concat(verb, ": cannot resolve ", raw, ": there is no such file or folder; nothing is changed"))
+            end
+            if name == ".":
+                if kind != "folder":
+                    do fail(concat(verb, ": ", here, " must be a folder, never a link; nothing is changed"))
+                end
+            else:
+                here = resolved_folder(verb, here, raw)
+                here = files.folder_of(here)
+                while count(here) > 1 and text.ends(here, "/"): here = slice(here, 0, count(here) - 1) end
+            end
+        else:
+            if not missing and here != "/":
+                let parent_kind = kind_of(verb, here)
+                if parent_kind == "nothing":
+                    missing = true
+                elif parent_kind == "link":
+                    if files.look(4, linux.cstring(here), facts) != 0 or files.facts_kind(facts) != 16384:
+                        do fail(concat(verb, ": ", here, " must be a folder, never a link; nothing is changed"))
+                    end
+                elif parent_kind != "folder":
+                    do fail(concat(verb, ": ", here, " must be a folder, never a link; nothing is changed"))
+                end
+            end
+            if here != "/": here = concat(here, "/") end
+            here = concat(here, name)
+            if not missing and kind_of(verb, here) == "nothing": missing = true end
+        end
+    end
+    return here
+end
+
 func install(verb, prefix, out):
     if prefix == "":
-        let home_dir = files.home()
-        while count(home_dir) > 1 and text.ends(home_dir, "/"): home_dir = slice(home_dir, 0, count(home_dir) - 1) end
-        prefix = concat(home_dir, "/.local")
+        let home_dir = linux.env(linux.environment(), "HOME")
+        if home_dir == "": do fail(concat(verb, ": set HOME or pass PREFIX=path; nothing is changed")) end
+        home_dir = clean_prefix(verb, home_dir)
+        if home_dir == "/": prefix = "/.local"
+        else: prefix = concat(home_dir, "/.local") end
     end
-    while count(prefix) > 1 and text.ends(prefix, "/"): prefix = slice(prefix, 0, count(prefix) - 1) end
+    prefix = clean_prefix(verb, prefix)
     let base = prefix
     if base == "/": base = "" end
     let bin = concat(base, "/bin")
