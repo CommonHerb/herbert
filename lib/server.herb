@@ -96,7 +96,8 @@ end
 -- begins at first; line and seen are how far the search for the head's end has come; the
 -- form begins at form (0 until the head is whole) and has size bytes. path and query are
 -- where these lie in it. post is a POST; bare a HEAD, which wants no body. outward is what
--- is left to send, from sent on.
+-- is left to send, from sent on. peer and json belong here too: other requests can
+-- arrive between the reading of a head and the program getting that visit.
 record Place:
     stage: int
     fd: int
@@ -117,6 +118,8 @@ record Place:
     outward: buffer
     sent: int
     taken: int
+    peer: int
+    json: bool
 end
 
 -- Where the parts of a request's head lie in inward, each from its first byte up to the one
@@ -168,6 +171,7 @@ record Server:
     note: buffer
     page: buffer
     nobody: Visit
+    accept_json: bool
 end
 
 func empty(): return 0 end
@@ -190,7 +194,11 @@ func told_most(): return 20 end
 -- Opening and closing.
 
 -- With port 0, Linux chooses a free port. s.port says which.
-func open(port):
+func open(port): return open_at(0, port) end
+
+-- Listen on just this IPv4 address (as net.ipv4 gives it). Zero means all of them.
+func open_at(address, port):
+    if address < 0 or address > 4294967295: do linux.fail("server.open_at needs an IPv4 address from net.ipv4") end
     if port != 0 and (port < 1024 or port > 65535): do linux.fail(concat("a home web server takes 0 or a port from 1024 to 65535, not ", port)) end
     let room = linux.bytes(16)
     let fd = linux.socket(linux.af_inet(), linux.sock_stream() | linux.sock_nonblock() | linux.sock_cloexec(), linux.ipproto_tcp())
@@ -200,7 +208,7 @@ func open(port):
     -- byte yet, for some 7 seconds as it counts, so a browser that connects ahead of time and
     -- is silent takes no place here until then, and one that is easily had after.
     do linux.set_option(fd, linux.ipproto_tcp(), 9, room, 5)
-    do net.sockaddr(room, 0, port)
+    do net.sockaddr(room, address, port)
     let bound = linux.bind(fd, room, 16)
     if linux.is_error(bound): do cannot(port, bound) end
     if port == 0:
@@ -220,7 +228,7 @@ func open(port):
     let places = new_array(Place)
     for i in 0 until 16:
         let inward = linux.bytes(head_most() + form_most())
-        do add(places, Place(empty(), -1, -1, 0, i, inward, 0, 0, 0, 0, 0, 0, (0, 0), (0, 0), false, false, new_buffer(), 0, 0))
+        do add(places, Place(empty(), -1, -1, 0, i, inward, 0, 0, 0, 0, 0, 0, (0, 0), (0, 0), false, false, new_buffer(), 0, 0, 0, false))
     end
     let name = text.lower(linux.hostname())
     let short = text.nth(name, 0, '.')
@@ -231,7 +239,7 @@ func open(port):
     let marks = new_array(int)
     let words = Words(plain, marks, 0, room(1024), spare_most(), 0)
     let nothing = Words(new_buffer(), new_array(int), 0, new_buffer(), 0, 0)
-    let s = Server(port, fd, names, places, -1, "", new_array(Visit), 0, 0, 0, false, 0, 0, poll, linux.bytes(16), linux.bytes(16), linux.bytes(4), head, plain, marks, words, room(1024), room(1024), room(66560), Visit("", "", nothing, 0))
+    let s = Server(port, fd, names, places, -1, "", new_array(Visit), 0, 0, 0, false, 0, 0, poll, linux.bytes(16), linux.bytes(16), linux.bytes(4), head, plain, marks, words, room(1024), room(1024), room(66560), Visit("", "", nothing, 0), false)
     s.opened = now(s)
     s.left = s.opened
     words.since = s.opened
@@ -536,6 +544,8 @@ func door(s):
         if p.stage != empty(): do let_go(p) end
         p.stage = coming()
         p.fd = fd
+        p.peer = peer(s)
+        p.json = false
         p.spared = now
         p.until = now + 5000
         p.got = 0
@@ -649,7 +659,7 @@ func read_head(s, p):
     if target.0 != 0: return target end
     let length = read_length(p, h)
     if length.0 != 0: return length end
-    let form = read_form(p, h)
+    let form = read_form(s, p, h)
     if form.0 != 0: return form end
     return read_expect(s, p, h)
 end
@@ -775,16 +785,23 @@ end
 
 -- What a form must be. A browser says in Origin which page a form was sent from (RFC 6454
 -- 7), and only our own may: else any page on the internet could press the buttons in ours.
-func read_form(p, h):
+func read_form(s, p, h):
     if not p.post: return fine() end
     let b = p.inward
     if h.origin.0 >= 0 and not is_from(b, h.origin, h.host): return (403, "That form was sent from another place.") end
     -- A script in a page that sends a POST with nothing in it names no kind.
     if p.size == 0 and h.kind.0 < 0: return fine() end
     -- RFC 9110 8.3.1: a kind, and perhaps a ; and more about it.
-    let kind = trimmed(b, h.kind.0, text.up_to(b, h.kind.0, h.kind.1, ';'))
-    if h.kind.0 < 0 or not is(b, kind.0, kind.1, "application/x-www-form-urlencoded"): return (415, "This server takes a plain form only, without files.") end
-    return fine()
+    if h.kind.0 >= 0:
+        let kind = trimmed(b, h.kind.0, text.up_to(b, h.kind.0, h.kind.1, ';'))
+        if is(b, kind.0, kind.1, "application/x-www-form-urlencoded"): return fine() end
+        if s.accept_json and is(b, kind.0, kind.1, "application/json"):
+            p.json = true
+            return fine()
+        end
+    end
+    if s.accept_json: return (415, "This server takes a plain form or JSON.") end
+    return (415, "This server takes a plain form only, without files.")
 end
 
 -- RFC 9110 10.1.1: a visitor who asks whether to go on is told to, unless it has already.
@@ -894,7 +911,7 @@ func spell(s, p):
     if not undo(s, p.inward, p.path, false): return misspelled() end
     if climbs(s.plain): return (400, "There is no such address here.") end
     let query = spell_words(s, p.inward, p.query, address_words_most())
-    if query.0 != 0: return query end
+    if query.0 != 0 or p.json: return query end
     return spell_words(s, p.inward, (p.form, p.form + p.size), words_most())
 end
 
@@ -992,6 +1009,37 @@ func visit(s, p):
     let method = "GET"
     if p.post: method = "POST" end
     return Visit(method, s.path, s.words, s.words.turn)
+end
+
+-- These three questions are about the connection, even when the Visit is one kept
+-- for a known path. Ask before answering, while s.place still names that connection.
+func visitor(s): return get(s.places, s.place).peer end
+
+-- The first header of this name (in small letters), or "". The head has already
+-- been checked by read_headers. Its bytes need not be UTF-8.
+func header(s, name):
+    let p = get(s.places, s.place)
+    let b = p.inward
+    let line = text.up_to(b, p.first, p.form, '\r') + 2
+    while line < p.form - 2:
+        let stop = text.up_to(b, line, p.form, '\r')
+        let colon = text.up_to(b, line, stop, ':')
+        if is(b, line, colon, name):
+            let from, end_value = trimmed(b, colon + 1, stop)
+            return text.of(b, from, end_value)
+        end
+        line = stop + 2
+    end
+    return ""
+end
+
+-- Set s.accept_json before waiting to take application/json too. Its bytes
+-- go to json.try, not through the + and % rules of a form.
+func json_body(s):
+    let p = get(s.places, s.place)
+    if not p.json: return (false, "") end
+    s.words.spare = s.words.spare - p.size - 48
+    return (true, text.of(p.inward, p.form, p.form + p.size))
 end
 
 -- What was sent under name, by a form or behind the ? of the address: "" when nothing was. Of several the last, and

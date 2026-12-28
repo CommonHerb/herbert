@@ -28979,4 +28979,55 @@ refused until ----
 line 2: there is no function 'must_read'; put use and the file's name at the top for png.must_read, or write it yourself: func must_read(...): ... end (ERR 419)
 ----
 end
-cases 673
+case server: only when asked, take JSON untouched, keeping the peer and the headers of each waiting visit
+libs linux text net server
+source until ----
+use linux, net, server, text
+
+func ask(s, address, label):
+    let fd = linux.socket(linux.af_inet(), linux.sock_stream(), 0)
+    let a = linux.bytes(16)
+    do net.sockaddr(a, net.ipv4(address).1, 0)
+    if fd < 0 or linux.bind(fd, a, 16) != 0: do stop("no visitor") end
+    do net.sockaddr(a, net.ipv4("127.88.0.9").1, s.port)
+    if linux.connect(fd, a, 16) != 0: do stop("no connection") end
+    let body = concat("\"", label, "+&%\"")
+    let request = concat("POST /?q=A+B HTTP/1.1\r\nHost: localhost\r\nX-Name: ", label, "  \r\nContent-Type: Application/Json; charset=UTF-8\r\nContent-Length: ", count(body), "\r\n\r\n", body)
+    if linux.send_all(fd, linux.cstring(request), 0, count(request), linux.bytes(8), linux.bytes(16)) != 0: do stop("no request") end
+    return fd
+end
+
+func main():
+    let s = server.open_at(net.ipv4("127.88.0.9").1, 0)
+    let first = ask(s, "127.88.0.2", "no")
+    let before = server.wait_until(s, server.now(s) + 100)
+    if before.method != "": do stop("a form server took JSON") end
+    let b = linux.bytes(12)
+    if linux.read_exact(first, b, 0, 12, linux.bytes(8), linux.bytes(16)) != 0: do stop("no refusal") end
+    do print(freeze(b))
+    do linux.close(first)
+    s.accept_json = true
+    let one = ask(s, "127.88.0.2", "one")
+    let two = ask(s, "127.88.0.3", "two")
+    let answers = new_array(string)
+    for i in 0 until 2:
+        let v = server.wait(s)
+        let who = new_buffer()
+        do net.add_address(who, server.visitor(s))
+        let sent, body = server.json_body(s)
+        do add(answers, concat(freeze(who), " ", server.header(s, "x-name"), " ", sent, " ", body, " ", server.word(v, "q")))
+        do server.plain(s, "yes")
+    end
+    for answer in rising(answers): do print(answer) end
+    do linux.close(one)
+    do linux.close(two)
+    do server.close(s)
+end
+----
+stdout until ----
+HTTP/1.1 415
+127.88.0.2 one true "one+&%" A B
+127.88.0.3 two true "two+&%" A B
+----
+end
+cases 674
