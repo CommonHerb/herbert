@@ -5,7 +5,7 @@ use absolute, compile, current, directory, done, executable, fail, library, publ
 
 constant apps = "first-steps maze notes rundown scope scope-helper knock election snake countdown prompter overdue feedsheet weather headlines signup chart chime"
 constant suites = "check answers stress-part cli command learn hands seeds helper syscalls unicode player"
-constant cases = "rebuild first language loops types numbers decimals nothing words parts messages libraries rundown sound fragments memory memory_long planted"
+constant cases = "rebuild first language loops types numbers decimals nothing functions words parts messages libraries rundown sound fragments memory memory_long planted"
 constant stages = "frontend_vm names types_and_inference core core_text metadata hosted_emitter heap_text decimals routes explain driver"
 
 record Project:
@@ -164,6 +164,202 @@ func refresh():
     do forge_boot.start(path)
 end
 
+-- The compiler alone has no part lines. Its stages meet byte for byte.
+func members(at, present):
+    for name in files.names(at):
+        let path = concat(at, "/", name)
+        let kind = files.kind(path)
+        if kind == "link": do fail(concat("compiler-source: links are not stages. Inspect ", path)) end
+        if text.ends(name, ".herb"):
+            if kind != "file": do fail(concat("compiler-source: expected a plain file at ", path)) end
+            do add(present, path)
+        end
+        if kind == "folder": do members(path, present) end
+    end
+end
+
+func membership():
+    let declared = new_array(string)
+    for name in text.words(stages): do add(declared, concat("stack/compiler/", name, ".herb")) end
+    if files.kind("stack") != "folder" or files.kind("stack/compiler") != "folder":
+        do fail("compiler-source: restore stack/compiler as a folder in this checkout")
+    end
+    let present = new_array(string)
+    do members("stack/compiler", present)
+    if join(rising(present), "\0") != join(rising(declared), "\0"):
+        do fail(concat("compiler-source: missing, duplicate or unlisted stage. Compare tools/forge.herb with these files:\n", join(rising(present), "\n")))
+    end
+    return declared
+end
+
+func assembled(paths, heap):
+    let b = new_buffer()
+    for path in paths:
+        if path == "stack/compiler/heap_text.herb": do extend(b, files.read(heap))
+        else: do extend(b, files.read(path)) end
+    end
+    return freeze(b)
+end
+
+-- The generator writes stdout. Only use a new name for that redirection.
+func carried(p, work, name, parts):
+    let input = concat(work, "/", name, ".in")
+    let output = concat(work, "/", name, "_text.herb")
+    let b = new_buffer()
+    for path in parts: do extend(b, files.read(path)) end
+    do files.save(input, freeze(b))
+    if run("", [build(p, "core-text")], input, output, "", 60) != 0:
+        do fail(concat("compiler-source: could not generate ", output, ". Inspect ", work))
+    end
+    return output
+end
+
+func composition(p, write_back):
+    let paths = membership()
+    do directory(p.out)
+    let under = p.under
+    let stem = "herbert-source-check."
+    if write_back:
+        under = "stack"
+        stem = ".compiler-source."
+    end
+    let work = workspace(under, stem)
+    let core = carried(p, work.0, "core", ["stack/core.herb"])
+    let heap = carried(p, work.0, "heap", ["stack/heap.herb", "stack/heap_pace.herb"])
+    for name, generated in ["core": core, "heap": heap]:
+        let path = concat("stack/compiler/", name, "_text.herb")
+        let bytes = files.read(generated)
+        do files.save(concat(p.out, "/", name, "_text.herb"), bytes)
+        if files.read(path) != bytes:
+            if not write_back: do fail(concat(path, " differs. Inspect ", generated, " before running ./forge compiler-source")) end
+            do files.save(path, bytes)
+        end
+    end
+    let path = "stack/native_compile_fragment.herb"
+    let candidate = concat(work.0, "/source.herb")
+    let bytes = assembled(paths, heap)
+    do files.save(candidate, bytes)
+    let kind = files.kind(path)
+    if kind == "file" and files.read(path) == bytes:
+        do done(work)
+        if write_back: do print("Compiler source already current.")
+        else: do print("PASS: compiler source composition is byte-exact") end
+        return paths
+    end
+    if not write_back:
+        do fail(concat("Compiler composition differs. Inspect stage and assembled edits before ./forge compiler-source. Candidate: ", candidate))
+    end
+    if kind == "file":
+        do files.save(concat(work.0, "/previous.herb"), files.read(path))
+    elif kind != "nothing": do fail(concat("compiler-source: expected a plain file at ", path, ". Candidate: ", candidate)) end
+    do forge_build.permit(candidate, 420)
+    do publish(candidate, path)
+    if kind == "file": do print("Assembled compiler; previous source retained in ", work.0, ".")
+    else: do print("Assembled new compiler source; no previous file existed.") end
+    do print("Qualify and reseed after substantive changes.")
+    return paths
+end
+
+func check(p):
+    do composition(p, false)
+    let scanner = build(p, "scan")
+    do require([build(p, "scans"), scanner, p.under])
+    let work = workspace(p.out, "tracking")
+    let list = concat(work.0, "/tracked.txt")
+    if run("", ["/usr/bin/git", "ls-files"], "", list, "", 60) != 0: do fail("check: cannot list tracked files. Run this in a Git checkout") end
+    let tracked = concat(p.out, "/tracked.txt")
+    do publish(list, tracked)
+    do done(work)
+    do require([scanner, tracked])
+end
+
+func add_cases(words, names):
+    for name in text.words(names): do add(words, absolute(concat("checks/", name, ".cases"))) end
+end
+
+func compiler(p, fallback):
+    let path = get(p.settings, "COMPILER")
+    if path == "": return fallback end
+    return absolute(path)
+end
+
+func answers(p):
+    let work = workspace(p.under, "herbert-answers.")
+    let dir = concat(work.0, "/build")
+    let scratch = concat(work.0, "/run")
+    do directory(dir)
+    do directory(scratch)
+    let first = concat(dir, "/seed")
+    do executable(first, seed(p))
+    let runner = compile(dir, "./seed", source(recipe("run")), false)
+    let words = [runner]
+    let same = get(p.settings, "SAME")
+    if same != "":
+        let second = concat(dir, "/same")
+        do executable(second, files.read(same))
+        do add(words, "--same")
+        do add(words, second)
+    end
+    do add(words, compiler(p, first))
+    do add(words, scratch)
+    do add(words, p.root)
+    if has(p.settings, "ANSWERS"):
+        for path in text.words(get(p.settings, "ANSWERS")): do add(words, absolute(path)) end
+    else: do add_cases(words, cases) end
+    if run("", words, "", "", "", 0) != 0: do fail(concat("answers: FAILED; what it left is in ", work.0)) end
+    do done(work)
+end
+
+-- The first case builds the ordinary seed. A different compiler cannot.
+func other_cases(): return text.after(cases, " ") end
+
+func stress(p, goal):
+    let paths = composition(p, false)
+    let runner = build(p, "run")
+    let top = concat(p.out, "/", goal)
+    do directory(top)
+    for pace in ["heap_stress", "heap_tight"]:
+        let dir = concat(top, "/", pace)
+        do directory(dir)
+        let work = workspace(dir, "compile")
+        let heap = carried(p, work.0, "heap", ["stack/heap.herb", concat("checks/", pace, ".herb")])
+        let given = assembled(paths, heap)
+        do publish(heap, concat(dir, "/heap_text.herb"))
+        do files.save(concat(dir, "/source.herb"), given)
+        do executable(concat(dir, "/compiler0"), seed(p))
+        for n in 0 until 3:
+            let image = compile(work.0, concat(dir, "/compiler", n), given, false)
+            do publish(image, concat(dir, "/compiler", n + 1))
+        end
+        let second = concat(dir, "/compiler2")
+        if files.read(second) != files.read(concat(dir, "/compiler3")):
+            do fail(concat(goal, ": compiler2 and compiler3 differ. Inspect ", dir))
+        end
+        do done(work)
+        let names = other_cases()
+        if pace == "heap_tight": names = "memory memory_long functions words types nothing loops" end
+        if goal == "stress-part": names = "memory functions" end
+        let scratch = workspace(dir, "work.")
+        let words = [runner, "--stress", second, scratch.0, p.root]
+        do add_cases(words, names)
+        do print(goal, " with checks/", pace, ".herb")
+        if run("", words, "", "", "", 0) != 0:
+            do fail(concat(goal, ": FAILED with checks/", pace, ".herb; what it left is in ", scratch.0))
+        end
+        do linux.close(scratch.2)
+    end
+end
+
+func reseed(p):
+    do composition(p, false)
+    let words = [build(p, "reseed"), p.root, build(p, "run"), p.under]
+    do add_cases(words, other_cases())
+    do require(words)
+    -- A following target in the same invocation must use the new pair.
+    p.seed = ""
+    p.built = new_map(string, string)
+end
+
 func target(p, goal):
     if goal == "all": do build(p, "scan")
     elif goal == "herbert" or goal == "install" or goal == "uninstall":
@@ -176,6 +372,32 @@ func target(p, goal):
     elif goal == "command":
         do target(p, "herbert")
         do require([build(p, "command"), concat(p.out, "/herbert"), concat(p.out, "/compiler"), p.root, p.forge, p.under])
+    elif goal == "compiler-source-membership": do membership()
+    elif goal == "compiler-source-check" or goal == "compiler-source": do composition(p, goal == "compiler-source")
+    elif goal == "check": do check(p)
+    elif goal == "answers": do answers(p)
+    elif goal == "stress" or goal == "stress-part": do stress(p, goal)
+    elif goal == "reseed": do reseed(p)
+    elif goal == "cli":
+        let copy = concat(p.out, "/cli-seed")
+        do directory(p.out)
+        do executable(copy, seed(p))
+        do require([build(p, "cli"), compiler(p, copy), build(p, "run"), p.root, p.under, p.forge])
+    elif goal == "learn":
+        do target(p, "herbert")
+        do require([build(p, "learn"), concat(p.out, "/herbert"), concat(p.out, "/compiler"), p.root, p.under])
+    elif goal == "hands":
+        do require([build(p, "hands"), build(p, "notes"), build(p, "scope"), build(p, "maze"), build(p, "first-steps"), build(p, "rundown"), build(p, "stand-in"), p.under])
+    elif goal == "seeds":
+        do require([build(p, "seeds"), build(p, "reseed"), build(p, "run"), build(p, "seed-stand-in"), p.root, p.under])
+    elif goal == "helper": do require([build(p, "helper"), build(p, "scope-helper"), p.under])
+    elif goal == "syscalls": do require([build(p, "syscalls"), p.root, build(p, "scope-helper"), p.under])
+    elif goal == "unicode": do require([build(p, "unicode"), build(p, "unicode-tables"), p.root, p.under])
+    elif goal == "player":
+        do target(p, "hosted-apps")
+        do require([build(p, "player"), p.out, concat(p.root, "/examples")])
+    elif goal == "verify-local":
+        for name in text.words(suites): do target(p, name) end
     elif goal == "program": do forge_program.build(p.root, p.settings)
     elif goal == "hosted-apps":
         for app in text.words(apps): do build(p, app) end
