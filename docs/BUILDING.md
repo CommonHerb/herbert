@@ -10,8 +10,9 @@ On Linux x86-64, open a terminal in the folder that holds `README.md`. Paste thi
 
 The first step checks the committed compiler against its SHA-256 file. The copy called `build-boot` builds
 `tools/forge_boot.herb` from standard input. That launcher, `./forge`, combines the files of the full tool and
-starts `./build/forge` with your arguments. Both programs are Herbert. Keep `build-boot` and `forge` here.
-The tool checks the seed in Herbert before using it and rebuilds itself when the seed or a Herbert file
+runs that first copy to check the current seed in Herbert and build `./build/forge`. It passes your arguments
+and environment on to the finished tool. Keep `build-boot` and `forge` here. The tool checks the seed before
+using it and rebuilds itself when the seed or a Herbert file
 in `tools/` or `lib/` is newer. Run one build at a time in a checkout.
 
 - `./build/forge help` lists the targets. `all` builds the scanner. Name one or more targets, for example
@@ -104,6 +105,6 @@ compiler got it, each file behind a line `-- part: PATH` ([the language guide](L
 own words, and the program. Git ignores these folders. Those under `build/` go with `clean`.
 
 The output is replaced in one step, and only by a program the compiler wrote without complaint: a failed build leaves
-the earlier one as it was. Forge will not write over a source, the seed, a tracked file, the repository's records,
+the earlier one as it was. Forge will not write over a source, the seed, its own tools, a tracked file, the repository's records,
 a link or a folder. Quote names with spaces. Tabs and line breaks in a path are refused.
 `./build/forge command` checks the builds and refusals in a checkout of its own, including a linked worktree.

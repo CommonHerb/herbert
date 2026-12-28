@@ -98,7 +98,7 @@ func recipe(name):
     elif name == "syscalls": libs = concat(tools, " net")
     elif name == "unicode-tables":
         libs = "linux text sha256 files utf8 unicode_tables unicode_grapheme text_buffer"
-        path = "tools/unicode_tables.herb"
+        path = "build/unicode-tables.herb"
     elif name == "unicode": libs = tools
     elif name == "player": libs = forge_build.everyday
     elif name == "cli": libs = "linux text folder"
@@ -115,12 +115,21 @@ func recipe(name):
     return paths
 end
 
+-- The main file needs a name distinct from the library's unicode_tables.
+func unicode_source(p):
+    do directory(p.out)
+    let path = concat(p.out, "/unicode-tables.herb")
+    do files.save(path, files.read("tools/unicode_tables.herb"))
+    return path
+end
+
 -- A new work folder for each compile, and the finished file in place in
 -- one step. Within one invocation each prerequisite is built just once.
 func build(p, name):
     if has(p.built, name): return get(p.built, name) end
     let paths = recipe(name)
     do directory(p.out)
+    if name == "unicode-tables": do set(paths, count(paths) - 1, unicode_source(p)) end
     let work = workspace(p.out, concat(name, "-work"))
     do executable(concat(work.0, "/compiler"), seed(p))
     let image = compile(work.0, "./compiler", source(paths), false)
@@ -138,12 +147,13 @@ func time_of(path):
     return linux.u64(facts, 88) * 1000000000 + linux.u64(facts, 96)
 end
 
--- Also when called directly as build/forge. The launcher handles a
--- missing file. Re-enter with the original arguments and environment.
+-- The first copy made by the launcher and build/forge itself both
+-- come here. Do not rebuild a different checkout when called with -C.
 func refresh():
     let path = "build/forge"
-    if files.kind(path) != "file" or files.kind("tools/forge.herb") != "file": return end
-    let date = time_of(path)
+    let me = forge_program.resolved("/proc/self/exe")
+    if me != absolute(path) and not text.begins(me, absolute("build/boot-")): return end
+    do directory("build")
     let latest = time_of(forge_build.seed_path)
     for dir in ["lib", "tools"]:
         for leaf in files.names(dir):
@@ -153,8 +163,7 @@ func refresh():
             end
         end
     end
-    if date >= latest: return end
-    do directory("build")
+    if files.kind(path) == "file" and time_of(path) >= latest: return end
     let work = workspace("build", "forge-work")
     do executable(concat(work.0, "/compiler"), forge_build.seed())
     let image = compile(work.0, "./compiler", source(forge_boot.parts()), false)
@@ -366,12 +375,14 @@ func target(p, goal):
         if goal != "uninstall":
             do build(p, "herbert")
             do executable(concat(p.out, "/compiler"), seed(p))
-            do forge_install.point(concat(p.out, "/lib"), concat(p.root, "/lib"))
+            let lib = concat(p.root, "/lib")
+            if p.out == concat(p.root, "/build"): lib = "../lib" end
+            do forge_install.point(concat(p.out, "/lib"), lib)
         end
         if goal != "herbert": do forge_install.install(goal, get(p.settings, "PREFIX"), p.out) end
     elif goal == "command":
         do target(p, "herbert")
-        do require([build(p, "command"), concat(p.out, "/herbert"), concat(p.out, "/compiler"), p.root, p.forge, p.under])
+        do require([build(p, "command"), concat(p.out, "/herbert"), compiler(p, concat(p.out, "/compiler")), p.root, p.forge, p.under])
     elif goal == "compiler-source-membership": do membership()
     elif goal == "compiler-source-check" or goal == "compiler-source": do composition(p, goal == "compiler-source")
     elif goal == "check": do check(p)
@@ -385,7 +396,7 @@ func target(p, goal):
         do require([build(p, "cli"), compiler(p, copy), build(p, "run"), p.root, p.under, p.forge])
     elif goal == "learn":
         do target(p, "herbert")
-        do require([build(p, "learn"), concat(p.out, "/herbert"), concat(p.out, "/compiler"), p.root, p.under])
+        do require([build(p, "learn"), concat(p.out, "/herbert"), compiler(p, concat(p.out, "/compiler")), p.root, p.under])
     elif goal == "hands":
         do require([build(p, "hands"), build(p, "notes"), build(p, "scope"), build(p, "maze"), build(p, "first-steps"), build(p, "rundown"), build(p, "stand-in"), p.under])
     elif goal == "seeds":
@@ -402,6 +413,7 @@ func target(p, goal):
     elif goal == "hosted-apps":
         for app in text.words(apps): do build(p, app) end
     elif has(text.words(apps), goal): do build(p, goal)
+    elif goal == "build/unicode-tables.herb": do unicode_source(p)
     elif text.begins(goal, "build/"): do build(p, text.after(goal, "/"))
     elif goal == "clean":
         if files.kind("tools/forge.herb") != "file" or files.kind("BOOTSTRAP-ALLOWLIST") != "file": do fail("forge: run clean from the root of the Herbert checkout") end
@@ -423,5 +435,11 @@ func main():
     do refresh()
     let p, goals = options()
     p.forge = concat(p.root, "/build/forge")
-    for goal in goals: do target(p, goal) end
+    for i, goal in goals:
+        do target(p, goal)
+        if goal == "clean" and i + 1 < count(goals):
+            do directory("build")
+            do executable(p.forge, files.read("/proc/self/exe"))
+        end
+    end
 end
