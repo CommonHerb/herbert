@@ -144,7 +144,8 @@ end
 -- behind is room for one thing at a time: head for the head that is being read, plain and
 -- marks for a request with its %XX undone (words has the same two), extra for headers that
 -- one answer has and others not, note for a short page, page for a whole answer; and nobody
--- is the visit that is none (server.nobody).
+-- is the visit that is none (server.nobody). current is the connection of the
+-- visit until it is answered. Only with accept_json set are JSON posts taken.
 record Server:
     port: int
     fd: int
@@ -172,6 +173,7 @@ record Server:
     page: buffer
     nobody: Visit
     accept_json: bool
+    current: Place
 end
 
 func empty(): return 0 end
@@ -193,13 +195,21 @@ func told_most(): return 20 end
 
 -- Opening and closing.
 
--- With port 0, Linux chooses a free port. s.port says which.
-func open(port): return open_at(0, port) end
-
--- Listen on just this IPv4 address (as net.ipv4 gives it). Zero means all of them.
-func open_at(address, port):
-    if address < 0 or address > 4294967295: do linux.fail("server.open_at needs an IPv4 address from net.ipv4") end
-    if port != 0 and (port < 1024 or port > 65535): do linux.fail(concat("a home web server takes 0 or a port from 1024 to 65535, not ", port)) end
+-- A port number for all addresses, or "127.0.0.1:8080" to listen on just
+-- one. With port 0, Linux chooses a free port. s.port says which.
+func open(given):
+    let site = concat(given)
+    let address = 0
+    let number = site
+    if has(site, ":"):
+        let host, at = text.piece_at(site, 0, ':')
+        let valid, ip = net.ipv4(host)
+        if not valid: do linux.fail("server.open needs an IPv4 address before the colon, as in 127.0.0.1:8080") end
+        address = ip
+        number = slice(site, at, count(site))
+    end
+    let fits, port = text.read_whole(number)
+    if not fits or (port != 0 and (port < 1024 or port > 65535)): do linux.fail(concat("a home web server takes 0 or a port from 1024 to 65535, not ", number)) end
     let room = linux.bytes(16)
     let fd = linux.socket(linux.af_inet(), linux.sock_stream() | linux.sock_nonblock() | linux.sock_cloexec(), linux.ipproto_tcp())
     if linux.is_error(fd): do cannot(port, fd) end
@@ -239,7 +249,7 @@ func open_at(address, port):
     let marks = new_array(int)
     let words = Words(plain, marks, 0, room(1024), spare_most(), 0)
     let nothing = Words(new_buffer(), new_array(int), 0, new_buffer(), 0, 0)
-    let s = Server(port, fd, names, places, -1, "", new_array(Visit), 0, 0, 0, false, 0, 0, poll, linux.bytes(16), linux.bytes(16), linux.bytes(4), head, plain, marks, words, room(1024), room(1024), room(66560), Visit("", "", nothing, 0), false)
+    let s = Server(port, fd, names, places, -1, "", new_array(Visit), 0, 0, 0, false, 0, 0, poll, linux.bytes(16), linux.bytes(16), linux.bytes(4), head, plain, marks, words, room(1024), room(1024), room(66560), Visit("", "", nothing, 0), false, get(places, 0))
     s.opened = now(s)
     s.left = s.opened
     words.since = s.opened
@@ -353,6 +363,9 @@ func next(s, moment):
             end
             s.late = now >= moment
             s.place = i
+            -- The connection details stay with the place, even for a shared Visit.
+            s.current = p
+            if p.json: s.words.spare = s.words.spare - p.size - 48 end
             if known >= 0: s.path = get(s.known, known).path else: s.path = cut(s.words, 0, get(s.marks, 0)) end
             if free: return get(s.known, known) end
             return visit(s, p)
@@ -1009,37 +1022,6 @@ func visit(s, p):
     let method = "GET"
     if p.post: method = "POST" end
     return Visit(method, s.path, s.words, s.words.turn)
-end
-
--- These three questions are about the connection, even when the Visit is one kept
--- for a known path. Ask before answering, while s.place still names that connection.
-func visitor(s): return get(s.places, s.place).peer end
-
--- The first header of this name (in small letters), or "". The head has already
--- been checked by read_headers. Its bytes need not be UTF-8.
-func header(s, name):
-    let p = get(s.places, s.place)
-    let b = p.inward
-    let line = text.up_to(b, p.first, p.form, '\r') + 2
-    while line < p.form - 2:
-        let stop = text.up_to(b, line, p.form, '\r')
-        let colon = text.up_to(b, line, stop, ':')
-        if is(b, line, colon, name):
-            let from, end_value = trimmed(b, colon + 1, stop)
-            return text.of(b, from, end_value)
-        end
-        line = stop + 2
-    end
-    return ""
-end
-
--- Set s.accept_json before waiting to take application/json too. Its bytes
--- go to json.try, not through the + and % rules of a form.
-func json_body(s):
-    let p = get(s.places, s.place)
-    if not p.json: return (false, "") end
-    s.words.spare = s.words.spare - p.size - 48
-    return (true, text.of(p.inward, p.form, p.form + p.size))
 end
 
 -- What was sent under name, by a form or behind the ? of the address: "" when nothing was. Of several the last, and

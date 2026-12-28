@@ -1890,10 +1890,6 @@ end
 | Function | Gives |
 | --- | --- |
 | `server.open(port)` | a `server.Server` listening on port 1024–65535. Give 0 for Linux to choose a free port and read it from `s.port`. Stops if it cannot open the port |
-| `server.open_at(address, port)` | listens only on the IPv4 address given by `net.ipv4`. Zero means all addresses, as with `server.open` |
-| `server.visitor(s)` | the current visitor’s IPv4 address as a number |
-| `server.header(s, name)` | the first value of this header or `""`. Give the name in lowercase. The bytes may be outside UTF-8 |
-| `server.json_body(s)` | `(true, bytes)` for an application/json POST, otherwise `(false, "")`. Set `s.accept_json = true` before waiting to allow these posts. Check the bytes with `json.try` |
 | `server.address(s)` | this computer's local IPv4 address as text |
 | `server.wait(s)` | the next complete `server.Visit` with `method` and `path`, while tending up to 16 connections |
 | `server.wait_until(s, moment)` | the same, with `visit.method == ""` when `clock.milliseconds()` reaches `moment` first |
@@ -1909,8 +1905,15 @@ end
 | `server.link(address, words)`, `server.add_link(b, address, words)` | make an escaped HTML link for HTTP or HTTPS and show just the escaped words otherwise, returning a string or appending to `b` |
 | `server.close(s)` | closes the listener and its connections |
 
-Ask for the visitor, headers and JSON body before answering. The 64 KiB form limit and the same origin
-check apply to JSON too. Only the query contributes words on a JSON visit.
+Give `server.open` an address and port together as text, such as `"127.0.0.1:8080"`, to listen only
+there. A port alone or `0.0.0.0` listens on every address.
+
+Between a wait and its answer, `let p = s.current` gives the connection. Its `p.peer` is the visitor’s
+IPv4 number. The request starts at `p.first` in the buffer `p.inward`, with `p.size` bytes of body
+beginning at `p.form`. Set `s.accept_json = true` before waiting to allow application/json posts too.
+When `p.json` is true, check `text.of(p.inward, p.form, p.form + p.size)` with `json.try`. The 64 KiB
+form limit and origin check apply to JSON too. Only the query contributes words on a JSON visit.
+
 Ask for the words and answer the visit before waiting again. A phone can reach the server only if the
 firewall permits it. The server checks for local or private IPv4 addresses, checks the Host and checks
 browser origin headers on POST. **Nothing is encrypted.** Anyone on the same network, including on public
