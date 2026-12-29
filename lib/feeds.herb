@@ -413,9 +413,23 @@ func from_xml(r, feed):
     let open = new_array(string)
     let ns = new_array((int, string, string))
     let ns_b = new_buffer()
+    let seen_raw = new_array(string)
+    let tag_attrs = new_array((string, int))
+    let seen_exp = new_array((string, string))
+    let atom_uri = "http://www.w3.org/2005/Atom"
+    let xhtml_uri = "http://www.w3.org/1999/xhtml"
+    let rdf_uri = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    let rss_uri = "http://purl.org/rss/1.0/"
+    let dc_uri = "http://purl.org/dc/elements/1.1/"
+    let content_uri = "http://purl.org/rss/1.0/modules/content/"
+    let xml_uri = "http://www.w3.org/XML/1998/namespace"
+    let xmlns_uri = "http://www.w3.org/2000/xmlns/"
     let root = ""
     let atom = false
     let atom_ns = false
+    let rdf = false
+    let has_ns = false
+    let channel = 0
     let item = 0
     let part = 0
     let deep = 0
@@ -448,14 +462,47 @@ func from_xml(r, feed):
             local = slice(raw, colon + 1, count(raw))
         end
         if kind == opens():
-            if colon == 0 or colon == count(raw) - 1 or (colon > 0 and find(local, ":") >= 0):
+            let bad_tag = false
+            if colon >= 0 or atom or has_ns or get(raw, 0) >= 32:
+                let colons = 0
+                let part_start = true
+                for i in 0 until count(raw):
+                    let c = get(raw, i)
+                    if c == ':':
+                        if part_start or colons > 0:
+                            bad_tag = true
+                            break
+                        end
+                        colons = 1
+                        part_start = true
+                    else:
+                        let ok_start = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '_' or c >= 128
+                        if part_start:
+                            if not ok_start:
+                                bad_tag = true
+                                break
+                            end
+                        elif not ok_start and not (c >= '0' and c <= '9') and c != '-' and c != '.':
+                            bad_tag = true
+                            break
+                        end
+                        part_start = false
+                    end
+                end
+                if part_start: bad_tag = true end
+            end
+            if bad_tag or pfx == "xmlns":
                 return concat("the tag <", told(raw), "> has a name that XML does not allow")
             end
             if count(open) == 0 and root != "": return "it goes on after its end" end
             do add(open, raw)
             let level = count(open)
             if level > most_deep(): return concat("more than ", text.commas(most_deep()), " of its elements lie in one another") end
-            -- XML namespace declarations (Namespaces in XML 1.0, sections 3 and 6)
+            -- Pass 1: validate attribute QNames, uniqueness and namespace declarations (XML 1.0 3.1, Namespaces 1.0 3-6)
+            while count(seen_raw) > 0: do remove(seen_raw, count(seen_raw) - 1) end
+            while count(tag_attrs) > 0: do remove(tag_attrs, count(tag_attrs) - 1) end
+            while count(seen_exp) > 0: do remove(seen_exp, count(seen_exp) - 1) end
+            let maybe_html = level == 1 and text.lower(local) == "html"
             let at = r.more
             let look = at + 262144
             while at < r.behind:
@@ -464,26 +511,67 @@ func from_xml(r, feed):
                     look = at + 262144
                 end
                 while at < r.behind and text.gap(get(s, at)): at = at + 1 end
+                if at == r.behind: break end
                 let afrom = at
                 while at < r.behind and get(s, at) != '=' and not text.gap(get(s, at)): at = at + 1 end
                 let astop = at
                 while at < r.behind and text.gap(get(s, at)): at = at + 1 end
-                if at == r.behind or get(s, at) != '=': break end
+                if at == r.behind or get(s, at) != '=':
+                    if maybe_html: break end
+                    return concat("the tag <", told(raw), "> has an attribute that XML does not allow")
+                end
                 at = at + 1
                 while at < r.behind and text.gap(get(s, at)): at = at + 1 end
-                if at == r.behind: break end
+                if at == r.behind:
+                    if maybe_html: break end
+                    return concat("the tag <", told(raw), "> has an attribute that XML does not allow")
+                end
                 let quote = get(s, at) + 0
-                if quote != '"' and quote != '\'': break end
+                if quote != '"' and quote != '\'':
+                    if maybe_html: break end
+                    return concat("the tag <", told(raw), "> has an attribute that XML does not allow")
+                end
                 let vfrom = at + 1
                 at = vfrom
                 while at < r.behind and get(s, at) != quote: at = at + 1 end
-                if at >= r.behind: break end
-                if astop - afrom >= 5 and get(s, afrom) == 'x' and here(s, afrom, "xmlns") and (astop - afrom == 5 or get(s, afrom + 5) == ':'):
-                    let decl = ""
-                    if astop - afrom > 5:
-                        decl = slice(s, afrom + 6, astop)
-                        if decl == "" or find(decl, ":") >= 0: return concat("the tag <", told(raw), "> has a namespace name that XML does not allow") end
+                if at >= r.behind: return concat("the tag <", told(raw), "> has an attribute that XML does not allow") end
+                let abad = false
+                let acolon = -1
+                let apart_start = true
+                for i in afrom until astop:
+                    let c = get(s, i)
+                    if c == ':':
+                        if apart_start or acolon >= 0:
+                            abad = true
+                            break
+                        end
+                        acolon = i - afrom
+                        apart_start = true
+                    else:
+                        let ok_start = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '_' or c >= 128
+                        if apart_start:
+                            if not ok_start:
+                                abad = true
+                                break
+                            end
+                        elif not ok_start and not (c >= '0' and c <= '9') and c != '-' and c != '.':
+                            abad = true
+                            break
+                        end
+                        apart_start = false
                     end
+                end
+                if apart_start: abad = true end
+                if abad: return concat("the tag <", told(raw), "> has an attribute name that XML does not allow") end
+                let aname = slice(s, afrom, astop)
+                for prev in seen_raw:
+                    if prev == aname: return concat("the tag <", told(raw), "> gives the attribute ", told(aname), " twice") end
+                end
+                do add(seen_raw, aname)
+                if aname == "xmlns" or text.begins(aname, "xmlns:"):
+                    let decl = ""
+                    if count(aname) > 5: decl = slice(aname, 6, count(aname)) end
+                    if decl == "xmlns": return concat("the tag <", told(raw), "> has a namespace name that XML does not allow") end
                     r.b = ns_b
                     do shorten(ns_b, 0)
                     do extend(ns_b, slice(s, vfrom, at))
@@ -491,76 +579,136 @@ func from_xml(r, feed):
                     let val = freeze(ns_b)
                     r.b = b
                     if r.late: break end
-                    let tag_uri = "other"
-                    if val == "":
-                        tag_uri = ""
-                    elif val == "http://www.w3.org/2005/Atom":
-                        tag_uri = "atom"
-                    elif val == "http://www.w3.org/1999/xhtml":
-                        tag_uri = "xhtml"
-                    elif val == "http://www.w3.org/1999/02/22-rdf-syntax-ns#":
-                        tag_uri = "rdf"
+                    if (decl == "xml" and val != xml_uri) or (decl != "xml" and val == xml_uri) or val == xmlns_uri or (decl != "" and val == ""):
+                        return concat("the tag <", told(raw), "> has a namespace binding that XML does not allow")
                     end
-                    do add(ns, (level, decl, tag_uri))
+                    do add(ns, (level, decl, val))
+                    has_ns = true
+                elif acolon > 0:
+                    do add(tag_attrs, (aname, acolon))
                 end
                 at = at + 1
+                if at < r.behind and not text.gap(get(s, at)):
+                    if maybe_html: break end
+                    return concat("the tag <", told(raw), "> has attributes with no blank between them")
+                end
+                if count(seen_raw) > 32 and late(r, count(seen_raw)): break end
             end
             if r.late: break end
             if count(ns) > 64 and late(r, count(ns)): break end
+            -- Pass 2: resolve element and attribute prefixes against active bindings
             let bound = false
             let uri = ""
-            let k = count(ns) - 1
-            while k >= 0:
-                if get(ns, k).1 == pfx:
-                    bound = true
-                    uri = get(ns, k).2
-                    break
+            if pfx == "xml":
+                bound = true
+                uri = xml_uri
+            else:
+                let k = count(ns) - 1
+                while k >= 0:
+                    if get(ns, k).1 == pfx:
+                        bound = true
+                        uri = get(ns, k).2
+                        break
+                    end
+                    k = k - 1
                 end
-                k = k - 1
             end
+            if level > 1 and pfx != "" and not bound and (atom or has_ns or root != "rss"):
+                return concat("the tag <", told(raw), "> uses a namespace prefix that is not declared")
+            end
+            for ta in tag_attrs:
+                let aname = ta.0
+                let acolon = ta.1
+                let apfx = slice(aname, 0, acolon)
+                let alocal = slice(aname, acolon + 1, count(aname))
+                let abound = false
+                let auri = ""
+                if apfx == "xml":
+                    abound = true
+                    auri = xml_uri
+                else:
+                    let k = count(ns) - 1
+                    while k >= 0:
+                        if get(ns, k).1 == apfx:
+                            abound = true
+                            auri = get(ns, k).2
+                            break
+                        end
+                        k = k - 1
+                    end
+                end
+                if not abound:
+                    return concat("the tag <", told(raw), "> uses an attribute prefix that is not declared")
+                end
+                for prev in seen_exp:
+                    if prev.0 == auri and prev.1 == alocal:
+                        return concat("the tag <", told(raw), "> gives the attribute ", told(alocal), " twice in the same namespace")
+                    end
+                end
+                do add(seen_exp, (auri, alocal))
+                if count(seen_exp) > 32 and late(r, count(seen_exp)): break end
+            end
+            if r.late: break end
             if level == 1:
                 root = raw
-                if text.lower(local) == "html" and ((pfx == "" and (uri == "" or uri == "xhtml")) or (pfx != "" and uri == "xhtml")): return "it is a web page" end
-                if local == "feed" and (uri == "atom" or (pfx == "" and not bound)):
+                if text.lower(local) == "html" and ((pfx == "" and (uri == "" or uri == xhtml_uri)) or (pfx != "" and uri == xhtml_uri)): return "it is a web page" end
+                if local == "feed" and (uri == atom_uri or (pfx == "" and not bound)):
                     atom = true
-                    atom_ns = uri == "atom"
-                end
-                if not atom:
-                    let is_rss = (raw == "rss" and uri == "") or (local == "RDF" and (uri == "rdf" or (raw == "rdf:RDF" and not bound)))
-                    if not is_rss: return concat("it is of a kind that is not known here, <", told(raw), ">") end
+                    atom_ns = uri == atom_uri
+                elif local == "RDF" and uri == rdf_uri:
+                    rdf = true
+                elif raw != "rss" or uri != "":
+                    return concat("it is of a kind that is not known here, <", told(raw), ">")
                 end
             end
-            let is_atom = atom and (uri == "atom" or (not atom_ns and pfx == "" and uri == ""))
+            let is_atom = atom and (uri == atom_uri or (not atom_ns and pfx == "" and uri == ""))
+            let is_rss_el = not atom and ((rdf and uri == rss_uri) or (not rdf and pfx == "" and uri == ""))
+            if not atom and channel == 0 and item == 0 and is_rss_el and local == "channel": channel = level end
             if part != 0:
                 -- marks inside a text that were not written as letters: Atom's xhtml, and a slip in RSS
                 do add_mark(r, local)
-            elif item == 0 and level > 1 and ((is_atom and local == "entry" and level == 2) or (not atom and raw == "item")):
+            elif item == 0 and level > 1 and ((is_atom and local == "entry" and level == 2) or (not atom and is_rss_el and local == "item")):
                 if count(feed.stories) == most_stories(): return too_many() end
                 item = level
                 for i in 0 until 8: do set(parts, i, "") end
-            elif (item > 0 and level == item + 1 and (not atom or is_atom)) or (item == 0 and feed.title == "" and ((is_atom and local == "title" and level == 2) or (not atom and raw == "title" and level > 1 and get(open, level - 2) == "channel"))):
-                let field = raw
-                if atom: field = local end
-                part = part(field, atom)
-                deep = level
-                let form = ""
-                if atom and part != 0: form = attribute(r, "type") end
-                html = not atom or form == "html" or form == "text/html"
-                permanent = part != 5 or attribute(r, "isPermaLink") != "false"
-                if atom and part == 2:
-                    -- the story itself, and not its comments or its sound (4.2.7.2)
-                    let role = attribute(r, "rel")
-                    if (role == "" or role == "alternate") and get(parts, 2) == "": do set(parts, 2, attribute(r, "href")) end
-                    part = 0
+            elif (item > 0 and level == item + 1) or (item == 0 and feed.title == "" and ((is_atom and local == "title" and level == 2) or (not atom and is_rss_el and local == "title" and channel > 0 and level == channel + 1))):
+                let field = ""
+                if atom:
+                    if is_atom: field = local end
+                elif is_rss_el:
+                    field = local
+                elif (uri == dc_uri and local == "date") or (not has_ns and raw == "dc:date"):
+                    field = "dc:date"
+                elif (uri == content_uri and local == "encoded") or (not has_ns and raw == "content:encoded"):
+                    field = "content:encoded"
                 end
-                -- the attributes were made there
-                do shorten(b, 0)
+                if field != "":
+                    part = part(field, atom)
+                    deep = level
+                    let form = ""
+                    if atom and part != 0: form = attribute(r, "type") end
+                    html = not atom or form == "html" or form == "text/html"
+                    permanent = part != 5 or attribute(r, "isPermaLink") != "false"
+                    if atom and part == 2:
+                        -- the story itself, and not its comments or its sound (4.2.7.2)
+                        let role = attribute(r, "rel")
+                        if (role == "" or role == "alternate") and get(parts, 2) == "": do set(parts, 2, attribute(r, "href")) end
+                        part = 0
+                    end
+                    -- the attributes were made there
+                    do shorten(b, 0)
+                end
             end
             if not r.alone: continue end
-        elif count(open) == 0 or get(open, count(open) - 1) != raw:
-            let due = "nothing is open"
-            if count(open) > 0: due = concat("<", told(get(open, count(open) - 1)), "> is") end
-            return concat("</", told(raw), "> closes what is not open: ", due)
+        else:
+            for i in r.more until r.behind:
+                if not text.gap(get(s, i)): return concat("the closing tag </", told(raw), "> has text that XML does not allow") end
+            end
+            if count(open) == 0 or get(open, count(open) - 1) != raw:
+                let due = "nothing is open"
+                if count(open) > 0: due = concat("<", told(get(open, count(open) - 1)), "> is") end
+                return concat("</", told(raw), "> closes what is not open: ", due)
+            end
         end
         -- an element ends here
         let level = count(open)
@@ -568,6 +716,7 @@ func from_xml(r, feed):
         while count(ns) > 0 and get(ns, count(ns) - 1).0 == level:
             do remove(ns, count(ns) - 1)
         end
+        if level == channel: channel = 0 end
         if part != 0 and level == deep:
             -- a second text of the kind is not looked at, nor the long one of a story that has a short one
             if item == 0 or (get(parts, part) == "" and (part != 4 or get(parts, 3) == "")):
@@ -649,10 +798,24 @@ end
 -- or -1 and the place behind the & when it is no such thing.
 func entity_letter(b, at, size, html):
     let stop = at + 1
+    if stop < size and buffer_get(b, stop) == '#':
+        stop = stop + 1
+        let hex = stop < size and (buffer_get(b, stop) == 'x' or (html and buffer_get(b, stop) == 'X'))
+        if hex: stop = stop + 1 end
+        let digits = stop
+        while stop < size and buffer_get(b, stop) != ';':
+            let digit = hex_digit(buffer_get(b, stop))
+            if digit < 0 or (digit > 9 and not hex): return (-1, at + 1) end
+            stop = stop + 1
+        end
+        if stop == size or stop == digits: return (-1, at + 1) end
+        let n = number(b, at + 2, stop)
+        if n < 0: return (-1, at + 1) end
+        return (n, stop + 1)
+    end
     while stop < size and stop < at + 12 and buffer_get(b, stop) != ';': stop = stop + 1 end
     if stop == size or buffer_get(b, stop) != ';' or stop == at + 1: return (-1, at + 1) end
-    let n = -1
-    if buffer_get(b, at + 1) == '#': n = number(b, at + 2, stop) else: n = name(b, at + 1, stop, html) end
+    let n = name(b, at + 1, stop, html)
     if n < 0: return (-1, at + 1) end
     return (n, stop + 1)
 end
@@ -679,7 +842,9 @@ func number(b, from, stop):
     while from < stop:
         let digit = hex_digit(buffer_get(b, from))
         if digit < 0 or (digit > 9 and not hex): return -1 end
-        if hex: n = n * 16 + digit else: n = n * 10 + digit end
+        if n <= 1114111:
+            if hex: n = n * 16 + digit else: n = n * 10 + digit end
+        end
         from = from + 1
     end
     if n < 32: return 32 end
