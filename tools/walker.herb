@@ -191,6 +191,7 @@ record CheckState:
     herb_val_funcs: array(string)
     herb_imported_val_funcs: array(string)
     herb_mutated_fields: map(string, array(string))
+    herb_cb_calls: map(string, array(string))
     type_aliases: map(string, string)
     sym_emit_alias: map(string, string)
     const_types: map(string, string)
@@ -211,6 +212,12 @@ record CheckState:
     locked_vars: array(string)
     locked_fields: array(FieldLock)
     func_mutated_fields: map(string, array(string))
+    heap_fields: map(string, array(string))
+    heap_children: map(string, array(string))
+    origin_type: map(string, string)
+    prov_call_site: string
+    prov_active: array(string)
+    prov_cache: map(string, array(string))
     cur_func_name: string
     cur_ret_ann: string
     cur_inferred_ret: string
@@ -2356,6 +2363,153 @@ func union_provs_into(dst, src):
     end
 end
 
+func union_provs_changed(dst, src):
+    let chg = false
+    for p in src:
+        if not has(dst, p):
+            do add(dst, p)
+            chg = true
+        end
+    end
+    return chg
+end
+
+func note_heap_child(cs, origin, val_provs):
+    if origin == "" or count(val_provs) == 0:
+        return false
+    end
+    if not has(cs.heap_children, origin):
+        do set(cs.heap_children, origin, new_array(string))
+    end
+    return union_provs_changed(get(cs.heap_children, origin), val_provs)
+end
+
+func note_heap_field(cs, origin, fname, val_provs):
+    if origin == "" or count(val_provs) == 0:
+        return false
+    end
+    let fkey = concat(origin, ".", fname)
+    if not has(cs.heap_fields, fkey):
+        do set(cs.heap_fields, fkey, new_array(string))
+    end
+    let c1 = union_provs_changed(get(cs.heap_fields, fkey), val_provs)
+    let c2 = note_heap_child(cs, origin, val_provs)
+    return c1 or c2
+end
+
+func make_alloc_origin(cs, kind_tag, line_no, col_no, canon_ty):
+    let base = concat(kind_tag, ":", cs.path, ":", line_no, ":", col_no)
+    if cs.prov_call_site != "":
+        base = concat(base, cs.prov_call_site)
+    end
+    if canon_ty != "" and canon_ty != "any":
+        do set(cs.origin_type, base, canon_ty)
+    end
+    return base
+end
+
+func transitive_reach_provs(cs, start_provs):
+    let out = copy_str_array(start_provs)
+    let qi = 0
+    while qi < count(out):
+        let cur = get(out, qi)
+        qi = qi + 1
+        if has(cs.heap_children, cur):
+            for child_p in get(cs.heap_children, cur):
+                if not has(out, child_p):
+                    do add(out, child_p)
+                end
+            end
+        end
+    end
+    return out
+end
+
+func lookup_field_provs(cs, base_provs, fname):
+    let out = new_array(string)
+    for o in base_provs:
+        if o == "*" or o == "?ext" or text.begins(o, "?param"):
+            do union_provs_into(out, [o])
+            let fkey_w = concat(o, ".", fname)
+            if has(cs.heap_fields, fkey_w):
+                do union_provs_into(out, get(cs.heap_fields, fkey_w))
+            end
+        elif text.begins(o, "rec:") and has(cs.origin_type, o):
+            let ot = get(cs.origin_type, o)
+            if has(cs.rec_map, ot):
+                let rd = get(cs.rec_map, ot)
+                if find(rd.fields, fname) >= 0:
+                    let fkey = concat(o, ".", fname)
+                    if has(cs.heap_fields, fkey):
+                        do union_provs_into(out, get(cs.heap_fields, fkey))
+                    end
+                else:
+                    do union_provs_into(out, [o])
+                end
+            else:
+                let fkey2 = concat(o, ".", fname)
+                if has(cs.heap_fields, fkey2):
+                    do union_provs_into(out, get(cs.heap_fields, fkey2))
+                else:
+                    do union_provs_into(out, [o])
+                end
+            end
+        elif text.begins(o, "tup:") or text.begins(o, "sum:"):
+            let fkey3 = concat(o, ".", fname)
+            if has(cs.heap_fields, fkey3):
+                do union_provs_into(out, get(cs.heap_fields, fkey3))
+            end
+        else:
+            let fkey4 = concat(o, ".", fname)
+            if has(cs.heap_fields, fkey4):
+                do union_provs_into(out, get(cs.heap_fields, fkey4))
+            else:
+                do union_provs_into(out, [o])
+            end
+        end
+    end
+    return out
+end
+
+func lookup_elem_provs(cs, coll_provs):
+    let out = new_array(string)
+    for o in coll_provs:
+        if o == "*" or o == "?ext" or text.begins(o, "?param"):
+            do union_provs_into(out, [o])
+            if has(cs.heap_children, o):
+                do union_provs_into(out, get(cs.heap_children, o))
+            end
+        elif text.begins(o, "arr:") or text.begins(o, "map:"):
+            if has(cs.heap_children, o):
+                do union_provs_into(out, get(cs.heap_children, o))
+            end
+        else:
+            do union_provs_into(out, [o])
+        end
+    end
+    return out
+end
+
+func provs_overlap_for_type(cs, p1, p2, rec_ty):
+    if has(p1, "*") or has(p2, "*"):
+        return true
+    end
+    for x in p1:
+        if has(p2, x):
+            if x == "?ext" or text.begins(x, "?param"):
+                return true
+            end
+            if rec_ty == "" or rec_ty == "*" or rec_ty == "any" or not has(cs.origin_type, x):
+                return true
+            end
+            if get(cs.origin_type, x) == rec_ty:
+                return true
+            end
+        end
+    end
+    return false
+end
+
 func provs_overlap(p1, p2):
     if has(p1, "*") or has(p2, "*"):
         return true
@@ -2368,26 +2522,301 @@ func provs_overlap(p1, p2):
     return false
 end
 
-func field_lock_matches(fl, rec_ty, fname, target_provs):
+func field_lock_matches(cs, fl, rec_ty, fname, target_provs):
     if fl.field_name != fname:
         return false
     end
     if fl.rec_ty != "*" and rec_ty != "*" and rec_ty != "" and rec_ty != "any" and fl.rec_ty != rec_ty:
         return false
     end
+    let eff_ty = fl.rec_ty
+    if (eff_ty == "" or eff_ty == "*" or eff_ty == "any") and rec_ty != "" and rec_ty != "*" and rec_ty != "any":
+        eff_ty = rec_ty
+    end
     let tp = target_provs
     if count(tp) == 0:
         tp = ["*"]
     end
-    return provs_overlap(fl.provs, tp)
+    return provs_overlap_for_type(cs, fl.provs, tp, eff_ty)
+end
+
+func bind_match_arm_provs(cs, env, cur_depth, scrut_provs, arm):
+    if arm.is_else:
+        return
+    end
+    let r = resolve_arm_variant(cs, arm, "")
+    if not r.0 and arm.resolved_var != "" and has(cs.all_var_map, arm.resolved_var):
+        let vd0 = get(cs.all_var_map, arm.resolved_var)
+        for bi, bname in arm.bindings:
+            if bname != "_":
+                let p_prov = lookup_field_provs(cs, scrut_provs, show(bi))
+                do add(env, Binding(bname, get(vd0.payloads, bi).canon, false, cur_depth + 1, arm.line, p_prov))
+            end
+        end
+        return
+    end
+    if r.0:
+        let vd = r.2
+        for bi, bname in arm.bindings:
+            if bname != "_" and bi < count(vd.payloads):
+                let p_prov = lookup_field_provs(cs, scrut_provs, show(bi))
+                do add(env, Binding(bname, get(vd.payloads, bi).canon, false, cur_depth + 1, arm.line, p_prov))
+            end
+        end
+    end
+end
+
+func collect_stmt_ret_provs(cs, env, cur_depth, stmts, ret_out):
+    for st in stmts:
+        if st.kind == "LET":
+            let vname = get(st.names, 0)
+            let p = expr_provenance(cs, env, get(st.exprs, 0))
+            do add(env, Binding(vname, st.type_ann, st.is_mut, cur_depth, st.line, p))
+        elif st.kind == "LET_TUPLE":
+            let rp = expr_provenance(cs, env, get(st.exprs, 0))
+            for idx, nm in st.names:
+                if nm != "_":
+                    do add(env, Binding(nm, "any", st.is_mut, cur_depth, st.line, lookup_field_provs(cs, rp, show(idx))))
+                end
+            end
+        elif st.kind == "LET_MATCH":
+            let vname = get(st.names, 0)
+            let sp = expr_provenance(cs, env, get(st.exprs, 0))
+            let ap = new_array(string)
+            for arm in st.arms:
+                do bind_match_arm_provs(cs, env, cur_depth, sp, arm)
+                if count(arm.expr_val) == 1:
+                    do union_provs_into(ap, expr_provenance(cs, env, get(arm.expr_val, 0)))
+                end
+                do pop_bindings_above(env, cur_depth)
+            end
+            do add(env, Binding(vname, st.type_ann, st.is_mut, cur_depth, st.line, ap))
+        elif st.kind == "ASSIGN":
+            let bidx = find_binding(env, get(st.names, 0))
+            if bidx >= 0:
+                do union_provs_into(get(env, bidx).prov, expr_provenance(cs, env, get(st.exprs, 0)))
+            end
+        elif st.kind == "ASSIGN_MATCH":
+            let bidx = find_binding(env, get(st.names, 0))
+            if bidx >= 0:
+                let sp = expr_provenance(cs, env, get(st.exprs, 0))
+                for arm in st.arms:
+                    do bind_match_arm_provs(cs, env, cur_depth, sp, arm)
+                    if count(arm.expr_val) == 1:
+                        do union_provs_into(get(env, bidx).prov, expr_provenance(cs, env, get(arm.expr_val, 0)))
+                    end
+                    do pop_bindings_above(env, cur_depth)
+                end
+            end
+        elif st.kind == "FIELD_ASSIGN":
+            let bidx = find_binding(env, get(st.names, 0))
+            if bidx >= 0 and count(st.names) >= 2:
+                let cur_p = copy_str_array(get(env, bidx).prov)
+                let step = 1
+                while step + 1 < count(st.names):
+                    cur_p = lookup_field_provs(cs, cur_p, get(st.names, step))
+                    step = step + 1
+                end
+                let last_f = get(st.names, count(st.names) - 1)
+                let rhs_p = expr_provenance(cs, env, get(st.exprs, 0))
+                for co in cur_p:
+                    do note_heap_field(cs, co, last_f, rhs_p)
+                end
+            end
+        elif st.kind == "DO" or st.kind == "PIPE_DO":
+            let ce = get(st.exprs, 0)
+            if ce.kind == "CALL" and find_binding(env, ce.op) < 0 and not has(cs.func_map, ce.op) and not has(cs.herb_imported_names, ce.op) and (ce.op == "add" or ce.op == "insert" or ce.op == "set") and count(ce.kids) >= 2:
+                let c_p = expr_provenance(cs, env, get(ce.kids, 0))
+                let v_p = expr_provenance(cs, env, get(ce.kids, count(ce.kids) - 1))
+                for co in c_p:
+                    do note_heap_child(cs, co, v_p)
+                end
+            else:
+                do expr_provenance(cs, env, ce)
+            end
+        elif st.kind == "RETURN":
+            do union_provs_into(ret_out, expr_provenance(cs, env, get(st.exprs, 0)))
+        elif st.kind == "RETURN_MATCH":
+            let sp = expr_provenance(cs, env, get(st.exprs, 0))
+            for arm in st.arms:
+                do bind_match_arm_provs(cs, env, cur_depth, sp, arm)
+                if count(arm.expr_val) == 1:
+                    do union_provs_into(ret_out, expr_provenance(cs, env, get(arm.expr_val, 0)))
+                end
+                do pop_bindings_above(env, cur_depth)
+            end
+        elif st.kind == "CHECK":
+            do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
+            do pop_bindings_above(env, cur_depth)
+        elif st.kind == "IF":
+            do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
+            do pop_bindings_above(env, cur_depth)
+            for ea in st.elifs:
+                do collect_stmt_ret_provs(cs, env, cur_depth + 1, ea.body, ret_out)
+                do pop_bindings_above(env, cur_depth)
+            end
+            if count(st.else_body) > 0:
+                do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.else_body, ret_out)
+                do pop_bindings_above(env, cur_depth)
+            end
+        elif st.kind == "MATCH":
+            let sp = expr_provenance(cs, env, get(st.exprs, 0))
+            for arm in st.arms:
+                do bind_match_arm_provs(cs, env, cur_depth, sp, arm)
+                do collect_stmt_ret_provs(cs, env, cur_depth + 1, arm.body, ret_out)
+                do pop_bindings_above(env, cur_depth)
+            end
+        elif st.kind == "WHILE":
+            do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st.body)
+            do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
+            do pop_bindings_above(env, cur_depth)
+        elif st.kind == "FOR_UNTIL":
+            do add(env, Binding(get(st.names, 0), "int", false, cur_depth + 1, st.line, new_array(string)))
+            do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st.body)
+            do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
+            do pop_bindings_above(env, cur_depth)
+        elif st.kind == "FOR_IN":
+            let ep = lookup_elem_provs(cs, expr_provenance(cs, env, get(st.exprs, 0)))
+            if count(st.names) == 1:
+                do add(env, Binding(get(st.names, 0), "any", false, cur_depth + 1, st.line, ep))
+            else:
+                do add(env, Binding(get(st.names, 0), "any", false, cur_depth + 1, st.line, new_array(string)))
+                do add(env, Binding(get(st.names, 1), "any", false, cur_depth + 1, st.line, ep))
+            end
+            do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st.body)
+            do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
+            do pop_bindings_above(env, cur_depth)
+        end
+    end
+end
+
+func is_prim_or_void_type(ty):
+    return ty == "int" or ty == "decimal" or ty == "bool" or ty == "string" or ty == "buffer" or ty == "void"
+end
+
+func encode_provs_key(aprovs):
+    let parts = new_array(string)
+    for ap in aprovs:
+        do add(parts, join(ap, ","))
+    end
+    return join(parts, ";")
+end
+
+func eval_walk_func_provenance(caller_cs, fd, arg_provs, call_line, call_col):
+    let pkey = concat(fd.mod_owner, ":", fd.name)
+    if count(fd.body) == 0 or count(arg_provs) != count(fd.params) or has(caller_cs.prov_active, pkey):
+        let fallback = new_array(string)
+        for ap in arg_provs:
+            do union_provs_into(fallback, transitive_reach_provs(caller_cs, ap))
+        end
+        return fallback
+    end
+    let all_empty_args = true
+    for ap in arg_provs:
+        if count(ap) > 0:
+            all_empty_args = false
+        end
+    end
+    let target_cs = caller_cs
+    if fd.mod_owner != "" and has(caller_cs.dep_chks, fd.mod_owner):
+        target_cs = get(caller_cs.dep_chks, fd.mod_owner)
+        target_cs.heap_fields = caller_cs.heap_fields
+        target_cs.heap_children = caller_cs.heap_children
+        target_cs.origin_type = caller_cs.origin_type
+        target_cs.prov_active = caller_cs.prov_active
+        target_cs.prov_cache = caller_cs.prov_cache
+    end
+    let orig_fd = fd
+    if has(target_cs.func_map, fd.name):
+        orig_fd = get(target_cs.func_map, fd.name)
+    end
+    if all_empty_args and is_prim_or_void_type(orig_fd.ret_ann):
+        return new_array(string)
+    end
+    let eff_site = target_cs.prov_call_site
+    if eff_site == "" and not is_prim_or_void_type(orig_fd.ret_ann):
+        eff_site = concat("@", caller_cs.path, ":", call_line, ":", call_col)
+    end
+    let cache_k = concat(pkey, "|", eff_site, "|", encode_provs_key(arg_provs))
+    if has(caller_cs.prov_cache, cache_k):
+        return copy_str_array(get(caller_cs.prov_cache, cache_k))
+    end
+    do add(caller_cs.prov_active, pkey)
+    let saved_site = target_cs.prov_call_site
+    target_cs.prov_call_site = eff_site
+    let fenv = new_array(Binding)
+    for i, pn in orig_fd.params:
+        let ap = new_array(string)
+        if i < count(arg_provs):
+            ap = copy_str_array(get(arg_provs, i))
+        end
+        do add(fenv, Binding(pn, get(orig_fd.ptypes, i), false, 0, orig_fd.line, ap))
+    end
+    let ret_out = new_array(string)
+    do collect_stmt_ret_provs(target_cs, fenv, 0, orig_fd.body, ret_out)
+    target_cs.prov_call_site = saved_site
+    do remove(caller_cs.prov_active, count(caller_cs.prov_active) - 1)
+    if is_prim_or_void_type(orig_fd.ret_ann):
+        ret_out = new_array(string)
+    end
+    do set(caller_cs.prov_cache, cache_k, copy_str_array(ret_out))
+    return ret_out
+end
+
+func opaque_call_provenance(cs, env, args, known_ret_ty):
+    if is_prim_or_void_type(known_ret_ty):
+        return new_array(string)
+    end
+    let out = new_array(string)
+    for a in args:
+        do union_provs_into(out, transitive_reach_provs(cs, expr_provenance(cs, env, a)))
+    end
+    if count(out) == 0:
+        return ["?ext"]
+    end
+    return out
 end
 
 func expr_provenance(cs, env, e):
-    if e.kind == "INT" or e.kind == "CHAR" or e.kind == "DEC" or e.kind == "STR" or e.kind == "BOOL" or e.kind == "NEW_ARRAY" or e.kind == "NEW_MAP" or e.kind == "MOD_VAL":
+    if e.kind == "INT" or e.kind == "CHAR" or e.kind == "DEC" or e.kind == "STR" or e.kind == "BOOL" or e.kind == "MOD_VAL" or e.kind == "UNARY" or e.kind == "BIN":
         return new_array(string)
     end
     if e.kind == "PAREN":
         return expr_provenance(cs, env, get(e.kids, 0))
+    end
+    if e.kind == "NEW_ARRAY":
+        let o = make_alloc_origin(cs, "arr", e.line, e.col, concat("array(", resolve_canon_type(cs, e.mod_name), ")"))
+        return [o]
+    end
+    if e.kind == "ARRAY":
+        let o = make_alloc_origin(cs, "arr", e.line, e.col, "")
+        for k in e.kids:
+            do note_heap_child(cs, o, expr_provenance(cs, env, k))
+        end
+        return [o]
+    end
+    if e.kind == "NEW_MAP":
+        let o = make_alloc_origin(cs, "map", e.line, e.col, resolve_canon_type(cs, e.mod_name))
+        return [o]
+    end
+    if e.kind == "MAP":
+        let o = make_alloc_origin(cs, "map", e.line, e.col, "")
+        let idx = 0
+        while idx + 1 < count(e.kids):
+            do note_heap_child(cs, o, expr_provenance(cs, env, get(e.kids, idx + 1)))
+            idx = idx + 2
+        end
+        return [o]
+    end
+    if e.kind == "TUPLE":
+        let o = make_alloc_origin(cs, "tup", e.line, e.col, "")
+        for i, k in e.kids:
+            do note_heap_field(cs, o, show(i), expr_provenance(cs, env, k))
+        end
+        return [o]
+    end
+    if e.kind == "FIELD" or e.kind == "TUPLE_IDX":
+        return lookup_field_provs(cs, expr_provenance(cs, env, get(e.kids, 0)), e.op)
     end
     if e.kind == "VAR":
         if has(cs.var_map, e.op) or has(cs.const_types, e.op):
@@ -2399,65 +2828,207 @@ func expr_provenance(cs, env, e):
         end
         return new_array(string)
     end
-    let out = new_array(string)
-    for k in e.kids:
-        do union_provs_into(out, expr_provenance(cs, env, k))
-    end
     if e.kind == "CALL":
-        if find_binding(env, e.op) < 0:
-            if has(cs.rec_map, e.op) or has(cs.rec_alias_ctor, e.op):
-                let aid = concat("alloc:", cs.path, ":", e.line, ":", e.col)
-                if not has(out, aid):
-                    do add(out, aid)
+        let local_idx = find_binding(env, e.op)
+        if local_idx >= 0:
+            let lb_ty = get(env, local_idx).ty
+            if is_func_val_type(lb_ty):
+                let sig = lookup_fn_val_sig(cs, lb_ty)
+                if sig.0:
+                    let aprovs = new_array(array(string))
+                    for a in e.kids:
+                        do add(aprovs, expr_provenance(cs, env, a))
+                    end
+                    return eval_walk_func_provenance(cs, sig.1, aprovs, e.line, e.col)
                 end
-                return out
+                let fn_t = slice(lb_ty, 3, count(lb_ty))
+                if has(fn_t, "."):
+                    return opaque_call_provenance(cs, env, e.kids, infer_herb_mod_call(text.before(fn_t, "."), text.after(fn_t, ".")))
+                end
             end
-            if has(cs.var_map, e.op):
-                return out
+            return opaque_call_provenance(cs, env, e.kids, "any")
+        end
+        if has(cs.var_map, e.op):
+            let vd = get(cs.var_map, e.op)
+            let o = make_alloc_origin(cs, "sum", e.line, e.col, vd.parent)
+            for i, arg in e.kids:
+                do note_heap_field(cs, o, show(i), expr_provenance(cs, env, arg))
             end
+            return [o]
         end
-        if count(out) == 0 and not is_known_builtin(e.op):
-            return ["?ext"]
+        let rec_key = e.op
+        if has(cs.rec_alias_ctor, e.op):
+            rec_key = get(cs.rec_alias_ctor, e.op)
         end
-        return out
+        if has(cs.rec_map, rec_key):
+            let rd = get(cs.rec_map, rec_key)
+            let o = make_alloc_origin(cs, "rec", e.line, e.col, rec_key)
+            for i, arg in e.kids:
+                let ap = expr_provenance(cs, env, arg)
+                if i < count(rd.fields):
+                    do note_heap_field(cs, o, get(rd.fields, i), ap)
+                else:
+                    do note_heap_child(cs, o, ap)
+                end
+            end
+            return [o]
+        end
+        if has(cs.func_map, e.op):
+            let aprovs = new_array(array(string))
+            for a in e.kids:
+                do add(aprovs, expr_provenance(cs, env, a))
+            end
+            return eval_walk_func_provenance(cs, get(cs.func_map, e.op), aprovs, e.line, e.col)
+        end
+        if has(cs.herb_imported_names, e.op):
+            let kret = "any"
+            if has(cs.herb_imported_origin, e.op):
+                let qfn = get(cs.herb_imported_origin, e.op)
+                if has(qfn, "."):
+                    kret = infer_herb_mod_call(text.before(qfn, "."), text.after(qfn, "."))
+                end
+            end
+            return opaque_call_provenance(cs, env, e.kids, kret)
+        end
+        if is_known_builtin(e.op):
+            if (e.op == "get" or e.op == "remove") and count(e.kids) == 2:
+                return lookup_elem_provs(cs, expr_provenance(cs, env, get(e.kids, 0)))
+            end
+            if (e.op == "values" or e.op == "slice" or e.op == "rising" or e.op == "falling") and count(e.kids) >= 1:
+                let o = make_alloc_origin(cs, "arr", e.line, e.col, "")
+                do note_heap_child(cs, o, lookup_elem_provs(cs, expr_provenance(cs, env, get(e.kids, 0))))
+                return [o]
+            end
+            return new_array(string)
+        end
+        return opaque_call_provenance(cs, env, e.kids, "any")
     end
     if e.kind == "MOD_CALL":
         let qn = concat(e.mod_name, ".", e.op)
-        if has(cs.rec_map, qn):
-            let aid = concat("alloc:", cs.path, ":", e.line, ":", e.col)
-            if not has(out, aid):
-                do add(out, aid)
-            end
-            return out
-        end
         if has(cs.qual_var_map, qn):
-            return out
+            let vd = get(cs.qual_var_map, qn)
+            let o = make_alloc_origin(cs, "sum", e.line, e.col, vd.parent)
+            for i, arg in e.kids:
+                do note_heap_field(cs, o, show(i), expr_provenance(cs, env, arg))
+            end
+            return [o]
         end
-        if count(out) == 0:
-            return ["?ext"]
+        if has(cs.rec_map, qn):
+            let rd = get(cs.rec_map, qn)
+            let o = make_alloc_origin(cs, "rec", e.line, e.col, qn)
+            for i, arg in e.kids:
+                let ap = expr_provenance(cs, env, arg)
+                if i < count(rd.fields):
+                    do note_heap_field(cs, o, get(rd.fields, i), ap)
+                else:
+                    do note_heap_child(cs, o, ap)
+                end
+            end
+            return [o]
         end
-        return out
+        if has(cs.qual_func_map, qn):
+            let aprovs = new_array(array(string))
+            for a in e.kids:
+                do add(aprovs, expr_provenance(cs, env, a))
+            end
+            return eval_walk_func_provenance(cs, get(cs.qual_func_map, qn), aprovs, e.line, e.col)
+        end
+        return opaque_call_provenance(cs, env, e.kids, infer_herb_mod_call(e.mod_name, e.op))
     end
-    return out
+    return new_array(string)
 end
 
 func check_herb_callee_mutated_fields(cs, env, qfn, args, call_line, call_col):
-    if count(cs.locked_fields) == 0 or not has(cs.herb_mutated_fields, qfn):
+    if count(cs.locked_fields) == 0:
         return
     end
-    let call_provs = new_array(string)
-    for a in args:
-        do union_provs_into(call_provs, expr_provenance(cs, env, a))
+    if has(cs.herb_mutated_fields, qfn):
+        let muts = get(cs.herb_mutated_fields, qfn)
+        for spec in muts:
+            let c1 = find(spec, ":")
+            if c1 > 0:
+                let pidx_s = slice(spec, 0, c1)
+                let rest = slice(spec, c1 + 1, count(spec))
+                let c2 = find(rest, ":")
+                if c2 > 0:
+                    let mode_s = slice(rest, 0, c2)
+                    let mf = slice(rest, c2 + 1, count(rest))
+                    if pidx_s == "*":
+                        let all_p = new_array(string)
+                        for a in args:
+                            do union_provs_into(all_p, transitive_reach_provs(cs, expr_provenance(cs, env, a)))
+                        end
+                        if count(all_p) == 0:
+                            all_p = ["*"]
+                        end
+                        for fl in cs.locked_fields:
+                            if field_lock_matches(cs, fl, "*", mf, all_p):
+                                do set_chk_err(cs, call_line, call_col, concat("call to '", qfn, "' mutates field '.", mf, "' while it is locked as a 'match' subject"))
+                                return
+                            end
+                        end
+                    else:
+                        let pidx_r = text.read_whole(pidx_s)
+                        if pidx_r.0 and pidx_r.1 < count(args):
+                            let arg_e = get(args, pidx_r.1)
+                            let arg_ty = infer_val_expr(cs, env, arg_e)
+                            let arg_p = expr_provenance(cs, env, arg_e)
+                            if mode_s == "d":
+                                arg_p = transitive_reach_provs(cs, arg_p)
+                            end
+                            if count(arg_p) == 0 or has(arg_p, "?ext"):
+                                do union_provs_into(arg_p, ["*"])
+                            end
+                            let rec_t = arg_ty
+                            if mode_s == "d":
+                                rec_t = "*"
+                            end
+                            for fl in cs.locked_fields:
+                                if field_lock_matches(cs, fl, rec_t, mf, arg_p):
+                                    do set_chk_err(cs, call_line, call_col, concat("call to '", qfn, "' mutates field '.", mf, "' while it is locked as a 'match' subject"))
+                                    return
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end
-    if count(call_provs) == 0:
-        return
-    end
-    let muts = get(cs.herb_mutated_fields, qfn)
-    for mf in muts:
-        for fl in cs.locked_fields:
-            if fl.field_name == mf and provs_overlap(fl.provs, call_provs):
-                do set_chk_err(cs, call_line, call_col, concat("call to '", qfn, "' mutates field '.", mf, "' while it is locked as a 'match' subject"))
-                return
+    -- Also check higher-order `.herb` callbacks (`func apply(fn, x): do fn(x) end`)!
+    if has(cs.herb_cb_calls, qfn):
+        for cb_spec in get(cs.herb_cb_calls, qfn):
+            let colon = find(cb_spec, ":")
+            if colon > 0:
+                let fn_p = text.read_whole(slice(cb_spec, 0, colon))
+                if fn_p.0 and fn_p.1 < count(args):
+                    let fn_ty = infer_val_expr(cs, env, get(args, fn_p.1))
+                    if is_func_val_type(fn_ty):
+                        let sub_args = new_array(Expr)
+                        let idxs_s = slice(cb_spec, colon + 1, count(cb_spec))
+                        if idxs_s != "":
+                            for part_s in text.split(idxs_s, ","):
+                                let ap_r = text.read_whole(part_s)
+                                if ap_r.0 and ap_r.1 < count(args):
+                                    do add(sub_args, get(args, ap_r.1))
+                                end
+                            end
+                        end
+                        let fn_target = slice(fn_ty, 3, count(fn_ty))
+                        let sig = lookup_fn_val_sig(cs, fn_ty)
+                        if sig.0:
+                            let sub_tys = new_array(string)
+                            let sub_provs = new_array(array(string))
+                            for sa in sub_args:
+                                do add(sub_tys, infer_val_expr(cs, env, sa))
+                                do add(sub_provs, expr_provenance(cs, env, sa))
+                            end
+                            do specialize_poly_call(cs, sig.1, sub_tys, sub_provs, sig.2, call_line, call_col)
+                        elif has(cs.herb_all_funcs, fn_target):
+                            do check_herb_callee_mutated_fields(cs, env, fn_target, sub_args, call_line, call_col)
+                        end
+                    end
+                end
             end
         end
     end
@@ -2481,7 +3052,7 @@ func check_callee_mutated_fields(caller_cs, target_cs, fn_name, call_provs, call
                 rec_t = qualify_mod_type(own_types, target_cs.mod_name, rec_t)
             end
             for fl in caller_cs.locked_fields:
-                if field_lock_matches(fl, rec_t, fld, call_provs):
+                if field_lock_matches(caller_cs, fl, rec_t, fld, call_provs):
                     do set_chk_err(caller_cs, call_line, call_col, concat("call to '", fn_name, "' mutates field '", rec_t, ".", fld, "' while it is locked as a 'match' subject"))
                     return
                 end
@@ -2495,11 +3066,36 @@ func specialize_poly_call(caller_cs, fd, arg_types, arg_provs, static_ret, call_
     let target_cs = caller_cs
     if fd.mod_owner != "" and has(caller_cs.dep_chks, fd.mod_owner):
         target_cs = get(caller_cs.dep_chks, fd.mod_owner)
+        target_cs.heap_fields = caller_cs.heap_fields
+        target_cs.heap_children = caller_cs.heap_children
+        target_cs.origin_type = caller_cs.origin_type
+        target_cs.prov_active = caller_cs.prov_active
+        target_cs.prov_cache = caller_cs.prov_cache
     end
     if count(fd.body) == 0 or count(arg_types) != count(fd.params):
         return static_ret
     end
-    let needs_spec = count(caller_cs.locked_fields) > 0
+    let has_aliased_args = false
+    for i in 0 until count(arg_provs):
+        if count(get(arg_provs, i)) > 0:
+            for j in i + 1 until count(arg_provs):
+                if count(get(arg_provs, j)) > 0 and provs_overlap(get(arg_provs, i), get(arg_provs, j)):
+                    has_aliased_args = true
+                end
+            end
+        end
+    end
+    let has_nonempty_provs = false
+    for ap in arg_provs:
+        if count(ap) > 0:
+            has_nonempty_provs = true
+        end
+    end
+    if has_nonempty_provs:
+        -- Propagate any heap field/collection stores inside `fd` in O(1)-cached fashion!
+        do eval_walk_func_provenance(caller_cs, fd, arg_provs, call_line, call_col)
+    end
+    let needs_spec = count(caller_cs.locked_fields) > 0 or has_aliased_args
     for i in 0 until count(fd.params):
         if get(fd.ptypes, i) == "any" and get(arg_types, i) != "any":
             needs_spec = true
@@ -2510,14 +3106,22 @@ func specialize_poly_call(caller_cs, fd, arg_types, arg_provs, static_ret, call_
     end
 
     let spec_key = concat(fd.mod_owner, ":", fd.name, "(", join(arg_types, ","), ")")
-    if count(caller_cs.locked_fields) == 0 and has(caller_cs.poly_cache, spec_key):
-        return get(caller_cs.poly_cache, spec_key)
+    let cache_key = spec_key
+    if count(caller_cs.locked_fields) > 0 or has_aliased_args:
+        let lparts = new_array(string)
+        for lf in caller_cs.locked_fields:
+            do add(lparts, concat(lf.rec_ty, ".", lf.field_name, ":", join(lf.provs, ",")))
+        end
+        cache_key = concat(spec_key, "|P=", encode_provs_key(arg_provs), "|L=", join(lparts, ";"))
+    end
+    if has(caller_cs.poly_cache, cache_key):
+        return get(caller_cs.poly_cache, cache_key)
     end
     if has(caller_cs.poly_active, spec_key):
         if count(caller_cs.locked_fields) > 0:
             let flat_p = new_array(string)
             for ap in arg_provs:
-                do union_provs_into(flat_p, ap)
+                do union_provs_into(flat_p, transitive_reach_provs(caller_cs, ap))
             end
             do check_callee_mutated_fields(caller_cs, target_cs, fd.name, flat_p, call_line, call_col)
         end
@@ -2672,9 +3276,7 @@ func specialize_poly_call(caller_cs, fd, arg_types, arg_provs, static_ret, call_
         return "any"
     end
 
-    if count(caller_cs.locked_fields) == 0:
-        do set(caller_cs.poly_cache, spec_key, spec_ret)
-    end
+    do set(caller_cs.poly_cache, cache_key, spec_ret)
     return spec_ret
 end
 
@@ -3204,17 +3806,29 @@ func infer_expr(cs, env, e):
             return sret
         end
 
+        if has(cs.herb_imported_names, e.op):
+            for a in e.kids:
+                do infer_val_expr(cs, env, a)
+            end
+            if has(cs.herb_imported_origin, e.op):
+                let qfn = get(cs.herb_imported_origin, e.op)
+                do check_herb_callee_mutated_fields(cs, env, qfn, e.kids, e.line, e.col)
+                if has(qfn, "."):
+                    return infer_herb_mod_call(text.before(qfn, "."), text.after(qfn, "."))
+                end
+            end
+            return "any"
+        end
+
         for a in e.kids:
             do infer_val_expr(cs, env, a)
         end
         if (e.op == "add" or e.op == "insert" or e.op == "set") and count(e.kids) >= 2:
             let c_e = get(e.kids, 0)
             let val_e = get(e.kids, count(e.kids) - 1)
-            if c_e.kind == "VAR":
-                let c_bi = find_binding(env, c_e.op)
-                if c_bi >= 0:
-                    do union_provs_into(get(env, c_bi).prov, expr_provenance(cs, env, val_e))
-                end
+            let val_p = expr_provenance(cs, env, val_e)
+            for co in expr_provenance(cs, env, c_e):
+                do note_heap_child(cs, co, val_p)
             end
         end
         if e.op == "add" and count(e.kids) == 2:
@@ -3267,16 +3881,6 @@ func infer_expr(cs, env, e):
         end
         if is_known_builtin(e.op):
             return builtin_return_type(cs, env, e.op, e.kids)
-        end
-        if has(cs.herb_imported_names, e.op):
-            if has(cs.herb_imported_origin, e.op):
-                let qfn = get(cs.herb_imported_origin, e.op)
-                do check_herb_callee_mutated_fields(cs, env, qfn, e.kids, e.line, e.col)
-                if has(qfn, "."):
-                    return infer_herb_mod_call(text.before(qfn, "."), text.after(qfn, "."))
-                end
-            end
-            return "any"
         end
         do set_chk_err(cs, e.line, e.col, concat("unknown function or variant '", e.op, "'"))
         return "any"
@@ -3466,16 +4070,17 @@ func resolve_arm_variant(cs, arm, sum_name):
 end
 
 func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, is_value_match, expected_ret):
+    let empty_p = new_array(string)
     let scrut_ty = infer_val_expr(cs, env, scrut)
     if count(arms) == 0:
         do set_chk_err(cs, match_line, 1, "'match' needs at least one arm")
-        return ("any", "")
+        return ("any", "", empty_p)
     end
 
     for arm in arms:
         if arm.is_bad_wild:
             do set_chk_err(cs, arm.line, arm.col, "wildcard '_ =>' catch-all arm is not allowed; write explicit 'else =>' or name the missing variants (use '_' only inside variant payloads like 'Variant(_, y)')")
-            return ("any", "")
+            return ("any", "", empty_p)
         end
     end
 
@@ -3483,7 +4088,7 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
     if scrut_ty != "any":
         if not has(cs.sum_map, scrut_ty):
             do set_chk_err(cs, scrut.line, scrut.col, concat("cannot 'match' on value of non-sum type '", scrut_ty, "'"))
-            return ("any", "")
+            return ("any", "", empty_p)
         end
         sum_name = scrut_ty
     end
@@ -3501,7 +4106,7 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
                 else:
                     do set_chk_err(cs, arm.line, arm.col, concat("unknown variant '", disp, "' in match arm"))
                 end
-                return ("any", sum_name)
+                return ("any", sum_name, empty_p)
             end
             let vd = r.2
             if sum_name == "":
@@ -3522,7 +4127,7 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
                 end
             elif vd.parent != sum_name:
                 do set_chk_err(cs, arm.line, arm.col, concat("variant '", arm.variant, "' belongs to sum type '", vd.parent, "', expected '", sum_name, "'"))
-                return ("any", sum_name)
+                return ("any", sum_name, empty_p)
             end
             arm.resolved_var = r.1
         end
@@ -3530,7 +4135,7 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
 
     if sum_name == "":
         do set_chk_err(cs, match_line, 1, "cannot infer sum type for 'else =>'-only 'match'; annotate parameter or match at least one variant")
-        return ("any", "")
+        return ("any", "", empty_p)
     end
 
     let sdef = get(cs.sum_map, sum_name)
@@ -3538,21 +4143,24 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
     let seen_guarded = new_array(string)
     let saw_else = false
     let unified = expected_ret
+    let arm_provs = new_array(string)
+    let scrut_provs = expr_provenance(cs, env, scrut)
 
     for arm in arms:
         if saw_else:
             do set_chk_err(cs, arm.line, arm.col, "unreachable match arm after 'else =>' catch-all")
-            return (unified, sum_name)
+            return (unified, sum_name, arm_provs)
         end
         if arm.is_else:
             if count(covered_unguarded) == count(sdef.variants):
                 do set_chk_err(cs, arm.line, arm.col, concat("redundant 'else =>' arm: all variants of '", sum_name, "' are already covered by unguarded arms"))
-                return (unified, sum_name)
+                return (unified, sum_name, arm_provs)
             end
             saw_else = true
             if is_value_match:
                 let val_e = get(arm.expr_val, 0)
                 let aty = infer_val_expr(cs, env, val_e)
+                do union_provs_into(arm_provs, expr_provenance(cs, env, val_e))
                 if unified == "" or unified == "any":
                     unified = aty
                 elif aty != "any" and aty != unified:
@@ -3566,7 +4174,7 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
             let vd = get(cs.all_var_map, arm.resolved_var)
             if has(covered_unguarded, vd.name):
                 do set_chk_err(cs, arm.line, arm.col, concat("duplicate or unreachable match arm for variant '", vd.name, "' (already covered by an earlier unguarded arm)"))
-                return (unified, sum_name)
+                return (unified, sum_name, arm_provs)
             end
             if count(arm.bindings) != count(vd.payloads):
                 if count(vd.payloads) == 0:
@@ -3576,10 +4184,9 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
                 else:
                     do set_chk_err(cs, arm.line, arm.col, concat("variant '", vd.name, "' has ", count(vd.payloads), " payload field(s), but pattern binds ", count(arm.bindings)))
                 end
-                return (unified, sum_name)
+                return (unified, sum_name, arm_provs)
             end
 
-            let scrut_provs = expr_provenance(cs, env, scrut)
             let arm_names = new_array(string)
             for bi, bname in arm.bindings:
                 let bln = get(arm.bind_lines, bi)
@@ -3590,7 +4197,8 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
                         let _skip = 0
                     else:
                         do add(arm_names, bname)
-                        do add(env, Binding(bname, get(vd.payloads, bi).canon, false, cur_depth + 1, bln, copy_str_array(scrut_provs)))
+                        let pay_provs = lookup_field_provs(cs, scrut_provs, show(bi))
+                        do add(env, Binding(bname, get(vd.payloads, bi).canon, false, cur_depth + 1, bln, pay_provs))
                     end
                 end
             end
@@ -3611,6 +4219,7 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
             if is_value_match:
                 let val_e = get(arm.expr_val, 0)
                 let aty = infer_val_expr(cs, env, val_e)
+                do union_provs_into(arm_provs, expr_provenance(cs, env, val_e))
                 if is_func_val_type(unified) and is_func_val_type(aty) and unified != aty:
                     do set_chk_err(cs, val_e.line, val_e.col, "match arms cannot return two different function values")
                 elif unified == "" or unified == "any":
@@ -3646,9 +4255,9 @@ func check_match_inner(cs, env, cur_depth, loop_depth, scrut, arms, match_line, 
     end
 
     if unified == "":
-        return ("any", sum_name)
+        return ("any", sum_name, arm_provs)
     end
-    return (unified, sum_name)
+    return (unified, sum_name, arm_provs)
 end
 
 func lock_scrutinee_paths(cs, env, scrut):
@@ -3737,46 +4346,142 @@ func record_func_return_ty(cs, line_no, col_no, rty):
     end
 end
 
-func prepropagate_loop_provs(cs, env, stmts):
+func prepropagate_loop_step(cs, env, inner_depth, stmts):
+    let chg = false
     for st in stmts:
-        if st.kind == "ASSIGN":
+        if st.kind == "LET":
+            let vname = get(st.names, 0)
+            let p = expr_provenance(cs, env, get(st.exprs, 0))
+            do add(env, Binding(vname, st.type_ann, st.is_mut, inner_depth, st.line, p))
+        elif st.kind == "LET_TUPLE":
+            let rp = expr_provenance(cs, env, get(st.exprs, 0))
+            for idx, nm in st.names:
+                if nm != "_":
+                    do add(env, Binding(nm, "any", st.is_mut, inner_depth, st.line, lookup_field_provs(cs, rp, show(idx))))
+                end
+            end
+        elif st.kind == "LET_MATCH":
+            let vname = get(st.names, 0)
+            let sp = expr_provenance(cs, env, get(st.exprs, 0))
+            let ap = new_array(string)
+            for arm in st.arms:
+                do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
+                if count(arm.expr_val) == 1:
+                    do union_provs_into(ap, expr_provenance(cs, env, get(arm.expr_val, 0)))
+                end
+                do pop_bindings_above(env, inner_depth)
+            end
+            do add(env, Binding(vname, st.type_ann, st.is_mut, inner_depth, st.line, ap))
+        elif st.kind == "ASSIGN":
             let bidx = find_binding(env, get(st.names, 0))
             if bidx >= 0:
-                do union_provs_into(get(env, bidx).prov, expr_provenance(cs, env, get(st.exprs, 0)))
+                if union_provs_changed(get(env, bidx).prov, expr_provenance(cs, env, get(st.exprs, 0))):
+                    chg = true
+                end
             end
         elif st.kind == "ASSIGN_MATCH":
             let bidx = find_binding(env, get(st.names, 0))
             if bidx >= 0:
+                let sp = expr_provenance(cs, env, get(st.exprs, 0))
                 for arm in st.arms:
+                    do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
                     if count(arm.expr_val) == 1:
-                        do union_provs_into(get(env, bidx).prov, expr_provenance(cs, env, get(arm.expr_val, 0)))
+                        if union_provs_changed(get(env, bidx).prov, expr_provenance(cs, env, get(arm.expr_val, 0))):
+                            chg = true
+                        end
+                    end
+                    do pop_bindings_above(env, inner_depth)
+                end
+            end
+        elif st.kind == "FIELD_ASSIGN":
+            let bidx = find_binding(env, get(st.names, 0))
+            if bidx >= 0 and count(st.names) >= 2:
+                let cur_p = copy_str_array(get(env, bidx).prov)
+                let step = 1
+                while step + 1 < count(st.names):
+                    cur_p = lookup_field_provs(cs, cur_p, get(st.names, step))
+                    step = step + 1
+                end
+                let last_f = get(st.names, count(st.names) - 1)
+                let rhs_p = expr_provenance(cs, env, get(st.exprs, 0))
+                for co in cur_p:
+                    if note_heap_field(cs, co, last_f, rhs_p):
+                        chg = true
                     end
                 end
             end
         elif st.kind == "DO" or st.kind == "PIPE_DO":
             let ce = get(st.exprs, 0)
-            if ce.kind == "CALL" and (ce.op == "add" or ce.op == "insert" or ce.op == "set") and count(ce.kids) >= 2:
-                let c_e = get(ce.kids, 0)
-                if c_e.kind == "VAR":
-                    let c_bi = find_binding(env, c_e.op)
-                    if c_bi >= 0:
-                        do union_provs_into(get(env, c_bi).prov, expr_provenance(cs, env, get(ce.kids, count(ce.kids) - 1)))
+            if ce.kind == "CALL" and find_binding(env, ce.op) < 0 and not has(cs.func_map, ce.op) and not has(cs.herb_imported_names, ce.op) and (ce.op == "add" or ce.op == "insert" or ce.op == "set") and count(ce.kids) >= 2:
+                let c_p = expr_provenance(cs, env, get(ce.kids, 0))
+                let v_p = expr_provenance(cs, env, get(ce.kids, count(ce.kids) - 1))
+                for co in c_p:
+                    if note_heap_child(cs, co, v_p):
+                        chg = true
                     end
                 end
+            else:
+                do expr_provenance(cs, env, ce)
+            end
+        elif st.kind == "CHECK":
+            if prepropagate_loop_step(cs, env, inner_depth + 1, st.body):
+                chg = true
             end
         elif st.kind == "IF":
-            do prepropagate_loop_provs(cs, env, st.body)
+            if prepropagate_loop_step(cs, env, inner_depth + 1, st.body):
+                chg = true
+            end
             for ea in st.elifs:
-                do prepropagate_loop_provs(cs, env, ea.body)
+                if prepropagate_loop_step(cs, env, inner_depth + 1, ea.body):
+                    chg = true
+                end
             end
-            do prepropagate_loop_provs(cs, env, st.else_body)
+            if count(st.else_body) > 0:
+                if prepropagate_loop_step(cs, env, inner_depth + 1, st.else_body):
+                    chg = true
+                end
+            end
         elif st.kind == "MATCH":
+            let sp = expr_provenance(cs, env, get(st.exprs, 0))
             for arm in st.arms:
-                do prepropagate_loop_provs(cs, env, arm.body)
+                do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
+                if prepropagate_loop_step(cs, env, inner_depth + 1, arm.body):
+                    chg = true
+                end
+                do pop_bindings_above(env, inner_depth)
             end
-        elif st.kind == "WHILE" or st.kind == "FOR_UNTIL" or st.kind == "FOR_IN":
-            do prepropagate_loop_provs(cs, env, st.body)
+        elif st.kind == "WHILE":
+            if prepropagate_loop_step(cs, env, inner_depth + 1, st.body):
+                chg = true
+            end
+        elif st.kind == "FOR_UNTIL":
+            do add(env, Binding(get(st.names, 0), "int", false, inner_depth + 1, st.line, new_array(string)))
+            if prepropagate_loop_step(cs, env, inner_depth + 2, st.body):
+                chg = true
+            end
+            do pop_bindings_above(env, inner_depth)
+        elif st.kind == "FOR_IN":
+            let ep = lookup_elem_provs(cs, expr_provenance(cs, env, get(st.exprs, 0)))
+            if count(st.names) == 1:
+                do add(env, Binding(get(st.names, 0), "any", false, inner_depth + 1, st.line, ep))
+            else:
+                do add(env, Binding(get(st.names, 0), "any", false, inner_depth + 1, st.line, new_array(string)))
+                do add(env, Binding(get(st.names, 1), "any", false, inner_depth + 1, st.line, ep))
+            end
+            if prepropagate_loop_step(cs, env, inner_depth + 2, st.body):
+                chg = true
+            end
+            do pop_bindings_above(env, inner_depth)
         end
+    end
+    do pop_bindings_above(env, inner_depth - 1)
+    return chg
+end
+
+func prepropagate_loop_fixpoint(cs, env, inner_depth, stmts):
+    let again = true
+    while again:
+        again = prepropagate_loop_step(cs, env, inner_depth, stmts)
     end
 end
 
@@ -3834,7 +4539,8 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
                 if idx < count(elem_tys):
                     et = get(elem_tys, idx)
                 end
-                do add(env, Binding(nm, et, st.is_mut, cur_depth, st.line, copy_str_array(rhs_provs)))
+                let part_provs = lookup_field_provs(cs, rhs_provs, show(idx))
+                do add(env, Binding(nm, et, st.is_mut, cur_depth, st.line, part_provs))
             end
         end
         return
@@ -3868,14 +4574,8 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             do set_chk_err(cs, st.line, st.col, concat("cannot synthesize default initializer for external '.herb' type '", final_ty, "' in 'let/var ... = match'; extract a helper function using '= match' or 'return match'"))
             return
         end
-        let arm_provs = new_array(string)
-        for arm in st.arms:
-            if count(arm.expr_val) == 1:
-                do union_provs_into(arm_provs, expr_provenance(cs, env, get(arm.expr_val, 0)))
-            end
-        end
         st.type_ann = final_ty
-        do add(env, Binding(vname, final_ty, st.is_mut, cur_depth, st.line, arm_provs))
+        do add(env, Binding(vname, final_ty, st.is_mut, cur_depth, st.line, mres.2))
         return
     end
 
@@ -3934,11 +4634,7 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
         let mres = check_match(cs, env, cur_depth, loop_depth, get(st.exprs, 0), st.arms, st.line, true, b.ty)
         let mty = mres.0
         st.type_herb = mres.1
-        for arm in st.arms:
-            if count(arm.expr_val) == 1:
-                do union_provs_into(b.prov, expr_provenance(cs, env, get(arm.expr_val, 0)))
-            end
-        end
+        do union_provs_into(b.prov, mres.2)
         if b.ty == "any" and mty != "any":
             b.ty = mty
         elif b.ty != "any" and mty != "any" and b.ty != mty:
@@ -3964,34 +4660,39 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             return
         end
         let cur_ty = rb.ty
+        let cur_provs = copy_str_array(rb.prov)
+        let last_step = count(st.names) - 1
         for i in 1 until count(st.names):
             let fname = get(st.names, i)
             if has(cs.sum_map, cur_ty):
                 do set_chk_err(cs, st.line, st.col, concat("cannot mutate field '.", fname, "' on sum type '", cur_ty, "'"))
                 return
             end
-            if cur_ty != "" and cur_ty != "any" and cs.cur_func_name != "":
-                let fkey = concat(cur_ty, ".", fname)
-                if not has(cs.func_mutated_fields, cs.cur_func_name):
-                    do set(cs.func_mutated_fields, cs.cur_func_name, new_array(string))
+            if i == last_step:
+                if cur_ty != "" and cur_ty != "any" and cs.cur_func_name != "":
+                    let fkey = concat(cur_ty, ".", fname)
+                    if not has(cs.func_mutated_fields, cs.cur_func_name):
+                        do set(cs.func_mutated_fields, cs.cur_func_name, new_array(string))
+                    end
+                    let mf_list = get(cs.func_mutated_fields, cs.cur_func_name)
+                    if not has(mf_list, fkey):
+                        do add(mf_list, fkey)
+                    end
                 end
-                let mf_list = get(cs.func_mutated_fields, cs.cur_func_name)
-                if not has(mf_list, fkey):
-                    do add(mf_list, fkey)
-                end
-            end
-            if count(cs.locked_fields) > 0:
-                for lf in cs.locked_fields:
-                    if field_lock_matches(lf, cur_ty, fname, rb.prov):
-                        let disp_ty = cur_ty
-                        if disp_ty == "" or disp_ty == "any":
-                            disp_ty = "unannotated value"
+                if count(cs.locked_fields) > 0:
+                    for lf in cs.locked_fields:
+                        if field_lock_matches(cs, lf, cur_ty, fname, cur_provs):
+                            let disp_ty = cur_ty
+                            if disp_ty == "" or disp_ty == "any":
+                                disp_ty = "unannotated value"
+                            end
+                            do set_chk_err(cs, st.line, st.col, concat("cannot mutate field '.", fname, "' on '", disp_ty, "' while that field is locked as a 'match' subject"))
+                            return
                         end
-                        do set_chk_err(cs, st.line, st.col, concat("cannot mutate field '.", fname, "' on '", disp_ty, "' while that field is locked as a 'match' subject"))
-                        return
                     end
                 end
             end
+            let prev_ty = cur_ty
             if has(cs.rec_map, cur_ty):
                 let rd = get(cs.rec_map, cur_ty)
                 let fidx = find(rd.fields, fname)
@@ -4003,10 +4704,21 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             else:
                 cur_ty = "any"
             end
+            if i < last_step:
+                cur_provs = lookup_field_provs(cs, cur_provs, fname)
+            else:
+                let _keep = prev_ty
+            end
         end
-        let rhs_ty = infer_val_expr(cs, env, get(st.exprs, 0))
+        let rhs_e = get(st.exprs, 0)
+        let rhs_ty = infer_val_expr(cs, env, rhs_e)
+        let last_fname = get(st.names, last_step)
         if not types_compatible(cur_ty, rhs_ty):
-            do set_chk_err(cs, st.line, st.col, concat("field '.", get(st.names, count(st.names) - 1), "' expects '", cur_ty, "', got '", rhs_ty, "'"))
+            do set_chk_err(cs, st.line, st.col, concat("field '.", last_fname, "' expects '", cur_ty, "', got '", rhs_ty, "'"))
+        end
+        let rhs_provs = expr_provenance(cs, env, rhs_e)
+        for co in cur_provs:
+            do note_heap_field(cs, co, last_fname, rhs_provs)
         end
         return
     end
@@ -4104,7 +4816,12 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
                 elif has(cs.func_map, ce.op) and get(cs.func_ret, ce.op, "void") != "void":
                     do set_chk_err(cs, st.line, st.col, concat("pipeline statement calls value-returning function '", ce.op, "(...)'; bind its value with 'let', 'return' it, or wrap in 'do (...)'"))
                     return
-                elif has(cs.herb_imported_val_funcs, ce.op) or has(["get", "remove", "slice", "min", "max", "abs"], ce.op):
+                elif has(cs.herb_imported_names, ce.op):
+                    if has(cs.herb_imported_val_funcs, ce.op):
+                        do set_chk_err(cs, st.line, st.col, concat("pipeline statement calls value-returning function '", ce.op, "(...)'; bind its value with 'let', 'return' it, or wrap in 'do (...)'"))
+                        return
+                    end
+                elif has(["get", "remove", "slice", "min", "max", "abs"], ce.op):
                     do set_chk_err(cs, st.line, st.col, concat("pipeline statement calls value-returning function '", ce.op, "(...)'; bind its value with 'let', 'return' it, or wrap in 'do (...)'"))
                     return
                 end
@@ -4184,8 +4901,7 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
         if cty != "any" and cty != "bool":
             do set_chk_err(cs, cond.line, cond.col, concat("'while' condition must be bool, got '", cty, "'"))
         end
-        do prepropagate_loop_provs(cs, env, st.body)
-        do prepropagate_loop_provs(cs, env, st.body)
+        do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st.body)
         do check_block(cs, env, cur_depth + 1, loop_depth + 1, st.body)
         do pop_bindings_above(env, cur_depth)
         return
@@ -4205,8 +4921,7 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             do set_chk_err(cs, st.line, st.col, concat("'for ... until' stop must be int, got '", t2, "'"))
         end
         do add(env, Binding(vname, "int", false, cur_depth + 1, st.line, new_array(string)))
-        do prepropagate_loop_provs(cs, env, st.body)
-        do prepropagate_loop_provs(cs, env, st.body)
+        do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st.body)
         do check_block(cs, env, cur_depth + 1, loop_depth + 1, st.body)
         do pop_bindings_above(env, cur_depth)
         return
@@ -4216,10 +4931,12 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
         let coll_e = get(st.exprs, 0)
         let coll_ty = infer_val_expr(cs, env, coll_e)
         let coll_provs = expr_provenance(cs, env, coll_e)
+        let elem_provs = lookup_elem_provs(cs, coll_provs)
         let item_ty = "any"
         let key_ty = "int"
         if coll_ty == "string" or coll_ty == "buffer":
             item_ty = "int"
+            elem_provs = new_array(string)
         elif is_array_type(coll_ty):
             item_ty = array_elem_type(coll_ty)
         elif is_map_type(coll_ty):
@@ -4241,7 +4958,7 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             if not check_local_name_free(cs, env, vn, st.line, st.col):
                 return
             end
-            do add(env, Binding(vn, item_ty, false, cur_depth + 1, st.line, copy_str_array(coll_provs)))
+            do add(env, Binding(vn, item_ty, false, cur_depth + 1, st.line, copy_str_array(elem_provs)))
         else:
             let kn = get(st.names, 0)
             let vn = get(st.names, 1)
@@ -4256,10 +4973,9 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
                 return
             end
             do add(env, Binding(kn, key_ty, false, cur_depth + 1, st.line, new_array(string)))
-            do add(env, Binding(vn, item_ty, false, cur_depth + 1, st.line, copy_str_array(coll_provs)))
+            do add(env, Binding(vn, item_ty, false, cur_depth + 1, st.line, copy_str_array(elem_provs)))
         end
-        do prepropagate_loop_provs(cs, env, st.body)
-        do prepropagate_loop_provs(cs, env, st.body)
+        do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st.body)
         do check_block(cs, env, cur_depth + 1, loop_depth + 1, st.body)
         do pop_bindings_above(env, cur_depth)
         return
@@ -4432,7 +5148,160 @@ func register_imported_walk_types(cs, loaded_mods, m, sm):
 end
 
 func is_herb_block_opener(t):
-    return t.kind == "KW" and (t.val == "record" or t.val == "func" or t.val == "if" or t.val == "while" or t.val == "for")
+    return (t.kind == "IDENT" or t.kind == "KW") and (t.val == "record" or t.val == "func" or t.val == "if" or t.val == "while" or t.val == "for")
+end
+
+func qualify_herb_type(own_recs, imported_from, mod_name, ty):
+    if ty == "" or ty == "any" or ty == "void" or is_func_val_type(ty):
+        return ty
+    end
+    if ty == "int" or ty == "decimal" or ty == "bool" or ty == "string" or ty == "buffer":
+        return ty
+    end
+    if is_array_type(ty):
+        return concat("array(", qualify_herb_type(own_recs, imported_from, mod_name, array_elem_type(ty)), ")")
+    end
+    if is_map_type(ty):
+        let kv = split_top_comma(slice(ty, 4, count(ty) - 1))
+        if count(kv) == 2:
+            return concat("map(", qualify_herb_type(own_recs, imported_from, mod_name, get(kv, 0)), ", ", qualify_herb_type(own_recs, imported_from, mod_name, get(kv, 1)), ")")
+        end
+        return ty
+    end
+    if is_tuple_type(ty):
+        let out = new_array(string)
+        for p in split_top_comma(slice(ty, 1, count(ty) - 1)):
+            do add(out, qualify_herb_type(own_recs, imported_from, mod_name, p))
+        end
+        return concat("(", join(out, ", "), ")")
+    end
+    if has(own_recs, ty):
+        return concat(mod_name, ".", ty)
+    end
+    if has(imported_from, ty):
+        return concat(get(imported_from, ty), ".", ty)
+    end
+    return ty
+end
+
+func union_ints_changed(dst, src):
+    let chg = false
+    for x in src:
+        if not has(dst, x):
+            do add(dst, x)
+            chg = true
+        end
+    end
+    return chg
+end
+
+func ensure_int_list(m, key):
+    if not has(m, key):
+        do set(m, key, new_array(int))
+    end
+    return get(m, key)
+end
+
+func is_herb_cont_op(t):
+    if t.kind == "OP":
+        return has(["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", ",", ".", "="], t.val)
+    end
+    if t.kind == "IDENT" or t.kind == "KW":
+        return t.val == "and" or t.val == "or" or t.val == "not"
+    end
+    return false
+end
+
+-- Return end index (exclusive) of a Herbert expression starting at `from_idx`, stopping at `limit`.
+func scan_herb_expr_end(toks, from_idx, limit):
+    let k = from_idx
+    let pdepth = 0
+    while k < limit:
+        let tk = get(toks, k)
+        if tk.kind == "EOF":
+            return k
+        end
+        if is_op(tk, "(") or is_op(tk, "["):
+            pdepth = pdepth + 1
+            k = k + 1
+        elif is_op(tk, ")") or is_op(tk, "]"):
+            if pdepth == 0:
+                return k
+            end
+            pdepth = pdepth - 1
+            k = k + 1
+        elif pdepth == 0:
+            if is_op(tk, ":") or ((tk.kind == "IDENT" or tk.kind == "KW") and has(["end", "elif", "else", "until"], tk.val)):
+                return k
+            end
+            if k > from_idx:
+                let prev = get(toks, k - 1)
+                if tk.line > prev.line and not is_herb_cont_op(prev) and not is_op(tk, "."):
+                    return k
+                end
+            end
+            k = k + 1
+        else:
+            k = k + 1
+        end
+    end
+    return k
+end
+
+-- Collect all non-field-member variable identifiers mentioned in `toks[from_idx..to_idx)`.
+func collect_herb_expr_vars(toks, from_idx, to_idx):
+    let vars = new_array(string)
+    for k in from_idx until to_idx:
+        let tk = get(toks, k)
+        let after_dot = k > from_idx and is_op(get(toks, k - 1), ".")
+        if not after_dot and (tk.kind == "IDENT" or tk.kind == "KW") and not is_reserved_word(tk.val) and not is_known_builtin(tk.val):
+            if not has(vars, tk.val):
+                do add(vars, tk.val)
+            end
+        end
+    end
+    return vars
+end
+
+-- If `toks[from_idx..to_idx)` is a bare variable `v` (or `(v)`), return `v`; else `""`.
+func bare_herb_var(toks, from_idx, to_idx):
+    let a = from_idx
+    let b = to_idx
+    while b - a >= 3 and is_op(get(toks, a), "(") and is_op(get(toks, b - 1), ")"):
+        let ok_wrap = true
+        let d = 0
+        for m in a until b - 1:
+            if is_op(get(toks, m), "(") or is_op(get(toks, m), "["):
+                d = d + 1
+            elif is_op(get(toks, m), ")") or is_op(get(toks, m), "]"):
+                d = d - 1
+                if d == 0 and m > a:
+                    ok_wrap = false
+                end
+            end
+        end
+        if ok_wrap:
+            a = a + 1
+            b = b - 1
+        else:
+            break
+        end
+    end
+    if b - a == 1:
+        let tk = get(toks, a)
+        if (tk.kind == "IDENT" or tk.kind == "KW") and not is_reserved_word(tk.val) and not is_known_builtin(tk.val):
+            return tk.val
+        end
+    end
+    return ""
+end
+
+func add_unique_str(arr, s):
+    if not has(arr, s):
+        do add(arr, s)
+        return true
+    end
+    return false
 end
 
 func scan_one_herb_file(cs, mod_name, hpath, hsrc, herb_calls):
@@ -4461,6 +5330,7 @@ func scan_one_herb_file(cs, mod_name, hpath, hsrc, herb_calls):
     end
 
     let imported_from = new_map(string, string)
+    let used_herb_mods = new_array(string)
     let ps = ParseState(hpath, ls.lines, toks, 0, new_array(string), "")
     while cur_tok(ps).kind == "IDENT" and cur_tok(ps).val == "use":
         do advance_tok(ps)
@@ -4482,10 +5352,15 @@ func scan_one_herb_file(cs, mod_name, hpath, hsrc, herb_calls):
             do advance_tok(ps)
             let mt = cur_tok(ps)
             if mt.kind == "IDENT" or mt.kind == "KW":
+                do add_unique_str(used_herb_mods, mt.val)
                 for sym in syms:
                     do set(imported_from, sym, mt.val)
                 end
                 do advance_tok(ps)
+            end
+        else:
+            for sym in syms:
+                do add_unique_str(used_herb_mods, sym)
             end
         end
     end
@@ -4514,7 +5389,7 @@ func scan_one_herb_file(cs, mod_name, hpath, hsrc, herb_calls):
                             do advance_tok(ps)
                         end
                     else:
-                        let qc = qualify_mod_type(own_recs, mod_name, ftr.canon)
+                        let qc = qualify_herb_type(own_recs, imported_from, mod_name, ftr.canon)
                         do add(fnames, ftok.val)
                         do add(ftypes, TypeRef(qc, qc))
                     end
@@ -4541,77 +5416,441 @@ func scan_one_herb_file(cs, mod_name, hpath, hsrc, herb_calls):
             let qfn = ""
             if fn_tok.kind == "IDENT" or fn_tok.kind == "KW":
                 qfn = concat(mod_name, ".", fn_tok.val)
-                if not has(cs.herb_all_funcs, qfn):
-                    do add(cs.herb_all_funcs, qfn)
-                end
+                do add_unique_str(cs.herb_all_funcs, qfn)
             end
-            -- Skip parameter list `(...)` before scanning function body
+            let params = new_array(string)
             if is_op(cur_tok(ps), "("):
                 let pdepth = 1
                 do advance_tok(ps)
                 while cur_tok(ps).kind != "EOF" and pdepth > 0:
-                    if is_op(cur_tok(ps), "("):
+                    let ptk = cur_tok(ps)
+                    if is_op(ptk, "("):
                         pdepth = pdepth + 1
-                    elif is_op(cur_tok(ps), ")"):
+                    elif is_op(ptk, ")"):
                         pdepth = pdepth - 1
+                    elif pdepth == 1 and (ptk.kind == "IDENT" or ptk.kind == "KW"):
+                        do add(params, ptk.val)
                     end
                     do advance_tok(ps)
                 end
             end
             do match_op(ps, ":")
+            let body_start = ps.pos
             let fdepth = 1
-            let saw_val_ret = false
-            let muts = new_array(string)
-            let callees = new_array(string)
+            let body_end = ps.pos
             while cur_tok(ps).kind != "EOF" and fdepth > 0:
                 let bt = cur_tok(ps)
                 let bdot = ps.pos > 0 and is_op(peek_tok(ps, -1), ".")
-                if is_op(bt, "."):
-                    let fld_t = peek_tok(ps, 1)
-                    let eq_t = peek_tok(ps, 2)
-                    if (fld_t.kind == "IDENT" or fld_t.kind == "KW") and is_op(eq_t, "="):
-                        if not has(muts, fld_t.val):
-                            do add(muts, fld_t.val)
-                        end
-                    end
-                elif not bdot:
+                if not bdot:
                     if is_herb_block_opener(bt):
                         fdepth = fdepth + 1
                     elif is_kw(bt, "end"):
                         fdepth = fdepth - 1
-                    elif is_kw(bt, "return"):
-                        let nxt = peek_tok(ps, 1)
-                        if nxt.kind != "EOF" and nxt.line == bt.line and not is_kw(nxt, "end") and not is_kw(nxt, "elif") and not is_kw(nxt, "else"):
-                            saw_val_ret = true
+                    end
+                end
+                if fdepth > 0:
+                    body_end = ps.pos + 1
+                end
+                do advance_tok(ps)
+            end
+
+            if qfn != "":
+                let saw_val_ret = false
+                -- Edges: (lhs, rhs_var, mode: 0 = own+reach copy, 1 = reach->own+reach extract, 2 = reach->reach store)
+                let taint_edges = new_array((string, string, int))
+                let fn_alias_direct = new_array((string, string))
+                let fn_alias_copy = new_array((string, string))
+                let field_writes = new_array((string, string, bool))
+
+                let k = body_start
+                while k < body_end:
+                    let bt = get(toks, k)
+                    let bdot = k > body_start and is_op(get(toks, k - 1), ".")
+                    if not bdot and is_kw(bt, "return"):
+                        if k + 1 < body_end:
+                            let nxt = get(toks, k + 1)
+                            if nxt.kind != "EOF" and nxt.line == bt.line and not is_kw(nxt, "end") and not is_kw(nxt, "elif") and not is_kw(nxt, "else"):
+                                saw_val_ret = true
+                            end
                         end
-                    elif bt.kind == "IDENT" or bt.kind == "KW":
-                        if is_op(peek_tok(ps, 1), "(") and not is_known_builtin(bt.val):
-                            let target_q = concat(mod_name, ".", bt.val)
-                            if has(imported_from, bt.val):
-                                target_q = concat(get(imported_from, bt.val), ".", bt.val)
+                        k = k + 1
+                    elif not bdot and (is_kw(bt, "let") or is_kw(bt, "var")):
+                        let names_l = new_array(string)
+                        let q = k + 1
+                        while q < body_end:
+                            let ntk = get(toks, q)
+                            if ntk.kind == "IDENT" or ntk.kind == "KW":
+                                do add(names_l, ntk.val)
+                                q = q + 1
+                                if q < body_end and is_op(get(toks, q), ","):
+                                    q = q + 1
+                                else:
+                                    break
+                                end
+                            else:
+                                break
                             end
-                            if not has(callees, target_q):
-                                do add(callees, target_q)
+                        end
+                        if q < body_end and is_op(get(toks, q), "="):
+                            let rhs_from = q + 1
+                            let rhs_to = scan_herb_expr_end(toks, rhs_from, body_end)
+                            if count(names_l) == 1:
+                                let lhs_n = get(names_l, 0)
+                                if rhs_to - rhs_from == 3 and (get(toks, rhs_from).kind == "IDENT" or get(toks, rhs_from).kind == "KW") and is_op(get(toks, rhs_from + 1), ".") and (get(toks, rhs_from + 2).kind == "IDENT" or get(toks, rhs_from + 2).kind == "KW"):
+                                    let m_cand = get(toks, rhs_from).val
+                                    let f_cand = get(toks, rhs_from + 2).val
+                                    if has(used_herb_mods, m_cand):
+                                        do add(fn_alias_direct, (lhs_n, concat(m_cand, ".", f_cand)))
+                                    end
+                                end
+                                let bvar = bare_herb_var(toks, rhs_from, rhs_to)
+                                if bvar != "":
+                                    do add(taint_edges, (lhs_n, bvar, 0))
+                                    do add(fn_alias_copy, (lhs_n, bvar))
+                                    if find(params, bvar) < 0 and not is_known_builtin(bvar) and not is_reserved_word(bvar):
+                                        let tq = concat(mod_name, ".", bvar)
+                                        if has(imported_from, bvar):
+                                            tq = concat(get(imported_from, bvar), ".", bvar)
+                                        end
+                                        do add(fn_alias_direct, (lhs_n, tq))
+                                    end
+                                else:
+                                    let is_fresh_wrap = rhs_from < rhs_to and (is_op(get(toks, rhs_from), "[") or ((get(toks, rhs_from).kind == "IDENT" or get(toks, rhs_from).kind == "KW") and has(own_recs, get(toks, rhs_from).val)))
+                                    let emode = 1
+                                    if is_fresh_wrap:
+                                        emode = 2
+                                    end
+                                    for rv in collect_herb_expr_vars(toks, rhs_from, rhs_to):
+                                        do add(taint_edges, (lhs_n, rv, emode))
+                                    end
+                                end
+                            else:
+                                for lhs_n in names_l:
+                                    for rv in collect_herb_expr_vars(toks, rhs_from, rhs_to):
+                                        do add(taint_edges, (lhs_n, rv, 1))
+                                    end
+                                end
                             end
-                        elif is_op(peek_tok(ps, 1), ".") and (peek_tok(ps, 2).kind == "IDENT" or peek_tok(ps, 2).kind == "KW") and is_op(peek_tok(ps, 3), "("):
-                            let target_q = concat(bt.val, ".", peek_tok(ps, 2).val)
-                            if not has(callees, target_q):
-                                do add(callees, target_q)
+                        end
+                        k = k + 1
+                    elif not bdot and is_kw(bt, "for"):
+                        let q = k + 1
+                        let fvars = new_array(string)
+                        while q < body_end and not is_kw(get(toks, q), "in") and not is_op(get(toks, q), ":"):
+                            let ftk = get(toks, q)
+                            if (ftk.kind == "IDENT" or ftk.kind == "KW") and ftk.val != "in":
+                                do add(fvars, ftk.val)
+                            end
+                            q = q + 1
+                        end
+                        if q < body_end and is_kw(get(toks, q), "in"):
+                            let coll_from = q + 1
+                            let coll_to = scan_herb_expr_end(toks, coll_from, body_end)
+                            let target_v = ""
+                            if count(fvars) >= 1:
+                                target_v = get(fvars, count(fvars) - 1)
+                            end
+                            if target_v != "":
+                                for rv in collect_herb_expr_vars(toks, coll_from, coll_to):
+                                    do add(taint_edges, (target_v, rv, 1))
+                                end
+                            end
+                        end
+                        k = k + 1
+                    elif not bdot and (bt.kind == "IDENT" or bt.kind == "KW") and not is_reserved_word(bt.val):
+                        if k + 1 < body_end and is_op(get(toks, k + 1), "="):
+                            let lhs_n = bt.val
+                            let rhs_from = k + 2
+                            let rhs_to = scan_herb_expr_end(toks, rhs_from, body_end)
+                            let bvar = bare_herb_var(toks, rhs_from, rhs_to)
+                            if bvar != "":
+                                do add(taint_edges, (lhs_n, bvar, 0))
+                                do add(fn_alias_copy, (lhs_n, bvar))
+                                if find(params, bvar) < 0 and not is_known_builtin(bvar) and not is_reserved_word(bvar):
+                                    let tq = concat(mod_name, ".", bvar)
+                                    if has(imported_from, bvar):
+                                        tq = concat(get(imported_from, bvar), ".", bvar)
+                                    end
+                                    do add(fn_alias_direct, (lhs_n, tq))
+                                end
+                            else:
+                                for rv in collect_herb_expr_vars(toks, rhs_from, rhs_to):
+                                    do add(taint_edges, (lhs_n, rv, 1))
+                                end
+                            end
+                            k = k + 2
+                        elif k + 2 < body_end and is_op(get(toks, k + 1), "."):
+                            -- Check for `base . f1 [. f2 ...] = rhs`
+                            let q = k + 1
+                            let dots = 0
+                            let last_fld = ""
+                            while q + 1 < body_end and is_op(get(toks, q), "."):
+                                let step_t = get(toks, q + 1)
+                                if step_t.kind == "IDENT" or step_t.kind == "KW" or step_t.kind == "INT":
+                                    dots = dots + 1
+                                    last_fld = step_t.val
+                                    q = q + 2
+                                else:
+                                    break
+                                end
+                            end
+                            if dots >= 1 and q < body_end and is_op(get(toks, q), "="):
+                                do add(field_writes, (bt.val, last_fld, dots >= 2))
+                                let rhs_from = q + 1
+                                let rhs_to = scan_herb_expr_end(toks, rhs_from, body_end)
+                                for rv in collect_herb_expr_vars(toks, rhs_from, rhs_to):
+                                    do add(taint_edges, (bt.val, rv, 2))
+                                end
+                                k = q + 1
+                            else:
+                                k = k + 1
+                            end
+                        elif k + 1 < body_end and is_op(get(toks, k + 1), "(") and (bt.val == "add" or bt.val == "insert" or bt.val == "set"):
+                            let a_start = k + 2
+                            let pdepth = 1
+                            let q = a_start
+                            let first_comma = -1
+                            while q < body_end and pdepth > 0:
+                                let qt = get(toks, q)
+                                if is_op(qt, "(") or is_op(qt, "["):
+                                    pdepth = pdepth + 1
+                                elif is_op(qt, ")") or is_op(qt, "]"):
+                                    pdepth = pdepth - 1
+                                elif pdepth == 1 and is_op(qt, ",") and first_comma < 0:
+                                    first_comma = q
+                                end
+                                if pdepth > 0:
+                                    q = q + 1
+                                end
+                            end
+                            if first_comma > a_start:
+                                let c_vars = collect_herb_expr_vars(toks, a_start, first_comma)
+                                let v_vars = collect_herb_expr_vars(toks, first_comma + 1, q)
+                                for cv in c_vars:
+                                    for vv in v_vars:
+                                        do add(taint_edges, (cv, vv, 2))
+                                    end
+                                end
+                            end
+                            k = k + 1
+                        else:
+                            k = k + 1
+                        end
+                    else:
+                        k = k + 1
+                    end
+                end
+
+                let fn_aliases = new_map(string, array(string))
+                for pair in fn_alias_direct:
+                    if not has(fn_aliases, pair.0):
+                        do set(fn_aliases, pair.0, new_array(string))
+                    end
+                    do add_unique_str(get(fn_aliases, pair.0), pair.1)
+                end
+                let fa_chg = true
+                while fa_chg:
+                    fa_chg = false
+                    for cp in fn_alias_copy:
+                        if has(fn_aliases, cp.1):
+                            if not has(fn_aliases, cp.0):
+                                do set(fn_aliases, cp.0, new_array(string))
+                            end
+                            let dst_a = get(fn_aliases, cp.0)
+                            for tq in get(fn_aliases, cp.1):
+                                if add_unique_str(dst_a, tq):
+                                    fa_chg = true
+                                end
                             end
                         end
                     end
                 end
-                do advance_tok(ps)
-            end
-            if qfn != "":
-                if saw_val_ret and not has(cs.herb_val_funcs, qfn):
-                    do add(cs.herb_val_funcs, qfn)
+
+                let own_taint = new_map(string, array(int))
+                let extracted_taint = new_map(string, array(int))
+                let reach_taint = new_map(string, array(int))
+                for pidx, pname in params:
+                    do set(own_taint, pname, [pidx])
+                    do set(reach_taint, pname, [pidx])
+                end
+                let t_chg = true
+                while t_chg:
+                    t_chg = false
+                    for edge in taint_edges:
+                        let dst_v = edge.0
+                        let src_v = edge.1
+                        let emode = edge.2
+                        if emode == 0:
+                            if has(own_taint, src_v):
+                                if union_ints_changed(ensure_int_list(own_taint, dst_v), get(own_taint, src_v)):
+                                    t_chg = true
+                                end
+                            end
+                            if has(extracted_taint, src_v):
+                                if union_ints_changed(ensure_int_list(extracted_taint, dst_v), get(extracted_taint, src_v)):
+                                    t_chg = true
+                                end
+                            end
+                            if has(reach_taint, src_v):
+                                if union_ints_changed(ensure_int_list(reach_taint, dst_v), get(reach_taint, src_v)):
+                                    t_chg = true
+                                end
+                            end
+                        elif emode == 1:
+                            if has(reach_taint, src_v):
+                                let sr = get(reach_taint, src_v)
+                                if union_ints_changed(ensure_int_list(extracted_taint, dst_v), sr):
+                                    t_chg = true
+                                end
+                                if union_ints_changed(ensure_int_list(reach_taint, dst_v), sr):
+                                    t_chg = true
+                                end
+                            end
+                        else:
+                            if has(reach_taint, src_v):
+                                if union_ints_changed(ensure_int_list(reach_taint, dst_v), get(reach_taint, src_v)):
+                                    t_chg = true
+                                end
+                            end
+                        end
+                    end
+                end
+
+                let muts = new_array(string)
+                for fw in field_writes:
+                    let base_v = fw.0
+                    let fld_n = fw.1
+                    let is_deep = fw.2
+                    if not is_deep:
+                        if has(own_taint, base_v):
+                            for pidx in get(own_taint, base_v):
+                                do add_unique_str(muts, concat(pidx, ":s:", fld_n))
+                            end
+                        end
+                        if has(extracted_taint, base_v):
+                            for pidx in get(extracted_taint, base_v):
+                                do add_unique_str(muts, concat(pidx, ":d:", fld_n))
+                            end
+                        end
+                    else:
+                        if has(reach_taint, base_v):
+                            for pidx in get(reach_taint, base_v):
+                                do add_unique_str(muts, concat(pidx, ":d:", fld_n))
+                            end
+                        end
+                    end
+                end
+
+                -- Scan calls inside `[body_start, body_end)` with argument parameter mappings!
+                let call_edges = new_array(string)
+                let cb_specs = new_array(string)
+                let ck = body_start
+                while ck < body_end:
+                    let ct = get(toks, ck)
+                    let cdot = ck > body_start and is_op(get(toks, ck - 1), ".")
+                    if not cdot and (ct.kind == "IDENT" or ct.kind == "KW"):
+                        let targets = new_array(string)
+                        let cb_param_idx = -1
+                        let open_paren = -1
+                        if ck + 1 < body_end and is_op(get(toks, ck + 1), "("):
+                            open_paren = ck + 1
+                            if has(fn_aliases, ct.val):
+                                for tq in get(fn_aliases, ct.val):
+                                    do add_unique_str(targets, tq)
+                                end
+                            elif find(params, ct.val) >= 0:
+                                cb_param_idx = find(params, ct.val)
+                            elif not is_known_builtin(ct.val) and not is_reserved_word(ct.val):
+                                let tq = concat(mod_name, ".", ct.val)
+                                if has(imported_from, ct.val):
+                                    tq = concat(get(imported_from, ct.val), ".", ct.val)
+                                end
+                                do add_unique_str(targets, tq)
+                            end
+                        elif ck + 3 < body_end and is_op(get(toks, ck + 1), ".") and (get(toks, ck + 2).kind == "IDENT" or get(toks, ck + 2).kind == "KW") and is_op(get(toks, ck + 3), "("):
+                            if has(used_herb_mods, ct.val) or find(params, ct.val) < 0:
+                                open_paren = ck + 3
+                                do add_unique_str(targets, concat(ct.val, ".", get(toks, ck + 2).val))
+                            end
+                        end
+                        if open_paren >= 0 and (count(targets) > 0 or cb_param_idx >= 0):
+                            let arg_ranges = new_array((int, int))
+                            let a_from = open_paren + 1
+                            let pd = 1
+                            let q = a_from
+                            while q < body_end and pd > 0:
+                                let qt = get(toks, q)
+                                if is_op(qt, "(") or is_op(qt, "["):
+                                    pd = pd + 1
+                                elif is_op(qt, ")") or is_op(qt, "]"):
+                                    pd = pd - 1
+                                    if pd == 0 and q > a_from:
+                                        do add(arg_ranges, (a_from, q))
+                                    end
+                                elif pd == 1 and is_op(qt, ","):
+                                    do add(arg_ranges, (a_from, q))
+                                    a_from = q + 1
+                                end
+                                if pd > 0:
+                                    q = q + 1
+                                end
+                            end
+
+                            let arg_specs = new_array(string)
+                            let cb_arg_p = new_array(string)
+                            for ar in arg_ranges:
+                                let bv = bare_herb_var(toks, ar.0, ar.1)
+                                let p_entries = new_array(string)
+                                if bv != "":
+                                    if has(own_taint, bv):
+                                        for pi in get(own_taint, bv):
+                                            do add_unique_str(p_entries, concat(pi, "s"))
+                                            do add_unique_str(cb_arg_p, show(pi))
+                                        end
+                                    end
+                                    if has(reach_taint, bv):
+                                        for pi in get(reach_taint, bv):
+                                            if not has(p_entries, concat(pi, "s")):
+                                                do add_unique_str(p_entries, concat(pi, "d"))
+                                            end
+                                            do add_unique_str(cb_arg_p, show(pi))
+                                        end
+                                    end
+                                else:
+                                    for av in collect_herb_expr_vars(toks, ar.0, ar.1):
+                                        if has(reach_taint, av):
+                                            for pi in get(reach_taint, av):
+                                                do add_unique_str(p_entries, concat(pi, "d"))
+                                                do add_unique_str(cb_arg_p, show(pi))
+                                            end
+                                        end
+                                    end
+                                end
+                                do add(arg_specs, join(p_entries, ","))
+                            end
+                            let encoded_args = join(arg_specs, ";")
+                            for tq in targets:
+                                do add_unique_str(call_edges, concat(tq, "|", encoded_args))
+                            end
+                            if cb_param_idx >= 0:
+                                do add_unique_str(cb_specs, concat(cb_param_idx, ":", join(cb_arg_p, ",")))
+                            end
+                        end
+                    end
+                    ck = ck + 1
+                end
+
+                if saw_val_ret:
+                    do add_unique_str(cs.herb_val_funcs, qfn)
                 end
                 if count(muts) > 0:
                     do set(cs.herb_mutated_fields, qfn, muts)
                 end
-                if count(callees) > 0:
-                    do set(herb_calls, qfn, callees)
+                if count(call_edges) > 0:
+                    do set(herb_calls, qfn, call_edges)
+                end
+                if count(cb_specs) > 0:
+                    do set(cs.herb_cb_calls, qfn, cb_specs)
                 end
             end
         else:
@@ -4697,17 +5936,50 @@ func scan_herb_units_for_module(cs, loaded_mods, dir_part, lib_dir):
     let changed = true
     while changed:
         changed = false
-        for caller_q, callees in herb_calls:
-            for callee_q in callees:
-                if has(cs.herb_mutated_fields, callee_q):
-                    if not has(cs.herb_mutated_fields, caller_q):
-                        do set(cs.herb_mutated_fields, caller_q, new_array(string))
-                    end
-                    let cmuts = get(cs.herb_mutated_fields, caller_q)
-                    for mf in get(cs.herb_mutated_fields, callee_q):
-                        if not has(cmuts, mf):
-                            do add(cmuts, mf)
-                            changed = true
+        for caller_q, edges in herb_calls:
+            for edge in edges:
+                let bar = find(edge, "|")
+                if bar > 0:
+                    let callee_q = slice(edge, 0, bar)
+                    let args_enc = slice(edge, bar + 1, count(edge))
+                    if has(cs.herb_mutated_fields, callee_q):
+                        let arg_slots = new_array(string)
+                        if args_enc != "":
+                            arg_slots = text.split(args_enc, ";")
+                        end
+                        for cspec in get(cs.herb_mutated_fields, callee_q):
+                            let c1 = find(cspec, ":")
+                            if c1 > 0:
+                                let cp_s = slice(cspec, 0, c1)
+                                let crest = slice(cspec, c1 + 1, count(cspec))
+                                let c2 = find(crest, ":")
+                                if c2 > 0:
+                                    let cmode = slice(crest, 0, c2)
+                                    let cfld = slice(crest, c2 + 1, count(crest))
+                                    let cp_r = text.read_whole(cp_s)
+                                    if cp_r.0 and cp_r.1 < count(arg_slots):
+                                        let slot_s = get(arg_slots, cp_r.1)
+                                        if slot_s != "":
+                                            for item_s in text.split(slot_s, ","):
+                                                if count(item_s) >= 2:
+                                                    let caller_p = slice(item_s, 0, count(item_s) - 1)
+                                                    let arg_m = slice(item_s, count(item_s) - 1, count(item_s))
+                                                    let final_m = "s"
+                                                    if cmode == "d" or arg_m == "d":
+                                                        final_m = "d"
+                                                    end
+                                                    if not has(cs.herb_mutated_fields, caller_q):
+                                                        do set(cs.herb_mutated_fields, caller_q, new_array(string))
+                                                    end
+                                                    if add_unique_str(get(cs.herb_mutated_fields, caller_q), concat(caller_p, ":", final_m, ":", cfld)):
+                                                        changed = true
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
                         end
                     end
                 end
@@ -4758,6 +6030,7 @@ func check_module(mod_name, is_entry, path, lines, ast, used_mods, loaded_mods, 
         new_array(string),
         new_array(string),
         new_map(string, array(string)),
+        new_map(string, array(string)),
         new_map(string, string),
         new_map(string, string),
         new_map(string, string),
@@ -4777,6 +6050,12 @@ func check_module(mod_name, is_entry, path, lines, ast, used_mods, loaded_mods, 
         new_array(string),
         new_array(string),
         new_array(FieldLock),
+        new_map(string, array(string)),
+        new_map(string, array(string)),
+        new_map(string, array(string)),
+        new_map(string, string),
+        "",
+        new_array(string),
         new_map(string, array(string)),
         "", "", "any", false, false,
         ""
@@ -5438,7 +6717,8 @@ func emit_match_ladder(em, indent, rec_env, locals_in_scope, scrut, arms, match_
                     do emit_body_ln(em, arm.line, concat(indent, "end"))
                 end
             end
-            do emit_body_ln(em, match_line, concat(indent, "do stop(\"unreachable match\")"))
+            let unr_v = next_tmp(em, "unreach")
+            do emit_body_ln(em, match_line, concat(indent, "while true: let ", unr_v, " = 0 end"))
             return
         end
 
@@ -5494,7 +6774,8 @@ func emit_match_ladder(em, indent, rec_env, locals_in_scope, scrut, arms, match_
             end
         end
         if all_stmt_diverge:
-            do emit_body_ln(em, match_line, concat(indent, "do stop(\"unreachable match\")"))
+            let unr_v2 = next_tmp(em, "unreach")
+            do emit_body_ln(em, match_line, concat(indent, "while true: let ", unr_v2, " = 0 end"))
         end
         return
     end
@@ -5511,7 +6792,8 @@ func emit_match_ladder(em, indent, rec_env, locals_in_scope, scrut, arms, match_
                 do emit_arm_bindings(em, ind2, tmp, arm0)
                 do emit_body_ln(em, val_e.line, concat(ind2, "return ", emit_expr_on(em, val_e.line, rec_env, arm0_locals, val_e)))
                 do emit_body_ln(em, arm0.line, concat(indent, "else:"))
-                do emit_body_ln(em, arm0.line, concat(ind2, "do stop(\"unreachable\")"))
+                let unr_v3 = next_tmp(em, "unreach")
+                do emit_body_ln(em, arm0.line, concat(ind2, "while true: let ", unr_v3, " = 0 end"))
                 do emit_body_ln(em, arm0.line, concat(indent, "end"))
             else:
                 do emit_body_ln(em, val_e.line, concat(indent, "return ", emit_expr_on(em, val_e.line, rec_env, arm0_locals, val_e)))
@@ -5530,7 +6812,8 @@ func emit_match_ladder(em, indent, rec_env, locals_in_scope, scrut, arms, match_
             do emit_stmts(em, ind2, copy_str_map(rec_env), arm0_locals, arm0.body)
             if block_always_diverges(em.chk, arm0.body):
                 do emit_body_ln(em, arm0.line, concat(indent, "else:"))
-                do emit_body_ln(em, arm0.line, concat(ind2, "do stop(\"unreachable\")"))
+                let unr_v4 = next_tmp(em, "unreach")
+                do emit_body_ln(em, arm0.line, concat(ind2, "while true: let ", unr_v4, " = 0 end"))
             end
             do emit_body_ln(em, arm0.line, concat(indent, "end"))
         end
@@ -5581,11 +6864,12 @@ func emit_stmt(em, indent, rec_env, locals_in_scope, st):
         let vn = get(st.names, 0)
         let rhs = get(st.exprs, 0)
         let rhs_s = emit_expr_on(em, st.line, rec_env, locals_in_scope, rhs)
+        do emit_body_ln(em, st.line, concat(indent, "let ", vn, " = ", rhs_s))
         if not em.plant_c01 and st.type_ann != "" and st.type_ann != "any" and not is_func_val_type(st.type_ann) and can_synthesize_default(em.chk, st.type_ann):
             em.need_same_type_fn = true
-            rhs_s = concat("__same_type(", default_expr_for_canon(em, st.type_ann), ", ", rhs_s, ")")
+            let achk = next_tmp(em, "at")
+            do emit_body_ln(em, st.line, concat(indent, "if false: let ", achk, " = __same_type(", default_expr_for_canon(em, st.type_ann), ", ", vn, ") end"))
         end
-        do emit_body_ln(em, st.line, concat(indent, "let ", vn, " = ", rhs_s))
         do add(locals_in_scope, vn)
         if em.plant_c01:
             let rcls = classify_planted_rec(em, rec_env, rhs)
@@ -5829,7 +7113,7 @@ func emit_record_type(em, r):
     do emit_body_ln(em, r.line, "end")
 end
 
-func emit_module(ast, chk, plant_c01):
+func emit_module(ast, chk, plant_c01, all_walk_mods):
     let em = EmitState(ast, chk, plant_c01, new_buffer(), new_array(int), new_array(string), new_array(string), false, 0, 0)
 
     for c in ast.consts:
@@ -5866,6 +7150,11 @@ func emit_module(ast, chk, plant_c01):
             end
         end
         if not plant_c01 and f.name == "main":
+            let dead_calls = new_array((int, string))
+            for wm in all_walk_mods:
+                do note_auto_use(em, wm)
+                do add(dead_calls, (f.line, concat("do ", wm, ".__walk_typecheck()")))
+            end
             for uf in ast.funcs:
                 if uf.name != "main":
                     let all_concrete = true
@@ -5878,13 +7167,50 @@ func emit_module(ast, chk, plant_c01):
                         end
                     end
                     if all_concrete:
-                        do emit_body_ln(em, uf.line, concat("    if false: do ", uf.name, "(", join(def_args, ", "), ") end"))
+                        do add(dead_calls, (uf.line, concat("do ", uf.name, "(", join(def_args, ", "), ")")))
                     end
                 end
+            end
+            if count(dead_calls) > 0:
+                do emit_body_ln(em, f.line, "    if false:")
+                do emit_body_ln(em, f.line, "        do __walk_never()")
+                for dc in dead_calls:
+                    do emit_body_ln(em, dc.0, concat("        ", dc.1))
+                end
+                do emit_body_ln(em, f.line, "    end")
             end
         end
         do emit_stmts(em, "    ", rec_env, copy_str_array(f.params), f.body)
         do emit_body_ln(em, f.line, "end")
+    end
+
+    if not plant_c01 and chk.is_entry:
+        do emit_body_ln(em, 1, "func __walk_never():")
+        do emit_body_ln(em, 1, "    while true: let __wn = 0 end")
+        do emit_body_ln(em, 1, "end")
+    end
+
+    if not plant_c01 and not chk.is_entry:
+        do emit_body_ln(em, 1, "func __walk_typecheck():")
+        let wt_v = next_tmp(em, "wt")
+        do emit_body_ln(em, 1, concat("    let ", wt_v, " = 0"))
+        for uf in ast.funcs:
+            if uf.name != "main":
+                let all_concrete = true
+                let def_args = new_array(string)
+                for pt in uf.ptypes:
+                    if pt == "" or pt == "any" or is_func_val_type(pt) or not can_synthesize_default(chk, pt):
+                        all_concrete = false
+                    else:
+                        do add(def_args, default_expr_for_canon(em, pt))
+                    end
+                end
+                if all_concrete:
+                    do emit_body_ln(em, uf.line, concat("    if false: do ", uf.name, "(", join(def_args, ", "), ") end"))
+                end
+            end
+        end
+        do emit_body_ln(em, 1, "end")
     end
 
     let zi = 0
@@ -6218,7 +7544,7 @@ func compile_walk_unit(prj, mod_name, walk_path, is_entry):
         return dummy_walk_module()
     end
 
-    let em = emit_module(ast, chk, prj.plant_c01)
+    let em = emit_module(ast, chk, prj.plant_c01, prj.order)
     let part_path = walk_path
     if not is_entry:
         part_path = concat("__walk_part_", count(prj.order), "__/", mod_name, ".herb")
@@ -6231,13 +7557,14 @@ func dummy_walk_module():
     let empty_chk = CheckState(
         "", false, "", new_array(string), empty_ast, false,
         new_array(string), new_array(string), new_array(string), new_array(string),
-        new_map(string, string), new_array(string), new_array(string), new_array(string), new_map(string, array(string)),
+        new_map(string, string), new_array(string), new_array(string), new_array(string), new_map(string, array(string)), new_map(string, array(string)),
         new_map(string, string), new_map(string, string), new_map(string, string), new_map(string, string),
         new_map(string, RecDef), new_map(string, string), new_map(string, SumDef),
         new_map(string, VariantDef), new_map(string, VariantDef), new_map(string, VariantDef),
         new_map(string, FuncDef), new_map(string, string), new_map(string, FuncDef), new_map(string, string),
         new_map(string, CheckState), new_map(string, string), new_array(string),
         new_array(string), new_array(FieldLock), new_map(string, array(string)),
+        new_map(string, array(string)), new_map(string, array(string)), new_map(string, string), "", new_array(string), new_map(string, array(string)),
         "", "", "any", false, false, ""
     )
     return WalkModule("", "", "", new_array(string), empty_ast, empty_chk, "", new_array(int))

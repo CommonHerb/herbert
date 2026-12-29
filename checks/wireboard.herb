@@ -60,6 +60,39 @@ func check_ok(ctx, label):
     do print("  [PASS] ", label)
 end
 
+func current_dir():
+    let b = linux.bytes(4096)
+    let n = linux_syscall6(79, buffer_address(b), 4096, 0, 0, 0, 0)
+    if n <= 1:
+        return "."
+    end
+    do shorten(b, n - 1)
+    return freeze(b)
+end
+
+func abs_path(path):
+    if path == "" or text.begins(path, "/"):
+        return path
+    end
+    let cwd = current_dir()
+    if path == ".":
+        return cwd
+    end
+    if cwd == "/":
+        return concat("/", path)
+    end
+    return concat(cwd, "/", path)
+end
+
+func folder_of_path(path):
+    let parts = text.split(path, "/")
+    let leaf = get(parts, count(parts) - 1)
+    let prefix = slice(path, 0, count(path) - count(leaf))
+    if prefix == "": return "." end
+    if prefix == "/": return "/" end
+    return slice(prefix, 0, count(prefix) - 1)
+end
+
 func check_fail(ctx, label, detail):
     ctx.failed = ctx.failed + 1
     do stderr_write(concat("  [FAIL] ", label, ": ", detail, "\n"))
@@ -90,21 +123,21 @@ func point_cli_fd(path, flags, number):
     return true
 end
 
--- Run `wireboard` CLI synchronously inside `ctx.work_dir` with a clean
+-- Run `bin_path` synchronously inside `work_folder` with a clean
 -- DISPLAY-free environment (never touching `:0` or Wayland) and return `(exit_code, stdout, stderr)`.
-func run_cli(ctx, args):
+func run_bin_in(ctx, work_folder, bin_path, args):
     let out_name = "cli.stdout"
     let err_name = "cli.stderr"
-    let out_path = concat(ctx.work_dir, "/", out_name)
-    let err_path = concat(ctx.work_dir, "/", err_name)
+    let out_path = concat(work_folder, "/", out_name)
+    let err_path = concat(work_folder, "/", err_name)
     let argv = child.new_arguments(count(args) + 1)
-    do child.put_argument(argv, 0, linux.cstring(ctx.wireboard_bin))
+    do child.put_argument(argv, 0, linux.cstring(bin_path))
     for i, a in args:
         do child.put_argument(argv, i + 1, linux.cstring(a))
     end
     let envp = child.new_arguments(3)
-    do child.put_argument(envp, 0, linux.cstring(concat("HOME=", ctx.work_dir)))
-    do child.put_argument(envp, 1, linux.cstring(concat("TMPDIR=", ctx.work_dir)))
+    do child.put_argument(envp, 0, linux.cstring(concat("HOME=", work_folder)))
+    do child.put_argument(envp, 1, linux.cstring(concat("TMPDIR=", work_folder)))
     do child.put_argument(envp, 2, linux.cstring("PATH=/usr/bin:/bin"))
 
     let c = ctx.child_runner
@@ -120,8 +153,8 @@ func run_cli(ctx, args):
         do linux.close(writer)
         return (-104, "", "")
     end
-    let folder_b = linux.cstring(ctx.work_dir)
-    let path_b = linux.cstring(ctx.wireboard_bin)
+    let folder_b = linux.cstring(work_folder)
+    let path_b = linux.cstring(bin_path)
     let out_b = linux.cstring(out_name)
     let err_b = linux.cstring(err_name)
     if pid == 0:
@@ -134,7 +167,7 @@ func run_cli(ctx, args):
         if ready: ready = point_cli_fd(err_b, 577, 2) end
         if ready:
             do linux_syscall6(160, 4, buffer_address(c.core), 0, 0, 0, 0)
-            do linux_syscall6(37, linux.timeout(30), 0, 0, 0, 0, 0)
+            do linux_syscall6(37, linux.timeout(60), 0, 0, 0, 0, 0)
             do linux_syscall6(59, buffer_address(path_b), buffer_address(argv), buffer_address(envp), 0, 0, 0)
             do buffer_set(c.pipe, 0, 2)
         end
@@ -163,6 +196,10 @@ func run_cli(ctx, args):
         return (-101, out_s, err_s)
     end
     return (((st >> 8) & 255), out_s, err_s)
+end
+
+func run_cli(ctx, args):
+    return run_bin_in(ctx, ctx.work_dir, ctx.wireboard_bin, args)
 end
 
 -- Count pixels in a rectangle of a `canvas.Canvas` that differ from `bg_rgba`.
@@ -1288,23 +1325,29 @@ func main():
 
     let tmp_root = "/tmp"
     let env_tmp = linux.env(linux.environment(), "TMPDIR")
-    if text.begins(env_tmp, "/"):
+    if text.begins(env_tmp, "/") and files.kind(env_tmp) == "folder":
         tmp_root = env_tmp
     end
     let opt_tmp = program.option(asked, "--tmpdir", "")
     if opt_tmp != "":
-        tmp_root = opt_tmp
+        tmp_root = abs_path(opt_tmp)
     end
     let own = folder.own(tmp_root, "herbert-wireboard")
     if own.0 != 0:
         do linux.fail(concat("cannot create temporary folder under ", tmp_root, ": ", files.new_reason(own.0)))
     end
 
-    let wb_bin = program.option(asked, "--wireboard", "./build/wireboard")
+    let wb_bin = abs_path(program.option(asked, "--wireboard", "./build/wireboard"))
     let walker_bin = program.option(asked, "--walker", "")
-    let walk_src = program.option(asked, "--source", "examples/wireboard/wireboard.walk")
-    let xvfb_bin = program.option(asked, "--xvfb", "/usr/bin/Xvfb")
+    if walker_bin != "":
+        walker_bin = abs_path(walker_bin)
+    end
+    let walk_src = abs_path(program.option(asked, "--source", "examples/wireboard/wireboard.walk"))
+    let xvfb_bin = abs_path(program.option(asked, "--xvfb", "/usr/bin/Xvfb"))
     let shots_dir = program.option(asked, "--shots", "")
+    if shots_dir != "":
+        shots_dir = abs_path(shots_dir)
+    end
 
     let ctx = CheckCtx(wb_bin, xvfb_bin, shots_dir, own.1, 0, 0, child.new())
 
@@ -1312,29 +1355,60 @@ func main():
 
     if walker_bin != "":
         let built_bin = concat(own.1, "/wireboard-built")
-        let argv = child.new_arguments(5)
-        do child.put_argument(argv, 0, linux.cstring(walker_bin))
-        do child.put_argument(argv, 1, linux.cstring("build"))
-        do child.put_argument(argv, 2, linux.cstring(walk_src))
-        do child.put_argument(argv, 3, linux.cstring("to"))
-        do child.put_argument(argv, 4, linux.cstring(built_bin))
-        let ran = child.run(
-            ctx.child_runner,
-            ctx.child_runner.none,
-            linux.cstring(walker_bin),
-            argv,
-            ctx.child_runner.none,
-            linux.cstring(concat(own.1, "/walker.out")),
-            linux.cstring(concat(own.1, "/walker.err")),
-            60
-        )
-        let ok = ran.0 == 0 and ran.1 == 0 and files.there(built_bin)
-        let werr = ""
-        if files.there(concat(own.1, "/walker.err")): werr = files.read(concat(own.1, "/walker.err")) end
-        do require_cond(ctx, ok, "walker compiles multi-file wireboard.walk to standalone native ELF", concat("ran=", ran.0, "/", ran.1, " err=", text.quoted(werr)))
+        let wran = run_bin_in(ctx, own.1, walker_bin, ["build", walk_src, "to", built_bin])
+        let ok = wran.0 == 0 and files.there(built_bin)
+        do require_cond(ctx, ok, "walker compiles multi-file wireboard.walk to standalone native ELF", concat("status=", wran.0, " err=", text.quoted(wran.2)))
         if ok:
             ctx.wireboard_bin = built_bin
         end
+
+        -- Verify convert_feed + matching_indices pin stability across shared-link additions/removals,
+        -- non-ASCII UTF-8 linkless reorders, and collision-suffixed ID uniqueness!
+        let wb_dir = folder_of_path(walk_src)
+        let pin_dir = concat(own.1, "/pin-unit")
+        do files.make_folder(pin_dir)
+        do files.save(concat(pin_dir, "/wire_types.walk"), files.read(concat(wb_dir, "/wire_types.walk")))
+        do files.save(concat(pin_dir, "/wire_feed.walk"), files.read(concat(wb_dir, "/wire_feed.walk")))
+        let pin_probe = concat(pin_dir, "/pin_probe.walk")
+        do files.save(pin_probe, join([
+            "use feeds, wire_feed, wire_types",
+            "func after_reload(before: array(feeds.Story), after: array(feeds.Story)):",
+            "    let old = wire_feed.convert_feed(feeds.Feed(\"News\", before), \"file\")",
+            "    let fresh = wire_feed.convert_feed(feeds.Feed(\"News\", after), \"file\")",
+            "    let pinned = [get(old.stories, 0).id]",
+            "    let visible = wire_types.matching_indices(fresh, wire_types.All, true, pinned)",
+            "    let names = new_array(string)",
+            "    for i in visible:",
+            "        do add(names, get(fresh.stories, i).headline)",
+            "    end",
+            "    do print(get(old.stories, 0).headline, \" -> \", names)",
+            "end",
+            "func main():",
+            "    let a = feeds.Story(\"First\", \"https://example.invalid/live\", \"one\", 0)",
+            "    let b = feeds.Story(\"Second\", \"https://example.invalid/live\", \"two\", 0)",
+            "    do after_reload([a], [a, b])",
+            "    do after_reload([a, b], [a])",
+            "    do after_reload([a, b], [b, a])",
+            "    let tokyo = feeds.Story(\"東京\", \"\", \"Stay indoors\", 0)",
+            "    let osaka = feeds.Story(\"大阪\", \"\", \"Stay indoors\", 0)",
+            "    do after_reload([tokyo, osaka], [osaka, tokyo])",
+            "    let dup = feeds.Story(\"Same\", \"\", \"Same body\", 0)",
+            "    let old_dup = wire_feed.convert_feed(feeds.Feed(\"News\", [dup, dup]), \"file\")",
+            "    let second_id = get(old_dup.stories, 1).id",
+            "    let other = feeds.Story(\"Unrelated\", second_id, \"Different\", 0)",
+            "    let deck = wire_feed.convert_feed(feeds.Feed(\"News\", [dup, dup, other]), \"file\")",
+            "    let pin_second = [get(deck.stories, 1).id]",
+            "    do print(wire_types.matching_indices(deck, wire_types.All, true, pin_second))",
+            "end"
+        ], "\n"))
+        let pran = run_bin_in(ctx, pin_dir, walker_bin, ["run", pin_probe])
+        let want_pout = "First -> [\"First\"]\nFirst -> [\"First\"]\nFirst -> [\"First\"]\n東京 -> [\"東京\"]\n[1]\n"
+        do require_cond(
+            ctx,
+            pran.0 == 0 and pran.1 == want_pout,
+            "convert_feed preserves pins across shared-link updates, UTF-8 linkless reorders, and suffixed ID collisions",
+            concat("status=", pran.0, " out=", text.quoted(pran.1), " err=", text.quoted(pran.2))
+        )
     end
 
     if not files.there(ctx.wireboard_bin):

@@ -189,11 +189,9 @@ func run_cmd_env(dir, bin_path, args_list, extra_env, stdin_text):
         end
     end
     if not has_tmp_override:
-        let env_tmp = linux.env(linux.environment(), "TMPDIR")
-        if env_tmp != "" and text.begins(env_tmp, "/"):
-            do add(entries, concat("TMPDIR=", env_tmp))
-        elif text.begins(dir, "/"):
-            do add(entries, concat("TMPDIR=", dir))
+        let abs_d = abs_path(dir)
+        if text.begins(abs_d, "/"):
+            do add(entries, concat("TMPDIR=", abs_d))
         end
     end
     for ee in extra_env:
@@ -2408,6 +2406,391 @@ func run_r2_adversarial_regression_suite(sc):
     end
 end
 
+func self_exe_path():
+    let room = linux.bytes(4096)
+    let n = linux_syscall6(89, buffer_address(linux.cstring("/proc/self/exe")), buffer_address(room), 4096, 0, 0, 0)
+    if n <= 0 or n >= 4096:
+        return ""
+    end
+    return abs_path(text.of(room, 0, n))
+end
+
+func run_r3_adversarial_regression_suite(sc):
+    do print("[10/10] Cross-family adversarial review r3 regression battery")
+
+    -- 1. Field-store alias (`h.box = b` -> `h.box.state = Off` inside `match b.state`)
+    let r3_field_store = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "record Holder(box: Box, n: int)",
+        "func main():",
+        "    var b = Box(On, 1)",
+        "    var h = Holder(Box(Off, 2), 3)",
+        "    h.box = b",
+        "    match b.state:",
+        "        On =>",
+        "            h.box.state = Off",
+        "            do print(b.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "r3-1a-field-store-alias-lock-refused", false, "field_store.walk", r3_field_store, 10, "locked as a 'match' subject")
+
+    -- 2. Shared array alias (`let ys = xs; do set(ys, 0, b); var alias = get(xs, 0)` -> `alias.state = Off`)
+    let r3_collection = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var b = Box(On, 1)",
+        "    let xs = [Box(Off, 2)]",
+        "    let ys = xs",
+        "    do set(ys, 0, b)",
+        "    var alias = get(xs, 0)",
+        "    match b.state:",
+        "        On =>",
+        "            alias.state = Off",
+        "            do print(b.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    do expect_refused_at(sc, "r3-1b-collection-shared-array-alias-lock-refused", false, "collection.walk", r3_collection, 11, "locked as a 'match' subject")
+
+    -- 3. Multi-hop loop-carried alias fixpoint (`b -> z -> y -> x`) + cyclic graph termination
+    let r3_loop_alias = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var b = Box(On, 0)",
+        "    var x = Box(On, 1)",
+        "    var y = Box(On, 2)",
+        "    var z = Box(On, 3)",
+        "    for i in 0 until 4:",
+        "        match b.state:",
+        "            On =>",
+        "                x.state = Off",
+        "                do print(b.state == Off)",
+        "            Off => pass",
+        "        end",
+        "        x = y",
+        "        y = z",
+        "        z = b",
+        "    end",
+        "end"
+    ], "\n")
+    let r3_cycle = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, refs: array(Box))",
+        "func main():",
+        "    var a = Box(On, new_array(Box))",
+        "    var b = Box(Off, new_array(Box))",
+        "    do add(a.refs, a)",
+        "    do add(b.refs, a)",
+        "    for i in 0 until 5:",
+        "        a = get(a.refs, 0)",
+        "        var same = b",
+        "        while same.state == Off:",
+        "            same = get(same.refs, 0)",
+        "        end",
+        "        b = same",
+        "    end",
+        "    do print(a.state == On, \" \", b.state == On)",
+        "end"
+    ], "\n")
+    let r_la = run_walker(sc, "check", false, r3_loop_alias, "loop_alias.walk", "")
+    let r_cy = run_walker(sc, "run", false, r3_cycle, "cycle.walk", "")
+    if r_la.1.code != 0 and has(r_la.1.err, "loop_alias.walk:11:") and r_cy.1.code == 0 and r_cy.1.out == "true true\n":
+        do pass_case(sc, "r3-1c-loop-carried-three-hop-alias-lock-and-cycle-termination")
+    else:
+        do fail_case(sc, "r3-1c-loop-carried-three-hop-alias-lock-and-cycle-termination", concat("la=", r_la.1.code, ":", linux.one_line(r_la.1.err), " cy=", r_cy.1.code, ":", text.quoted(r_cy.1.out)))
+    end
+
+    -- 4. `let/var ... = match` payload binding provenance (both multi-arm `matched_alias` and 1-arm `empty_prov`)
+    let r3_poke_herb = join([
+        "func replace(box, next):",
+        "    box.state = next",
+        "end",
+        "func indirect(box, next):",
+        "    let f = replace",
+        "    do f(box, next)",
+        "end",
+        "func poke_first(boxes, next):",
+        "    let first = get(boxes, 0)",
+        "    first.state = next",
+        "end",
+        "func copy_state(source, target):",
+        "    target.state = source.state",
+        "end",
+        "func same(x): return x end"
+    ], "\n")
+    let r3_matched_alias = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "type Envelope = Pack(Box) | Empty",
+        "func main():",
+        "    var b = Box(On, 1)",
+        "    var other = Box(Off, 0)",
+        "    let payload = Pack(b)",
+        "    var alias = match payload:",
+        "        Pack(inner) => inner",
+        "        Empty => other",
+        "    end",
+        "    match b.state:",
+        "        On =>",
+        "            alias.state = Off",
+        "            do print(b.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r3_empty_prov = join([
+        "use poke",
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "type Envelope = Pack(Box)",
+        "func main():",
+        "    var b = Box(On, 1)",
+        "    let payload = Pack(b)",
+        "    let alias = match payload: Pack(inner) => inner end",
+        "    match b.state:",
+        "        On =>",
+        "            do poke.replace(alias, Off)",
+        "            do print(b.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r_ma = run_walker(sc, "check", false, r3_matched_alias, "matched_alias.walk", "")
+    let r_ep = run_walker_multi(sc, "check", ["poke.herb", r3_poke_herb, "empty_prov.walk", r3_empty_prov], new_array(string), "")
+    if r_ma.1.code != 0 and has(r_ma.1.err, "matched_alias.walk:14:") and r_ep.2.code != 0 and has(r_ep.2.err, "empty_prov.walk:11:"):
+        do pass_case(sc, "r3-1d-let-match-payload-alias-lock-refused")
+    else:
+        do fail_case(sc, "r3-1d-let-match-payload-alias-lock-refused", concat("ma=", r_ma.1.code, ":", linux.one_line(r_ma.1.err), " ep=", r_ep.2.code, ":", linux.one_line(r_ep.2.err)))
+    end
+
+    -- 5. `.herb` indirect function alias (`let f = replace; do f(...)`) and deep collection extraction (`get(boxes, 0).state = next`)
+    let r3_indirect = join([
+        "use poke",
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var b = Box(On, 1)",
+        "    match b.state:",
+        "        On =>",
+        "            do poke.indirect(b, Off)",
+        "            do print(b.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r3_poke_arr = join([
+        "use poke",
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var b = Box(On, 1)",
+        "    let arr = [b]",
+        "    match b.state:",
+        "        On => do poke.poke_first(arr, Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r_ind = run_walker_multi(sc, "check", ["poke.herb", r3_poke_herb, "indirect.walk", r3_indirect], new_array(string), "")
+    let r_parr = run_walker_multi(sc, "check", ["poke.herb", r3_poke_herb, "poke_arr.walk", r3_poke_arr], new_array(string), "")
+    if r_ind.2.code != 0 and has(r_ind.2.err, "indirect.walk:8:") and r_parr.2.code != 0 and has(r_parr.2.err, "poke_arr.walk:8:"):
+        do pass_case(sc, "r3-1e-herb-indirect-fn-alias-and-collection-extract-lock-refused")
+    else:
+        do fail_case(sc, "r3-1e-herb-indirect-fn-alias-and-collection-extract-lock-refused", concat("ind=", r_ind.2.code, ":", linux.one_line(r_ind.2.err), " parr=", r_parr.2.code, ":", linux.one_line(r_parr.2.err)))
+    end
+
+    -- 6. `.herb` guarded mutation & guarded value-returning function after nested `if ... end`
+    let r3_guarded_herb = join([
+        "func replace(box, next):",
+        "    if box.n < 0: return end",
+        "    box.state = next",
+        "end",
+        "func positive(n):",
+        "    if n < 0: do stop(\"negative\") end",
+        "    return n",
+        "end"
+    ], "\n")
+    let r3_gmut = join([
+        "use guarded",
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var box = Box(On, 1)",
+        "    match box.state:",
+        "        On =>",
+        "            do guarded.replace(box, Off)",
+        "            do print(box.state == Off)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r3_gval = join([
+        "use guarded",
+        "func main():",
+        "    let f = guarded.positive",
+        "    3 |> f()",
+        "    do print(\"lost\")",
+        "end"
+    ], "\n")
+    let r_gm = run_walker_multi(sc, "check", ["guarded.herb", r3_guarded_herb, "guarded_mutation.walk", r3_gmut], new_array(string), "")
+    let r_gv = run_walker_multi(sc, "check", ["guarded.herb", r3_guarded_herb, "guarded_value.walk", r3_gval], new_array(string), "")
+    if r_gm.2.code != 0 and has(r_gm.2.err, "guarded_mutation.walk:8:") and r_gv.2.code != 0 and has(r_gv.2.err, "guarded_value.walk:4:"):
+        do pass_case(sc, "r3-1f-herb-guarded-mutation-and-guarded-value-pipeline-refused")
+    else:
+        do fail_case(sc, "r3-1f-herb-guarded-mutation-and-guarded-value-pipeline-refused", concat("gm=", r_gm.2.code, ":", linux.one_line(r_gm.2.err), " gv=", r_gv.2.code, ":", linux.one_line(r_gv.2.err)))
+    end
+
+    -- 7. Unused function in imported `.walk` library with Stage-2 dead-branch nominal mismatch is refused
+    let r3_badlib = join([
+        "use poke",
+        "record A(x: int, y: int)",
+        "record B(y: int, x: int)",
+        "func unused():",
+        "    var r = A(1, 2)",
+        "    if false:",
+        "        r = poke.same(B(30, 20))",
+        "    end",
+        "end",
+        "func ok() -> int = 42"
+    ], "\n")
+    let r3_use_badlib = "use badlib\nfunc main():\n    do print(badlib.ok())\nend\n"
+    let r_ub = run_walker_multi(sc, "run", ["poke.herb", r3_poke_herb, "badlib.walk", r3_badlib, "use_badlib.walk", r3_use_badlib], new_array(string), "")
+    if r_ub.2.code != 0 and r_ub.2.out == "" and has(r_ub.2.err, "badlib.walk:7:") and has(r_ub.2.err, "ERR 430"):
+        do pass_case(sc, "r3-2a-unused-func-in-imported-walk-lib-stage2-error-refused")
+    else:
+        do fail_case(sc, "r3-2a-unused-func-in-imported-walk-lib-stage2-error-refused", concat("code=", r_ub.2.code, " out=", text.quoted(r_ub.2.out), " err=", linux.one_line(r_ub.2.err)))
+    end
+
+    -- 8. Annotated byte binding (`let a: int = get("a", 0)` and `let a: int = 'a'`) preserves Herbert ERR 473
+    let r3_byte = "func main():\n    let a: int = get(\"a\", 0)\n    do print(a)\nend\n"
+    let r3_cbyte = "func main():\n    let a: int = 'a'\n    do print(a)\nend\n"
+    let r3_byte_num = "func main():\n    let a: int = get(\"a\", 0) + 0\n    do print(a)\nend\n"
+    let r_by = run_walker(sc, "run", false, r3_byte, "byte.walk", "")
+    let r_cb = run_walker(sc, "run", false, r3_cbyte, "cbyte.walk", "")
+    let r_bn = run_walker(sc, "run", false, r3_byte_num, "byte_num.walk", "")
+    if r_by.1.code != 0 and r_by.1.out == "" and has(r_by.1.err, "ERR 473") and r_cb.1.code != 0 and has(r_cb.1.err, "ERR 473") and r_bn.1.code == 0 and r_bn.1.out == "97\n":
+        do pass_case(sc, "r3-2b-annotated-byte-binding-preserves-err473")
+    else:
+        do fail_case(sc, "r3-2b-annotated-byte-binding-preserves-err473", concat("by=", r_by.1.code, " cb=", r_cb.1.code, " bn=", r_bn.1.code, ":", text.quoted(r_bn.1.out)))
+    end
+
+    -- 9. Selective `use Point from point` inside `.herb` record field zero-value synthesis (`outer.walk`)
+    let r3_point_h = "record Point:\n    x: int\n    y: int\nend\n"
+    let r3_wrapper_h = "use Point from point\nrecord Wrapper:\n    item: Point\n    label: string\nend\n"
+    let r3_outer_w = "use wrapper\nfunc unused(w: wrapper.Wrapper) -> int = w.item.x\nfunc main():\n    do print(\"ok\")\nend\n"
+    let r_out = run_walker_multi(sc, "run", ["point.herb", r3_point_h, "wrapper.herb", r3_wrapper_h, "outer.walk", r3_outer_w], new_array(string), "")
+    if r_out.2.code == 0 and r_out.2.out == "ok\n":
+        do pass_case(sc, "r3-3a-herb-selective-import-record-field-zero-synth")
+    else:
+        do fail_case(sc, "r3-3a-herb-selective-import-record-field-zero-synth", concat("code=", r_out.2.code, " out=", text.quoted(r_out.2.out), " err=", linux.one_line(r_out.2.err)))
+    end
+
+    -- 10. Uncalled printing function does not block `main` from returning a value (`unused_print.walk`)
+    let r3_unused_print = "func log_value(n: int):\n    do print(n)\nend\nfunc main():\n    return 42\nend\n"
+    do expect_run_ok(sc, "r3-3b-unused-printing-func-allows-main-value-return", false, "unused_print.walk", r3_unused_print, "", "42\n")
+
+    -- 11. Selective `.herb` import (`use remove from taken`) shadows builtin `remove` (`shadow_remove.walk`)
+    let r3_taken_h = "func remove(xs, i): return \"owned\" end\n"
+    let r3_shadow_rem = "use remove from taken\nfunc main():\n    let s: string = remove([1, 2], 0)\n    do print(s)\nend\n"
+    let r_sr = run_walker_multi(sc, "run", ["taken.herb", r3_taken_h, "shadow_remove.walk", r3_shadow_rem], new_array(string), "")
+    if r_sr.2.code == 0 and r_sr.2.out == "owned\n":
+        do pass_case(sc, "r3-3c-selective-herb-import-shadows-builtin-remove")
+    else:
+        do fail_case(sc, "r3-3c-selective-herb-import-shadows-builtin-remove", concat("code=", r_sr.2.code, " out=", text.quoted(r_sr.2.out), " err=", linux.one_line(r_sr.2.err)))
+    end
+
+    -- 12. 1-variant diverging `match` succeeds even when user defines non-diverging `func stop` (`one_stop.walk`)
+    let r3_one_stop = join([
+        "type Key = Id(int)",
+        "func stop(s: string):",
+        "    pass",
+        "end",
+        "func read(k: Key) -> int:",
+        "    match k:",
+        "        Id(x) => return x",
+        "    end",
+        "end",
+        "func main():",
+        "    do print(read(Id(3)))",
+        "end"
+    ], "\n")
+    do expect_run_ok(sc, "r3-3d-single-variant-return-match-with-user-defined-stop", false, "one_stop.walk", r3_one_stop, "", "3\n")
+
+    -- 13. Distinct boxes sharing a child `Tag` (`distinct.walk`) & per-parameter `.herb` mutator (`herb_disjoint.walk` allowed, swapped args refused!)
+    let r3_distinct = join([
+        "type Switch = On | Off",
+        "record Tag(id: int, code: int)",
+        "record Box(state: Switch, tag: Tag)",
+        "func main():",
+        "    let t = Tag(1, 2)",
+        "    var a = Box(On, t)",
+        "    var b = Box(On, t)",
+        "    match a.state:",
+        "        On => b.state = Off",
+        "        Off => pass",
+        "    end",
+        "    do print(a.state == On, \" \", b.state == Off)",
+        "end"
+    ], "\n")
+    let r3_herb_disjoint = join([
+        "use poke",
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "record Other(state: Switch, label: string)",
+        "func main():",
+        "    var src = Box(On, 1)",
+        "    var dst = Other(Off, \"independent\")",
+        "    match src.state:",
+        "        On => do poke.copy_state(src, dst)",
+        "        Off => pass",
+        "    end",
+        "    do print(src.state == On, \" \", dst.state == On)",
+        "end"
+    ], "\n")
+    let r3_herb_swapped = join([
+        "use poke",
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "record Other(state: Switch, label: string)",
+        "func main():",
+        "    var src = Box(On, 1)",
+        "    var dst = Other(Off, \"independent\")",
+        "    match src.state:",
+        "        On => do poke.copy_state(dst, src)",
+        "        Off => pass",
+        "    end",
+        "end"
+    ], "\n")
+    let r_dist = run_walker(sc, "run", false, r3_distinct, "distinct.walk", "")
+    let r_hdis = run_walker_multi(sc, "run", ["poke.herb", r3_poke_herb, "herb_disjoint.walk", r3_herb_disjoint], new_array(string), "")
+    let r_hswp = run_walker_multi(sc, "check", ["poke.herb", r3_poke_herb, "herb_swapped.walk", r3_herb_swapped], new_array(string), "")
+    if r_dist.1.code == 0 and r_dist.1.out == "true true\n" and r_hdis.2.code == 0 and r_hdis.2.out == "true true\n" and r_hswp.2.code != 0 and has(r_hswp.2.err, "herb_swapped.walk:9:"):
+        do pass_case(sc, "r3-3e-distinct-boxes-sharing-child-tag-and-per-param-herb-mutator")
+    else:
+        do fail_case(sc, "r3-3e-distinct-boxes-sharing-child-tag-and-per-param-herb-mutator", concat("dist=", r_dist.1.code, ":", text.quoted(r_dist.1.out), " hdis=", r_hdis.2.code, ":", text.quoted(r_hdis.2.out), " hswp=", r_hswp.2.code))
+    end
+
+    -- 14. `--tmpdir` overrides a non-folder `TMPDIR` environment variable even when relative!
+    let tdir = next_dir(sc, "tmpdir-override")
+    let bad_tmp_file = concat(tdir, "/not_a_folder.txt")
+    do files.save(bad_tmp_file, "file")
+    let rel_sub = concat(tdir, "/rel_tmp")
+    do files.make_folder(rel_sub)
+    let me_exe = self_exe_path()
+    let sub_run = run_cmd_env(tdir, me_exe, ["--plant-c01", "--tmpdir", "rel_tmp"], [concat("TMPDIR=", bad_tmp_file)], "")
+    if sub_run.kind == 0 and sub_run.code == 1 and has(sub_run.out, "planted C-01 fault caught"):
+        do pass_case(sc, "r3-4-walker-check-tmpdir-overrides-nonfolder-env-tmpdir")
+    else:
+        do fail_case(sc, "r3-4-walker-check-tmpdir-overrides-nonfolder-env-tmpdir", concat("kind=", sub_run.kind, " code=", sub_run.code, " out=", linux.one_line(sub_run.out), " err=", linux.one_line(sub_run.err)))
+    end
+end
+
 -- ---------------------------------------------------------------------------
 -- Main Runner
 -- ---------------------------------------------------------------------------
@@ -2465,7 +2848,7 @@ func main():
 
     let tmp_base = "/tmp"
     let env_tmp = linux.env(linux.environment(), "TMPDIR")
-    if text.begins(env_tmp, "/"):
+    if text.begins(env_tmp, "/") and files.kind(env_tmp) == "folder":
         tmp_base = env_tmp
     end
     if explicit_tmp != "":
@@ -2494,6 +2877,7 @@ func main():
         do run_r1_adversarial_regression_suite(sc)
         do run_installed_and_toolchain_suite(sc)
         do run_r2_adversarial_regression_suite(sc)
+        do run_r3_adversarial_regression_suite(sc)
     end
 
     if sc.failed > 0:

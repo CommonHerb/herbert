@@ -139,19 +139,11 @@ func derive_summary(headline: string, raw_body: string) -> string:
     return body |> text.cut(120)
 end
 
-func stable_story_id(hasher: sha256.Sha256, link_clean: string, unique_link: bool, headline: string, full_body: string, moment: int) -> string:
-    if link_clean != "" and unique_link:
-        return link_clean
-    end
-    let head_key = headline |> ascii_text() |> text.lower()
+func stable_story_id(hasher: sha256.Sha256, link_clean: string, title_clean: string, body_clean: string, moment: int) -> string:
     let data = new_buffer()
-    do extend(data, head_key, "\0", full_body, "\0", moment)
+    do extend(data, link_clean, "\0", count(link_clean), "\0", title_clean, "\0", count(title_clean), "\0", body_clean, "\0", count(body_clean), "\0", moment)
     do sha256.of(hasher, data, 0, buffer_length(data))
-    let digest = sha256.hex(hasher)
-    if link_clean != "":
-        return concat("item:", link_clean, ":", digest)
-    end
-    return concat("item:", digest)
+    return concat("item:", sha256.hex(hasher))
 end
 
 func convert_feed(parsed: feeds.Feed, fallback_label: string) -> WireDeck:
@@ -161,18 +153,13 @@ func convert_feed(parsed: feeds.Feed, fallback_label: string) -> WireDeck:
     end
     let desk_title = concat("WIREBOARD // ", feed_title |> ascii_text() |> text.upper() |> ascii_cut(38))
     let origin_default = feed_title |> ascii_text() |> text.upper() |> ascii_cut(18)
-    let link_counts = new_map(string, int)
-    for raw_item in parsed.stories:
-        let lk = clean_line(raw_item.link)
-        if lk != "":
-            do set(link_counts, lk, get(link_counts, lk, 0) + 1)
-        end
-    end
     let hasher = sha256.new()
     let seen_ids = new_map(string, int)
+    let used_ids = new_map(string, bool)
     let out = new_array(WireStory)
     for idx, item in parsed.stories:
-        var head = clean_line(item.title)
+        let title_clean = clean_line(item.title)
+        var head = title_clean
         let body_clean = clean_line(item.text)
         if head == "" and body_clean != "":
             head = body_clean |> text.cut(88)
@@ -196,14 +183,18 @@ func convert_feed(parsed: feeds.Feed, fallback_label: string) -> WireDeck:
         end
         let cat = classify_story(head, full_body)
         let link_clean = clean_line(item.link)
-        let unique_link = link_clean != "" and get(link_counts, link_clean, 0) == 1
-        let base_id = stable_story_id(hasher, link_clean, unique_link, head, full_body, item.moment)
-        let seen_n = get(seen_ids, base_id, 0) + 1
-        do set(seen_ids, base_id, seen_n)
+        let base_id = stable_story_id(hasher, link_clean, title_clean, body_clean, item.moment)
+        var seen_n = get(seen_ids, base_id, 0) + 1
         var sid = base_id
         if seen_n > 1:
             sid = concat(base_id, "#", seen_n)
         end
+        while has(used_ids, sid):
+            seen_n = seen_n + 1
+            sid = concat(base_id, "#", seen_n)
+        end
+        do set(seen_ids, base_id, seen_n)
+        do set(used_ids, sid, true)
         do add(out, WireStory(
             sid,
             slug,
