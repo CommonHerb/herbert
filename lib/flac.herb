@@ -1,0 +1,167 @@
+-- Native FLAC (RFC 9639). Metadata and frames are separate so a program
+-- can read the tags without unpacking the samples.
+use files, linux, sound, text
+
+record Meta:
+    ok: bool
+    why: string
+    rate: int
+    channels: int
+    bits: int
+    frames: int
+    title: string
+    artist: string
+    album: string
+end
+
+record Stream:
+    meta: Meta
+    start: int
+    min_block: int
+    max_block: int
+    min_frame: int
+    max_frame: int
+end
+
+func bad(why): return Meta(false, why, 0, 0, 0, 0, "", "", "") end
+
+-- Multi-byte fields put the high byte first, except for the lengths
+-- and count inside a Vorbis comment.
+func big(b, at, size):
+    let n = 0
+    for i in at until at + size: n = n * 256 + get(b, i) end
+    return n
+end
+
+func little(b, at):
+    let n = 0
+    for i in 0 until 4: n = n * 256 + get(b, at + 3 - i) end
+    return n
+end
+
+func stream_info(s, b):
+    if count(b) != 34: return "FLAC STREAMINFO must hold 34 bytes" end
+    s.min_block = big(b, 0, 2)
+    s.max_block = big(b, 2, 2)
+    s.min_frame = big(b, 4, 3)
+    s.max_frame = big(b, 7, 3)
+    if s.min_block < 16 or s.max_block < s.min_block: return "invalid FLAC block sizes" end
+    if s.max_frame > 0 and s.min_frame > s.max_frame: return "invalid FLAC frame sizes" end
+    let m = s.meta
+    let packed = big(b, 10, 8)
+    m.rate = packed >> 44
+    m.channels = ((packed >> 41) & 7) + 1
+    m.bits = ((packed >> 36) & 31) + 1
+    m.frames = packed & 68719476735
+    if m.rate == 0: return "the FLAC sample rate is zero" end
+    if m.bits < 4: return "a FLAC sample must have at least 4 bits" end
+    return ""
+end
+
+func comments(m, b):
+    let short = "a FLAC comment is cut short"
+    if count(b) < 8: return short end
+    let at = 4 + little(b, 0)
+    if at + 4 > count(b): return short end
+    let fields = little(b, at)
+    at = at + 4
+    for i in 0 until fields:
+        if at + 4 > count(b): return short end
+        let size = little(b, at)
+        at = at + 4
+        if at + size > count(b): return short end
+        let field = slice(b, at, at + size)
+        let mark = find(field, "=")
+        if mark < 1: return "a FLAC comment needs a name and an equals sign" end
+        for j in 0 until mark:
+            if get(field, j) < 32 or get(field, j) > 125: return "invalid FLAC comment name" end
+        end
+        let value = slice(field, mark + 1, size)
+        if not text.is_utf8(value): return "FLAC comments must be UTF-8" end
+        -- Copy just the tags we keep, so holding one does not keep a whole file.
+        if mark == 5 or mark == 6:
+            let key = text.lower(slice(field, 0, mark))
+            if key == "title": m.title = concat(value) end
+            if key == "artist": m.artist = concat(value) end
+            if key == "album": m.album = concat(value) end
+        end
+        at = at + size
+    end
+    if at != count(b): return "extra bytes after the FLAC comments" end
+    return ""
+end
+
+-- Skip pictures and cue sheets by their declared lengths. Check that the
+-- variable-length parts fit before moving on to the next metadata block.
+func picture(b):
+    if count(b) < 32: return false end
+    let at = 8 + big(b, 4, 4)
+    if at + 24 > count(b): return false end
+    at = at + 20 + big(b, at, 4)
+    return at + 4 <= count(b) and at + 4 + big(b, at, 4) == count(b)
+end
+
+func cue_sheet(b):
+    if count(b) < 396: return false end
+    let at = 396
+    for i in 0 until get(b, 395):
+        if at + 36 > count(b): return false end
+        at = at + 36 + 12 * get(b, at + 35)
+    end
+    return at == count(b)
+end
+
+func blocks(s, b):
+    if not text.begins(b, "fLaC"): return "not a FLAC file" end
+    let at = 4
+    let seen = 0
+    while true:
+        if at + 4 > count(b): return "a FLAC metadata header is cut short" end
+        let first = get(b, at)
+        let kind = first & 127
+        let size = big(b, at + 1, 3)
+        if at == 4 and kind != 0: return "FLAC STREAMINFO must come first" end
+        at = at + 4
+        if at + size > count(b): return "a FLAC metadata block is cut short" end
+        let block = slice(b, at, at + size)
+        if kind == 0 or kind == 3 or kind == 4 or kind == 5:
+            if (seen & (1 << kind)) != 0: return "a FLAC metadata block appears twice" end
+            seen = seen | (1 << kind)
+        end
+        if kind == 0:
+            let why = stream_info(s, block)
+            if why != "": return why end
+        elif kind == 1:
+            for byte in block:
+                if byte != 0: return "FLAC padding must be zero" end
+            end
+        elif kind == 2 and size < 4:
+            return "a FLAC application block needs an identifier"
+        elif kind == 3 and size % 18 != 0:
+            return "a FLAC seek point is cut short"
+        elif kind == 4:
+            let why = comments(s.meta, block)
+            if why != "": return why end
+        elif kind == 5 and not cue_sheet(block):
+            return "invalid FLAC cue sheet size"
+        elif kind == 6 and not picture(block):
+            return "invalid FLAC picture size"
+        elif kind == 127:
+            return "invalid FLAC metadata block type 127"
+        end
+        at = at + size
+        if first >= 128:
+            s.start = at
+            return ""
+        end
+    end
+end
+
+func metadata(bytes):
+    let s = Stream(Meta(true, "", 0, 0, 0, 0, "", "", ""), 0, 0, 0, 0, 0)
+    let why = blocks(s, bytes)
+    if why != "": s.meta = bad(why) end
+    return s
+end
+
+func inspect(bytes): return metadata(bytes).meta end
