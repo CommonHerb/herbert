@@ -61,6 +61,8 @@ chance, in calls that stop by themselves and say why.
   (`pipewire-pulse`) `AF_UNIX` server over PulseAudio native protocol v35, with non-blocking streaming,
   pause/resume, flush, volume/mute and hardware-synced playback position. Uses `files`, `linux`, `sound`
   and `text`. Included in `SUPPORT=sound`.
+- [`flac.herb`](#flacherb) reads FLAC tags and audio and saves 16-bit FLAC files.
+  For a program that uses it, give Forge `SUPPORT="everyday sound flac"`.
 - [`web.herb`](#webherb) fetches pages and JSON over HTTPS or HTTP. Use `web.page` and `web.page_json`
   for a single request, or keep a `web.new()` client to reuse its buffers. See [weather](../examples/weather.md)
   and [feedsheet](../examples/feedsheet.md).
@@ -1779,6 +1781,49 @@ For interactive apps and 60 fps UI loops, open a `Stream` once and call
 | `audio.drain(s, timeout_ms)` | `true` once the server confirms all buffered samples have finished playing (`DRAIN_PLAYBACK_STREAM`), or `false` on timeout or error |
 | `audio.close(s)` | nothing. Idempotent: sends `DELETE_PLAYBACK_STREAM` if open, closes the socket descriptor once, and marks `s.open = false` |
 | `audio.play(clip, app_name)` | `(true, "")` after opening a stream, pumping `freeze(clip.pcm)` to completion, draining, and closing; or `(false, why)` on failure |
+
+### flac.herb
+
+Read a native FLAC file as a [clip](#soundherb), look up its tags without
+decoding the audio, or save a clip without losing a sample. The file in
+memory is a string of bytes. No call opens an audio device.
+
+```herbert
+use flac, sound
+
+func main():
+    let tone = sound.sine(44100, 22050, 440, 16000)
+    do flac.save("signal.flac", tone, "Signal", "Herbert")
+    let ok, clip, meta = flac.read("signal.flac")
+    if not ok: do stop(meta.why) end
+    do print(meta.title, " lasts ", sound.duration_ms(clip), " ms")
+end
+```
+
+| Function | Gives |
+| --- | --- |
+| `flac.inspect(bytes)` | a `flac.Meta` from the metadata blocks alone. Missing or damaged audio after them goes unchecked |
+| `flac.decode(bytes)` | `(true, clip, meta)` for a complete file. On failure, `(false, clip, meta)` with an empty mono clip at 44100 Hz and the reason in `meta.why` |
+| `flac.read(path)` | the same three values from a regular file of at most 512 MiB. A reason names the file |
+| `flac.must_read(path)` | the clip alone. Stops with the reason if the read fails |
+| `flac.encode(clip, title, artist)` | the whole FLAC file as a string. Give `""` for either tag to leave it out |
+| `flac.try_save(path, clip, title, artist)` | `""` after saving, or a one-line reason on failure |
+| `flac.save(path, clip, title, artist)` | nothing. Replaces the file in one step as `files.save` does, stopping on failure |
+
+A `flac.Meta` has `ok` and `why`, the sample rate in Hz (`rate`), `channels`,
+the original bits per sample (`bits`) and the sample count per channel
+(`frames`). If the file leaves this count open, `inspect` gives 0 and
+`decode` counts the frames. Tag names ignore case. The last `title`, `artist`
+and `album` are kept as written, with `""` for a missing tag.
+
+The reader accepts mono and stereo within the clip limits. It restores
+both channels before converting to 16 bits. Shorter samples gain low zero
+bits, 16-bit samples stay exact and wider ones keep their high 16 bits.
+It checks each frame's header and whole-frame CRCs. It does not check
+the optional whole-stream MD5. The writer leaves that field all zero,
+writes the exact frame count and chooses constant samples, fixed prediction
+with Rice coding or verbatim samples for each channel of each block.
+Give UTF-8 tags that fit together in one FLAC comment block.
 
 ### web.herb
 
