@@ -19,36 +19,23 @@ func cmd_info(paths: array(string)):
     end
 end
 
-func normalize_path(path: string) -> string:
-    let abs = text.begins(path, "/")
-    let parts = text.split(path, "/")
-    let kept = new_array(string)
-    for part in parts:
-        if part == "" or part == ".":
-            continue
-        elif part == "..":
-            if count(kept) > 0 and get(kept, count(kept) - 1) != "..":
-                do remove(kept, count(kept) - 1)
-            elif not abs:
-                do add(kept, "..")
-            end
-        else:
-            do add(kept, part)
-        end
-    end
-    let joined = join(kept, "/")
-    if abs: return concat("/", joined) end
-    if joined == "": return "." end
-    return joined
+func stat_identity(call: int, path: string) -> (bool, int, int):
+    let st = linux.bytes(144)
+    if files.look(call, linux.cstring(path), st) != 0: return (false, 0, 0) end
+    return (true, linux.u64(st, 0), linux.u64(st, 8))
 end
 
 func same_file_identity(a: string, b: string) -> bool:
-    if a == b or normalize_path(a) == normalize_path(b): return true end
-    let s1 = linux.bytes(144)
-    let s2 = linux.bytes(144)
-    if files.look(4, linux.cstring(a), s1) != 0: return false end
-    if files.look(4, linux.cstring(b), s2) != 0: return false end
-    return linux.u64(s1, 0) == linux.u64(s2, 0) and linux.u64(s1, 8) == linux.u64(s2, 8)
+    if a == b: return true end
+    let ok_b, dev_b, ino_b = stat_identity(4, b)
+    if not ok_b: return false end
+    let ok_a, dev_a, ino_a = stat_identity(4, a)
+    if ok_a and dev_a == dev_b and ino_a == ino_b: return true end
+    let ok_la, ldev_a, lino_a = stat_identity(6, a)
+    if ok_la and ldev_a == dev_b and lino_a == ino_b: return true end
+    let ok_lb, ldev_b, lino_b = stat_identity(6, b)
+    if ok_lb and ok_la and ldev_a == ldev_b and lino_a == lino_b: return true end
+    return false
 end
 
 func refuse_input_overwrite(out_path: string, inputs: array(string)):
@@ -68,6 +55,9 @@ func cmd_frame(args: program.Options):
     check ok_at else linux.fail(concat("invalid --at timestamp: ", text.quoted(at_raw)))
     let ok, item, why = taev_media.load_item(in_path)
     check ok else linux.fail(why)
+    if item.cover_path != "":
+        do refuse_input_overwrite(out_path, [item.cover_path])
+    end
 
     var pic = item.still
     if item.has_video:
@@ -134,7 +124,10 @@ func cmd_play(args: program.Options, targets: array(string)):
         check out_path != "" else linux.fail("give a nonempty path after --png")
         if count(targets) > 0:
             let input_paths = new_array(string)
-            for it in items: do add(input_paths, it.path) end
+            for it in items:
+                do add(input_paths, it.path)
+                if it.cover_path != "": do add(input_paths, it.cover_path) end
+            end
             do refuse_input_overwrite(out_path, input_paths)
         end
         let proof = taev_ui.render_screen(player, w, h)

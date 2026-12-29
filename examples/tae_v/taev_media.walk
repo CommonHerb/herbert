@@ -21,6 +21,7 @@ record MediaItem:
     has_audio: bool
     has_still: bool
     has_cover: bool
+    cover_path: string
     video: avi.Video
     audio_clip: sound.Clip
     pcm_bytes: string
@@ -34,7 +35,7 @@ func empty_video() -> avi.Video =
 
 func empty_item(path: string, kind: MediaKind) -> MediaItem =
     MediaItem(path, kind, taev_types.stem_name(path), "", "", "", 0, 0, 0, 0, 1, 0,
-        false, false, false, false, empty_video(), sound.silence(48000, 1, 0), "",
+        false, false, false, false, "", empty_video(), sound.silence(48000, 1, 0), "",
         canvas.new(1, 1, 0), canvas.new(1, 1, 0))
 
 -- Peek first 32 bytes safely without reading a huge media file twice.
@@ -66,7 +67,7 @@ func peek_head(path: string) -> (bool, string, string):
     return (true, freeze(buf), "")
 end
 
-func try_load_cover(track_path: string) -> (bool, canvas.Canvas):
+func try_load_cover(track_path: string) -> (bool, canvas.Canvas, string):
     let dir = files.folder_of(track_path)
     var base = dir
     if base == "": base = "./" end
@@ -76,17 +77,17 @@ func try_load_cover(track_path: string) -> (bool, canvas.Canvas):
             if text.ends(text.lower(name), ".png"):
                 let pic, why = png.read(p)
                 if why == "" and pic.width > 0 and pic.height > 0:
-                    return (true, pic)
+                    return (true, pic, p)
                 end
             else:
                 let ok, pic, _ = jpeg.read(p)
                 if ok and pic.width > 0 and pic.height > 0:
-                    return (true, pic)
+                    return (true, pic, p)
                 end
             end
         end
     end
-    return (false, canvas.new(1, 1, 0))
+    return (false, canvas.new(1, 1, 0), "")
 end
 
 func avi_badge(v: avi.Video, has_aud: bool, clip: sound.Clip) -> string:
@@ -130,7 +131,7 @@ func make_avi_item(path: string, title: string, v: avi.Video) -> (bool, MediaIte
     let badge = avi_badge(v, has_aud, clip)
     return (true, MediaItem(path, VideoAvi, title, "", "", badge, dur,
         v.width, v.height, v.fps_num, v.fps_den, v.frame_count,
-        true, has_aud, false, false, v, clip, pcm,
+        true, has_aud, false, false, "", v, clip, pcm,
         canvas.new(1, 1, 0), canvas.new(1, 1, 0)), "")
 end
 
@@ -144,7 +145,7 @@ func make_flac_item(path: string, clip: sound.Clip, meta: flac.Meta, has_cov: bo
     let badge = concat("FLAC  ", taev_types.format_rate_khz(clip.rate), " ", bits, "-bit ", taev_types.channel_label(clip.channels))
     let dur = sound.duration_ms(clip)
     return MediaItem(path, AudioFlac, title, artist, album, badge, dur,
-        0, 0, 0, 1, 0, false, true, false, has_cov, empty_video(), clip, freeze(clip.pcm),
+        0, 0, 0, 1, 0, false, true, false, has_cov, "", empty_video(), clip, freeze(clip.pcm),
         canvas.new(1, 1, 0), cov)
 end
 
@@ -159,7 +160,7 @@ func make_mp3_item(path: string, clip: sound.Clip, meta: mp3.Meta, has_cov: bool
     end
     let dur = sound.duration_ms(clip)
     return MediaItem(path, AudioMp3, title, artist, album, badge, dur,
-        0, 0, 0, 1, 0, false, true, false, has_cov, empty_video(), clip, freeze(clip.pcm),
+        0, 0, 0, 1, 0, false, true, false, has_cov, "", empty_video(), clip, freeze(clip.pcm),
         canvas.new(1, 1, 0), cov)
 end
 
@@ -168,14 +169,14 @@ func make_wav_item(path: string, clip: sound.Clip, has_cov: bool, cov: canvas.Ca
     let badge = concat("WAV  PCM16  ", taev_types.format_rate_khz(clip.rate), " ", taev_types.channel_label(clip.channels))
     let dur = sound.duration_ms(clip)
     return MediaItem(path, AudioWav, title, "", "", badge, dur,
-        0, 0, 0, 1, 0, false, true, false, has_cov, empty_video(), clip, freeze(clip.pcm),
+        0, 0, 0, 1, 0, false, true, false, has_cov, "", empty_video(), clip, freeze(clip.pcm),
         canvas.new(1, 1, 0), cov)
 end
 
 func make_still_item(path: string, kind: MediaKind, title: string, pic: canvas.Canvas) -> MediaItem:
     let badge = concat(taev_types.kind_name(kind), "  ", pic.width, "x", pic.height)
     return MediaItem(path, kind, title, "", "", badge, 0,
-        pic.width, pic.height, 0, 1, 1, false, false, true, false,
+        pic.width, pic.height, 0, 1, 1, false, false, true, false, "",
         empty_video(), sound.silence(48000, 1, 0), "", pic, canvas.new(1, 1, 0))
 end
 
@@ -197,8 +198,10 @@ func load_item(path: string) -> (bool, MediaItem, string):
                 if why == "": why = "failed to decode MP3" end
                 return (false, empty_item(path, AudioMp3), concat(path, ": ", why))
             end
-            let has_cov, cov = try_load_cover(path)
-            return (true, make_mp3_item(path, clip, meta, has_cov, cov), "")
+            let has_cov, cov, cov_path = try_load_cover(path)
+            var it = make_mp3_item(path, clip, meta, has_cov, cov)
+            it.cover_path = cov_path
+            return (true, it, "")
         AudioFlac =>
             let ok, clip, meta = flac.read(path)
             if not ok or not meta.ok:
@@ -206,15 +209,19 @@ func load_item(path: string) -> (bool, MediaItem, string):
                 if why == "": why = "failed to decode FLAC" end
                 return (false, empty_item(path, AudioFlac), concat(path, ": ", why))
             end
-            let has_cov, cov = try_load_cover(path)
-            return (true, make_flac_item(path, clip, meta, has_cov, cov), "")
+            let has_cov, cov, cov_path = try_load_cover(path)
+            var it = make_flac_item(path, clip, meta, has_cov, cov)
+            it.cover_path = cov_path
+            return (true, it, "")
         AudioWav =>
             let ok, why, clip = wav.read(path)
             if not ok:
                 return (false, empty_item(path, AudioWav), concat(path, ": ", why))
             end
-            let has_cov, cov = try_load_cover(path)
-            return (true, make_wav_item(path, clip, has_cov, cov), "")
+            let has_cov, cov, cov_path = try_load_cover(path)
+            var it = make_wav_item(path, clip, has_cov, cov)
+            it.cover_path = cov_path
+            return (true, it, "")
         StillPng =>
             let pic, why = png.read(path)
             if why != "":

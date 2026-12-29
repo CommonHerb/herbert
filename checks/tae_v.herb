@@ -215,14 +215,32 @@ func refusal_checks(s):
     do refuse(s, ["frame", "reel/01-taev-broadcast-reel.avi", "--at", "-2", "--png", "nope.png"], "invalid --at")
     do refuse(s, ["frame", "reel/01-taev-broadcast-reel.avi", "--at", "0", "--png", "reel/01-taev-broadcast-reel.avi"], "overwrite")
     let orig_wav = files.read(at(s, "album/01-tone.wav"))
+    let orig_cov = files.read(at(s, "album/cover.jpg"))
     do refuse(s, ["frame", "album/01-tone.wav", "--at", "0", "--png", "./album/01-tone.wav"], "overwrite")
     do refuse(s, ["--paused", "--png", "album/01-tone.wav", "album/01-tone.wav"], "overwrite")
     do refuse(s, ["--paused", "--png", "./album/01-tone.wav", "album"], "overwrite")
+    do refuse(s, ["frame", "album/01-tone.wav", "--at", "0", "--png", "album/cover.jpg"], "overwrite")
+    do refuse(s, ["--paused", "--png", "album/cover.jpg", "album/01-tone.wav"], "overwrite")
     do refuse(s, ["--size", "320x200", "--png", "nope.png", "reel"], "--size")
     do refuse(s, ["--no-audio", "reel"], "DISPLAY")
 
-    do expect(s, not files.there(at(s, "nope.png")) and files.read(at(s, "album/01-tone.wav")) == orig_wav,
-        "missing, empty, corrupt, unsupported, alias/proof overwrite, invalid flag, and no-DISPLAY inputs are refused cleanly")
+    -- Symlink + '..' resolves to a distinct destination file and must NOT trip the overwrite guard.
+    let sym_dir = at(s, "symtest")
+    do files.make_folder(concat(sym_dir, "/dest/sub"))
+    let img_in = canvas.new(8, 8, canvas.rgb(113, 163, 80))
+    do png.save(concat(sym_dir, "/image.png"), img_in)
+    let orig_img = files.read(concat(sym_dir, "/image.png"))
+    if linux_syscall6(88, buffer_address(linux.cstring("dest/sub")), buffer_address(linux.cstring(concat(sym_dir, "/link"))), 0, 0, 0, 0) != 0:
+        do linux.fail("cannot create symlink for overwrite test")
+    end
+    do run_in(s, sym_dir, s.app, ["frame", "image.png", "--png", "link/../image.png"], 0, "")
+    let sym_frame_ok = files.there(concat(sym_dir, "/dest/image.png")) and files.read(concat(sym_dir, "/image.png")) == orig_img
+    do run_in(s, sym_dir, s.app, ["--paused", "--png", "link/../proof.png", "image.png"], 0, "")
+    let sym_proof_ok = files.there(concat(sym_dir, "/dest/proof.png")) and files.read(concat(sym_dir, "/image.png")) == orig_img
+
+    do expect(s, not files.there(at(s, "nope.png")) and files.read(at(s, "album/01-tone.wav")) == orig_wav
+        and files.read(at(s, "album/cover.jpg")) == orig_cov and sym_frame_ok and sym_proof_ok,
+        "missing, empty, corrupt, unsupported, alias/cover overwrite, symlink '..', invalid flag, and no-DISPLAY checks pass")
 end
 
 func walker_logic_checks(s):

@@ -619,16 +619,7 @@ func parse_tags(bytes):
         if pos > n: pos = n end
     end
     tags.audio_start = pos
-    -- Trailing 128-byte ID3v1 tag.
-    if n - pos >= 128 and str_eq_at(bytes, n - 128, "TAG"):
-        let v1_at = n - 128
-        let v1 = linux.bytes(128)
-        for i in 0 until 128: do buffer_set(v1, i, get(bytes, v1_at + i)) end
-        if tags.title == "": tags.title = decode_latin1(v1, 3, 33, true) end
-        if tags.artist == "": tags.artist = decode_latin1(v1, 33, 63, true) end
-        if tags.album == "": tags.album = decode_latin1(v1, 63, 93, true) end
-        tags.audio_end = v1_at
-    end
+    tags.audio_end = n
     return tags
 end
 
@@ -746,16 +737,24 @@ func parse_xing_lame(bytes, frame_pos, hdr):
         if hdr.crc_bytes > 0:
             xoff = frame_pos + 4 + hdr.crc_bytes + hdr.side_size
             if xoff + 8 > frame_end or (not str_eq_at(bytes, xoff, "Xing") and not str_eq_at(bytes, xoff, "Info")):
-                return (false, 0, 0)
+                return (false, 0, 0, 0, 0)
             end
         else:
-            return (false, 0, 0)
+            return (false, 0, 0, 0, 0)
         end
     end
     let flags = str_be32(bytes, xoff + 4)
     let p = xoff + 8
-    if (flags & 1) != 0: p = p + 4 end
-    if (flags & 2) != 0: p = p + 4 end
+    let decl_frames = 0
+    let decl_bytes = 0
+    if (flags & 1) != 0:
+        if p + 4 <= frame_end: decl_frames = str_be32(bytes, p) end
+        p = p + 4
+    end
+    if (flags & 2) != 0:
+        if p + 4 <= frame_end: decl_bytes = str_be32(bytes, p) end
+        p = p + 4
+    end
     if (flags & 4) != 0: p = p + 100 end
     if (flags & 8) != 0: p = p + 4 end
     let enc_delay = 0
@@ -774,7 +773,7 @@ func parse_xing_lame(bytes, frame_pos, hdr):
             end
         end
     end
-    return (true, enc_delay, enc_padding)
+    return (true, enc_delay, enc_padding, decl_frames, decl_bytes)
 end
 
 func scan_stream(bytes):
@@ -802,7 +801,7 @@ func scan_stream(bytes):
             let h = parse_frame_header(bytes, p, stop)
             if h.ok and p + h.frame_size <= stop:
                 let next_p = p + h.frame_size
-                if next_p == stop:
+                if next_p == stop or (stop - next_p == 128 and str_eq_at(bytes, next_p, "TAG")) or (stop - next_p >= 32 and str_eq_at(bytes, next_p, "APETAGEX")):
                     first_pos = p
                     first_hdr = h
                     break
@@ -823,7 +822,7 @@ func scan_stream(bytes):
         return bad
     end
     -- Check if the first frame is a Xing / Info metadata frame.
-    let has_xing, enc_delay, enc_padding = parse_xing_lame(bytes, first_pos, first_hdr)
+    let has_xing, enc_delay, enc_padding, decl_frames, decl_bytes = parse_xing_lame(bytes, first_pos, first_hdr)
     let xing_pos = -1
     if has_xing: xing_pos = first_pos end
     let rate = first_hdr.rate
@@ -835,6 +834,13 @@ func scan_stream(bytes):
     while pos + 4 <= stop:
         let h = parse_frame_header(bytes, pos, stop)
         if not h.ok or h.rate != rate or h.channels != channels or pos + h.frame_size > stop:
+            -- Stop cleanly on a frame-aligned ID3v1 or APEv2 trailer.
+            if stop - pos == 128 and str_eq_at(bytes, pos, "TAG"):
+                break
+            end
+            if stop - pos >= 32 and str_eq_at(bytes, pos, "APETAGEX"):
+                break
+            end
             -- Refuse a valid matching frame header whose payload is truncated before stop.
             if h.ok and h.rate == rate and h.channels == channels and pos + h.frame_size > stop:
                 bad.why = "MP3 stream is truncated"
@@ -849,7 +855,7 @@ func scan_stream(bytes):
                     let hs = parse_frame_header(bytes, s, stop)
                     if hs.ok and hs.rate == rate and hs.channels == channels and s + hs.frame_size <= stop:
                         let np = s + hs.frame_size
-                        if np == stop or (np + 4 <= stop and parse_frame_header(bytes, np, stop).ok):
+                        if np == stop or (stop - np == 128 and str_eq_at(bytes, np, "TAG")) or (np + 4 <= stop and parse_frame_header(bytes, np, stop).ok):
                             found = s
                             break
                         end
@@ -868,7 +874,34 @@ func scan_stream(bytes):
         end
         pos = pos + h.frame_size
     end
-    if pos + 2 <= stop and get(bytes, pos) == 255 and (get(bytes, pos + 1) & 224) == 224:
+    -- Consume frame-aligned ID3v1 or APEv2 (+ optional ID3v1) trailers only.
+    if stop - pos == 128 and str_eq_at(bytes, pos, "TAG"):
+        let v1 = linux.bytes(128)
+        for i in 0 until 128: do buffer_set(v1, i, get(bytes, pos + i)) end
+        if tags.title == "": tags.title = decode_latin1(v1, 3, 33, true) end
+        if tags.artist == "": tags.artist = decode_latin1(v1, 33, 63, true) end
+        if tags.album == "": tags.album = decode_latin1(v1, 63, 93, true) end
+        stop = pos
+    elif stop - pos >= 32 and str_eq_at(bytes, pos, "APETAGEX"):
+        if stop - pos >= 160 and str_eq_at(bytes, stop - 128, "TAG"):
+            let v1_at = stop - 128
+            let v1 = linux.bytes(128)
+            for i in 0 until 128: do buffer_set(v1, i, get(bytes, v1_at + i)) end
+            if tags.title == "": tags.title = decode_latin1(v1, 3, 33, true) end
+            if tags.artist == "": tags.artist = decode_latin1(v1, 33, 63, true) end
+            if tags.album == "": tags.album = decode_latin1(v1, 63, 93, true) end
+        end
+        stop = pos
+    end
+    if pos < stop:
+        bad.why = "MP3 stream is truncated"
+        return bad
+    end
+    if has_xing and decl_frames > 0 and audio_frames < decl_frames:
+        bad.why = "MP3 stream is truncated"
+        return bad
+    end
+    if has_xing and decl_frames == 0 and decl_bytes > 0 and pos - first_pos < decl_bytes:
         bad.why = "MP3 stream is truncated"
         return bad
     end
