@@ -1,0 +1,440 @@
+-- End-to-end pure-Herbert verification suite for TAE V (examples/tae_v/*.walk).
+-- Verifies CLI subcommands (--help, demo-reel, info, frame), offscreen UI proofs
+-- (1040x660 & 720x460), WAV/PNG/cover.jpg handling, malformed-file refusals,
+-- pure-Walker transport/loop/control unit tests, and live headless Xvfb window
+-- driving (playback, Space pause/play, . frame step, scrub click, I/O/L loop,
+-- Up/Down/M volume/mute, N/P track switch, ConfigureWindow resize to 760x480,
+-- S PNG snapshot, and clean Q exit 0).
+use audio, avi, canvas, child, files, flac, folder, jpeg, linux, mp3, png, program, sound, text, wav, wireboard, x11
+use count_exact_rgba, count_non_bg, xh_now, xh_press, xh_click, xh_sleep, xh_check_pid, xh_stop_pid from wireboard
+
+record Suite:
+    work_dir: string
+    app: string
+    xvfb_bin: string
+    shots_dir: string
+    runner: child.Child
+    passed: int
+end
+
+func absolute(path):
+    if path == "" or text.begins(path, "/"): return path end
+    let buf = linux.bytes(4096)
+    let n = linux_syscall6(79, buffer_address(buf), buffer_length(buf), 0, 0, 0, 0)
+    if n <= 1: do linux.fail("cannot determine working directory") end
+    do shorten(buf, n - 1)
+    return concat(freeze(buf), "/", path)
+end
+
+func at(s, leaf): return concat(s.work_dir, "/", leaf) end
+
+func expect(s, ok, label):
+    if not ok:
+        do linux.fail(concat("FAIL  ", label, " (evidence in ", s.work_dir, ")"))
+    end
+    s.passed = s.passed + 1
+    do print("  PASS  ", label)
+end
+
+func argv(words):
+    let ptrs = child.new_arguments(count(words))
+    for i, arg in words: do child.put_argument(ptrs, i, linux.cstring(arg)) end
+    return ptrs
+end
+
+func run_in(s, cwd, binary, args, status, diagnostic):
+    let words = [binary]
+    for arg in args: do add(words, arg) end
+    let ran = child.run(s.runner, linux.cstring(cwd), linux.cstring(binary),
+        argv(words), s.runner.none, linux.cstring("stdout"), linux.cstring("stderr"), 60)
+    let err = ""
+    let err_path = concat(cwd, "/stderr")
+    let out_path = concat(cwd, "/stdout")
+    if files.there(err_path): err = files.read(err_path) end
+    let expected = err == ""
+    if diagnostic != "": expected = has(err, diagnostic) end
+    if ran != (0, status) or not expected:
+        do linux.fail(concat("unexpected result ", ran, " for ", words, ": ", err, " (evidence in ", s.work_dir, ")"))
+    end
+    if files.there(out_path): return files.read(out_path) end
+    return ""
+end
+
+func good(s, args): return run_in(s, s.work_dir, s.app, args, 0, "") end
+func refuse(s, args, why): return run_in(s, s.work_dir, s.app, args, 1, why) end
+
+func picture(s, leaf, w, h):
+    let c, why = png.read(at(s, leaf))
+    if why != "" or c.width != w or c.height != h:
+        do linux.fail(concat("expected ", w, "x", h, " PNG at ", at(s, leaf), " got ", c.width, "x", c.height, " ", why))
+    end
+    return c
+end
+
+-- Tolerance-based pixel match for JPEG/MJPEG frames (lossy YCbCr/DCT safe).
+func count_near_rgba(pic, x0, y0, w, h, target_rgba, tol):
+    let tr = canvas.red(target_rgba)
+    let tg = canvas.green(target_rgba)
+    let tb = canvas.blue(target_rgba)
+    let hits = 0
+    for y in y0 until min(pic.height, y0 + h):
+        for x in x0 until min(pic.width, x0 + w):
+            let p = canvas.at(pic, x, y)
+            if abs(canvas.red(p) - tr) <= tol and abs(canvas.green(p) - tg) <= tol and abs(canvas.blue(p) - tb) <= tol:
+                hits = hits + 1
+            end
+        end
+    end
+    return hits
+end
+
+func cli_and_media_checks(s):
+    -- 1. --help and -h
+    let h1 = good(s, ["--help"])
+    let h2 = good(s, ["-h"])
+    do expect(s, h1 == h2 and has(h1, "TAE V") and has(h1, "demo-reel") and has(h1, "frame") and has(h1, "info"),
+        "--help and -h print TAE V usage cleanly and exit 0")
+
+    -- 2. demo-reel DIR writes valid AVI, FLAC, and JPEG showcase files
+    let dr_out = good(s, ["demo-reel", "reel"])
+    let p_avi = at(s, "reel/01-taev-broadcast-reel.avi")
+    let p_flac = at(s, "reel/02-newsroom-theme.flac")
+    let p_jpg = at(s, "reel/03-studio-slate.jpg")
+    let v = avi.open(p_avi)
+    let f_ok, f_clip, f_meta = flac.read(p_flac)
+    let j_ok, j_pic, j_why = jpeg.read(p_jpg)
+    do expect(s, has(dr_out, "01-taev-broadcast-reel.avi") and v.ok and v.width == 480 and v.height == 270
+        and v.fps_num == 24 and v.frame_count == 144 and v.has_audio and v.audio_clip.rate == 48000
+        and v.audio_clip.channels == 2 and sound.peak(v.audio_clip) > 10000,
+        "demo-reel writes 480x270 @ 24fps 144-frame AVI with 48kHz stereo PCM audio")
+    do expect(s, f_ok and f_meta.ok and f_meta.title == "TAE V Broadcast Theme" and f_meta.artist == "Herbert Studio"
+        and f_clip.rate == 48000 and f_clip.channels == 2 and f_clip.frames == 288000 and sound.peak(f_clip) > 8000,
+        "demo-reel writes tagged 48kHz stereo FLAC broadcast theme")
+    do expect(s, j_ok and j_why == "" and j_pic.width == 640 and j_pic.height == 360
+        and count_near_rgba(j_pic, 0, 0, 640, 232, canvas.rgb(191, 191, 0), 28) > 5000
+        and count_near_rgba(j_pic, 110, 60, 420, 200, canvas.rgb(56, 218, 206), 28) > 1500,
+        "demo-reel writes 640x360 SMPTE color-bar calibration slate JPEG")
+
+    -- 3. info FILE... and directory scan
+    let info_dir = good(s, ["info", "reel"])
+    do expect(s, has(info_dir, "480x270 @ 24fps, 144 frames") and has(info_dir, "TAE V Broadcast Theme")
+        and has(info_dir, "Herbert Studio") and has(info_dir, "640x360 (still)"),
+        "info scans folder in sorted order and reports video, audio, tags, and still metadata")
+
+    -- 4. frame extraction from AVI (two distinct timestamps), FLAC audio card, JPEG still, WAV+cover
+    do good(s, ["frame", "reel/01-taev-broadcast-reel.avi", "--at", "1.0", "--png", "frame-leader.png"])
+    do good(s, ["frame", "reel/01-taev-broadcast-reel.avi", "--at", "4.2", "--png", "frame-harbor.png"])
+    let f_lead = picture(s, "frame-leader.png", 480, 270)
+    let f_harb = picture(s, "frame-harbor.png", 480, 270)
+    do expect(s, freeze(f_lead.pixels) != freeze(f_harb.pixels)
+        and count_near_rgba(f_lead, 350, 0, 125, 30, canvas.rgb(248, 192, 48), 28) > 500
+        and count_near_rgba(f_harb, 0, 224, 70, 46, canvas.rgb(208, 36, 52), 28) > 1500,
+        "frame extracts distinct timestamp frames (1.0s sync-pop leader vs 4.2s LIVE harbor radar)")
+
+    do good(s, ["frame", "reel/02-newsroom-theme.flac", "--at", "1.5", "--png", "frame-audio.png"])
+    let f_aud = picture(s, "frame-audio.png", 880, 495)
+    do expect(s, count_exact_rgba(f_aud, 16, 58, 848, 420, canvas.rgb(56, 218, 206)) > 2000
+        and count_exact_rgba(f_aud, 16, 58, 848, 420, canvas.rgb(46, 214, 118)) > 1000,
+        "frame renders 880x495 audio visualizer PNG with waveform, spectrum, and VU meters")
+
+    do good(s, ["frame", "reel/03-studio-slate.jpg", "--at", "0", "--png", "frame-slate.png"])
+    let f_st = picture(s, "frame-slate.png", 640, 360)
+    do expect(s, count_near_rgba(f_st, 110, 60, 420, 200, canvas.rgb(56, 218, 206), 28) > 1500,
+        "frame converts JPEG still to PNG cleanly")
+
+    -- Companion cover.jpg + WAV file check
+    do files.make_folder(at(s, "album"))
+    let tone = sound.to_stereo(sound.sine(48000, 48000, 440, 16000))
+    do wav.save(at(s, "album/01-tone.wav"), tone)
+    let cov = canvas.new(128, 128, canvas.rgb(198, 48, 124))
+    do jpeg.save(at(s, "album/cover.jpg"), cov, 90)
+    do good(s, ["frame", "album/01-tone.wav", "--at", "0.5", "--png", "frame-wav-cover.png"])
+    let f_wc = picture(s, "frame-wav-cover.png", 880, 495)
+    do expect(s, count_near_rgba(f_wc, 20, 70, 320, 380, canvas.rgb(198, 48, 124), 28) > 10000,
+        "WAV audio visualizer detects and renders companion cover.jpg album art")
+
+    -- 5. Offscreen UI proofs (default 1040x660, 720x460 compact, zero-arg demo reel)
+    do good(s, ["--paused", "--at", "4.2", "--png", "proof-1040.png", "reel"])
+    do good(s, ["--paused", "--at", "1.0", "--size", "720x460", "--png", "proof-720.png", "reel"])
+    do good(s, ["--paused", "--track", "2", "--at", "1.5", "--png", "proof-zero-audio.png"])
+    let p1040 = picture(s, "proof-1040.png", 1040, 660)
+    let p720 = picture(s, "proof-720.png", 720, 460)
+    let pzero = picture(s, "proof-zero-audio.png", 1040, 660)
+    let cyan = canvas.rgb(56, 218, 206)
+    let gold = canvas.rgb(248, 196, 54)
+    do expect(s, count_exact_rgba(p1040, 10, 8, 40, 40, cyan) > 150
+        and count_exact_rgba(p1040, 58, 590, 90, 40, gold) > 1000
+        and count_exact_rgba(p720, 10, 8, 40, 40, cyan) > 150
+        and count_exact_rgba(pzero, 12, 64, 740, 470, canvas.rgb(46, 214, 118)) > 1000,
+        "offscreen UI proofs render 1040x660, 720x460, and zero-arg audio console cleanly")
+end
+
+func refusal_checks(s):
+    do refuse(s, ["info", "missing.avi"], "no such file")
+    do refuse(s, ["frame", "missing.avi", "--at", "0", "--png", "nope.png"], "no such file")
+    do refuse(s, ["--paused", "--png", "nope.png", "missing.flac"], "no such file")
+
+    do files.make_folder(at(s, "empty-dir"))
+    do refuse(s, ["info", "empty-dir"], "no supported media")
+
+    do files.save(at(s, "bad.avi"), "RIFF0000AVI corrupt")
+    do files.save(at(s, "bad.flac"), "fLaCcorrupt")
+    do files.save(at(s, "bad.mp3"), "not an mp3 stream")
+    do files.save(at(s, "bad.wav"), "RIFF0000WAVEbad")
+    do files.save(at(s, "bad.jpg"), "\xff\xd8\xffcorrupt")
+    do files.save(at(s, "bad.png"), "\x89PNG\x0d\n\x1a\nbad")
+    do files.save(at(s, "notes.txt"), "plain text")
+
+    do refuse(s, ["info", "bad.avi"], "bad.avi")
+    do refuse(s, ["info", "bad.flac"], "bad.flac")
+    do refuse(s, ["info", "bad.mp3"], "bad.mp3")
+    do refuse(s, ["info", "bad.wav"], "bad.wav")
+    do refuse(s, ["info", "bad.jpg"], "bad.jpg")
+    do refuse(s, ["info", "bad.png"], "bad.png")
+    do refuse(s, ["info", "notes.txt"], "unsupported")
+
+    do refuse(s, ["frame", "reel/01-taev-broadcast-reel.avi", "--at", "-2", "--png", "nope.png"], "invalid --at")
+    do refuse(s, ["frame", "reel/01-taev-broadcast-reel.avi", "--at", "0", "--png", "reel/01-taev-broadcast-reel.avi"], "overwrite")
+    do refuse(s, ["--size", "320x200", "--png", "nope.png", "reel"], "--size")
+    do refuse(s, ["--no-audio", "reel"], "DISPLAY")
+
+    do expect(s, not files.there(at(s, "nope.png")),
+        "missing, empty, corrupt, unsupported, invalid flag, and no-DISPLAY inputs are refused cleanly")
+end
+
+func walker_logic_checks(s):
+    let dir = at(s, "logic")
+    do files.make_folder(dir)
+    for unit in ["taev_types.walk", "taev_media.walk", "taev_ui.walk"]:
+        do files.save(concat(dir, "/", unit), files.read(concat("examples/tae_v/", unit)))
+    end
+    do files.save(concat(dir, "/logic.walk"), files.read("checks/tae_v_logic.walk"))
+    do run_in(s, dir, absolute("build/walker"), ["build", "logic.walk", "to", concat(dir, "/logic")], 0, "")
+    let out = run_in(s, dir, concat(dir, "/logic"), new_array(string), 0, "")
+    let snap, why = png.read(concat(dir, "/taev-snap-01.png"))
+    do expect(s, out == "TAE V logic OK\n" and why == "" and snap.width == 480 and snap.height == 270,
+        "pure-Walker unit tests verify frame-step bijection, loop wrap, sniffers, controls, and snap PNG")
+end
+
+func wait_rgba(h, x, y, w, hgt, color, min_hits, limit_ms):
+    let until = xh_now(h) + limit_ms
+    while xh_now(h) < until:
+        let ok, c = wireboard.xh_capture(h, x, y, w, hgt)
+        if ok and count_exact_rgba(c, 0, 0, w, hgt, color) >= min_hits:
+            return true
+        end
+        do xh_sleep(h, 20)
+    end
+    return false
+end
+
+func wait_near_rgba(h, x, y, w, hgt, color, tol, min_hits, limit_ms):
+    let until = xh_now(h) + limit_ms
+    while xh_now(h) < until:
+        let ok, c = wireboard.xh_capture(h, x, y, w, hgt)
+        if ok and count_near_rgba(c, 0, 0, w, hgt, color, tol) >= min_hits:
+            return true
+        end
+        do xh_sleep(h, 20)
+    end
+    return false
+end
+
+func drive_xvfb(s, h, run_dir):
+    let until = xh_now(h) + 6000
+    while h.app_win == 0 and xh_now(h) < until:
+        let w = wireboard.xh_find_mapped_window(h)
+        if w != 0 and wireboard.xh_focus(h, w): h.app_win = w
+        else: do xh_sleep(h, 20) end
+    end
+    if h.app_win == 0: return "no mapped window" end
+    if wireboard.xh_geometry(h, h.app_win) != (true, 1040, 660): return "initial geometry" end
+
+    let cyan = canvas.rgb(56, 218, 206)
+    let gold = canvas.rgb(248, 196, 54)
+    let red = canvas.rgb(228, 56, 72)
+    let green = canvas.rgb(46, 214, 118)
+
+    -- 1. Non-blank TAE V masthead, playing transport bar (cyan PAUSE btn), and stage
+    if not wait_rgba(h, 10, 8, 40, 40, cyan, 120, 5000): return "masthead accent" end
+    if not wait_rgba(h, 60, 594, 82, 32, cyan, 800, 5000): return "playing PAUSE button" end
+
+    -- 2. Space pauses -> PLAY button turns gold + PAUSED badge appears on stage
+    do xh_press(h, 32, false)
+    if not wait_rgba(h, 60, 594, 82, 32, gold, 800, 5000): return "Space pause PLAY button" end
+    if not wait_rgba(h, 20, 70, 70, 24, gold, 400, 5000): return "Space PAUSED HUD badge" end
+
+    -- 3. '.' frame step forward advances frame/timecode while paused
+    let ok_b, before_tc = wireboard.xh_capture(h, 800, 596, 230, 28)
+    do xh_press(h, '.', false)
+    do xh_press(h, '.', false)
+    let step_changed = false
+    let step_until = xh_now(h) + 3000
+    while not step_changed and xh_now(h) < step_until:
+        let ok_a, after_tc = wireboard.xh_capture(h, 800, 596, 230, 28)
+        if ok_b and ok_a and freeze(before_tc.pixels) != freeze(after_tc.pixels):
+            step_changed = true
+        else:
+            do xh_sleep(h, 20)
+        end
+    end
+    if not step_changed: return ". frame step" end
+
+    -- 4. Click scrub bar at ~70% (00:04.20) to jump into harbor bridge + Doppler radar scene
+    do xh_click(h, 720, 576)
+    if not wait_near_rgba(h, 12, 340, 180, 180, canvas.rgb(208, 36, 52), 28, 1000, 5000):
+        return "scrub to harbor LIVE frame"
+    end
+    -- Capture live Xvfb video screenshot if requested
+    if s.shots_dir != "":
+        let cap_ok, cap_v = wireboard.xh_capture(h, 0, 0, 1040, 660)
+        if not cap_ok: return "capture shot-tae-v-video" end
+        do png.save(concat(s.shots_dir, "/shot-tae-v-video.png"), cap_v)
+    end
+
+    -- 5. I / O / L loop controls -> gold L LOOP button
+    do xh_press(h, 'i', false)
+    do xh_press(h, '.', false)
+    do xh_press(h, '.', false)
+    do xh_press(h, '.', false)
+    do xh_press(h, 'o', false)
+    if not wait_rgba(h, 192, 594, 66, 32, gold, 700, 5000): return "I/O loop ON" end
+    do xh_press(h, 'l', false)
+    if not wait_rgba(h, 192, 594, 66, 32, canvas.rgb(28, 38, 54), 700, 5000): return "L loop OFF" end
+
+    -- 6. Up / Down / M volume & mute controls -> crimson M MUTE button
+    do xh_press(h, 65362, false)
+    do xh_press(h, 65364, false)
+    do xh_press(h, 'm', false)
+    if not wait_rgba(h, 260, 594, 66, 32, red, 700, 5000): return "M mute ON" end
+    do xh_press(h, 'm', false)
+    if not wait_rgba(h, 260, 594, 66, 32, canvas.rgb(28, 38, 54), 700, 5000): return "M mute OFF" end
+
+    -- 7. N switches to Track 2 (FLAC Broadcast Theme audio console)
+    do xh_press(h, 'n', false)
+    if not wait_rgba(h, 14, 66, 740, 470, green, 800, 5000): return "N track 2 audio console" end
+    -- Scrub to ~25% (00:01.50) and resume briefly for live audio screenshot!
+    do xh_click(h, 269, 576)
+    do xh_sleep(h, 80)
+    if s.shots_dir != "":
+        let cap_ok2, cap_a = wireboard.xh_capture(h, 0, 0, 1040, 660)
+        if not cap_ok2: return "capture shot-tae-v-audio" end
+        do png.save(concat(s.shots_dir, "/shot-tae-v-audio.png"), cap_a)
+    end
+
+    -- 8. P returns to Track 1 (AVI video)
+    do xh_press(h, 'p', false)
+    if not wait_rgba(h, 774, 92, 248, 50, canvas.rgb(20, 54, 66), 1000, 5000): return "P return track 1" end
+
+    -- 9. ConfigureWindow resize to 760x480
+    do wireboard.xh_resize(h, h.app_win, 760, 480)
+    let r_until = xh_now(h) + 5000
+    let resized_ok = false
+    while not resized_ok and xh_now(h) < r_until:
+        if wireboard.xh_geometry(h, h.app_win) == (true, 760, 480):
+            let ok_r, rc = wireboard.xh_capture(h, 0, 0, 760, 480)
+            if ok_r and count_exact_rgba(rc, 10, 8, 40, 40, cyan) > 120
+                and count_exact_rgba(rc, 58, 412, 86, 36, gold) > 700:
+                resized_ok = true
+            end
+        end
+        if not resized_ok: do xh_sleep(h, 25) end
+    end
+    if not resized_ok: return "ConfigureWindow 760x480 resize" end
+
+    -- 10. S saves PNG snapshot
+    do xh_press(h, 's', false)
+    let snap_path = concat(run_dir, "/taev-snap-01.png")
+    let s_until = xh_now(h) + 5000
+    while not files.there(snap_path) and xh_now(h) < s_until:
+        do xh_sleep(h, 25)
+    end
+    if not files.there(snap_path): return "S snapshot timeout" end
+    let sp, sw = png.read(snap_path)
+    if sw != "" or sp.width != 480 or sp.height != 270: return "S snapshot PNG invalid" end
+
+    -- 11. Q closes cleanly with exit code 0
+    do xh_press(h, 'q', false)
+    let q_until = xh_now(h) + 5000
+    while xh_now(h) < q_until:
+        let res = xh_check_pid(h, h.app_pid)
+        if res.0 != 0:
+            h.app_pid = 0
+            if res == (1, 0): return "" end
+            return concat("Q exit ", res)
+        end
+        do xh_sleep(h, 20)
+    end
+    return "Q exit timeout"
+end
+
+func xvfb_checks(s):
+    if not files.there(s.xvfb_bin):
+        do print("  SKIP  X11 display unavailable (Xvfb missing)")
+        return
+    end
+    let h = wireboard.xh_new()
+    if not wireboard.xh_start_xvfb(s, h):
+        do xh_stop_pid(h, h.xvfb_pid, 15)
+        do print("  SKIP  X11 display unavailable (Xvfb could not start)")
+        return
+    end
+    do files.make_folder(at(s, "xhome"))
+    let run_dir = at(s, "xrun")
+    do files.make_folder(run_dir)
+    do wireboard.xh_connect(s, h)
+    h.xtest_op = wireboard.xh_extension(h, "XTEST")
+    h.shift_code = wireboard.xh_find_key(h, 65505).0
+    h.ctrl_code = wireboard.xh_find_key(h, 65507).0
+
+    let why = "XTEST unavailable"
+    if h.xtest_op != 0:
+        let args = argv([s.app, "--no-audio", at(s, "reel")])
+        let env = argv([concat("DISPLAY=:", h.display_num), concat("HOME=", at(s, "xhome"))])
+        h.app_pid = wireboard.xh_spawn_in(h, run_dir, s.app, args, env, at(s, "taev.log"), 9, -1)
+        why = "cannot launch tae-v"
+        if h.app_pid > 1: why = drive_xvfb(s, h, run_dir) end
+        if h.app_pid > 1: do xh_stop_pid(h, h.app_pid, 9) end
+    end
+    do x11.close(h.c)
+    do xh_stop_pid(h, h.xvfb_pid, 15)
+    if why != "": do linux.fail(concat("X11 failed at ", why, " (evidence in ", s.work_dir, ")")) end
+    do expect(s, why == "", "live Xvfb: 1040x660 stage, Space pause, . frame step, scrub, I/O/L loop, Up/Down/M vol/mute, N/P track, 760x480 resize, S snap PNG, Q exit 0")
+end
+
+func main():
+    let opts = program.options([
+        "Verify TAE V from the checkout root",
+        "  --tmpdir DIR   place a private workspace under DIR",
+        "  --tae-v BIN    path to standalone tae-v binary (default ./build/tae-v)",
+        "  --xvfb BIN     Xvfb binary path (default /usr/bin/Xvfb)",
+        "  --shots DIR    optional directory to save live Xvfb video & audio PNG screenshots",
+        "  --no-display   run all offscreen checks and skip live Xvfb",
+        "  --help         show this page"
+    ])
+    if count(opts.rest) != 0: do program.usage("[--tmpdir DIR] [--tae-v BIN] [--shots DIR] [--no-display]") end
+    let under = linux.env(linux.environment(), "TMPDIR")
+    if under == "": under = "/tmp" end
+    under = program.option(opts, "--tmpdir", under)
+    if under == "": do linux.fail("give a folder after --tmpdir") end
+    let error, dir, leaf, fd = folder.own(absolute(under), "herbert-tae-v")
+    if error != 0: do files.fail("make a private folder in", under, error) end
+    let app = absolute(program.option(opts, "--tae-v", "./build/tae-v"))
+    let server = absolute(program.option(opts, "--xvfb", "/usr/bin/Xvfb"))
+    let shots = program.option(opts, "--shots", "")
+    if shots != "": shots = absolute(shots) end
+    let s = Suite(dir, app, server, shots, child.new(), 0)
+    do print("=== TAE V verification ===")
+    do cli_and_media_checks(s)
+    do refusal_checks(s)
+    do walker_logic_checks(s)
+    if program.given(opts, "--no-display"):
+        do print("  SKIP  X11 display disabled (--no-display)")
+    else:
+        do xvfb_checks(s)
+    end
+    let removed = folder.delete(fd, linux.cstring(leaf))
+    do linux.close(fd)
+    if removed != 0: do files.fail("remove test folder", dir, removed) end
+    do print("=== TAE V: ", s.passed, " passed, 0 failed ===")
+end

@@ -1,0 +1,927 @@
+-- Media loader, directory scanner, metadata inspector, and built-in sovereign
+-- broadcast demo reel generator for TAE V (pure Walker + Herbert codecs).
+use avi, canvas, files, flac, jpeg, linux, mp3, png, sound, text, wav
+use taev_types
+use MediaKind, VideoAvi, AudioMp3, AudioFlac, AudioWav, StillPng, StillJpeg from taev_types
+
+record MediaItem:
+    path: string
+    kind: MediaKind
+    title: string
+    artist: string
+    album: string
+    codec_badge: string
+    duration_ms: int
+    width: int
+    height: int
+    fps_num: int
+    fps_den: int
+    frame_count: int
+    has_video: bool
+    has_audio: bool
+    has_still: bool
+    has_cover: bool
+    video: avi.Video
+    audio_clip: sound.Clip
+    pcm_bytes: string
+    still: canvas.Canvas
+    cover: canvas.Canvas
+end
+
+func empty_video() -> avi.Video =
+    avi.Video(false, "", 0, 0, 0, 1, 0, 0, "", false, sound.silence(48000, 1, 0),
+        "", new_array(int), new_array(int), false, 0, false, 0, "")
+
+func empty_item(path: string, kind: MediaKind) -> MediaItem =
+    MediaItem(path, kind, taev_types.stem_name(path), "", "", "", 0, 0, 0, 0, 1, 0,
+        false, false, false, false, empty_video(), sound.silence(48000, 1, 0), "",
+        canvas.new(1, 1, 0), canvas.new(1, 1, 0))
+
+-- Peek first 32 bytes safely without reading a huge media file twice.
+func peek_head(path: string) -> (bool, string, string):
+    let why_unfit = files.unfit("read", path)
+    if why_unfit != "": return (false, "", why_unfit) end
+    let fd = linux.open(linux.cstring(path), linux.o_cloexec() + linux.o_nonblock(), 0)
+    if linux.is_error(fd): return (false, "", files.cannot("read", path, files.reason(fd))) end
+    let facts = linux.bytes(144)
+    let st = linux.fstat(fd, facts)
+    if st != 0:
+        do linux.close(fd)
+        return (false, "", files.cannot("read", path, files.reason(st)))
+    end
+    if files.facts_kind(facts) != linux.s_ifreg():
+        do linux.close(fd)
+        return (false, "", files.cannot("read", path, "it is not a regular file"))
+    end
+    let buf = linux.bytes(32)
+    var got = linux.read(fd, buf, 0, 32)
+    while got == -4:
+        got = linux.read(fd, buf, 0, 32)
+    end
+    do linux.close(fd)
+    if linux.is_error(got):
+        return (false, "", files.cannot("read", path, files.reason(got)))
+    end
+    do shorten(buf, got)
+    return (true, freeze(buf), "")
+end
+
+func try_load_cover(track_path: string) -> (bool, canvas.Canvas):
+    let dir = files.folder_of(track_path)
+    var base = dir
+    if base == "": base = "./" end
+    for name in ["cover.jpg", "cover.jpeg", "cover.png", "Cover.jpg", "Cover.png", "folder.jpg"]:
+        let p = concat(base, name)
+        if files.kind(p) == "file":
+            if text.ends(text.lower(name), ".png"):
+                let pic, why = png.read(p)
+                if why == "" and pic.width > 0 and pic.height > 0:
+                    return (true, pic)
+                end
+            else:
+                let ok, pic, _ = jpeg.read(p)
+                if ok and pic.width > 0 and pic.height > 0:
+                    return (true, pic)
+                end
+            end
+        end
+    end
+    return (false, canvas.new(1, 1, 0))
+end
+
+func avi_badge(v: avi.Video, has_aud: bool, clip: sound.Clip) -> string:
+    var c = v.codec
+    if c == "": c = "AVI" end
+    var s = concat("AVI  ", c, " ", v.width, "x", v.height, " @ ", taev_types.format_fps(v.fps_num, v.fps_den))
+    if has_aud:
+        s = concat(s, "  /  ", taev_types.format_rate_khz(clip.rate), " ", taev_types.channel_label(clip.channels))
+    else:
+        s = concat(s, "  /  SILENT")
+    end
+    return s
+end
+
+func make_avi_item(path: string, title: string, v: avi.Video) -> (bool, MediaItem, string):
+    if not v.ok:
+        return (false, empty_item(path, VideoAvi), concat(path, ": ", v.why))
+    end
+    var has_aud = false
+    var clip = sound.silence(48000, 1, 0)
+    if v.has_audio and v.audio_format == 85 and count(v.audio_raw) > 0:
+        let mok, mclip, _ = mp3.decode(v.audio_raw)
+        if mok and mclip.frames > 0:
+            has_aud = true
+            clip = mclip
+        end
+    elif v.has_audio and v.audio_clip.frames > 0:
+        has_aud = true
+        clip = v.audio_clip
+    end
+    var pcm = ""
+    var aud_ms = 0
+    if has_aud:
+        pcm = freeze(clip.pcm)
+        aud_ms = sound.duration_ms(clip)
+    end
+    var dur = max(v.duration_ms, aud_ms)
+    if dur <= 0 and v.frame_count > 0 and v.fps_num > 0:
+        dur = floor(v.frame_count * v.fps_den * 1000 / v.fps_num)
+    end
+    let badge = avi_badge(v, has_aud, clip)
+    return (true, MediaItem(path, VideoAvi, title, "", "", badge, dur,
+        v.width, v.height, v.fps_num, v.fps_den, v.frame_count,
+        true, has_aud, false, false, v, clip, pcm,
+        canvas.new(1, 1, 0), canvas.new(1, 1, 0)), "")
+end
+
+func make_flac_item(path: string, clip: sound.Clip, meta: flac.Meta, has_cov: bool, cov: canvas.Canvas) -> MediaItem:
+    var title = taev_types.ascii_clean(meta.title)
+    if title == "": title = taev_types.stem_name(path) end
+    let artist = taev_types.ascii_clean(meta.artist)
+    let album = taev_types.ascii_clean(meta.album)
+    var bits = meta.bits
+    if bits <= 0: bits = 16 end
+    let badge = concat("FLAC  ", taev_types.format_rate_khz(clip.rate), " ", bits, "-bit ", taev_types.channel_label(clip.channels))
+    let dur = sound.duration_ms(clip)
+    return MediaItem(path, AudioFlac, title, artist, album, badge, dur,
+        0, 0, 0, 1, 0, false, true, false, has_cov, empty_video(), clip, freeze(clip.pcm),
+        canvas.new(1, 1, 0), cov)
+end
+
+func make_mp3_item(path: string, clip: sound.Clip, meta: mp3.Meta, has_cov: bool, cov: canvas.Canvas) -> MediaItem:
+    var title = taev_types.ascii_clean(meta.title)
+    if title == "": title = taev_types.stem_name(path) end
+    let artist = taev_types.ascii_clean(meta.artist)
+    let album = taev_types.ascii_clean(meta.album)
+    var badge = concat("MP3  ", taev_types.format_rate_khz(clip.rate), " ", taev_types.channel_label(clip.channels))
+    if meta.kbps > 0:
+        badge = concat("MP3  ", meta.kbps, "kbps  ", taev_types.format_rate_khz(clip.rate), " ", taev_types.channel_label(clip.channels))
+    end
+    let dur = sound.duration_ms(clip)
+    return MediaItem(path, AudioMp3, title, artist, album, badge, dur,
+        0, 0, 0, 1, 0, false, true, false, has_cov, empty_video(), clip, freeze(clip.pcm),
+        canvas.new(1, 1, 0), cov)
+end
+
+func make_wav_item(path: string, clip: sound.Clip, has_cov: bool, cov: canvas.Canvas) -> MediaItem:
+    let title = taev_types.stem_name(path)
+    let badge = concat("WAV  PCM16  ", taev_types.format_rate_khz(clip.rate), " ", taev_types.channel_label(clip.channels))
+    let dur = sound.duration_ms(clip)
+    return MediaItem(path, AudioWav, title, "", "", badge, dur,
+        0, 0, 0, 1, 0, false, true, false, has_cov, empty_video(), clip, freeze(clip.pcm),
+        canvas.new(1, 1, 0), cov)
+end
+
+func make_still_item(path: string, kind: MediaKind, title: string, pic: canvas.Canvas) -> MediaItem:
+    let badge = concat(taev_types.kind_name(kind), "  ", pic.width, "x", pic.height)
+    return MediaItem(path, kind, title, "", "", badge, 0,
+        pic.width, pic.height, 0, 1, 1, false, false, true, false,
+        empty_video(), sound.silence(48000, 1, 0), "", pic, canvas.new(1, 1, 0))
+end
+
+func load_item(path: string) -> (bool, MediaItem, string):
+    let pok, head, pwhy = peek_head(path)
+    if not pok: return (false, empty_item(path, StillPng), pwhy) end
+    let dok, kind = taev_types.detect_media(path, head)
+    if not dok:
+        return (false, empty_item(path, StillPng), concat(path, ": unsupported media format"))
+    end
+    match kind:
+        VideoAvi =>
+            let v = avi.open(path)
+            return make_avi_item(path, taev_types.stem_name(path), v)
+        AudioMp3 =>
+            let ok, clip, meta = mp3.read(path)
+            if not ok or not meta.ok:
+                var why = meta.why
+                if why == "": why = "failed to decode MP3" end
+                return (false, empty_item(path, AudioMp3), concat(path, ": ", why))
+            end
+            let has_cov, cov = try_load_cover(path)
+            return (true, make_mp3_item(path, clip, meta, has_cov, cov), "")
+        AudioFlac =>
+            let ok, clip, meta = flac.read(path)
+            if not ok or not meta.ok:
+                var why = meta.why
+                if why == "": why = "failed to decode FLAC" end
+                return (false, empty_item(path, AudioFlac), concat(path, ": ", why))
+            end
+            let has_cov, cov = try_load_cover(path)
+            return (true, make_flac_item(path, clip, meta, has_cov, cov), "")
+        AudioWav =>
+            let ok, why, clip = wav.read(path)
+            if not ok:
+                return (false, empty_item(path, AudioWav), concat(path, ": ", why))
+            end
+            let has_cov, cov = try_load_cover(path)
+            return (true, make_wav_item(path, clip, has_cov, cov), "")
+        StillPng =>
+            let pic, why = png.read(path)
+            if why != "":
+                return (false, empty_item(path, StillPng), concat(path, ": ", why))
+            end
+            return (true, make_still_item(path, StillPng, taev_types.stem_name(path), pic), "")
+        StillJpeg =>
+            let ok, pic, why = jpeg.read(path)
+            if not ok:
+                return (false, empty_item(path, StillJpeg), concat(path, ": ", why))
+            end
+            return (true, make_still_item(path, StillJpeg, taev_types.stem_name(path), pic), "")
+    end
+end
+
+func collect_inputs(paths: array(string)) -> (bool, array(string), string):
+    let out = new_array(string)
+    for p in paths:
+        let k = files.kind(p)
+        if k == "folder":
+            var prefix = p
+            if not text.ends(prefix, "/"): prefix = concat(prefix, "/") end
+            let entries = rising(files.names(p))
+            var added = 0
+            for name in entries:
+                let full = concat(prefix, name)
+                if files.kind(full) == "file" and taev_types.is_supported_ext(name):
+                    do add(out, full)
+                    added = added + 1
+                end
+            end
+            if added == 0:
+                return (false, out, concat(p, ": folder contains no supported media (.avi, .mp3, .flac, .wav, .png, .jpg)"))
+            end
+        else:
+            do add(out, p)
+        end
+    end
+    return (true, out, "")
+end
+
+func load_playlist(paths: array(string)) -> (bool, array(MediaItem), string):
+    let cok, expanded, cwhy = collect_inputs(paths)
+    if not cok: return (false, new_array(MediaItem), cwhy) end
+    let items = new_array(MediaItem)
+    for p in expanded:
+        let ok, item, why = load_item(p)
+        if not ok: return (false, items, why) end
+        do add(items, item)
+    end
+    return (true, items, "")
+end
+
+func format_info_block(item: MediaItem) -> string:
+    let b = new_buffer()
+    do extend(b, "File:     ", linux.one_line(item.path), "\n")
+    do extend(b, "Format:   ", taev_types.kind_name(item.kind), " (", item.codec_badge, ")\n")
+    if item.has_video:
+        do extend(b, "Video:    ", item.width, "x", item.height, " @ ",
+            taev_types.format_fps(item.fps_num, item.fps_den), ", ", item.frame_count, " frames\n")
+        do extend(b, "Duration: ", taev_types.format_timecode(item.duration_ms, item.fps_num, item.fps_den),
+            " (", item.duration_ms, " ms)\n")
+        if item.has_audio:
+            do extend(b, "Audio:    ", item.audio_clip.rate, " Hz, ",
+                taev_types.channel_label(item.audio_clip.channels), ", ",
+                item.audio_clip.frames, " frames\n")
+        else:
+            do extend(b, "Audio:    none\n")
+        end
+    elif item.has_audio:
+        do extend(b, "Audio:    ", item.audio_clip.rate, " Hz, ",
+            taev_types.channel_label(item.audio_clip.channels), ", ",
+            item.audio_clip.frames, " frames\n")
+        do extend(b, "Duration: ", taev_types.format_timecode(item.duration_ms, 0, 1),
+            " (", item.duration_ms, " ms)\n")
+    else:
+        do extend(b, "Image:    ", item.width, "x", item.height, " (still)\n")
+    end
+    if item.title != "": do extend(b, "Title:    ", linux.one_line(item.title), "\n") end
+    if item.artist != "": do extend(b, "Artist:   ", linux.one_line(item.artist), "\n") end
+    if item.album != "": do extend(b, "Album:    ", linux.one_line(item.album), "\n") end
+    return freeze(b)
+end
+
+-- ---------------------------------------------------------------------------
+-- Built-in Sovereign Demo Reel Generator (zero external assets!)
+-- ---------------------------------------------------------------------------
+
+-- Fast in-place sample mixer for stereo 48 kHz synthesis without full-clip copies.
+func mix_into(dst: sound.Clip, src: sound.Clip, offset_frames: int, gain_l_pct: int, gain_r_pct: int):
+    let start_f = max(0, offset_frames)
+    let end_f = min(dst.frames, offset_frames + src.frames)
+    for f in start_f until end_f:
+        let sf = f - offset_frames
+        let sl = sound.sample(src, sf, 0)
+        var sr = sl
+        if src.channels == 2: sr = sound.sample(src, sf, 1) end
+        let dl = sound.sample(dst, f, 0) + floor(sl * gain_l_pct / 100)
+        let dr = sound.sample(dst, f, 1) + floor(sr * gain_r_pct / 100)
+        do sound.set_sample(dst, f, 0, max(-32000, min(32000, dl)))
+        do sound.set_sample(dst, f, 1, max(-32000, min(32000, dr)))
+    end
+end
+
+func synth_bell_note(rate: int, ms: int, hz: decimal, amp: int) -> sound.Clip:
+    let frames = max(1, floor(ms * rate / 1000))
+    let base = sound.sine(rate, frames, hz, amp)
+    let over = sound.sine(rate, frames, hz * 2.0, floor(amp / 4))
+    let tri = sound.triangle(rate, frames, hz, floor(amp / 3))
+    let raw = sound.overlay(base, sound.overlay(over, tri))
+    return sound.envelope(raw, 8, 70, 50, 80)
+end
+
+-- 6.0 s stereo 48 kHz audio track for 01-taev-broadcast-reel.avi:
+--   0.0s..3.0s: exact 1 kHz frame-locked sync pops at 0.0s, 1.0s, 2.0s + subtle drone
+--   3.0s..6.0s: warm stereo broadcast chord bed + panned melodic arpeggio
+func synth_reel_audio() -> sound.Clip:
+    let rate = 48000
+    let total = rate * 6
+    let out = sound.silence(rate, 2, total)
+
+    -- 1 kHz frame-locked sync pops (42 ms = 1 frame @ 24 fps) at t=0s, 1s, 2s
+    let pop = sound.sine(rate, 2016, 1000, 18500) |> sound.fade(3, 8)
+    for sec in 0 until 3:
+        do mix_into(out, pop, sec * rate, 100, 100)
+    end
+
+    -- Subtle studio leader room bed under countdown (0.0s..2.9s)
+    let drone = sound.triangle(rate, floor(rate * 29 / 10), 110, 2600)
+        |> sound.low_pass(320)
+        |> sound.fade(120, 220)
+    do mix_into(out, drone, 0, 90, 100)
+
+    -- Rich stereo chord progression for harbor radar segment (3.0s..6.0s)
+    let chords = [
+        [sound.hz("D3"), sound.hz("A3"), sound.hz("F#4"), sound.hz("E4")],
+        [sound.hz("G3"), sound.hz("D4"), sound.hz("B4"), sound.hz("F#4")],
+        [sound.hz("A3"), sound.hz("E4"), sound.hz("C#5"), sound.hz("A4")]
+    ]
+    for ci, chord in chords:
+        let off = (3 + ci) * rate
+        for ni, freq in chord:
+            let voice = sound.triangle(rate, rate, freq, 4200)
+                |> sound.low_pass(1400)
+                |> sound.fade(40, 80)
+            var gl = 95
+            var gr = 95
+            if ni % 2 == 0:
+                gl = 110
+                gr = 75
+            else:
+                gl = 75
+                gr = 110
+            end
+            do mix_into(out, voice, off, gl, gr)
+        end
+    end
+
+    -- Stereo-panned melodic arpeggio over 3.0s..6.0s (12 steps x 250 ms)
+    let arp = ["D5", "F#5", "A5", "B5", "G5", "B5", "D6", "B5", "A5", "E5", "C#5", "A4"]
+    for i, note_name in arp:
+        let note = synth_bell_note(rate, 240, sound.hz(note_name), 6400)
+        let off = 3 * rate + i * 12000
+        if i % 2 == 0:
+            do mix_into(out, note, off, 115, 65)
+        else:
+            do mix_into(out, note, off, 65, 115)
+        end
+    end
+
+    return sound.fade(out, 2, 80)
+end
+
+-- 6.0 s stereo 48 kHz studio showcase for 02-newsroom-theme.flac:
+-- Multi-voice filtered bass, alternating L/R stereo pulses (vivid VU meters!),
+-- warm harmony bed, and bright lead melody (rich 24-band spectrum activity!).
+func synth_theme_audio() -> sound.Clip:
+    let rate = 48000
+    let total = rate * 6
+    let out = sound.silence(rate, 2, total)
+
+    -- Filtered warm bassline (6 bars x 1.0s)
+    let bass_notes = ["C2", "G2", "A2", "F2", "G2", "C2"]
+    for i, bn in bass_notes:
+        let b = sound.saw(rate, rate, sound.hz(bn), 8800)
+            |> sound.low_pass(380)
+            |> sound.envelope(12, 90, 75, 70)
+        do mix_into(out, b, i * rate, 100, 100)
+    end
+
+    -- Alternating L/R rhythmic newsroom pulses (24 eighth-notes x 250 ms)
+    let pulse_notes = [
+        "G4", "C5", "G4", "E5", "D5", "G4", "B4", "D5",
+        "E5", "A4", "C5", "E5", "F5", "C5", "A4", "F5",
+        "D5", "G4", "B4", "G5", "E5", "C5", "G5", "C5"
+    ]
+    for i, pn in pulse_notes:
+        let freq = sound.hz(pn)
+        let hit = sound.overlay(
+            sound.sine(rate, 11000, freq, 8200),
+            sound.triangle(rate, 11000, freq * 2.0, 3200)
+        ) |> sound.envelope(5, 60, 40, 75)
+        if i % 2 == 0:
+            do mix_into(out, hit, i * 12000, 125, 45)
+        else:
+            do mix_into(out, hit, i * 12000, 45, 125)
+        end
+    end
+
+    -- High shimmer ticks every 500 ms so upper spectrum bands sparkle
+    let tick = sound.sine(rate, 3200, 5200, 3800) |> sound.fade(2, 45)
+    for i in 0 until 12:
+        if i % 2 == 0:
+            do mix_into(out, tick, i * 24000, 110, 55)
+        else:
+            do mix_into(out, tick, i * 24000, 55, 110)
+        end
+    end
+
+    -- Soaring broadcast melody lead (8 phrases x 750 ms)
+    let lead = ["G4", "C5", "D5", "E5", "G5", "E5", "D5", "C5"]
+    for i, ln in lead:
+        let f = sound.hz(ln)
+        let body = sound.overlay(
+            sound.sine(rate, 34000, f, 7600),
+            sound.saw(rate, 34000, f, 3200) |> sound.low_pass(2800)
+        ) |> sound.envelope(18, 120, 68, 140)
+        let pan_l = 80 + (i % 3) * 15
+        let pan_r = 120 - (i % 3) * 15
+        do mix_into(out, body, i * 36000, pan_l, pan_r)
+    end
+
+    return sound.fade(out, 10, 160)
+end
+
+-- Fast solid horizontal rectangle fill using row-copy (5x faster than pixel-loop paint)
+func fast_rect(c: canvas.Canvas, x: int, y: int, w: int, h: int, color: int):
+    let x0 = max(0, x)
+    let y0 = max(0, y)
+    let x1 = min(c.width, x + w)
+    let y1 = min(c.height, y + h)
+    if x1 <= x0 or y1 <= y0: return end
+    let span = x1 - x0
+    let first_off = (y0 * c.width + x0) * 4
+    let r = canvas.red(color)
+    let g = canvas.green(color)
+    let b = canvas.blue(color)
+    let a = canvas.alpha(color)
+    for dx in 0 until span:
+        let o = first_off + dx * 4
+        do buffer_set(c.pixels, o, r)
+        do buffer_set(c.pixels, o + 1, g)
+        do buffer_set(c.pixels, o + 2, b)
+        do buffer_set(c.pixels, o + 3, a)
+    end
+    let row_bytes = span * 4
+    for row in y0 + 1 until y1:
+        let dst_off = (row * c.width + x0) * 4
+        do buffer_copy(c.pixels, dst_off, c.pixels, first_off, row_bytes)
+    end
+end
+
+func lerp_ch(a: int, b: int, i: int, n: int) -> int = a + floor((b - a) * i / max(1, n))
+
+func fast_vgrad(c: canvas.Canvas, y0: int, y1: int, top_col: int, bot_col: int):
+    let h = y1 - y0
+    if h <= 0: return end
+    for i in 0 until h:
+        let col = canvas.rgb(
+            lerp_ch(canvas.red(top_col), canvas.red(bot_col), i, h),
+            lerp_ch(canvas.green(top_col), canvas.green(bot_col), i, h),
+            lerp_ch(canvas.blue(top_col), canvas.blue(bot_col), i, h)
+        )
+        do fast_rect(c, 0, y0 + i, c.width, 1, col)
+    end
+end
+
+func ring(c: canvas.Canvas, cx: int, cy: int, radius: int, color: int):
+    var x = radius
+    var y = 0
+    var err = 1 - radius
+    while x >= y:
+        do canvas.put(c, cx + x, cy + y, color)
+        do canvas.put(c, cx + y, cy + x, color)
+        do canvas.put(c, cx - y, cy + x, color)
+        do canvas.put(c, cx - x, cy + y, color)
+        do canvas.put(c, cx - x, cy - y, color)
+        do canvas.put(c, cx - y, cy - x, color)
+        do canvas.put(c, cx + y, cy - x, color)
+        do canvas.put(c, cx + x, cy - y, color)
+        y = y + 1
+        if err < 0:
+            err = err + 2 * y + 1
+        else:
+            x = x - 1
+            err = err + 2 * (y - x) + 1
+        end
+    end
+end
+
+-- 24-step clockwise unit circle starting from 12 o'clock (scaled by 1000).
+func sweep_dx(step: int) -> int:
+    let lut = [0, 259, 500, 707, 866, 966, 1000, 966, 866, 707, 500, 259,
+               0, -259, -500, -707, -866, -966, -1000, -966, -866, -707, -500, -259]
+    return get(lut, ((step % 24) + 24) % 24)
+end
+
+func sweep_dy(step: int) -> int:
+    let lut = [-1000, -966, -866, -707, -500, -259, 0, 259, 500, 707, 866, 966,
+               1000, 966, 866, 707, 500, 259, 0, -259, -500, -707, -866, -966]
+    return get(lut, ((step % 24) + 24) % 24)
+end
+
+func render_leader_bg(w: int, h: int) -> canvas.Canvas:
+    let c = canvas.new(w, h, canvas.rgb(15, 21, 32))
+    do fast_vgrad(c, 0, h, canvas.rgb(20, 28, 42), canvas.rgb(11, 16, 25))
+    let cx = floor(w / 2)
+    let cy = floor(h / 2)
+    -- Subtle technical broadcast grid & crosshairs
+    do fast_rect(c, 0, cy, w, 1, canvas.rgb(34, 48, 68))
+    do fast_rect(c, cx, 0, 1, h, canvas.rgb(34, 48, 68))
+    -- 10% safe-title corner ticks
+    let sx = 48
+    let sy = 27
+    let sw = w - 96
+    let sh = h - 54
+    let tick = canvas.rgb(58, 86, 114)
+    do fast_rect(c, sx, sy, 18, 2, tick)
+    do fast_rect(c, sx, sy, 2, 18, tick)
+    do fast_rect(c, sx + sw - 18, sy, 18, 2, tick)
+    do fast_rect(c, sx + sw - 2, sy, 2, 18, tick)
+    do fast_rect(c, sx, sy + sh - 2, 18, 2, tick)
+    do fast_rect(c, sx, sy + sh - 18, 2, 18, tick)
+    do fast_rect(c, sx + sw - 18, sy + sh - 2, 18, 2, tick)
+    do fast_rect(c, sx + sw - 2, sy + sh - 18, 2, 18, tick)
+
+    -- Concentric SMPTE target dial
+    do canvas.circle(c, cx, cy, 86, canvas.rgb(22, 32, 48))
+    do ring(c, cx, cy, 88, canvas.rgb(56, 218, 206))
+    do ring(c, cx, cy, 87, canvas.rgb(56, 218, 206))
+    do ring(c, cx, cy, 66, canvas.rgb(46, 76, 102))
+    -- 12 dial hour ticks
+    for k in 0 until 12:
+        let s = k * 2
+        let x0 = cx + floor(sweep_dx(s) * 76 / 1000)
+        let y0 = cy + floor(sweep_dy(s) * 76 / 1000)
+        let x1 = cx + floor(sweep_dx(s) * 86 / 1000)
+        let y1 = cy + floor(sweep_dy(s) * 86 / 1000)
+        do canvas.line(c, x0, y0, x1, y1, canvas.rgb(88, 134, 168))
+    end
+
+    -- Top-left TAE V leader badge + bottom technical spec (clear of 10% safe ticks)
+    do fast_rect(c, 12, 6, 70, 18, canvas.rgb(56, 218, 206))
+    do canvas.draw_text(c, "TAE V", 18, 8, 2, canvas.rgb(12, 18, 28))
+    do canvas.draw_text(c, "SMPTE COUNTDOWN LEADER", 92, 12, 1, canvas.rgb(176, 196, 218))
+    do canvas.draw_text(c, "480x270  24FPS  /  48KHZ STEREO PCM", 16, h - 18, 1, canvas.rgb(112, 136, 162))
+    return c
+end
+
+func render_harbor_bg(w: int, h: int) -> canvas.Canvas:
+    let c = canvas.new(w, h, canvas.rgb(8, 14, 28))
+    -- Deep night coastal dusk sky
+    do fast_vgrad(c, 0, 152, canvas.rgb(8, 15, 34), canvas.rgb(40, 44, 82))
+    do fast_vgrad(c, 152, 224, canvas.rgb(18, 34, 62), canvas.rgb(8, 14, 26))
+
+    -- Stars & soft moon
+    let stars = [(28, 26), (74, 18), (118, 42), (164, 22), (212, 34), (254, 18), (288, 48), (48, 62), (192, 58)]
+    for st in stars:
+        do canvas.put(c, st.0, st.1, canvas.rgb(218, 232, 255))
+        do canvas.put(c, st.0 + 1, st.1, canvas.rgb(142, 164, 204))
+    end
+    do canvas.circle(c, 252, 54, 16, canvas.rgb(244, 234, 198))
+    do canvas.circle(c, 258, 50, 14, canvas.rgb(18, 24, 49))
+
+    -- Distant coastal mountain ridge
+    let peaks = [122, 134, 118, 128, 114, 132, 120, 126, 138, 124, 130]
+    for i in 0 until 10:
+        for dx in 0 until 32:
+            let y = lerp_ch(get(peaks, i), get(peaks, i + 1), dx, 32)
+            do fast_rect(c, i * 32 + dx, y, 1, 152 - y, canvas.rgb(24, 32, 58))
+        end
+    end
+
+    -- Harbor skyline silhouettes & glowing amber/cyan building windows
+    for i in 0 until 24:
+        let bx = i * 13
+        let bh = 18 + (i * 29 + i * i * 7) % 34
+        do fast_rect(c, bx, 152 - bh, 12, bh, canvas.rgb(14, 20, 38))
+        for wy in 0 until 4:
+            if (i + wy) % 2 == 0 and bh > wy * 7 + 8:
+                var win_col = canvas.rgb(246, 204, 112)
+                if (i + wy) % 3 == 0: win_col = canvas.rgb(112, 226, 238) end
+                do fast_rect(c, bx + 3, 152 - bh + 5 + wy * 6, 5, 2, win_col)
+            end
+        end
+    end
+
+    -- Parabolic night suspension bridge spanning left-center harbor (x=0..308)
+    let steel = canvas.rgb(10, 15, 28)
+    let deck_lit = canvas.rgb(252, 212, 120)
+    for x in 0 until 308:
+        let dx = (x + 86) % 146 - 73
+        var cy = 134 - floor(dx * dx / 138)
+        if x > 206: cy = 94 + floor((x - 206) * (360 - x) / 280) end
+        do fast_rect(c, x, cy, 1, 2, steel)
+        if x % 8 == 0: do fast_rect(c, x, cy, 1, 146 - cy, steel) end
+    end
+    for tx in [64, 206]:
+        do fast_rect(c, tx - 5, 86, 4, 72, steel)
+        do fast_rect(c, tx + 2, 86, 4, 72, steel)
+        do fast_rect(c, tx - 4, 98, 9, 3, steel)
+        do fast_rect(c, tx - 4, 118, 9, 3, steel)
+        do fast_rect(c, tx - 8, 152, 17, 7, steel)
+    end
+    do fast_rect(c, 0, 144, 308, 6, steel)
+    for x in 0 until 38:
+        do fast_rect(c, x * 8 + 2, 144, 3, 2, deck_lit)
+    end
+
+    -- Doppler radar housing on right (cx=386, cy=112, r=70)
+    let rcx = 386
+    let rcy = 112
+    do canvas.circle(c, rcx, rcy, 74, canvas.rgb(20, 32, 46))
+    do canvas.circle(c, rcx, rcy, 70, canvas.rgb(7, 24, 22))
+    do ring(c, rcx, rcy, 70, canvas.rgb(46, 186, 152))
+    do ring(c, rcx, rcy, 48, canvas.rgb(24, 88, 72))
+    do ring(c, rcx, rcy, 24, canvas.rgb(24, 88, 72))
+    do fast_rect(c, rcx - 70, rcy, 140, 1, canvas.rgb(22, 72, 60))
+    do fast_rect(c, rcx, rcy - 70, 1, 140, canvas.rgb(22, 72, 60))
+    do canvas.draw_text(c, "DOPPLER  24KT E", 341, 192, 1, canvas.rgb(76, 224, 184))
+
+    -- Top-left station bug (sized cleanly for 58px scale-2 TAE V wordmark)
+    do fast_rect(c, 12, 10, 70, 20, canvas.rgb(56, 218, 206))
+    do canvas.draw_text(c, "TAE V", 18, 13, 2, canvas.rgb(10, 16, 24))
+    do fast_rect(c, 82, 10, 96, 20, canvas.rgb(16, 24, 38))
+    do canvas.draw_text(c, "COASTAL WATCH", 91, 17, 1, canvas.rgb(236, 244, 252))
+
+    -- Bottom broadcast lower-third banner shell (y=224..270)
+    do fast_rect(c, 0, 224, w, 2, canvas.rgb(56, 218, 206))
+    do fast_rect(c, 0, 226, w, 44, canvas.rgb(12, 18, 30))
+    do fast_rect(c, 0, 226, 68, 44, canvas.rgb(208, 36, 52))
+    do canvas.draw_text(c, "LIVE", 10, 241, 2, canvas.rgb(252, 254, 255))
+    return c
+end
+
+-- Draw text clipped to [clip_x0, clip_x1) for smooth horizontal ticker crawl.
+func draw_clipped_text(c: canvas.Canvas, s: string, x: int, y: int, scale: int, color: int, clip_x0: int, clip_x1: int):
+    let adv = 6 * scale
+    for i, ch in s:
+        let gx = x + i * adv
+        if gx + adv <= clip_x0: continue end
+        if gx >= clip_x1: break end
+        if gx >= clip_x0 and gx + 5 * scale <= clip_x1:
+            do canvas.draw_text(c, slice(s, i, i + 1), gx, y, scale, color)
+        end
+    end
+end
+
+func build_demo_avi(audio_clip: sound.Clip) -> string:
+    let w = 480
+    let h = 270
+    let writer = avi.new_writer(w, h, 24, 85, audio_clip)
+    let bg_lead = render_leader_bg(w, h)
+    let bg_harb = render_harbor_bg(w, h)
+    let frame = canvas.new(w, h, 0)
+    let fb_size = w * h * 4
+    let cx = 240
+    let cy = 135
+
+    -- Frames 0..71: SMPTE Broadcast Countdown Leader (3 -> 2 -> 1)
+    for f in 0 until 72:
+        do buffer_copy(frame.pixels, 0, bg_lead.pixels, 0, fb_size)
+        let digit = 3 - floor(f / 24)
+        let sub = f % 24
+        -- Trailing sweep fade lines
+        for trail in 1 until 5:
+            let ts = (sub - trail + 24) % 24
+            let tx = cx + floor(sweep_dx(ts) * 82 / 1000)
+            let ty = cy + floor(sweep_dy(ts) * 82 / 1000)
+            let col = canvas.rgb(24, 62 + (4 - trail) * 24, 72 + (4 - trail) * 26)
+            do canvas.line(frame, cx, cy, tx, ty, col)
+        end
+        -- Crisp main rotating sweep arm
+        let ax = cx + floor(sweep_dx(sub) * 84 / 1000)
+        let ay = cy + floor(sweep_dy(sub) * 84 / 1000)
+        do canvas.line(frame, cx, cy, ax, ay, canvas.rgb(56, 218, 206))
+        do canvas.line(frame, cx + 1, cy, ax + 1, ay, canvas.rgb(164, 248, 242))
+        do canvas.circle(frame, ax, ay, 4, canvas.rgb(252, 224, 96))
+
+        -- Sync pop flash on frame 0, 24, 48 (+1 frame persistence)
+        if sub <= 1:
+            do ring(frame, cx, cy, 92, canvas.rgb(252, 212, 72))
+            do fast_rect(frame, 358, 6, 110, 18, canvas.rgb(248, 192, 48))
+            do canvas.draw_text(frame, "1KHZ SYNC POP", 374, 12, 1, canvas.rgb(16, 20, 28))
+        else:
+            do fast_rect(frame, 384, 6, 84, 18, canvas.rgb(20, 30, 46))
+            let tc = taev_types.format_timecode(taev_types.frame_target_ms(f, 24, 1, 6000), 24, 1)
+            do canvas.draw_text(frame, tc, 402, 12, 1, canvas.rgb(184, 226, 232))
+        end
+
+        -- Bold centered countdown numeral
+        let dtxt = show(digit)
+        do canvas.draw_text(frame, dtxt, cx - 23, cy - 33, 10, canvas.rgb(10, 14, 22))
+        do canvas.draw_text(frame, dtxt, cx - 25, cy - 35, 10, canvas.rgb(244, 250, 255))
+
+        -- Frame progress bar at bottom right
+        do fast_rect(frame, 340, h - 18, 124, 8, canvas.rgb(24, 34, 50))
+        do fast_rect(frame, 340, h - 18, floor((f + 1) * 124 / 72), 8, canvas.rgb(56, 218, 206))
+        do avi.add_frame(writer, frame)
+    end
+
+    -- Frames 72..143: Night Coastal Bridge & Doppler Storm Radar Sweep
+    let ticker = "   TAE V SOVEREIGN BROADCAST ENGINE   ///   COASTAL HARBOR BRIDGE CLEAR   ///   DOPPLER STORM CELL TRACKING EAST AT 24 KT   ///   48KHZ STEREO PCM SYNCED   "
+    let rcx = 386
+    let rcy = 112
+    for f in 72 until 144:
+        do buffer_copy(frame.pixels, 0, bg_harb.pixels, 0, fb_size)
+        let t = f - 72
+
+        -- Pulsing red aircraft warning beacons on suspension bridge spires
+        let pulse_r = 2 + floor((t % 12) / 4)
+        var beacon_col = canvas.rgb(236, 48, 64)
+        if t % 12 >= 6: beacon_col = canvas.rgb(142, 26, 38) end
+        do canvas.circle(frame, 64, 82, pulse_r, beacon_col)
+        do canvas.circle(frame, 206, 82, pulse_r, beacon_col)
+
+        -- Shimmering harbor water ripples
+        for r_idx in 0 until 10:
+            let rx = (r_idx * 31 + t * 2) % 280 + 8
+            let ry = 160 + r_idx * 6
+            let rw = 14 + (r_idx * 7) % 18
+            do fast_rect(frame, rx, ry, rw, 2, canvas.rgb(42, 68, 106))
+        end
+        -- Warm shimmering bridge light reflections on water
+        for lx in [64, 136, 206, 252]:
+            let shift = (t + lx) % 6 - 3
+            do fast_rect(frame, lx - 8 + shift, 166, 16, 2, canvas.rgb(186, 148, 86))
+            do fast_rect(frame, lx - 5 - shift, 178, 10, 2, canvas.rgb(122, 98, 64))
+        end
+
+        -- Drifting Doppler storm cells inside radar scope
+        let sx = rcx - 24 + floor(t / 3)
+        let sy = rcy - 10 + floor(t / 6) - 6
+        do canvas.circle(frame, sx, sy, 22, canvas.rgb(22, 128, 82))
+        do canvas.circle(frame, sx + 4, sy - 2, 13, canvas.rgb(222, 174, 38))
+        do canvas.circle(frame, sx + 6, sy - 3, 6, canvas.rgb(232, 62, 54))
+        do canvas.circle(frame, sx - 16, sy + 18, 11, canvas.rgb(22, 138, 92))
+
+        -- Rotating Doppler radar sweep arm with echo trail
+        let step = (t * 2) % 24
+        for trail in 1 until 5:
+            let ts = (step - trail + 24) % 24
+            let tx = rcx + floor(sweep_dx(ts) * 68 / 1000)
+            let ty = rcy + floor(sweep_dy(ts) * 68 / 1000)
+            do canvas.line(frame, rcx, rcy, tx, ty, canvas.rgb(18, 86 + (4 - trail) * 28, 66 + (4 - trail) * 18))
+        end
+        let rx = rcx + floor(sweep_dx(step) * 68 / 1000)
+        let ry = rcy + floor(sweep_dy(step) * 68 / 1000)
+        do canvas.line(frame, rcx, rcy, rx, ry, canvas.rgb(112, 255, 192))
+
+        -- Top-right live timecode slate (frame-exact)
+        do fast_rect(frame, 182, 10, 74, 20, canvas.rgb(12, 18, 30))
+        let tc = taev_types.format_timecode(taev_types.frame_target_ms(f, 24, 1, 6000), 24, 1)
+        do canvas.draw_text(frame, tc, 194, 17, 1, canvas.rgb(246, 204, 68))
+
+        -- Smoothly crawling lower-third live banner
+        let scroll_x = 468 - t * 9
+        do draw_clipped_text(frame, ticker, scroll_x, 241, 2, canvas.rgb(238, 246, 254), 74, 474)
+        do avi.add_frame(writer, frame)
+    end
+
+    return avi.finish(writer)
+end
+
+-- 640x360 SMPTE-inspired broadcast color bars + TAE V station calibration slate
+func render_studio_slate() -> canvas.Canvas:
+    let w = 640
+    let h = 360
+    let c = canvas.new(w, h, canvas.rgb(14, 18, 26))
+
+    -- Top 64% SMPTE 75% color bars (7 columns)
+    let top_h = 232
+    let cols = [
+        canvas.rgb(191, 191, 191),
+        canvas.rgb(191, 191, 0),
+        canvas.rgb(0, 191, 191),
+        canvas.rgb(0, 191, 0),
+        canvas.rgb(191, 0, 191),
+        canvas.rgb(191, 0, 0),
+        canvas.rgb(0, 0, 191)
+    ]
+    for i, col in cols:
+        let x0 = floor(i * w / 7)
+        let x1 = floor((i + 1) * w / 7)
+        do fast_rect(c, x0, 0, x1 - x0, top_h, col)
+    end
+
+    -- Middle 9% castellations strip
+    let mid_y = top_h
+    let mid_h = 30
+    let cast = [
+        canvas.rgb(0, 0, 191),
+        canvas.rgb(19, 19, 19),
+        canvas.rgb(191, 0, 191),
+        canvas.rgb(19, 19, 19),
+        canvas.rgb(0, 191, 191),
+        canvas.rgb(19, 19, 19),
+        canvas.rgb(191, 191, 191)
+    ]
+    for i, col in cast:
+        let x0 = floor(i * w / 7)
+        let x1 = floor((i + 1) * w / 7)
+        do fast_rect(c, x0, mid_y, x1 - x0, mid_h, col)
+    end
+
+    -- Bottom PLUGE & luminance reference strip
+    let bot_y = mid_y + mid_h
+    let bot_h = h - bot_y
+    do fast_rect(c, 0, bot_y, 114, bot_h, canvas.rgb(0, 33, 76))
+    do fast_rect(c, 114, bot_y, 114, bot_h, canvas.rgb(245, 245, 245))
+    do fast_rect(c, 228, bot_y, 114, bot_h, canvas.rgb(50, 0, 106))
+    do fast_rect(c, 342, bot_y, 114, bot_h, canvas.rgb(19, 19, 19))
+    do fast_rect(c, 456, bot_y, 30, bot_h, canvas.rgb(9, 9, 9))
+    do fast_rect(c, 486, bot_y, 30, bot_h, canvas.rgb(19, 19, 19))
+    do fast_rect(c, 516, bot_y, 30, bot_h, canvas.rgb(29, 29, 29))
+    do fast_rect(c, 546, bot_y, 94, bot_h, canvas.rgb(19, 19, 19))
+
+    -- Center dark obsidian station ID calibration card
+    let cx0 = 112
+    let cy0 = 64
+    let cw = 416
+    let ch = 196
+    do fast_rect(c, cx0 - 2, cy0 - 2, cw + 4, ch + 4, canvas.rgb(56, 218, 206))
+    do fast_rect(c, cx0, cy0, cw, ch, canvas.rgb(14, 20, 31))
+    do fast_rect(c, cx0, cy0, cw, 6, canvas.rgb(56, 218, 206))
+
+    -- Signal mark + TAE V bold wordmark
+    for b in 0 until 3:
+        do fast_rect(c, cx0 + 26 + b * 10, cy0 + 46 - b * 7, 6, 18 + b * 7, canvas.rgb(56, 218, 206))
+    end
+    do canvas.draw_text(c, "TAE V", cx0 + 68, cy0 + 28, 5, canvas.rgb(244, 250, 255))
+    do fast_rect(c, cx0 + 24, cy0 + 82, cw - 48, 2, canvas.rgb(38, 52, 72))
+    do canvas.draw_text(c, "SOVEREIGN BROADCAST MEDIA PLAYER", cx0 + 24, cy0 + 96, 2, canvas.rgb(56, 218, 206))
+    do canvas.draw_text(c, "STATION CALIBRATION SLATE  /  640x360", cx0 + 24, cy0 + 128, 1, canvas.rgb(198, 214, 232))
+    do canvas.draw_text(c, "16:9 REC.709  /  48KHZ STEREO  /  PURE WALKER", cx0 + 24, cy0 + 148, 1, canvas.rgb(138, 158, 182))
+    do fast_rect(c, cx0 + 24, cy0 + 168, 118, 16, canvas.rgb(246, 186, 46))
+    do canvas.draw_text(c, "SAFE-TITLE 10% OK", cx0 + 32, cy0 + 172, 1, canvas.rgb(14, 20, 30))
+
+    -- 10% safe-title green corner ticks
+    let g = canvas.rgb(92, 244, 146)
+    do fast_rect(c, 64, 36, 22, 2, g)
+    do fast_rect(c, 64, 36, 2, 22, g)
+    do fast_rect(c, 554, 36, 22, 2, g)
+    do fast_rect(c, 574, 36, 2, 22, g)
+    do fast_rect(c, 64, 322, 22, 2, g)
+    do fast_rect(c, 64, 302, 2, 22, g)
+    do fast_rect(c, 554, 322, 22, 2, g)
+    do fast_rect(c, 574, 302, 2, 22, g)
+    return c
+end
+
+func generate_demo_reel(dir: string) -> (bool, array(string), string):
+    do files.make_folder(dir)
+    var prefix = dir
+    if not text.ends(prefix, "/"): prefix = concat(prefix, "/") end
+    let p_avi = concat(prefix, "01-taev-broadcast-reel.avi")
+    let p_flac = concat(prefix, "02-newsroom-theme.flac")
+    let p_jpg = concat(prefix, "03-studio-slate.jpg")
+
+    let reel_audio = synth_reel_audio()
+    let avi_bytes = build_demo_avi(reel_audio)
+    let w1 = files.try_save(p_avi, avi_bytes)
+    if w1 != "": return (false, new_array(string), w1) end
+
+    let theme_audio = synth_theme_audio()
+    let w2 = flac.try_save(p_flac, theme_audio, "TAE V Broadcast Theme", "Herbert Studio")
+    if w2 != "": return (false, new_array(string), w2) end
+
+    let slate = render_studio_slate()
+    let w3 = jpeg.try_save(p_jpg, slate, 90)
+    if w3 != "": return (false, new_array(string), w3) end
+
+    return (true, [p_avi, p_flac, p_jpg], "")
+end
+
+-- Build the 3-item sovereign showcase in memory (zero temp files left on disk!).
+func load_demo_playlist() -> array(MediaItem):
+    let items = new_array(MediaItem)
+
+    let reel_audio = synth_reel_audio()
+    let avi_bytes = build_demo_avi(reel_audio)
+    let v = avi.from_bytes(avi_bytes)
+    let ok_v, item_v, why_v = make_avi_item("01-taev-broadcast-reel.avi", "TAE V Broadcast Reel", v)
+    check ok_v else linux.fail(concat("demo reel AVI error: ", why_v))
+    do add(items, item_v)
+
+    let theme_audio = synth_theme_audio()
+    let flac_bytes = flac.encode(theme_audio, "TAE V Broadcast Theme", "Herbert Studio")
+    let ok_f, clip_f, meta_f = flac.decode(flac_bytes)
+    check ok_f and meta_f.ok else linux.fail(concat("demo reel FLAC error: ", meta_f.why))
+    do add(items, make_flac_item("02-newsroom-theme.flac", clip_f, meta_f, false, canvas.new(1, 1, 0)))
+
+    let slate = render_studio_slate()
+    let jpg_bytes = jpeg.encode(slate, 90)
+    let ok_j, pic_j, why_j = jpeg.decode(jpg_bytes)
+    check ok_j else linux.fail(concat("demo reel JPEG error: ", why_j))
+    do add(items, make_still_item("03-studio-slate.jpg", StillJpeg, "TAE V Studio Calibration Slate", pic_j))
+
+    return items
+end

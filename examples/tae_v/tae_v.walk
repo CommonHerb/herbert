@@ -1,0 +1,150 @@
+-- TAE V — Sovereign Desktop & CLI Audio/Video Media Player.
+-- Entry point supporting:
+--   tae-v --help / -h
+--   tae-v info FILE...
+--   tae-v frame FILE --at SEC --png OUT.png
+--   tae-v demo-reel DIR
+--   tae-v [--no-audio] [--paused] [--png PROOF.png] [--size WxH] [--at SEC] [--track N] [FILE_OR_DIR...]
+use avi, canvas, files, linux, png, program, text
+use taev_types, taev_media, taev_ui
+use MediaItem from taev_media
+
+func cmd_info(paths: array(string)):
+    check count(paths) >= 1 else program.usage("info FILE...")
+    let ok, items, why = taev_media.load_playlist(paths)
+    check ok else linux.fail(why)
+    for i, item in items:
+        if i > 0: do print("") end
+        do write(taev_media.format_info_block(item))
+    end
+end
+
+func cmd_frame(args: program.Options):
+    check count(args.rest) == 2 else program.usage("frame FILE --at SEC --png OUT.png")
+    let in_path = get(args.rest, 1)
+    let out_path = program.option(args, "--png", "")
+    let at_raw = program.option(args, "--at", "0")
+    check out_path != "" else program.usage("frame FILE --at SEC --png OUT.png")
+    check out_path != in_path else linux.fail("refusing to overwrite the input media file with --png")
+    let ok_at, at_ms = taev_types.parse_seconds_ms(at_raw)
+    check ok_at else linux.fail(concat("invalid --at timestamp: ", text.quoted(at_raw)))
+    let ok, item, why = taev_media.load_item(in_path)
+    check ok else linux.fail(why)
+
+    var pic = item.still
+    if item.has_video:
+        let clamped = taev_types.clamp_ms(at_ms, item.duration_ms)
+        let fidx = avi.frame_at_ms(item.video, clamped)
+        let fok, frame_c, fwhy = avi.get_frame(item.video, fidx)
+        check fok else linux.fail(concat(in_path, ": ", fwhy))
+        pic = frame_c
+    elif taev_types.is_audio_only(item.kind):
+        let clamped = taev_types.clamp_ms(at_ms, item.duration_ms)
+        pic = taev_ui.render_audio_card(item, clamped)
+    end
+    do png.save(out_path, pic)
+    do print("Wrote ", linux.one_line(out_path), " (", pic.width, "x", pic.height, ")")
+end
+
+func cmd_demo_reel(args: program.Options):
+    check count(args.rest) == 2 else program.usage("demo-reel DIR")
+    let dir = get(args.rest, 1)
+    check dir != "" else linux.fail("give a directory path for demo-reel")
+    let ok, paths, why = taev_media.generate_demo_reel(dir)
+    check ok else linux.fail(why)
+    for p in paths:
+        do print("Wrote ", linux.one_line(p))
+    end
+end
+
+func cmd_play(args: program.Options, targets: array(string)):
+    let size_raw = program.option(args, "--size", "1040x660")
+    let ok_sz, w, h = taev_types.parse_size(size_raw)
+    check ok_sz and w >= taev_ui.min_w and h >= taev_ui.min_h and w <= taev_ui.max_w and h <= taev_ui.max_h else linux.fail(
+        concat("--size must be ", taev_ui.min_w, "x", taev_ui.min_h, " to ", taev_ui.max_w, "x", taev_ui.max_h))
+
+    var at_ms = 0
+    if program.given(args, "--at"):
+        let ok_at, parsed = taev_types.parse_seconds_ms(program.option(args, "--at", "0"))
+        check ok_at else linux.fail("invalid --at timestamp")
+        at_ms = parsed
+    end
+
+    var items = new_array(MediaItem)
+    if count(targets) == 0:
+        items = taev_media.load_demo_playlist()
+    else:
+        let ok, loaded, why = taev_media.load_playlist(targets)
+        check ok else linux.fail(why)
+        items = loaded
+    end
+    check count(items) > 0 else linux.fail("playlist is empty")
+
+    let track_one = program.option_whole(args, "--track", 1, 1, count(items))
+    let start_idx = track_one - 1
+    let no_audio = program.given(args, "--no-audio")
+    let start_paused = program.given(args, "--paused")
+    let offscreen = program.given(args, "--png")
+
+    let player = taev_ui.start_player(items, start_idx, no_audio or offscreen, start_paused, not offscreen)
+    if at_ms > 0:
+        do taev_ui.seek_to(player, at_ms)
+    end
+
+    if offscreen:
+        let out_path = program.option(args, "--png", "")
+        check out_path != "" else linux.fail("give a nonempty path after --png")
+        let proof = taev_ui.render_screen(player, w, h)
+        do png.save(out_path, proof)
+        do print("Wrote ", linux.one_line(out_path), " (", w, "x", h, ")")
+        return
+    end
+    do taev_ui.run_desktop(player, w, h)
+end
+
+func main():
+    let args = program.options([
+        "TAE V  /  Sovereign Desktop & CLI Audio/Video Media Player",
+        "",
+        "  tae-v [--no-audio] [--paused] [--png PROOF.png] [--size SIZE] [--at SEC] [--track N] [FILE_OR_DIR...]",
+        "  tae-v info FILE...",
+        "  tae-v frame FILE --at SEC --png OUT.png",
+        "  tae-v demo-reel DIR",
+        "",
+        "  --no-audio     drive playback from monotonic wall-clock instead of audio server",
+        "  --paused       open paused on the first frame / starting position",
+        "  --png PATH     write an offscreen UI proof (player) or extracted frame (frame)",
+        "  --at SEC       timestamp in seconds or MM:SS.ms (frame or initial seek)",
+        "  --size SIZE    window or offscreen proof WIDTHxHEIGHT (default 1040x660)",
+        "  --track N      one-based playlist item to open first (default 1)",
+        "  --help         show this page",
+        "",
+        "Controls: Space Play/Pause, Left/Right Seek, ,/. Frame step, I/O/L/X Loop,",
+        "Up/Down Vol, M Mute, N/P Track, 1-9 Select, G/Tab Queue, S Snap PNG, Q/Esc Quit."
+    ])
+
+    let n = count(args.rest)
+    let first = get(args.rest, 0, "")
+    if n >= 1 and first == "info":
+        for opt in ["--no-audio", "--paused", "--png", "--at", "--size", "--track"]:
+            check not program.given(args, opt) else linux.fail(concat(opt, " does not apply to info"))
+        end
+        do cmd_info(slice(args.rest, 1, n))
+        return
+    end
+    if n >= 1 and first == "frame":
+        for opt in ["--no-audio", "--paused", "--size", "--track"]:
+            check not program.given(args, opt) else linux.fail(concat(opt, " does not apply to frame"))
+        end
+        do cmd_frame(args)
+        return
+    end
+    if n >= 1 and first == "demo-reel":
+        for opt in ["--no-audio", "--paused", "--png", "--at", "--size", "--track"]:
+            check not program.given(args, opt) else linux.fail(concat(opt, " does not apply to demo-reel"))
+        end
+        do cmd_demo_reel(args)
+        return
+    end
+    do cmd_play(args, args.rest)
+end

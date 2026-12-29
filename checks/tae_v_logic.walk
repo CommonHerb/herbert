@@ -1,0 +1,110 @@
+-- Pure-Walker unit test for TAE V transport math, loop logic, media sniffing,
+-- and Player input/state dispatch without needing an X11 display.
+use taev_types, taev_media, taev_ui
+use VideoAvi, AudioMp3, AudioFlac, AudioWav, StillPng, StillJpeg from taev_types
+use Playing, Paused, Ended from taev_types
+use TogglePlay, SeekBy, SeekTo, StepFrame, SetIn, SetOut, ClearLoop, ToggleLoop from taev_types
+use VolumeBy, ToggleMute, NextItem, PrevItem, SelectItem, SaveFrame, ToggleQueue, Quit from taev_types
+use Do, Idle from taev_types
+
+func main():
+    -- 1. Seek & volume clamping
+    check taev_types.clamp_ms(-50, 6000) == 0 else stop("clamp_ms low")
+    check taev_types.clamp_ms(7500, 6000) == 6000 else stop("clamp_ms high")
+    check taev_types.seek_clamped(2000, -5000, 6000) == 0 else stop("seek low")
+    check taev_types.seek_clamped(2000, 5000, 6000) == 6000 else stop("seek high")
+    check taev_types.clamp_volume(-10) == 0 and taev_types.clamp_volume(200) == 150 else stop("vol clamp")
+
+    -- 2. Exact bijective frame-step math across 24fps, 30fps, and 29.97fps (30000/1001)
+    for f in 0 until 144:
+        let ms = taev_types.frame_target_ms(f, 24, 1, 6000)
+        check taev_types.frame_index_at(ms, 24, 1, 144) == f else stop("24fps bijection")
+    end
+    for f in 0 until 90:
+        let ms = taev_types.frame_target_ms(f, 30000, 1001, 4000)
+        check taev_types.frame_index_at(ms, 30000, 1001, 90) == f else stop("29.97fps bijection")
+    end
+    let step1 = taev_types.step_frame_ms(0, 1, 24, 1, 144, 6000)
+    let step2 = taev_types.step_frame_ms(step1, 1, 24, 1, 144, 6000)
+    let step_back = taev_types.step_frame_ms(step2, -1, 24, 1, 144, 6000)
+    check taev_types.frame_index_at(step1, 24, 1, 144) == 1 else stop("step 1")
+    check taev_types.frame_index_at(step2, 24, 1, 144) == 2 else stop("step 2")
+    check step_back == step1 else stop("step back")
+    check taev_types.step_frame_ms(1000, 1, 0, 1, 0, 6000) == 1100 else stop("audio step")
+
+    -- 3. In/Out loop clamping, wrap, and end detection
+    var tr = taev_types.new_transport(6000, 24, 1, 144, 100, false, false)
+    tr = taev_types.Transport(Playing, 1200, 6000, 24, 1, 144, false, -1, -1, 100, false)
+    tr = taev_types.apply_set_in(tr)
+    check tr.loop_in_ms == 1200 and not tr.loop_on else stop("set in")
+    tr = taev_types.Transport(Playing, 3600, 6000, 24, 1, 144, tr.loop_on, tr.loop_in_ms, tr.loop_out_ms, 100, false)
+    tr = taev_types.apply_set_out(tr)
+    check tr.loop_in_ms == 1200 and tr.loop_out_ms == 3600 and tr.loop_on else stop("set out auto-loop")
+    let adv_mid = taev_types.advance_position(tr, 2400)
+    check adv_mid == (2400, false, false) else stop("adv mid")
+    let adv_wrap = taev_types.advance_position(tr, 3650)
+    check adv_wrap == (1200, true, false) else stop("adv wrap")
+    tr = taev_types.apply_clear_loop(tr)
+    check not tr.loop_on and tr.loop_in_ms == -1 and tr.loop_out_ms == -1 else stop("clear loop")
+    let adv_end = taev_types.advance_position(tr, 6200)
+    check adv_end == (6000, false, true) else stop("adv end")
+
+    -- 4. Timecode & timestamp parsing
+    check taev_types.format_timecode(0, 24, 1) == "00:00.00" else stop("tc 0")
+    check taev_types.format_timecode(2500, 24, 1) == "00:02.12" else stop("tc 24fps")
+    check taev_types.format_timecode(2120, 0, 1) == "00:02.12" else stop("tc audio")
+    check taev_types.format_timecode(3661000, 24, 1) == "01:01:01" else stop("tc hour")
+    check taev_types.format_hms(3661000) == "01:01:01" else stop("hms")
+    check taev_types.format_short_dur(6000) == "00:06" else stop("short dur")
+    check taev_types.parse_seconds_ms("4.2") == (true, 4200) else stop("parse 4.2")
+    check taev_types.parse_seconds_ms("01:02.5") == (true, 62500) else stop("parse mm:ss.ms")
+    check taev_types.parse_seconds_ms("01:02:03.5") == (true, 3723500) else stop("parse hh:mm:ss.ms")
+    check not taev_types.parse_seconds_ms("-1").0 and not taev_types.parse_seconds_ms("abc").0 else stop("bad sec")
+
+    -- 5. Playlist navigation & media sniffers
+    check taev_types.next_index(2, 3) == 0 and taev_types.prev_index(0, 3) == 2 else stop("nav wrap")
+    check taev_types.sniff_extension("clip.AVI") == (true, VideoAvi) else stop("ext avi")
+    check taev_types.sniff_extension("song.flac") == (true, AudioFlac) else stop("ext flac")
+    check taev_types.sniff_extension("track.mp3") == (true, AudioMp3) else stop("ext mp3")
+    check taev_types.sniff_extension("tone.wav") == (true, AudioWav) else stop("ext wav")
+    check taev_types.sniff_extension("card.jpeg") == (true, StillJpeg) else stop("ext jpeg")
+    check taev_types.sniff_extension("frame.png") == (true, StillPng) else stop("ext png")
+    check not taev_types.sniff_extension("notes.txt").0 else stop("ext txt")
+    check taev_types.detect_media("renamed.bin", "RIFF1234AVI ") == (true, VideoAvi) else stop("magic avi")
+    check taev_types.detect_media("renamed.bin", "fLaCxxxx") == (true, AudioFlac) else stop("magic flac")
+    check taev_types.detect_media("renamed.bin", "ID3\x03\x00") == (true, AudioMp3) else stop("magic mp3")
+    check taev_types.detect_media("renamed.bin", "\x89PNG\x0d\n\x1a\n") == (true, StillPng) else stop("magic png")
+    check taev_types.detect_media("renamed.bin", "\xff\xd8\xff\xe0") == (true, StillJpeg) else stop("magic jpg")
+
+    -- 6. Player state transitions, keyboard/click mapping, and snapshot save
+    let items = taev_media.load_demo_playlist()
+    check count(items) == 3 else stop("demo count")
+    let p = taev_ui.start_player(items, 0, true, false, false)
+    check p.transport.state == Playing else stop("start playing")
+    do taev_ui.apply_action(p, TogglePlay, false)
+    check p.transport.state == Paused else stop("pause")
+    do taev_ui.apply_action(p, StepFrame(1), false)
+    check p.cached_frame_idx == 1 else stop("step frame 1")
+    do taev_ui.apply_action(p, SetIn, false)
+    do taev_ui.apply_action(p, SeekTo(3000), false)
+    do taev_ui.apply_action(p, SetOut, false)
+    check p.transport.loop_on and p.transport.loop_in_ms > 0 and p.transport.loop_out_ms == 3000 else stop("player loop")
+    do taev_ui.apply_action(p, VolumeBy(25), false)
+    check p.transport.volume_pct == 125 else stop("vol up")
+    do taev_ui.apply_action(p, ToggleMute, false)
+    check p.transport.muted else stop("mute")
+    do taev_ui.apply_action(p, NextItem, false)
+    check p.track_idx == 1 else stop("next track")
+    let lay = taev_ui.compute_layout(p, 1040, 660)
+    let click_act = taev_ui.map_click(p, lay, lay.qbtn_x + 10, 20)
+    check click_act == Do(ToggleQueue) else stop("click queue btn")
+    do taev_ui.apply_action(p, ToggleQueue, false)
+    check not p.queue_open else stop("toggle queue")
+    do taev_ui.apply_action(p, PrevItem, false)
+    check p.track_idx == 0 else stop("prev track")
+    do taev_ui.apply_action(p, SaveFrame, false)
+    check p.last_snap_path == "taev-snap-01.png" else stop("save snap")
+    do taev_ui.apply_action(p, Quit, false)
+    check p.quitting else stop("quit")
+    do print("TAE V logic OK")
+end

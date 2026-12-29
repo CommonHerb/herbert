@@ -1,0 +1,1437 @@
+-- TAE V Desktop Cinema/Broadcast UI, Live 60 fps Audio Console (Stereo Waveform,
+-- 24-Band Spectrum Analyzer, Dual L/R Peak+RMS VU Meters), and A/V Sync Engine.
+use audio, avi, canvas, files, linux, png, sound, text, x11
+use taev_types, taev_media
+use MediaKind, VideoAvi, AudioMp3, AudioFlac, AudioWav, StillPng, StillJpeg from taev_types
+use PlayState, Playing, Paused, Ended from taev_types
+use Action, TogglePlay, SeekBy, SeekTo, StepFrame, SetIn, SetOut, ClearLoop, ToggleLoop from taev_types
+use VolumeBy, ToggleMute, NextItem, PrevItem, SelectItem, SaveFrame, ToggleQueue, Quit from taev_types
+use Input, Do, Idle, Transport from taev_types
+use MediaItem from taev_media
+
+constant default_w = 1040
+constant default_h = 660
+constant min_w = 720
+constant min_h = 460
+constant max_w = 3440
+constant max_h = 1440
+
+record UiLayout:
+    w: int
+    h: int
+    top_h: int
+    bot_h: int
+    show_rail: bool
+    rail_x: int
+    rail_y: int
+    rail_w: int
+    rail_h: int
+    rail_row_h: int
+    rail_vis: int
+    rail_first: int
+    stage_x: int
+    stage_y: int
+    stage_w: int
+    stage_h: int
+    scrub_x: int
+    scrub_y: int
+    scrub_w: int
+    scrub_h: int
+    btn_y: int
+    btn_h: int
+    prev_x: int
+    play_x: int
+    play_w: int
+    next_x: int
+    loop_x: int
+    mute_x: int
+    vol_x: int
+    vol_y: int
+    vol_w: int
+    vol_h: int
+    qbtn_x: int
+    sbtn_x: int
+end
+
+record Player:
+    items: array(MediaItem)
+    track_idx: int
+    transport: Transport
+    no_audio: bool
+    queue_open: bool
+    queue_user_toggled: bool
+    stream: audio.Stream
+    seek_base_ms: int
+    pcm_offset: int
+    wall_base_ms: int
+    wall_anchor_ms: int
+    clock_buf: buffer
+    frame_buf: canvas.Canvas
+    cached_frame_idx: int
+    last_snap_path: string
+    status: string
+    status_until_ms: int
+    dragging_scrub: bool
+    dragging_vol: bool
+    pointer_x: int
+    pointer_y: int
+    dirty: bool
+    quitting: bool
+end
+
+-- Palette helpers (dark broadcast control-room cinema aesthetic)
+func col_bg() -> int = canvas.rgb(10, 14, 21)
+func col_chrome() -> int = canvas.rgb(18, 24, 35)
+func col_panel() -> int = canvas.rgb(14, 19, 29)
+func col_stage() -> int = canvas.rgb(7, 10, 15)
+func col_border() -> int = canvas.rgb(40, 52, 70)
+func col_accent() -> int = canvas.rgb(56, 218, 206)
+func col_gold() -> int = canvas.rgb(248, 196, 54)
+func col_red() -> int = canvas.rgb(228, 56, 72)
+func col_green() -> int = canvas.rgb(46, 214, 118)
+func col_ink() -> int = canvas.rgb(240, 246, 252)
+func col_muted() -> int = canvas.rgb(148, 168, 192)
+func col_dim() -> int = canvas.rgb(92, 110, 134)
+
+func badge_color(k: MediaKind) -> int = match k:
+    VideoAvi => canvas.rgb(214, 58, 72)
+    AudioMp3 => canvas.rgb(142, 82, 214)
+    AudioFlac => canvas.rgb(32, 168, 166)
+    AudioWav => canvas.rgb(48, 116, 204)
+    StillPng => canvas.rgb(204, 138, 32)
+    StillJpeg => canvas.rgb(204, 138, 32)
+end
+
+func closed_stream() -> audio.Stream =
+    audio.open("TAE V", "", 0, 0)
+
+func fast_rect(c: canvas.Canvas, x: int, y: int, w: int, h: int, color: int):
+    do taev_media.fast_rect(c, x, y, w, h, color)
+end
+
+func current_item(p: Player) -> MediaItem =
+    get(p.items, taev_types.clamp_index(p.track_idx, count(p.items)))
+
+func now_ms(p: Player) -> int = linux.clock_ms(p.clock_buf)
+
+func set_status(p_in: Player, msg: string, hold_ms: int):
+    var p = p_in
+    p.status = taev_types.ascii_clean(msg)
+    p.status_until_ms = now_ms(p) + hold_ms
+    p.dirty = true
+end
+
+func decode_current_frame(p_in: Player):
+    var p = p_in
+    let item = current_item(p)
+    if not item.has_video or item.frame_count <= 0:
+        return
+    end
+    let idx = avi.frame_at_ms(item.video, p.transport.cur_ms)
+    if idx == p.cached_frame_idx and p.frame_buf.width == item.width and p.frame_buf.height == item.height:
+        return
+    end
+    if p.frame_buf.width != item.width or p.frame_buf.height != item.height:
+        p.frame_buf = canvas.new(item.width, item.height, 0)
+    end
+    let ok, _ = avi.decode_frame(item.video, idx, p.frame_buf)
+    if ok:
+        p.cached_frame_idx = idx
+    end
+end
+
+func close_audio(p_in: Player):
+    var p = p_in
+    if p.stream.open:
+        do audio.close(p.stream)
+    end
+end
+
+func open_audio_for_current(p_in: Player):
+    var p = p_in
+    do close_audio(p)
+    let item = current_item(p)
+    if p.no_audio or not item.has_audio or item.audio_clip.frames <= 0:
+        return
+    end
+    let st = audio.open("TAE V", item.title, item.audio_clip.rate, item.audio_clip.channels)
+    p.stream = st
+    if p.stream.open:
+        do audio.set_volume(p.stream, p.transport.volume_pct)
+        do audio.set_muted(p.stream, p.transport.muted)
+        let is_paused = match p.transport.state:
+            Playing => false
+            Paused => true
+            Ended => true
+        end
+        if is_paused:
+            do audio.set_paused(p.stream, true)
+        else:
+            p.pcm_offset = audio.pump(p.stream, item.pcm_bytes, p.pcm_offset)
+        end
+    end
+end
+
+func load_track(p_in: Player, idx: int, start_paused: bool, open_stream: bool):
+    var p = p_in
+    do close_audio(p)
+    let clamped = taev_types.clamp_index(idx, count(p.items))
+    p.track_idx = clamped
+    let item = get(p.items, clamped)
+    let vol = p.transport.volume_pct
+    let muted = p.transport.muted
+    let paused = start_paused or taev_types.is_still(item.kind)
+    p.transport = taev_types.new_transport(item.duration_ms, item.fps_num, item.fps_den,
+        item.frame_count, vol, muted, paused)
+    p.seek_base_ms = 0
+    p.pcm_offset = 0
+    p.wall_base_ms = 0
+    p.wall_anchor_ms = now_ms(p)
+    p.cached_frame_idx = -1
+    if item.has_video and item.width > 0 and item.height > 0:
+        p.frame_buf = canvas.new(item.width, item.height, 0)
+        do decode_current_frame(p)
+    end
+    if open_stream:
+        do open_audio_for_current(p)
+    end
+    p.dirty = true
+end
+
+func start_player(items: array(MediaItem), start_idx: int, no_audio: bool, start_paused: bool, open_stream: bool) -> Player:
+    let clk = linux.bytes(16)
+    let dummy_tr = taev_types.new_transport(0, 0, 1, 0, 100, false, start_paused)
+    let p = Player(items, 0, dummy_tr, no_audio, true, false, closed_stream(),
+        0, 0, 0, linux.clock_ms(clk), clk, canvas.new(1, 1, 0), -1,
+        "", "", 0, false, false, 0, 0, true, false)
+    do load_track(p, start_idx, start_paused, open_stream)
+    return p
+end
+
+func seek_to(p_in: Player, target_ms: int):
+    var p = p_in
+    let item = current_item(p)
+    let clamped = taev_types.clamp_ms(target_ms, p.transport.duration_ms)
+    var tr = p.transport
+    var next_state = tr.state
+    let was_ended = match tr.state:
+        Ended => true
+        else => false
+    end
+    if was_ended and clamped < tr.duration_ms:
+        next_state = Paused
+    end
+    p.transport = Transport(next_state, clamped, tr.duration_ms, tr.fps_num, tr.fps_den, tr.frame_count,
+        tr.loop_on, tr.loop_in_ms, tr.loop_out_ms, tr.volume_pct, tr.muted)
+    p.seek_base_ms = clamped
+    p.wall_base_ms = clamped
+    p.wall_anchor_ms = now_ms(p)
+    if item.has_audio and item.audio_clip.frames > 0:
+        let frame_sz = item.audio_clip.channels * 2
+        let target_frame = min(item.audio_clip.frames, floor(clamped * item.audio_clip.rate / 1000))
+        p.pcm_offset = target_frame * frame_sz
+        if p.stream.open:
+            do audio.flush(p.stream)
+            let is_playing = match p.transport.state:
+                Playing => true
+                else => false
+            end
+            if is_playing:
+                p.pcm_offset = audio.pump(p.stream, item.pcm_bytes, p.pcm_offset)
+            end
+        end
+    end
+    do decode_current_frame(p)
+    p.status = ""
+    p.dirty = true
+end
+
+func set_play_state(p_in: Player, next_state: PlayState):
+    var p = p_in
+    let tr = p.transport
+    p.transport = Transport(next_state, tr.cur_ms, tr.duration_ms, tr.fps_num, tr.fps_den, tr.frame_count,
+        tr.loop_on, tr.loop_in_ms, tr.loop_out_ms, tr.volume_pct, tr.muted)
+    p.wall_base_ms = tr.cur_ms
+    p.wall_anchor_ms = now_ms(p)
+    p.dirty = true
+end
+
+-- ---------------------------------------------------------------------------
+-- Live Audio Stage Renderer (Stereo Waveform + 24-Band Spectrum + Dual VU)
+-- ---------------------------------------------------------------------------
+
+-- 64-entry sine LUT scaled by 1000 for fast integer Goertzel/DFT spectrum bands.
+func sin64(idx: int) -> int:
+    let lut = [
+        0, 98, 195, 290, 383, 471, 556, 634, 707, 773, 831, 882, 924, 957, 981, 995,
+        1000, 995, 981, 957, 924, 882, 831, 773, 707, 634, 556, 471, 383, 290, 195, 98,
+        0, -98, -195, -290, -383, -471, -556, -634, -707, -773, -831, -882, -924, -957, -981, -995,
+        -1000, -995, -981, -957, -924, -882, -831, -773, -707, -634, -556, -471, -383, -290, -195, -98
+    ]
+    return get(lut, ((idx % 64) + 64) % 64)
+end
+
+func cos64(idx: int) -> int = sin64(idx + 16)
+
+func isqrt_int(n: int) -> int:
+    if n <= 0: return 0 end
+    var lo = 0
+    var hi = min(32769, n + 1)
+    while hi - lo > 1:
+        let mid = floor((lo + hi) / 2)
+        if mid * mid <= n: lo = mid else: hi = mid end
+    end
+    return lo
+end
+
+-- Map linear PCM amplitude 0..32767 to broadcast meter percentage 0..100
+-- using a smooth piecewise-logarithmic curve matching -48 dB .. 0 dB.
+func meter_pct(amp: int) -> int:
+    let a = max(0, min(32767, amp))
+    if a == 0: return 0 end
+    if a < 512: return floor(a * 22 / 512) end
+    if a < 2048: return 22 + floor((a - 512) * 20 / 1536) end
+    if a < 8192: return 42 + floor((a - 2048) * 24 / 6144) end
+    if a < 16384: return 66 + floor((a - 8192) * 16 / 8192) end
+    return min(100, 82 + floor((a - 16384) * 18 / 16383))
+end
+
+func meter_db_label(amp: int) -> string:
+    let a = max(0, min(32767, amp))
+    if a < 64: return "-INF" end
+    if a < 256: return "-42dB" end
+    if a < 512: return "-36dB" end
+    if a < 1024: return "-30dB" end
+    if a < 2048: return "-24dB" end
+    if a < 4096: return "-18dB" end
+    if a < 8192: return "-12dB" end
+    if a < 11585: return "-9dB" end
+    if a < 16384: return "-6dB" end
+    if a < 23170: return "-3dB" end
+    if a < 29200: return "-1dB" end
+    return "0dB"
+end
+
+func draw_vu_column(c: canvas.Canvas, x: int, y: int, w: int, h: int, rms_pct: int, peak_pct: int):
+    do fast_rect(c, x, y, w, h, canvas.rgb(12, 16, 24))
+    let seg_h = 4
+    let gap = 2
+    let step = seg_h + gap
+    let segs = max(4, floor((h - 4) / step))
+    let lit_rms = floor(rms_pct * segs / 100)
+    let peak_seg = max(0, min(segs - 1, floor(peak_pct * segs / 100)))
+    for s in 0 until segs:
+        let sy = y + h - 4 - (s + 1) * step
+        if sy < y + 2: break end
+        let pct_here = floor((s + 1) * 100 / segs)
+        var lit_col = col_green()
+        var dim_col = canvas.rgb(16, 38, 28)
+        if pct_here > 90:
+            lit_col = col_red()
+            dim_col = canvas.rgb(46, 18, 22)
+        elif pct_here > 70:
+            lit_col = col_gold()
+            dim_col = canvas.rgb(48, 38, 16)
+        end
+        var col = dim_col
+        if s < lit_rms or (peak_pct > 2 and s == peak_seg):
+            col = lit_col
+        end
+        do fast_rect(c, x + 2, sy, max(2, w - 4), seg_h, col)
+    end
+end
+
+func render_audio_stage(c: canvas.Canvas, sx: int, sy: int, sw: int, sh: int, item: MediaItem, cur_ms: int, is_paused: bool):
+    do fast_rect(c, sx, sy, sw, sh, canvas.rgb(11, 15, 23))
+    do canvas.frame(c, sx, sy, sw, sh, 1, canvas.rgb(34, 46, 64))
+
+    var ax = sx + 14
+    var aw = sw - 28
+    -- Companion cover.jpg / cover.png shown on the left when present!
+    if item.has_cover and item.cover.width > 0 and item.cover.height > 0 and sw >= 540:
+        let side = min(sh - 36, floor(sw * 32 / 100))
+        if side >= 96:
+            let cov_x = sx + 16
+            let cov_y = sy + floor((sh - side) / 2)
+            let scaled = canvas.scale(item.cover, side, side)
+            do canvas.frame(c, cov_x - 2, cov_y - 2, side + 4, side + 4, 1, col_accent())
+            for row in 0 until side:
+                let dst_at = ((cov_y + row) * c.width + cov_x) * 4
+                do buffer_copy(c.pixels, dst_at, scaled.pixels, row * side * 4, side * 4)
+            end
+            ax = cov_x + side + 18
+            aw = sx + sw - ax - 14
+        end
+    end
+
+    let clip = item.audio_clip
+    let rate = max(1, clip.rate)
+    let cur_frame = min(max(0, clip.frames - 1), max(0, floor(cur_ms * rate / 1000)))
+
+    -- Header strip inside audio stage
+    let hy = sy + 12
+    let max_t = max(10, floor((aw - 10) / 12))
+    do canvas.draw_text(c, taev_types.ascii_cut(item.title, max_t), ax, hy, 2, col_ink())
+    var sub_txt = item.codec_badge
+    if item.artist != "":
+        sub_txt = concat(item.artist, "   /   ", item.codec_badge)
+    end
+    do canvas.draw_text(c, taev_types.ascii_cut(sub_txt, max(16, floor(aw / 6))), ax, hy + 20, 1, col_accent())
+
+    let body_y = hy + 36
+    let body_h = max(120, sy + sh - body_y - 12)
+    let wave_h = max(62, floor(body_h * 44 / 100))
+    let bot_y = body_y + wave_h + 12
+    let bot_h = max(64, sy + sh - bot_y - 12)
+
+    -- 1. Scrolling Stereo Waveform centered on playhead (+-500 ms window)
+    do fast_rect(c, ax, body_y, aw, wave_h, canvas.rgb(8, 12, 19))
+    do canvas.frame(c, ax, body_y, aw, wave_h, 1, canvas.rgb(32, 46, 66))
+    let lane_h = floor((wave_h - 6) / 2)
+    let mid_l = body_y + 3 + floor(lane_h / 2)
+    let mid_r = body_y + 3 + lane_h + floor(lane_h / 2)
+    do fast_rect(c, ax + 1, mid_l, aw - 2, 1, canvas.rgb(22, 34, 48))
+    do fast_rect(c, ax + 1, mid_r, aw - 2, 1, canvas.rgb(22, 34, 48))
+    do canvas.draw_text(c, "L", ax + 6, body_y + 5, 1, col_accent())
+    do canvas.draw_text(c, "R", ax + 6, body_y + lane_h + 6, 1, canvas.rgb(122, 168, 255))
+
+    let half_win = max(64, floor(rate / 2))
+    let win_start = cur_frame - half_win
+    let total_win = half_win * 2
+    let plot_x = ax + 18
+    let plot_w = max(16, aw - 24)
+    let amp_h = max(6, floor(lane_h / 2) - 3)
+    if clip.frames > 0:
+        for col in 0 until plot_w:
+            let f0 = win_start + floor(col * total_win / plot_w)
+            let f1 = win_start + floor((col + 1) * total_win / plot_w)
+            let span = max(1, f1 - f0)
+            let stride = max(1, floor(span / 8))
+            var peak_l = 0
+            var peak_r = 0
+            var f = f0
+            while f < f1:
+                if f >= 0 and f < clip.frames:
+                    let vl = abs(sound.sample(clip, f, 0))
+                    if vl > peak_l: peak_l = vl end
+                    var vr = vl
+                    if clip.channels == 2: vr = abs(sound.sample(clip, f, 1)) end
+                    if vr > peak_r: peak_r = vr end
+                end
+                f = f + stride
+            end
+            let hl = floor(peak_l * amp_h / 32768)
+            let hr = floor(peak_r * amp_h / 32768)
+            var cl = canvas.rgb(42, 188, 178)
+            var cr = canvas.rgb(104, 152, 242)
+            if col > floor(plot_w / 2):
+                cl = canvas.rgb(28, 108, 112)
+                cr = canvas.rgb(62, 88, 148)
+            end
+            if hl > 0:
+                do fast_rect(c, plot_x + col, mid_l - hl, 1, hl * 2 + 1, cl)
+            end
+            if hr > 0:
+                do fast_rect(c, plot_x + col, mid_r - hr, 1, hr * 2 + 1, cr)
+            end
+        end
+    end
+    -- Center playhead cursor
+    let center_x = plot_x + floor(plot_w / 2)
+    do fast_rect(c, center_x, body_y + 1, 2, wave_h - 2, col_gold())
+
+    -- 2. Bottom-Right: Dual L/R Broadcast Peak+RMS VU Meters
+    let vu_w = min(132, max(96, floor(aw * 24 / 100)))
+    let spec_w = max(100, aw - vu_w - 12)
+    let vu_x = ax + spec_w + 12
+
+    -- Compute real L/R peak + RMS over a 40 ms window around cur_frame
+    var win_a = max(0, cur_frame - floor(rate / 50))
+    var win_b = min(clip.frames, win_a + max(64, floor(rate / 25)))
+    if cur_frame < floor(rate / 10) and clip.frames > floor(rate / 10):
+        win_a = cur_frame
+        win_b = min(clip.frames, cur_frame + floor(rate / 16))
+    end
+    var pk_l = 0
+    var pk_r = 0
+    var sq_l = 0
+    var sq_r = 0
+    var nsamp = 0
+    var sf = win_a
+    let vstep = max(1, floor((win_b - win_a) / 256))
+    while sf < win_b:
+        let vl = sound.sample(clip, sf, 0)
+        var vr = vl
+        if clip.channels == 2: vr = sound.sample(clip, sf, 1) end
+        if abs(vl) > pk_l: pk_l = abs(vl) end
+        if abs(vr) > pk_r: pk_r = abs(vr) end
+        sq_l = sq_l + vl * vl
+        sq_r = sq_r + vr * vr
+        nsamp = nsamp + 1
+        sf = sf + vstep
+    end
+    var rms_l = 0
+    var rms_r = 0
+    if nsamp > 0:
+        rms_l = isqrt_int(floor(sq_l / nsamp))
+        rms_r = isqrt_int(floor(sq_r / nsamp))
+    end
+
+    do fast_rect(c, vu_x, bot_y, vu_w, bot_h, canvas.rgb(8, 12, 19))
+    do canvas.frame(c, vu_x, bot_y, vu_w, bot_h, 1, canvas.rgb(32, 46, 66))
+    do canvas.draw_text(c, "VU L/R", vu_x + 8, bot_y + 6, 1, col_muted())
+    let meter_y = bot_y + 18
+    let meter_h = max(30, bot_h - 36)
+    let col_w = max(14, floor((vu_w - 44) / 2))
+    do draw_vu_column(c, vu_x + 8, meter_y, col_w, meter_h, meter_pct(rms_l), meter_pct(pk_l))
+    do draw_vu_column(c, vu_x + 12 + col_w, meter_y, col_w, meter_h, meter_pct(rms_r), meter_pct(pk_r))
+    -- dB tick markings on right edge of VU box
+    let tx = vu_x + 18 + col_w * 2
+    do canvas.draw_text(c, "0", tx, meter_y + 2, 1, col_red())
+    do canvas.draw_text(c, "-6", tx, meter_y + floor(meter_h * 22 / 100), 1, col_gold())
+    do canvas.draw_text(c, "-18", tx, meter_y + floor(meter_h * 52 / 100), 1, col_green())
+    do canvas.draw_text(c, "-40", tx, meter_y + meter_h - 10, 1, col_dim())
+    do canvas.draw_text(c, concat("L ", meter_db_label(pk_l)), vu_x + 8, bot_y + bot_h - 13, 1, col_accent())
+    if vu_w >= 112:
+        do canvas.draw_text(c, concat("R ", meter_db_label(pk_r)), vu_x + floor(vu_w / 2) + 2, bot_y + bot_h - 13, 1, canvas.rgb(122, 168, 255))
+    end
+
+    -- 3. Bottom-Left: 24-Band Real-Time Frequency Energy Spectrum Analyzer
+    do fast_rect(c, ax, bot_y, spec_w, bot_h, canvas.rgb(8, 12, 19))
+    do canvas.frame(c, ax, bot_y, spec_w, bot_h, 1, canvas.rgb(32, 46, 66))
+    do canvas.draw_text(c, "SPECTRUM ANALYZER (24-BAND PCM)", ax + 8, bot_y + 6, 1, col_muted())
+
+    let nbands = 24
+    let inner_x = ax + 10
+    let inner_w = max(48, spec_w - 20)
+    let bar_y = bot_y + 20
+    let bar_h = max(24, bot_h - 36)
+    let bar_step = max(3, floor(inner_w / nbands))
+    let bar_w = max(2, bar_step - 3)
+
+    -- Collect 64 mono samples across 3 octave strides (stride 8, stride 2, stride 1)
+    -- so all 24 log-spaced bands stay strictly below Nyquist (ph_step <= 18 < 32).
+    let s_sub = new_array(int)
+    let s_mid = new_array(int)
+    let s_hi = new_array(int)
+    let base_f = max(0, min(max(0, clip.frames - 512), cur_frame))
+    for k in 0 until 64:
+        let f_sub = base_f + k * 8
+        let f_mid = base_f + k * 2
+        let f_hi = base_f + k
+        var vsub = 0
+        var vmid = 0
+        var vhi = 0
+        if f_sub < clip.frames:
+            vsub = sound.sample(clip, f_sub, 0)
+            if clip.channels == 2: vsub = floor((vsub + sound.sample(clip, f_sub, 1)) / 2) end
+        end
+        if f_mid < clip.frames:
+            vmid = sound.sample(clip, f_mid, 0)
+            if clip.channels == 2: vmid = floor((vmid + sound.sample(clip, f_mid, 1)) / 2) end
+        end
+        if f_hi < clip.frames:
+            vhi = sound.sample(clip, f_hi, 0)
+            if clip.channels == 2: vhi = floor((vhi + sound.sample(clip, f_hi, 1)) / 2) end
+        end
+        do add(s_sub, vsub)
+        do add(s_mid, vmid)
+        do add(s_hi, vhi)
+    end
+
+    -- Non-aliasing phase increments in 1/64-cycle units (~94 Hz .. ~13.5 kHz @ 48 kHz)
+    let steps_sub = [1, 2, 3, 4, 5, 6, 8, 10]
+    let steps_mid = [3, 4, 5, 6, 7, 8, 10, 12]
+    let steps_hi = [7, 8, 9, 10, 12, 14, 16, 18]
+    for b in 0 until nbands:
+        var re = 0
+        var im = 0
+        var ph = 0
+        var ph_step = 1
+        if b < 8:
+            ph_step = get(steps_sub, b)
+            for k in 0 until 64:
+                let s = get(s_sub, k)
+                re = re + s * cos64(ph)
+                im = im + s * sin64(ph)
+                ph = (ph + ph_step) & 63
+            end
+        elif b < 16:
+            ph_step = get(steps_mid, b - 8)
+            for k in 0 until 64:
+                let s = get(s_mid, k)
+                re = re + s * cos64(ph)
+                im = im + s * sin64(ph)
+                ph = (ph + ph_step) & 63
+            end
+        else:
+            ph_step = get(steps_hi, b - 16)
+            for k in 0 until 64:
+                let s = get(s_hi, k)
+                re = re + s * cos64(ph)
+                im = im + s * sin64(ph)
+                ph = (ph + ph_step) & 63
+            end
+        end
+        -- Approximate L2 norm: max(|re|,|im|) + 0.4 * min(|re|,|im|)
+        let are = abs(floor(re / 32000))
+        let aim = abs(floor(im / 32000))
+        let mag = max(are, aim) + floor(min(are, aim) * 4 / 10)
+        let boosted = floor(mag * (10 + floor(b / 3)) / 10)
+        let pct = meter_pct(min(32767, boosted * 2))
+        let bx = inner_x + b * bar_step
+        let seg_h = 4
+        let seg_step = 6
+        let segs = max(3, floor(bar_h / seg_step))
+        let lit = floor(pct * segs / 100)
+        for seg in 0 until segs:
+            let seg_y = bar_y + bar_h - (seg + 1) * seg_step
+            if seg_y < bar_y: break end
+            let p_here = floor((seg + 1) * 100 / segs)
+            var seg_col = canvas.rgb(16, 26, 38)
+            if seg < lit:
+                if p_here > 86: seg_col = col_red()
+                elif p_here > 64: seg_col = col_gold()
+                else: seg_col = col_accent() end
+            end
+            do fast_rect(c, bx, seg_y, bar_w, seg_h, seg_col)
+        end
+        if lit > 0:
+            let cap_y = max(bar_y, bar_y + bar_h - lit * seg_step - 2)
+            do fast_rect(c, bx, cap_y, bar_w, 2, col_ink())
+        end
+    end
+    do canvas.draw_text(c, "80HZ", inner_x, bot_y + bot_h - 13, 1, col_dim())
+    do canvas.draw_text(c, "1KHZ", inner_x + floor(inner_w * 42 / 100), bot_y + bot_h - 13, 1, col_dim())
+    do canvas.draw_text(c, "12KHZ", inner_x + inner_w - 30, bot_y + bot_h - 13, 1, col_dim())
+
+    if is_paused:
+        do fast_rect(c, sx + sw - 74, sy + 10, 62, 16, col_gold())
+        do canvas.draw_text(c, "PAUSED", sx + sw - 61, sy + 15, 1, canvas.rgb(12, 18, 28))
+    end
+end
+
+-- Render a standalone 880x495 (16:9) audio visualizer snapshot for CLI `frame` & `S` snap.
+func render_audio_card(item: MediaItem, cur_ms: int) -> canvas.Canvas:
+    let c = canvas.new(880, 495, col_bg())
+    do fast_rect(c, 0, 0, 880, 44, col_chrome())
+    do fast_rect(c, 0, 44, 880, 2, col_accent())
+    for i in 0 until 3:
+        do fast_rect(c, 16 + i * 7, 22 - i * 4, 4, 12 + i * 4, col_accent())
+    end
+    do canvas.draw_text(c, "TAE V", 44, 15, 2, col_ink())
+    let tc = concat(taev_types.format_timecode(cur_ms, 0, 1), " / ", taev_types.format_timecode(item.duration_ms, 0, 1))
+    do canvas.draw_text(c, tc, 864 - canvas.text_width(tc, 2), 15, 2, col_gold())
+    do render_audio_stage(c, 16, 58, 848, 421, item, cur_ms, false)
+    return c
+end
+
+-- ---------------------------------------------------------------------------
+-- Layout Computation & Hit Testing
+-- ---------------------------------------------------------------------------
+
+func compute_layout(p: Player, w: int, h: int) -> UiLayout:
+    let top_h = 54
+    let bot_h = 104
+    var show_rail = p.queue_open
+    if not p.queue_user_toggled and w < 820:
+        show_rail = false
+    end
+    var rail_w = 0
+    if show_rail:
+        if w >= 900: rail_w = 256 else: rail_w = 204 end
+    end
+    let rail_y = top_h + 10
+    let rail_h = max(80, h - top_h - bot_h - 20)
+    let rail_x = w - rail_w - 12
+    let rail_row_h = 52
+    let rail_vis = max(1, floor((rail_h - 30) / rail_row_h))
+    let rail_first = max(0, min(p.track_idx - floor(rail_vis / 2), count(p.items) - rail_vis))
+
+    let stage_x = 12
+    let stage_y = top_h + 10
+    var stage_w = w - 24
+    if show_rail: stage_w = rail_x - stage_x - 10 end
+    let stage_h = rail_h
+
+    let bot_y = h - bot_h
+    let scrub_x = 18
+    let scrub_y = bot_y + 10
+    let scrub_w = max(80, w - 36)
+    let scrub_h = 22
+
+    let btn_y = bot_y + 40
+    let btn_h = 28
+    let prev_x = 18
+    let play_x = 62
+    let play_w = 78
+    let next_x = 146
+    let loop_x = 194
+    let mute_x = 262
+    let vol_x = 336
+    let vol_y = btn_y + 6
+    var vol_w = 136
+    if w < 840: vol_w = 88 end
+    let vol_h = 16
+
+    let sbtn_x = w - 116
+    let qbtn_x = w - 216
+
+    return UiLayout(w, h, top_h, bot_h, show_rail, rail_x, rail_y, rail_w, rail_h, rail_row_h, rail_vis, rail_first,
+        stage_x, stage_y, stage_w, stage_h, scrub_x, scrub_y, scrub_w, scrub_h,
+        btn_y, btn_h, prev_x, play_x, play_w, next_x, loop_x, mute_x, vol_x, vol_y, vol_w, vol_h, qbtn_x, sbtn_x)
+end
+
+func scrub_ms_at(lay: UiLayout, duration_ms: int, px: int) -> int:
+    if duration_ms <= 0 or lay.scrub_w <= 1: return 0 end
+    let rel = max(0, min(lay.scrub_w, px - lay.scrub_x))
+    return floor(rel * duration_ms / lay.scrub_w)
+end
+
+func vol_pct_at(lay: UiLayout, px: int) -> int:
+    if lay.vol_w <= 1: return 100 end
+    let rel = max(0, min(lay.vol_w, px - lay.vol_x))
+    return taev_types.clamp_volume(floor(rel * 150 / lay.vol_w))
+end
+
+-- ---------------------------------------------------------------------------
+-- Master UI Frame Renderer (reuses persistent canvas buffer when size matches!)
+-- ---------------------------------------------------------------------------
+
+func draw_button(c: canvas.Canvas, x: int, y: int, w: int, h: int, label: string, bg: int, fg: int, border: int):
+    do fast_rect(c, x, y, w, h, border)
+    do fast_rect(c, x + 1, y + 1, w - 2, h - 2, bg)
+    let tx = x + floor((w - canvas.text_width(label, 1)) / 2)
+    let ty = y + floor((h - 7) / 2)
+    do canvas.draw_text(c, label, tx, ty, 1, fg)
+end
+
+func draw_top_bar(c: canvas.Canvas, p: Player, lay: UiLayout):
+    let item = current_item(p)
+    do fast_rect(c, 0, 0, lay.w, lay.top_h, col_chrome())
+    do fast_rect(c, 0, lay.top_h - 1, lay.w, 1, col_border())
+    -- Broadcast 3-bar accent mark + bold TAE V wordmark
+    for i in 0 until 3:
+        do fast_rect(c, 14 + i * 8, 25 - i * 4, 5, 13 + i * 4, col_accent())
+    end
+    do canvas.draw_text(c, "TAE V", 44, 16, 3, col_ink())
+    do fast_rect(c, 146, 12, 1, 30, col_border())
+
+    -- Active track title, artist, and codec badge
+    let info_x = 160
+    let info_w = max(80, lay.qbtn_x - info_x - 14)
+    let title_chars = max(8, floor(info_w / 12))
+    let meta_chars = max(14, floor(info_w / 6))
+    do canvas.draw_text(c, taev_types.ascii_cut(item.title, title_chars), info_x, 11, 2, col_ink())
+    var sub = item.codec_badge
+    if item.artist != "":
+        sub = concat(item.artist, "  /  ", item.codec_badge)
+    end
+    let track_tag = concat("[", zeros(p.track_idx + 1, 2), "/", zeros(count(p.items), 2), "] ")
+    do canvas.draw_text(c, taev_types.ascii_cut(concat(track_tag, sub), meta_chars), info_x, 33, 1, col_accent())
+
+    -- Top-right buttons: G QUEUE and S SNAP PNG
+    var q_bg = canvas.rgb(30, 40, 56)
+    var q_fg = col_ink()
+    var q_bd = col_border()
+    if lay.show_rail:
+        q_bg = col_accent()
+        q_fg = canvas.rgb(12, 18, 28)
+        q_bd = col_accent()
+    end
+    do draw_button(c, lay.qbtn_x, 13, 92, 28, "G  QUEUE", q_bg, q_fg, q_bd)
+    do draw_button(c, lay.sbtn_x, 13, 102, 28, "S  SNAP PNG", canvas.rgb(24, 54, 62), col_accent(), col_accent())
+end
+
+func draw_stage(c: canvas.Canvas, p: Player, lay: UiLayout):
+    let item = current_item(p)
+    do fast_rect(c, lay.stage_x, lay.stage_y, lay.stage_w, lay.stage_h, col_stage())
+    do canvas.frame(c, lay.stage_x, lay.stage_y, lay.stage_w, lay.stage_h, 1, col_border())
+
+    let is_paused = match p.transport.state:
+        Playing => false
+        Paused => true
+        Ended => true
+    end
+    if taev_types.is_audio_only(item.kind):
+        do render_audio_stage(c, lay.stage_x, lay.stage_y, lay.stage_w, lay.stage_h, item, p.transport.cur_ms, is_paused)
+        return
+    end
+
+    -- Video (.avi) or Still (.png / .jpg): aspect-preserving letterbox/pillarbox
+    var src = item.still
+    if item.has_video:
+        do decode_current_frame(p)
+        src = p.frame_buf
+    end
+    if src.width <= 0 or src.height <= 0:
+        do canvas.draw_text(c, "NO VIDEO FRAME", lay.stage_x + 24, lay.stage_y + 24, 2, col_muted())
+        return
+    end
+    let inner_w = max(16, lay.stage_w - 8)
+    let inner_h = max(16, lay.stage_h - 8)
+    var dst_w = inner_w
+    var dst_h = floor(inner_w * src.height / src.width)
+    if dst_h > inner_h:
+        dst_h = inner_h
+        dst_w = max(1, floor(inner_h * src.width / src.height))
+    end
+    let dx = lay.stage_x + floor((lay.stage_w - dst_w) / 2)
+    let dy = lay.stage_y + floor((lay.stage_h - dst_h) / 2)
+    var pic = src
+    if dst_w != src.width or dst_h != src.height:
+        pic = canvas.scale(src, dst_w, dst_h)
+    end
+    for row in 0 until dst_h:
+        let dst_at = ((dy + row) * c.width + dx) * 4
+        do buffer_copy(c.pixels, dst_at, pic.pixels, row * dst_w * 4, dst_w * 4)
+    end
+    do canvas.frame(c, dx - 1, dy - 1, dst_w + 2, dst_h + 2, 1, canvas.rgb(44, 58, 78))
+
+    -- Subtle HUD badges overlaid cleanly inside top corners of stage
+    var hx = lay.stage_x + 12
+    let hy = lay.stage_y + 10
+    match p.transport.state:
+        Playing => pass
+        Paused =>
+            if item.has_video:
+                do fast_rect(c, hx, hy, 58, 17, col_gold())
+                do canvas.draw_text(c, "PAUSED", hx + 11, hy + 5, 1, canvas.rgb(12, 18, 28))
+                hx = hx + 64
+            end
+        Ended =>
+            do fast_rect(c, hx, hy, 52, 17, canvas.rgb(74, 88, 108))
+            do canvas.draw_text(c, "ENDED", hx + 11, hy + 5, 1, col_ink())
+            hx = hx + 58
+    end
+    if p.transport.loop_on:
+        let lo, hi = taev_types.loop_bounds(p.transport)
+        let ltxt = concat("LOOP ", taev_types.format_short_dur(lo), "..", taev_types.format_short_dur(hi))
+        let lw = canvas.text_width(ltxt, 1) + 14
+        do fast_rect(c, hx, hy, lw, 17, col_gold())
+        do canvas.draw_text(c, ltxt, hx + 7, hy + 5, 1, canvas.rgb(12, 18, 28))
+    end
+    -- Top-right HUD timecode badge for video
+    if item.has_video:
+        let tc = taev_types.format_timecode(p.transport.cur_ms, item.fps_num, item.fps_den)
+        let tw = canvas.text_width(tc, 1) + 16
+        let tx = lay.stage_x + lay.stage_w - tw - 12
+        do fast_rect(c, tx, hy, tw, 17, canvas.rgb(12, 18, 28))
+        do canvas.frame(c, tx, hy, tw, 17, 1, col_border())
+        do canvas.draw_text(c, tc, tx + 8, hy + 5, 1, col_accent())
+    end
+end
+
+func draw_playlist_rail(c: canvas.Canvas, p: Player, lay: UiLayout):
+    if not lay.show_rail: return end
+    do fast_rect(c, lay.rail_x, lay.rail_y, lay.rail_w, lay.rail_h, col_panel())
+    do canvas.frame(c, lay.rail_x, lay.rail_y, lay.rail_w, lay.rail_h, 1, col_border())
+
+    -- Rail header
+    do fast_rect(c, lay.rail_x + 1, lay.rail_y + 1, lay.rail_w - 2, 24, col_chrome())
+    do canvas.draw_text(c, "PLAYLIST", lay.rail_x + 10, lay.rail_y + 9, 1, col_muted())
+    let tally = concat(zeros(p.track_idx + 1, 2), " / ", zeros(count(p.items), 2))
+    do canvas.draw_text(c, tally, lay.rail_x + lay.rail_w - 10 - canvas.text_width(tally, 1), lay.rail_y + 9, 1, col_accent())
+
+    let list_y = lay.rail_y + 28
+    for slot in 0 until lay.rail_vis:
+        let i = lay.rail_first + slot
+        check i < count(p.items) else break
+        let it = get(p.items, i)
+        let ry = list_y + slot * lay.rail_row_h
+        let rh = lay.rail_row_h - 4
+        let active = i == p.track_idx
+
+        var bg = canvas.rgb(20, 26, 38)
+        if active: bg = canvas.rgb(20, 54, 66) end
+        do fast_rect(c, lay.rail_x + 5, ry, lay.rail_w - 10, rh, bg)
+        if active:
+            do fast_rect(c, lay.rail_x + 5, ry, 4, rh, col_accent())
+        end
+
+        -- Row index + format badge [VID]/[MP3]/[FLC]/[WAV]/[IMG]
+        var idx_col = col_muted()
+        if active: idx_col = col_accent() end
+        do canvas.draw_text(c, zeros(i + 1, 2), lay.rail_x + 14, ry + 8, 1, idx_col)
+
+        let btxt = taev_types.kind_badge(it.kind)
+        do fast_rect(c, lay.rail_x + 30, ry + 5, 28, 13, badge_color(it.kind))
+        do canvas.draw_text(c, btxt, lay.rail_x + 35, ry + 8, 1, col_ink())
+
+        -- Right-aligned duration or STILL
+        var dtxt = "STILL"
+        if it.duration_ms > 0:
+            dtxt = taev_types.format_short_dur(it.duration_ms)
+        end
+        do canvas.draw_text(c, dtxt, lay.rail_x + lay.rail_w - 12 - canvas.text_width(dtxt, 1), ry + 8, 1, idx_col)
+
+        -- Track title + subtitle
+        let max_c = max(10, floor((lay.rail_w - 28) / 6))
+        var tcol = canvas.rgb(218, 228, 240)
+        if active: tcol = col_ink() end
+        do canvas.draw_text(c, taev_types.ascii_cut(it.title, max_c), lay.rail_x + 14, ry + 23, 1, tcol)
+        var sub = it.codec_badge
+        if it.artist != "": sub = it.artist end
+        do canvas.draw_text(c, taev_types.ascii_cut(sub, max_c), lay.rail_x + 14, ry + 35, 1, col_dim())
+    end
+end
+
+func draw_transport_bar(c: canvas.Canvas, p: Player, lay: UiLayout):
+    let item = current_item(p)
+    let bot_y = lay.h - lay.bot_h
+    do fast_rect(c, 0, bot_y, lay.w, lay.bot_h, col_chrome())
+    do fast_rect(c, 0, bot_y, lay.w, 1, col_border())
+
+    -- 1. Interactive Timeline Scrub Bar with Gold [I .. O] Loop Range
+    let gx = lay.scrub_x
+    let gy = lay.scrub_y + 7
+    let gw = lay.scrub_w
+    let gh = 8
+    do fast_rect(c, gx, gy, gw, gh, canvas.rgb(28, 36, 52))
+    let dur = p.transport.duration_ms
+    if dur > 0:
+        -- Elapsed fill
+        let fill_w = max(0, min(gw, floor(p.transport.cur_ms * gw / dur)))
+        if fill_w > 0:
+            do fast_rect(c, gx, gy, fill_w, gh, col_accent())
+        end
+        -- Gold In/Out loop highlight & markers
+        if p.transport.loop_in_ms >= 0 or p.transport.loop_out_ms >= 0 or p.transport.loop_on:
+            let lo, hi = taev_types.loop_bounds(p.transport)
+            let x_lo = gx + floor(lo * gw / dur)
+            let x_hi = gx + floor(hi * gw / dur)
+            if p.transport.loop_on and x_hi > x_lo:
+                do fast_rect(c, x_lo, gy - 2, x_hi - x_lo, 2, col_gold())
+                do fast_rect(c, x_lo, gy + gh, x_hi - x_lo, 2, col_gold())
+            end
+            if p.transport.loop_in_ms >= 0:
+                let xi = gx + floor(p.transport.loop_in_ms * gw / dur)
+                do fast_rect(c, xi, lay.scrub_y + 1, 2, 18, col_gold())
+                do canvas.draw_text(c, "I", min(gx + gw - 6, xi + 3), lay.scrub_y, 1, col_gold())
+            end
+            if p.transport.loop_out_ms >= 0:
+                let xo = gx + floor(p.transport.loop_out_ms * gw / dur)
+                do fast_rect(c, max(gx, xo - 2), lay.scrub_y + 1, 2, 18, col_gold())
+                do canvas.draw_text(c, "O", max(gx, xo - 9), lay.scrub_y, 1, col_gold())
+            end
+        end
+        -- Playhead thumb
+        let tx = gx + fill_w
+        do fast_rect(c, max(gx, tx - 3), lay.scrub_y + 2, 6, 18, col_ink())
+        do fast_rect(c, max(gx, tx - 1), lay.scrub_y + 4, 2, 14, col_accent())
+    end
+
+    -- 2. Transport Controls Row
+    do draw_button(c, lay.prev_x, lay.btn_y, 38, lay.btn_h, "|<", canvas.rgb(28, 38, 54), col_ink(), col_border())
+    let play_lbl = match p.transport.state:
+        Playing => "PAUSE"
+        Paused => "PLAY"
+        Ended => "REPLAY"
+    end
+    var play_bg = col_accent()
+    var play_fg = canvas.rgb(12, 18, 28)
+    match p.transport.state:
+        Playing => pass
+        Paused => play_bg = col_gold()
+        Ended => play_bg = col_gold()
+    end
+    do draw_button(c, lay.play_x, lay.btn_y, lay.play_w, lay.btn_h, play_lbl, play_bg, play_fg, play_bg)
+    do draw_button(c, lay.next_x, lay.btn_y, 38, lay.btn_h, ">|", canvas.rgb(28, 38, 54), col_ink(), col_border())
+
+    var lp_bg = canvas.rgb(28, 38, 54)
+    var lp_fg = col_muted()
+    var lp_bd = col_border()
+    if p.transport.loop_on:
+        lp_bg = col_gold()
+        lp_fg = canvas.rgb(12, 18, 28)
+        lp_bd = col_gold()
+    end
+    do draw_button(c, lay.loop_x, lay.btn_y, 62, lay.btn_h, "L LOOP", lp_bg, lp_fg, lp_bd)
+
+    var mt_bg = canvas.rgb(28, 38, 54)
+    var mt_fg = col_muted()
+    var mt_bd = col_border()
+    if p.transport.muted:
+        mt_bg = col_red()
+        mt_fg = col_ink()
+        mt_bd = col_red()
+    end
+    do draw_button(c, lay.mute_x, lay.btn_y, 62, lay.btn_h, "M MUTE", mt_bg, mt_fg, mt_bd)
+
+    -- Volume Bar (0%..150%) with unity 100% notch
+    do fast_rect(c, lay.vol_x, lay.vol_y + 4, lay.vol_w, 8, canvas.rgb(28, 36, 52))
+    let unity_x = lay.vol_x + floor(100 * lay.vol_w / 150)
+    do fast_rect(c, unity_x, lay.vol_y + 1, 1, 14, col_dim())
+    var vfill_col = col_accent()
+    if p.transport.muted:
+        vfill_col = col_red()
+    elif p.transport.volume_pct > 100:
+        vfill_col = col_gold()
+    end
+    let vw = max(0, min(lay.vol_w, floor(p.transport.volume_pct * lay.vol_w / 150)))
+    if vw > 0:
+        do fast_rect(c, lay.vol_x, lay.vol_y + 4, vw, 8, vfill_col)
+    end
+    do fast_rect(c, max(lay.vol_x, lay.vol_x + vw - 2), lay.vol_y + 1, 4, 14, col_ink())
+    var vtxt = concat(p.transport.volume_pct, "%")
+    var vtxt_col = col_ink()
+    if p.transport.muted:
+        vtxt = "MUTE"
+        vtxt_col = col_red()
+    end
+    do canvas.draw_text(c, vtxt, lay.vol_x + lay.vol_w + 8, lay.vol_y + 5, 1, vtxt_col)
+
+    -- Crisp Broadcast Timecode Readout on far right
+    var tc_txt = concat("STILL  ", item.width, "x", item.height)
+    if dur > 0:
+        let cur_tc = taev_types.format_timecode(p.transport.cur_ms, item.fps_num, item.fps_den)
+        let dur_tc = taev_types.format_timecode(dur, item.fps_num, item.fps_den)
+        tc_txt = concat(cur_tc, " / ", dur_tc)
+    end
+    if lay.w >= 840:
+        do canvas.draw_text(c, tc_txt, lay.w - 18 - canvas.text_width(tc_txt, 2), lay.btn_y + 7, 2, col_ink())
+    else:
+        do canvas.draw_text(c, tc_txt, lay.w - 18 - canvas.text_width(tc_txt, 1), lay.btn_y + 10, 1, col_ink())
+    end
+
+    -- 3. Bottom Shortcut & Toast Status Strip
+    do fast_rect(c, 0, lay.h - 26, lay.w, 26, canvas.rgb(12, 16, 24))
+    do fast_rect(c, 0, lay.h - 26, lay.w, 1, canvas.rgb(30, 40, 56))
+    let max_hint = max(16, floor((lay.w - 36) / 6))
+    if p.status != "" and now_ms(p) <= p.status_until_ms:
+        do canvas.draw_text(c, taev_types.ascii_cut(p.status, max_hint), 18, lay.h - 17, 1, col_accent())
+    else:
+        let hint = "Space Play/Pause  Left/Right Seek  ,/. Frame  I/O/L Loop  Up/Down Vol  M Mute  N/P Track  G Queue  S Snap  Q Quit"
+        do canvas.draw_text(c, taev_types.ascii_cut(hint, max_hint), 18, lay.h - 17, 1, col_muted())
+    end
+end
+
+func render_screen_into(p: Player, c: canvas.Canvas):
+    let lay = compute_layout(p, c.width, c.height)
+    do fast_rect(c, 0, 0, c.width, c.height, col_bg())
+    do draw_top_bar(c, p, lay)
+    do draw_stage(c, p, lay)
+    do draw_playlist_rail(c, p, lay)
+    do draw_transport_bar(c, p, lay)
+end
+
+func render_screen(p: Player, w: int, h: int) -> canvas.Canvas:
+    let c = canvas.new(w, h, col_bg())
+    do render_screen_into(p, c)
+    return c
+end
+
+-- ---------------------------------------------------------------------------
+-- Snapshot Save + Input Mapping + Action Dispatch
+-- ---------------------------------------------------------------------------
+
+func save_stage_snapshot(p_in: Player) -> string:
+    var p = p_in
+    let item = current_item(p)
+    var n = 1
+    var path = concat("taev-snap-", zeros(n, 2), ".png")
+    while files.kind(path) != "nothing":
+        n = n + 1
+        path = concat("taev-snap-", zeros(n, 2), ".png")
+    end
+    var pic = item.still
+    if item.has_video:
+        do decode_current_frame(p)
+        pic = p.frame_buf
+    elif taev_types.is_audio_only(item.kind):
+        pic = render_audio_card(item, p.transport.cur_ms)
+    end
+    let why = png.try_save(path, pic)
+    if why != "":
+        return why
+    end
+    p.last_snap_path = path
+    return concat("Saved ", path, " (", pic.width, "x", pic.height, ")")
+end
+
+func map_key(key: int, mods: int) -> Input:
+    let shift = (mods & 1) != 0
+    if key == 'q' or key == 'Q' or key == 65307: return Do(Quit) end
+    if key == 32: return Do(TogglePlay) end
+    if key == 65361:
+        if shift: return Do(SeekBy(-1000)) end
+        return Do(SeekBy(-5000))
+    end
+    if key == 65363:
+        if shift: return Do(SeekBy(1000)) end
+        return Do(SeekBy(5000))
+    end
+    if key == ',' or key == '<': return Do(StepFrame(-1)) end
+    if key == '.' or key == '>': return Do(StepFrame(1)) end
+    if key == 'i' or key == 'I': return Do(SetIn) end
+    if key == 'o' or key == 'O': return Do(SetOut) end
+    if key == 'x' or key == 'X' or key == 'c' or key == 'C' or key == 65288: return Do(ClearLoop) end
+    if key == 'l' or key == 'L': return Do(ToggleLoop) end
+    if key == 65362 or key == '+' or key == '=': return Do(VolumeBy(5)) end
+    if key == 65364 or key == '-': return Do(VolumeBy(-5)) end
+    if key == 'm' or key == 'M': return Do(ToggleMute) end
+    if key == 'n' or key == 'N' or key == 65366: return Do(NextItem) end
+    if key == 'p' or key == 'P' or key == 65365: return Do(PrevItem) end
+    if key >= '1' and key <= '9': return Do(SelectItem(key - '1')) end
+    if key == 's' or key == 'S': return Do(SaveFrame) end
+    if key == 'g' or key == 'G' or key == 65289: return Do(ToggleQueue) end
+    return Idle
+end
+
+func map_click(p_in: Player, lay: UiLayout, x: int, y: int) -> Input:
+    var p = p_in
+    -- Top bar buttons
+    if y >= 12 and y < 42:
+        if x >= lay.qbtn_x and x < lay.qbtn_x + 92: return Do(ToggleQueue) end
+        if x >= lay.sbtn_x and x < lay.sbtn_x + 102: return Do(SaveFrame) end
+    end
+    -- Scrub bar
+    if y >= lay.scrub_y - 2 and y < lay.scrub_y + lay.scrub_h + 2 and x >= lay.scrub_x and x <= lay.scrub_x + lay.scrub_w:
+        p.dragging_scrub = true
+        return Do(SeekTo(scrub_ms_at(lay, p.transport.duration_ms, x)))
+    end
+    -- Transport buttons
+    if y >= lay.btn_y and y < lay.btn_y + lay.btn_h:
+        if x >= lay.prev_x and x < lay.prev_x + 38: return Do(PrevItem) end
+        if x >= lay.play_x and x < lay.play_x + lay.play_w: return Do(TogglePlay) end
+        if x >= lay.next_x and x < lay.next_x + 38: return Do(NextItem) end
+        if x >= lay.loop_x and x < lay.loop_x + 62: return Do(ToggleLoop) end
+        if x >= lay.mute_x and x < lay.mute_x + 62: return Do(ToggleMute) end
+        if x >= lay.vol_x and x <= lay.vol_x + lay.vol_w:
+            p.dragging_vol = true
+            let target = vol_pct_at(lay, x)
+            return Do(VolumeBy(target - p.transport.volume_pct))
+        end
+    end
+    -- Playlist rail rows
+    if lay.show_rail and x >= lay.rail_x and x < lay.rail_x + lay.rail_w and y >= lay.rail_y + 28 and y < lay.rail_y + lay.rail_h:
+        let slot = floor((y - (lay.rail_y + 28)) / lay.rail_row_h)
+        if slot >= 0 and slot < lay.rail_vis:
+            let idx = lay.rail_first + slot
+            if idx >= 0 and idx < count(p.items):
+                return Do(SelectItem(idx))
+            end
+        end
+    end
+    -- Click on main stage toggles Play/Pause
+    if x >= lay.stage_x and x < lay.stage_x + lay.stage_w and y >= lay.stage_y and y < lay.stage_y + lay.stage_h:
+        return Do(TogglePlay)
+    end
+    return Idle
+end
+
+func apply_action(p_in: Player, act: Action, allow_audio: bool):
+    var p = p_in
+    let item = current_item(p)
+    match act:
+        TogglePlay =>
+            if p.transport.duration_ms <= 0:
+                do set_status(p, "Still image (use N/P to switch tracks)", 2000)
+                return
+            end
+            let cur_state = p.transport.state
+            match cur_state:
+                Playing =>
+                    do set_play_state(p, Paused)
+                    if p.stream.open: do audio.set_paused(p.stream, true) end
+                Paused =>
+                    do set_play_state(p, Playing)
+                    if p.stream.open:
+                        do audio.set_paused(p.stream, false)
+                        p.pcm_offset = audio.pump(p.stream, item.pcm_bytes, p.pcm_offset)
+                    end
+                Ended =>
+                    let lo, _ = taev_types.loop_bounds(p.transport)
+                    var target = 0
+                    if p.transport.loop_on: target = lo end
+                    do set_play_state(p, Playing)
+                    if p.stream.open: do audio.set_paused(p.stream, false) end
+                    do seek_to(p, target)
+            end
+        SeekBy(delta) =>
+            let target = taev_types.seek_clamped(p.transport.cur_ms, delta, p.transport.duration_ms)
+            do seek_to(p, target)
+        SeekTo(target) =>
+            do seek_to(p, target)
+        StepFrame(delta) =>
+            if p.transport.duration_ms <= 0: return end
+            let was_playing = match p.transport.state:
+                Playing => true
+                else => false
+            end
+            if was_playing:
+                do set_play_state(p, Paused)
+                if p.stream.open: do audio.set_paused(p.stream, true) end
+            end
+            let target = taev_types.step_frame_ms(p.transport.cur_ms, delta,
+                p.transport.fps_num, p.transport.fps_den, p.transport.frame_count, p.transport.duration_ms)
+            do seek_to(p, target)
+            if item.has_video:
+                let fi = avi.frame_at_ms(item.video, p.transport.cur_ms)
+                do set_status(p, concat("Frame ", fi, " / ", max(0, item.frame_count - 1)), 1800)
+            end
+        SetIn =>
+            p.transport = taev_types.apply_set_in(p.transport)
+            do set_status(p, concat("Loop IN set at ", taev_types.format_timecode(p.transport.loop_in_ms, item.fps_num, item.fps_den)), 2200)
+        SetOut =>
+            p.transport = taev_types.apply_set_out(p.transport)
+            do set_status(p, concat("Loop OUT set at ", taev_types.format_timecode(p.transport.loop_out_ms, item.fps_num, item.fps_den)), 2200)
+        ClearLoop =>
+            p.transport = taev_types.apply_clear_loop(p.transport)
+            do set_status(p, "Loop cleared", 1800)
+        ToggleLoop =>
+            p.transport = taev_types.apply_toggle_loop(p.transport)
+            if p.transport.loop_on:
+                do set_status(p, "Loop ON", 1800)
+            else:
+                do set_status(p, "Loop OFF", 1800)
+            end
+        VolumeBy(delta) =>
+            p.transport = taev_types.apply_volume_by(p.transport, delta)
+            if p.stream.open:
+                do audio.set_muted(p.stream, p.transport.muted)
+                do audio.set_volume(p.stream, p.transport.volume_pct)
+            end
+            do set_status(p, concat("Volume ", p.transport.volume_pct, "%"), 1500)
+        ToggleMute =>
+            p.transport = taev_types.apply_toggle_mute(p.transport)
+            if p.stream.open:
+                do audio.set_muted(p.stream, p.transport.muted)
+            end
+            if p.transport.muted:
+                do set_status(p, "Audio MUTED", 1500)
+            else:
+                do set_status(p, concat("Audio UNMUTED (", p.transport.volume_pct, "%)"), 1500)
+            end
+        NextItem =>
+            if count(p.items) > 1:
+                let next_i = taev_types.next_index(p.track_idx, count(p.items))
+                let keep_paused = match p.transport.state:
+                    Playing => false
+                    else => true
+                end
+                do load_track(p, next_i, keep_paused, allow_audio)
+            end
+        PrevItem =>
+            if count(p.items) > 1:
+                let prev_i = taev_types.prev_index(p.track_idx, count(p.items))
+                let keep_paused = match p.transport.state:
+                    Playing => false
+                    else => true
+                end
+                do load_track(p, prev_i, keep_paused, allow_audio)
+            end
+        SelectItem(idx) =>
+            if idx >= 0 and idx < count(p.items) and idx != p.track_idx:
+                let keep_paused = match p.transport.state:
+                    Playing => false
+                    else => true
+                end
+                do load_track(p, idx, keep_paused, allow_audio)
+            end
+        SaveFrame =>
+            let msg = save_stage_snapshot(p)
+            do set_status(p, msg, 3000)
+        ToggleQueue =>
+            p.queue_user_toggled = true
+            p.queue_open = not p.queue_open
+            p.dirty = true
+        Quit =>
+            p.quitting = true
+    end
+end
+
+func tick_playback(p_in: Player, allow_audio: bool):
+    var p = p_in
+    let is_playing = match p.transport.state:
+        Playing => true
+        else => false
+    end
+    if not is_playing: return end
+    let item = current_item(p)
+    if p.transport.duration_ms <= 0: return end
+    let now = now_ms(p)
+
+    var next_ms = p.wall_base_ms + max(0, now - p.wall_anchor_ms)
+    if item.has_audio and p.stream.open:
+        p.pcm_offset = audio.pump(p.stream, item.pcm_bytes, p.pcm_offset)
+        if p.stream.open:
+            next_ms = p.seek_base_ms + audio.position_ms(p.stream)
+            -- Keep wall anchor in sync in case the audio server disconnects later
+            p.wall_base_ms = next_ms
+            p.wall_anchor_ms = now
+        end
+    end
+
+    let pos, wrapped, ended = taev_types.advance_position(p.transport, next_ms)
+    if wrapped:
+        do seek_to(p, pos)
+        return
+    end
+    if ended:
+        if p.track_idx + 1 < count(p.items):
+            do load_track(p, p.track_idx + 1, false, allow_audio)
+        else:
+            let tr = p.transport
+            p.transport = Transport(Ended, tr.duration_ms, tr.duration_ms, tr.fps_num, tr.fps_den, tr.frame_count,
+                tr.loop_on, tr.loop_in_ms, tr.loop_out_ms, tr.volume_pct, tr.muted)
+            if p.stream.open: do audio.set_paused(p.stream, true) end
+            do decode_current_frame(p)
+            p.dirty = true
+        end
+        return
+    end
+    if pos != p.transport.cur_ms:
+        let tr = p.transport
+        p.transport = Transport(tr.state, pos, tr.duration_ms, tr.fps_num, tr.fps_den, tr.frame_count,
+            tr.loop_on, tr.loop_in_ms, tr.loop_out_ms, tr.volume_pct, tr.muted)
+        if item.has_video:
+            let fidx = avi.frame_at_ms(item.video, pos)
+            if fidx != p.cached_frame_idx:
+                do decode_current_frame(p)
+                p.dirty = true
+            end
+        else:
+            p.dirty = true
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Pure X11 ZPixmap Blitter & Desktop Event Loop
+-- ---------------------------------------------------------------------------
+
+func present(win: x11.X11, c: canvas.Canvas, pixels: buffer, dx: int, dy: int):
+    do canvas.to_x11(c, pixels)
+    let stride = c.width * 4
+    let rows = max(1, floor((buffer_length(win.requests) - 24) / stride))
+    if dx > 0 or dy > 0:
+        do x11.color(win, 0)
+        do x11.rect(win, 0, 0, x11.width(win), x11.height(win))
+    end
+    var y = 0
+    while y < c.height:
+        let n = min(rows, c.height - y)
+        let at = x11.request(win, 72, 2, 24 + stride * n)
+        do linux.put32(win.requests, at + 4, win.state.pixmap)
+        do linux.put32(win.requests, at + 8, win.state.gc)
+        do linux.put16(win.requests, at + 12, c.width)
+        do linux.put16(win.requests, at + 14, n)
+        do linux.put16(win.requests, at + 16, dx)
+        do linux.put16(win.requests, at + 18, dy + y)
+        do buffer_set(win.requests, at + 21, 24)
+        do buffer_copy(win.requests, at + 24, pixels, y * stride, n * stride)
+        y = y + n
+    end
+    do x11.present(win)
+end
+
+func run_desktop(p_in: Player, width: int, height: int):
+    var p = p_in
+    check linux.env(linux.environment(), "DISPLAY") != "" else linux.fail("desktop player needs DISPLAY, or use --png PATH for an offscreen proof")
+    let win = x11.open(width, height, "TAE V - Sovereign Media Player")
+    do x11.allow_resize(win, min_w, min_h)
+    do x11.enable_text(win)
+    do x11.enable_pointer(win)
+
+    let event = linux.bytes(16)
+    let pixels = new_buffer()
+    var ui_canvas = canvas.new(width, height, col_bg())
+    var last_draw = 0
+
+    while not p.quitting:
+        do x11.events(win)
+        if x11.closed(win): break end
+        let w = min(max_w, x11.width(win))
+        let h = min(max_h, x11.height(win))
+        let dx = floor((x11.width(win) - w) / 2)
+        let dy = floor((x11.height(win) - h) / 2)
+
+        if x11.exposed(win) or x11.resized(win):
+            do x11.ack_resize(win)
+            do x11.ack_expose(win)
+            p.dirty = true
+        end
+        if ui_canvas.width != w or ui_canvas.height != h:
+            ui_canvas = canvas.new(w, h, col_bg())
+            p.dirty = true
+        end
+
+        let lay = compute_layout(p, w, h)
+        while x11.next_key(win, event):
+            let key = linux.u32(event, 0)
+            let mods = linux.u32(event, 4)
+            let detail = linux.u32(event, 8)
+            var inp = Idle
+            if key == 4294967041:
+                let px = linux.u16(event, 8) - dx
+                let py = linux.u16(event, 10) - dy
+                p.pointer_x = px
+                p.pointer_y = py
+                inp = map_click(p, lay, px, py)
+            elif key == 4294967042:
+                let px = linux.u16(event, 8) - dx
+                let py = linux.u16(event, 10) - dy
+                p.pointer_x = px
+                p.pointer_y = py
+                if p.dragging_scrub:
+                    inp = Do(SeekTo(scrub_ms_at(lay, p.transport.duration_ms, px)))
+                elif p.dragging_vol:
+                    let tv = vol_pct_at(lay, px)
+                    inp = Do(VolumeBy(tv - p.transport.volume_pct))
+                end
+            elif key == 4294967043:
+                p.dragging_scrub = false
+                p.dragging_vol = false
+            elif key == 4294967044:
+                let ticks = max(1, detail)
+                if lay.show_rail and p.pointer_x >= lay.rail_x:
+                    inp = Do(PrevItem)
+                else:
+                    inp = Do(VolumeBy(ticks * 5))
+                end
+            elif key == 4294967045:
+                let ticks = max(1, detail)
+                if lay.show_rail and p.pointer_x >= lay.rail_x:
+                    inp = Do(NextItem)
+                else:
+                    inp = Do(VolumeBy(-ticks * 5))
+                end
+            elif key != 0:
+                inp = map_key(key, mods)
+            end
+            match inp:
+                Do(act) => do apply_action(p, act, true)
+                Idle => pass
+            end
+            if p.quitting: break end
+        end
+        if p.quitting: break end
+
+        do tick_playback(p, true)
+
+        let tnow = now_ms(p)
+        if p.status != "" and tnow > p.status_until_ms:
+            p.status = ""
+            p.dirty = true
+        end
+
+        let playing_now = match p.transport.state:
+            Playing => true
+            else => false
+        end
+        if p.dirty and (not playing_now or tnow - last_draw >= 14 or last_draw == 0):
+            do render_screen_into(p, ui_canvas)
+            do present(win, ui_canvas, pixels, dx, dy)
+            last_draw = tnow
+            p.dirty = false
+        end
+
+        var wait_ms = 80
+        if playing_now: wait_ms = 16 end
+        do linux.poll(win.state.fd, win.poll, 1, wait_ms)
+    end
+
+    do close_audio(p)
+    do x11.close(win)
+end

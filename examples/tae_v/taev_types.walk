@@ -1,0 +1,425 @@
+-- Pure algebraic types, transport/loop state transitions, timecode formatting,
+-- playlist navigation, and extension/magic-byte media sniffers for TAE V.
+use text
+
+type MediaKind = VideoAvi | AudioMp3 | AudioFlac | AudioWav | StillPng | StillJpeg
+type PlayState = Playing | Paused | Ended
+type Action =
+    | TogglePlay
+    | SeekBy(int)
+    | SeekTo(int)
+    | StepFrame(int)
+    | SetIn
+    | SetOut
+    | ClearLoop
+    | ToggleLoop
+    | VolumeBy(int)
+    | ToggleMute
+    | NextItem
+    | PrevItem
+    | SelectItem(int)
+    | SaveFrame
+    | ToggleQueue
+    | Quit
+
+type Input = Do(Action) | Idle
+
+record Transport:
+    state: PlayState
+    cur_ms: int
+    duration_ms: int
+    fps_num: int
+    fps_den: int
+    frame_count: int
+    loop_on: bool
+    loop_in_ms: int
+    loop_out_ms: int
+    volume_pct: int
+    muted: bool
+end
+
+func new_transport(duration_ms: int, fps_num: int, fps_den: int, frame_count: int, volume_pct: int, muted: bool, start_paused: bool) -> Transport:
+    var st = Playing
+    if start_paused or duration_ms <= 0:
+        st = Paused
+    end
+    return Transport(st, 0, max(0, duration_ms), max(0, fps_num), max(1, fps_den), max(0, frame_count),
+        false, -1, -1, clamp_volume(volume_pct), muted)
+end
+
+func clamp_ms(ms: int, duration_ms: int) -> int:
+    if duration_ms <= 0: return 0 end
+    if ms < 0: return 0 end
+    if ms > duration_ms: return duration_ms end
+    return ms
+end
+
+func clamp_volume(pct: int) -> int:
+    if pct < 0: return 0 end
+    if pct > 150: return 150 end
+    return pct
+end
+
+func seek_clamped(cur_ms: int, delta_ms: int, duration_ms: int) -> int =
+    clamp_ms(cur_ms + delta_ms, duration_ms)
+
+func frame_index_at(ms: int, fps_num: int, fps_den: int, frame_count: int) -> int:
+    if frame_count <= 0 or fps_num <= 0 or fps_den <= 0: return 0 end
+    if ms <= 0: return 0 end
+    let idx = floor(ms * fps_num / (fps_den * 1000))
+    if idx < 0: return 0 end
+    if idx >= frame_count: return frame_count - 1 end
+    return idx
+end
+
+-- Ceiling division guarantees frame_index_at(frame_target_ms(idx)) == idx
+-- for every frame rate (24, 25, 29.97, 30, 60 fps) without floor drift.
+func frame_target_ms(idx: int, fps_num: int, fps_den: int, duration_ms: int) -> int:
+    if idx <= 0 or fps_num <= 0 or fps_den <= 0: return 0 end
+    let ms = floor((idx * fps_den * 1000 + fps_num - 1) / fps_num)
+    return clamp_ms(ms, duration_ms)
+end
+
+func step_frame_ms(cur_ms: int, delta_frames: int, fps_num: int, fps_den: int, frame_count: int, duration_ms: int) -> int:
+    if frame_count > 0 and fps_num > 0 and fps_den > 0:
+        let idx = frame_index_at(cur_ms, fps_num, fps_den, frame_count)
+        let target = max(0, min(frame_count - 1, idx + delta_frames))
+        return frame_target_ms(target, fps_num, fps_den, duration_ms)
+    end
+    -- Audio-only fine step: 100 ms per frame step key
+    return clamp_ms(cur_ms + delta_frames * 100, duration_ms)
+end
+
+func loop_bounds(t: Transport) -> (int, int):
+    let start_ms = max(0, min(t.duration_ms, t.loop_in_ms))
+    var end_ms = t.duration_ms
+    if t.loop_out_ms > start_ms and t.loop_out_ms <= t.duration_ms:
+        end_ms = t.loop_out_ms
+    end
+    return (start_ms, end_ms)
+end
+
+func apply_set_in(t: Transport) -> Transport:
+    let in_ms = clamp_ms(t.cur_ms, t.duration_ms)
+    var out_ms = t.loop_out_ms
+    if out_ms >= 0 and out_ms <= in_ms:
+        out_ms = -1
+    end
+    return Transport(t.state, t.cur_ms, t.duration_ms, t.fps_num, t.fps_den, t.frame_count,
+        t.loop_on, in_ms, out_ms, t.volume_pct, t.muted)
+end
+
+func apply_set_out(t: Transport) -> Transport:
+    let out_ms = clamp_ms(t.cur_ms, t.duration_ms)
+    var in_ms = t.loop_in_ms
+    if in_ms < 0 or in_ms >= out_ms:
+        in_ms = 0
+    end
+    var on = t.loop_on
+    if out_ms > in_ms:
+        on = true
+    end
+    return Transport(t.state, t.cur_ms, t.duration_ms, t.fps_num, t.fps_den, t.frame_count,
+        on, in_ms, out_ms, t.volume_pct, t.muted)
+end
+
+func apply_clear_loop(t: Transport) -> Transport =
+    Transport(t.state, t.cur_ms, t.duration_ms, t.fps_num, t.fps_den, t.frame_count,
+        false, -1, -1, t.volume_pct, t.muted)
+
+func apply_toggle_loop(t: Transport) -> Transport:
+    if t.duration_ms <= 0:
+        return t
+    end
+    return Transport(t.state, t.cur_ms, t.duration_ms, t.fps_num, t.fps_den, t.frame_count,
+        not t.loop_on, t.loop_in_ms, t.loop_out_ms, t.volume_pct, t.muted)
+end
+
+func apply_volume_by(t: Transport, delta: int) -> Transport =
+    Transport(t.state, t.cur_ms, t.duration_ms, t.fps_num, t.fps_den, t.frame_count,
+        t.loop_on, t.loop_in_ms, t.loop_out_ms, clamp_volume(t.volume_pct + delta), false)
+
+func apply_toggle_mute(t: Transport) -> Transport =
+    Transport(t.state, t.cur_ms, t.duration_ms, t.fps_num, t.fps_den, t.frame_count,
+        t.loop_on, t.loop_in_ms, t.loop_out_ms, t.volume_pct, not t.muted)
+
+-- Returns (next_cur_ms, wrapped_loop, reached_end).
+func advance_position(t: Transport, next_ms: int) -> (int, bool, bool):
+    if t.duration_ms <= 0:
+        return (0, false, false)
+    end
+    let lo, hi = loop_bounds(t)
+    if t.loop_on and hi > lo and next_ms >= hi:
+        return (lo, true, false)
+    end
+    if next_ms >= t.duration_ms:
+        return (t.duration_ms, false, true)
+    end
+    return (clamp_ms(next_ms, t.duration_ms), false, false)
+end
+
+-- Broadcast timecode: HH:MM:SS for >= 1 hour, MM:SS.ff for video (< 1 hour),
+-- and MM:SS.cc (centiseconds) for audio.
+func format_timecode(ms: int, fps_num: int, fps_den: int) -> string:
+    let clean = max(0, ms)
+    let total_sec = floor(clean / 1000)
+    let rem_ms = clean % 1000
+    let hours = floor(total_sec / 3600)
+    let mins = floor((total_sec % 3600) / 60)
+    let secs = total_sec % 60
+    if hours > 0:
+        return concat(zeros(hours, 2), ":", zeros(mins, 2), ":", zeros(secs, 2))
+    end
+    if fps_num > 0 and fps_den > 0:
+        let max_f = max(0, floor(fps_num / fps_den) - 1)
+        let ff = min(max_f, max(0, floor(rem_ms * fps_num / (fps_den * 1000))))
+        return concat(zeros(mins, 2), ":", zeros(secs, 2), ".", zeros(ff, 2))
+    end
+    let cc = floor(rem_ms / 10)
+    return concat(zeros(mins, 2), ":", zeros(secs, 2), ".", zeros(cc, 2))
+end
+
+func format_hms(ms: int) -> string:
+    let clean = max(0, ms)
+    let total_sec = floor(clean / 1000)
+    let hours = floor(total_sec / 3600)
+    let mins = floor((total_sec % 3600) / 60)
+    let secs = total_sec % 60
+    return concat(zeros(hours, 2), ":", zeros(mins, 2), ":", zeros(secs, 2))
+end
+
+func format_short_dur(ms: int) -> string:
+    let clean = max(0, ms)
+    let total_sec = floor(clean / 1000)
+    let hours = floor(total_sec / 3600)
+    let mins = floor((total_sec % 3600) / 60)
+    let secs = total_sec % 60
+    if hours > 0:
+        return concat(hours, ":", zeros(mins, 2), ":", zeros(secs, 2))
+    end
+    return concat(zeros(mins, 2), ":", zeros(secs, 2))
+end
+
+func next_index(cur: int, total: int) -> int:
+    if total <= 0: return 0 end
+    return (cur + 1) % total
+end
+
+func prev_index(cur: int, total: int) -> int:
+    if total <= 0: return 0 end
+    return (cur + total - 1) % total
+end
+
+func clamp_index(idx: int, total: int) -> int:
+    if total <= 0: return 0 end
+    if idx < 0: return 0 end
+    if idx >= total: return total - 1 end
+    return idx
+end
+
+func kind_badge(k: MediaKind) -> string = match k:
+    VideoAvi => "VID"
+    AudioMp3 => "MP3"
+    AudioFlac => "FLC"
+    AudioWav => "WAV"
+    StillPng => "IMG"
+    StillJpeg => "IMG"
+end
+
+func kind_name(k: MediaKind) -> string = match k:
+    VideoAvi => "AVI"
+    AudioMp3 => "MP3"
+    AudioFlac => "FLAC"
+    AudioWav => "WAV"
+    StillPng => "PNG"
+    StillJpeg => "JPEG"
+end
+
+func is_video(k: MediaKind) -> bool = match k:
+    VideoAvi => true
+    else => false
+end
+
+func is_audio_only(k: MediaKind) -> bool = match k:
+    AudioMp3 => true
+    AudioFlac => true
+    AudioWav => true
+    else => false
+end
+
+func is_still(k: MediaKind) -> bool = match k:
+    StillPng => true
+    StillJpeg => true
+    else => false
+end
+
+func sniff_extension(path: string) -> (bool, MediaKind):
+    let low = path |> text.trim() |> text.lower()
+    if text.ends(low, ".avi"): return (true, VideoAvi) end
+    if text.ends(low, ".mp3"): return (true, AudioMp3) end
+    if text.ends(low, ".flac"): return (true, AudioFlac) end
+    if text.ends(low, ".wav") or text.ends(low, ".wave"): return (true, AudioWav) end
+    if text.ends(low, ".png"): return (true, StillPng) end
+    if text.ends(low, ".jpg") or text.ends(low, ".jpeg"): return (true, StillJpeg) end
+    return (false, StillPng)
+end
+
+func sniff_magic(bytes: string) -> (bool, MediaKind):
+    let n = count(bytes)
+    if n >= 12 and slice(bytes, 0, 4) == "RIFF":
+        let form = slice(bytes, 8, 12)
+        if form == "AVI ": return (true, VideoAvi) end
+        if form == "WAVE": return (true, AudioWav) end
+    end
+    if n >= 4 and slice(bytes, 0, 4) == "fLaC":
+        return (true, AudioFlac)
+    end
+    if n >= 8 and slice(bytes, 0, 8) == "\x89PNG\x0d\n\x1a\n":
+        return (true, StillPng)
+    end
+    if n >= 3 and get(bytes, 0) == 255 and get(bytes, 1) == 216 and get(bytes, 2) == 255:
+        return (true, StillJpeg)
+    end
+    if n >= 3 and slice(bytes, 0, 3) == "ID3":
+        return (true, AudioMp3)
+    end
+    if n >= 2 and get(bytes, 0) == 255 and (get(bytes, 1) & 224) == 224 and (get(bytes, 1) & 6) != 0 and (get(bytes, 1) & 24) != 8:
+        return (true, AudioMp3)
+    end
+    return (false, StillPng)
+end
+
+func detect_media(path: string, head: string) -> (bool, MediaKind):
+    let m_ok, m_kind = sniff_magic(head)
+    if m_ok: return (true, m_kind) end
+    return sniff_extension(path)
+end
+
+func is_supported_ext(path: string) -> bool = sniff_extension(path).0
+
+func base_name(path: string) -> string:
+    var i = count(path)
+    while i > 0 and get(path, i - 1) != '/':
+        i = i - 1
+    end
+    return slice(path, i, count(path))
+end
+
+func stem_name(path: string) -> string:
+    let base = base_name(path)
+    var dot = count(base)
+    var i = count(base) - 1
+    while i > 0:
+        if get(base, i) == '.':
+            dot = i
+            break
+        end
+        i = i - 1
+    end
+    return slice(base, 0, dot)
+end
+
+func ascii_clean(s: string) -> string:
+    let b = new_buffer()
+    for ch in s:
+        if ch >= 32 and ch <= 126:
+            do append(b, ch)
+        elif ch == '\t' or ch == '\n' or ch == '\r':
+            do append(b, ' ')
+        else:
+            do append(b, '?')
+        end
+    end
+    return freeze(b) |> text.trim()
+end
+
+func ascii_cut(s: string, max_chars: int) -> string:
+    let clean = ascii_clean(s)
+    if max_chars <= 0: return "" end
+    if count(clean) <= max_chars: return clean end
+    if max_chars <= 3: return slice(clean, 0, max_chars) end
+    return concat(slice(clean, 0, max_chars - 3), "...")
+end
+
+func all_digits(s: string) -> bool:
+    if s == "": return false end
+    for ch in s:
+        if not text.is_digit(ch): return false end
+    end
+    return true
+end
+
+-- Parse decimal seconds ("2", "2.5", "0.75") or timecode ("MM:SS", "HH:MM:SS.ms") into ms.
+func parse_seconds_ms(raw: string) -> (bool, int):
+    let s = text.trim(raw)
+    if s == "" or text.begins(s, "-"): return (false, 0) end
+    if has(s, ":"):
+        let parts = text.split(s, ":")
+        let n = count(parts)
+        if n != 2 and n != 3: return (false, 0) end
+        var prefix_sec = 0
+        for i in 0 until n - 1:
+            let p = get(parts, i)
+            if not all_digits(p) or count(p) > 6: return (false, 0) end
+            prefix_sec = prefix_sec * 60 + text.whole(p)
+        end
+        let last_ok, last_ms = parse_seconds_ms(get(parts, n - 1))
+        if not last_ok: return (false, 0) end
+        return (true, prefix_sec * 60000 + last_ms)
+    end
+    if has(s, "."):
+        let parts = text.split(s, ".")
+        if count(parts) != 2: return (false, 0) end
+        let whole_s = get(parts, 0)
+        let frac_s = get(parts, 1)
+        if whole_s == "" and frac_s == "": return (false, 0) end
+        var whole_n = 0
+        if whole_s != "":
+            if not all_digits(whole_s) or count(whole_s) > 9: return (false, 0) end
+            whole_n = text.whole(whole_s)
+        end
+        var frac_ms = 0
+        if frac_s != "":
+            if not all_digits(frac_s) or count(frac_s) > 9: return (false, 0) end
+            var padded = frac_s
+            while count(padded) < 3: padded = concat(padded, "0") end
+            frac_ms = text.whole(slice(padded, 0, 3))
+        end
+        return (true, whole_n * 1000 + frac_ms)
+    end
+    if not all_digits(s) or count(s) > 9: return (false, 0) end
+    return (true, text.whole(s) * 1000)
+end
+
+func parse_size(raw: string) -> (bool, int, int):
+    let parts = raw |> text.trim() |> text.lower() |> text.split("x")
+    if count(parts) != 2: return (false, 0, 0) end
+    let ws = get(parts, 0)
+    let hs = get(parts, 1)
+    if not all_digits(ws) or not all_digits(hs) or count(ws) > 4 or count(hs) > 4:
+        return (false, 0, 0)
+    end
+    return (true, text.whole(ws), text.whole(hs))
+end
+
+func format_rate_khz(rate: int) -> string:
+    if rate <= 0: return "0Hz" end
+    if rate % 1000 == 0: return concat(floor(rate / 1000), "kHz") end
+    if rate % 100 == 0: return concat(floor(rate / 1000), ".", floor((rate % 1000) / 100), "kHz") end
+    return concat(rate, "Hz")
+end
+
+func channel_label(ch: int) -> string:
+    if ch == 1: return "MONO" end
+    if ch == 2: return "ST" end
+    return concat(ch, "CH")
+end
+
+func format_fps(fps_num: int, fps_den: int) -> string:
+    if fps_num <= 0 or fps_den <= 0: return "0fps" end
+    if fps_num % fps_den == 0:
+        return concat(floor(fps_num / fps_den), "fps")
+    end
+    let x100 = floor((fps_num * 100 + floor(fps_den / 2)) / fps_den)
+    return concat(floor(x100 / 100), ".", zeros(x100 % 100, 2), "fps")
+end
