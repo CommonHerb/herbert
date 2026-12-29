@@ -1,0 +1,181 @@
+-- A producer's rundown. Keep the on-air clock in the pack so that a
+-- rehearsal, a single take and a batch export all have the same pixels.
+use canvas, json, linux, text
+
+type Template = LowerThird | BreakingBanner | FullSlate | TickerCrawl
+type Tone = Silent | Pip | DoublePip | Alert
+
+record Cue:
+    id: string
+    layout: Template
+    tag: string
+    title: string
+    subtitle: string
+    duration: int
+    tone: Tone
+end
+
+record Pack(station: string, stamp: string, cues: array(Cue))
+
+func kind(layout: Template) -> string = match layout:
+    LowerThird => "lower-third"
+    BreakingBanner => "breaking-banner"
+    FullSlate => "full-slate"
+    TickerCrawl => "ticker-crawl"
+end
+
+func tone_name(tone: Tone) -> string = match tone:
+    Silent => "none"
+    Pip => "pip"
+    DoublePip => "double"
+    Alert => "alert"
+end
+
+func template_of(name: string, id: string) -> Template:
+    for layout in [LowerThird, BreakingBanner, FullSlate, TickerCrawl]:
+        if kind(layout) == name: return layout end
+    end
+    do linux.fail(concat(id, ": unknown kind ", text.quoted(name)))
+end
+
+func tone_of(name: string, id: string) -> Tone:
+    for tone in [Silent, Pip, DoublePip, Alert]:
+        if tone_name(tone) == name: return tone end
+    end
+    do linux.fail(concat(id, ": unknown tone ", text.quoted(name)))
+end
+
+-- A numeric selector always means a one-based row. IDs also serve as
+-- filename stems, so a pack cannot introduce path components.
+func valid_id(s: string) -> bool:
+    if count(s) < 1 or count(s) > 32: return false end
+    for i, ch in s:
+        if ch >= 'a' and ch <= 'z': continue end
+        if i == 0 or (ch != '-' and not text.is_digit(ch)): return false end
+    end
+    return true
+end
+
+func digits(s: string) -> bool:
+    for ch in s:
+        if not text.is_digit(ch): return false end
+    end
+    return s != ""
+end
+
+func valid_time(s: string) -> bool:
+    if count(s) != 5 or get(s, 2) != ':': return false end
+    let hours = slice(s, 0, 2)
+    let minutes = slice(s, 3, 5)
+    return digits(hours) and digits(minutes) and text.whole(hours) < 24 and text.whole(minutes) < 60
+end
+
+func fields(v: json.Json, label: string, allowed: array(string)):
+    check json.kind(v, "") == "object" else linux.fail(concat(label, " must be an object"))
+    let seen = new_array(string)
+    for name in json.names(v, ""):
+        check has(allowed, name) else linux.fail(concat(label, ": unknown field ", text.quoted(name)))
+        check not has(seen, name) else linux.fail(concat(label, ": duplicate field ", name))
+        do add(seen, name)
+    end
+end
+
+-- canvas.draw_text has one glyph per printable ASCII byte. Never silently
+-- replace a producer's copy with missing-glyph boxes or a partial line.
+func line(v: json.Json, name: string, label: string) -> string:
+    let why = concat(label, ": ", name, " must be nonempty printable ASCII text")
+    check json.there(v, name) and json.kind(v, name) == "text" else linux.fail(why)
+    let raw = json.as_text(v, name)
+    for ch in raw:
+        check ch >= 32 and ch <= 126 else linux.fail(why)
+    end
+    let clean = text.trim(raw)
+    check clean != "" else linux.fail(why)
+    return clean
+end
+
+func read_cue(v: json.Json, number: int) -> Cue:
+    let label = concat("cue ", number)
+    do fields(v, label, ["id", "kind", "tag", "title", "subtitle", "duration", "tone"])
+    let id = line(v, "id", label)
+    check valid_id(id) else linux.fail(concat(label, ": use a lowercase slug for id, beginning with a letter (1-32 characters)"))
+    let layout = line(v, "kind", id) |> template_of(id)
+    let tag = line(v, "tag", id) |> text.upper()
+    let title = line(v, "title", id)
+    let subtitle = line(v, "subtitle", id)
+    let why = concat(id, ": duration must be 1 to 3600 whole seconds")
+    check json.there(v, "duration") and json.kind(v, "duration") == "number" else linux.fail(why)
+    let seconds = json.whole(v, "duration")
+    check seconds >= 1 and seconds <= 3600 else linux.fail(why)
+    var tone = Silent
+    if has(json.names(v, ""), "tone"):
+        tone = line(v, "tone", id) |> tone_of(id)
+    end
+    return Cue(id, layout, tag, title, subtitle, seconds, tone)
+end
+
+func read_pack(path: string) -> Pack:
+    let root = json.read(path)
+    do fields(root, "pack", ["station", "clock", "cues"])
+    let station = line(root, "station", "pack") |> text.upper()
+    check count(station) <= 8 else linux.fail("safe-title: station must fit 8 characters")
+    let stamp = line(root, "clock", "pack")
+    check valid_time(stamp) else linux.fail("clock must be HH:MM in 24-hour time")
+    check json.there(root, "cues") and json.kind(root, "cues") == "list" else linux.fail("pack needs a cues array")
+    let items = json.items(root, "cues")
+    check count(items) >= 1 and count(items) <= 99 else linux.fail("pack needs 1 to 99 cues")
+    let cues = new_array(Cue)
+    let ids = new_array(string)
+    for i, item in items:
+        let cue = read_cue(item, i + 1)
+        check not has(ids, cue.id) else linux.fail(concat("duplicate cue id ", cue.id))
+        do add(ids, cue.id)
+        do add(cues, cue)
+    end
+    return Pack(station, stamp, cues)
+end
+
+func select_cue(pack: Pack, selector: string) -> int:
+    if digits(selector) and text.is_whole(selector):
+        let row = text.whole(selector)
+        if row > 0 and row <= count(pack.cues): return row - 1 end
+    end
+    for i, cue in pack.cues:
+        if cue.id == selector: return i end
+    end
+    do linux.fail(concat("unknown cue ", text.quoted(selector), ", try shotbox list"))
+end
+
+-- At 1280x720 the 10% title-safe area is x=128..1151. Keep another
+-- 24 pixels inside both edges. Every template shares this copy budget
+-- so a live template change also fits without cropping or ellipses.
+constant copy_width = 976
+constant min_head = 4
+constant sub_scale = 3
+constant tag_scale = 3
+
+func unsafe_field(cue: Cue) -> string:
+    if canvas.text_width(cue.title, min_head) > copy_width: return "title" end
+    if canvas.text_width(cue.subtitle, sub_scale) > copy_width: return "subtitle" end
+    if canvas.text_width(cue.tag, tag_scale) > 324: return "tag" end
+    return ""
+end
+
+func require_safe(pack: Pack):
+    for cue in pack.cues:
+        let field = unsafe_field(cue)
+        check field == "" else linux.fail(concat(cue.id, ": ", field, " exceeds the 10% safe-title margin"))
+    end
+end
+
+func rundown(pack: Pack):
+    let rows = [["#", "ID", "KIND", "SAFE-TITLE", "DURATION", "TONE", "TITLE", "SUBTITLE"]]
+    for i, cue in pack.cues:
+        var margin = "OK 10%"
+        if unsafe_field(cue) != "": margin = "OVER" end
+        do add(rows, [zeros(i + 1, 2), cue.id, kind(cue.layout), margin,
+            concat(cue.duration, "s"), tone_name(cue.tone), cue.title, cue.subtitle])
+    end
+    do print(pack.station, "  /  ", pack.stamp, "  /  ", text.counted(count(pack.cues), "cue", "cues"))
+    rows |> text.table("llllrlll") |> join("\n") |> print()
+end
