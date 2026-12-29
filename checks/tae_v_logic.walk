@@ -1,6 +1,6 @@
 -- Pure-Walker unit test for TAE V transport math, loop logic, media sniffing,
 -- and Player input/state dispatch without needing an X11 display.
-use taev_types, taev_media, taev_ui
+use avi, canvas, files, linux, sound, taev_types, taev_media, taev_ui
 use VideoAvi, AudioMp3, AudioFlac, AudioWav, StillPng, StillJpeg from taev_types
 use Playing, Paused, Ended from taev_types
 use TogglePlay, SeekBy, SeekTo, StepFrame, SetIn, SetOut, ClearLoop, ToggleLoop from taev_types
@@ -106,5 +106,55 @@ func main():
     check p.last_snap_path == "taev-snap-01.png" else stop("save snap")
     do taev_ui.apply_action(p, Quit, false)
     check p.quitting else stop("quit")
+
+    -- 7. Corrupt video frame refuses snapshot without saving stale previous frame
+    let w2 = avi.new_writer(16, 16, 25, 90, sound.silence(8000, 1, 0))
+    do avi.add_frame(w2, canvas.new(16, 16, canvas.rgb(255, 0, 0)))
+    do avi.add_frame(w2, canvas.new(16, 16, canvas.rgb(0, 255, 0)))
+    let raw2 = avi.finish(w2)
+    let off1 = get(avi.from_bytes(raw2).frame_offsets, 1)
+    let broken2 = concat(slice(raw2, 0, off1), "xx", slice(raw2, off1 + 2, count(raw2)))
+    let ok_b, b_item, _ = taev_media.make_avi_item("broken.avi", "broken", avi.from_bytes(broken2))
+    check ok_b else stop("broken avi open")
+    let pb = taev_ui.start_player([b_item], 0, true, true, false)
+    do taev_ui.seek_to(pb, 40)
+    let snap_err = taev_ui.save_stage_snapshot(pb)
+    check not pb.frame_valid and pb.last_snap_path == "" and has(snap_err, "JPEG") and not files.there("taev-snap-02.png") else stop("corrupt frame snapshot")
+
+    -- 8. Frame-based end-of-audio completion (rounding up 804 frames @ 8kHz -> 101ms)
+    --    and video-tail handoff to wall clock (160ms video with 100ms audio).
+    let pic16 = canvas.new(16, 16, 0)
+    let short_wav = taev_media.make_wav_item("short.wav", sound.silence(8000, 1, 804), false, pic16)
+    var pa = taev_ui.start_player([short_wav], 0, true, false, false)
+    pa.pcm_offset = count(short_wav.pcm_bytes)
+    var sa = pa.stream
+    sa.open = true
+    sa.rate = 8000
+    sa.channels = 1
+    sa.written_bytes = count(short_wav.pcm_bytes)
+    sa.played_bytes = count(short_wav.pcm_bytes)
+    sa.reported_bytes = count(short_wav.pcm_bytes)
+    do taev_ui.tick_playback(pa, false)
+    check pa.transport.state == Ended and pa.transport.cur_ms == 101 else stop("audio end rounding")
+
+    let wv = avi.new_writer(16, 16, 25, 85, sound.silence(8000, 1, 800))
+    for i in 0 until 4: do avi.add_frame(wv, pic16) end
+    let ok_mv, mv_item, _ = taev_media.make_avi_item("tail.avi", "tail", avi.from_bytes(avi.finish(wv)))
+    check ok_mv else stop("tail avi open")
+    var pm = taev_ui.start_player([mv_item], 0, true, false, false)
+    pm.pcm_offset = count(mv_item.pcm_bytes)
+    var sm = pm.stream
+    sm.open = true
+    sm.rate = 8000
+    sm.channels = 1
+    sm.written_bytes = count(mv_item.pcm_bytes)
+    sm.played_bytes = count(mv_item.pcm_bytes)
+    sm.reported_bytes = count(mv_item.pcm_bytes)
+    do taev_ui.tick_playback(pm, false)
+    check pm.audio_done and pm.transport.cur_ms == 100 else stop("video tail handoff")
+    do linux.poll(-1, linux.bytes(8), 1, 90)
+    do taev_ui.tick_playback(pm, false)
+    check pm.transport.state == Ended and pm.transport.cur_ms == 160 else stop("video tail end")
+
     do print("TAE V logic OK")
 end

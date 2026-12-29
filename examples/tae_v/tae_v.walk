@@ -19,13 +19,51 @@ func cmd_info(paths: array(string)):
     end
 end
 
+func normalize_path(path: string) -> string:
+    let abs = text.begins(path, "/")
+    let parts = text.split(path, "/")
+    let kept = new_array(string)
+    for part in parts:
+        if part == "" or part == ".":
+            continue
+        elif part == "..":
+            if count(kept) > 0 and get(kept, count(kept) - 1) != "..":
+                do remove(kept, count(kept) - 1)
+            elif not abs:
+                do add(kept, "..")
+            end
+        else:
+            do add(kept, part)
+        end
+    end
+    let joined = join(kept, "/")
+    if abs: return concat("/", joined) end
+    if joined == "": return "." end
+    return joined
+end
+
+func same_file_identity(a: string, b: string) -> bool:
+    if a == b or normalize_path(a) == normalize_path(b): return true end
+    let s1 = linux.bytes(144)
+    let s2 = linux.bytes(144)
+    if files.look(4, linux.cstring(a), s1) != 0: return false end
+    if files.look(4, linux.cstring(b), s2) != 0: return false end
+    return linux.u64(s1, 0) == linux.u64(s2, 0) and linux.u64(s1, 8) == linux.u64(s2, 8)
+end
+
+func refuse_input_overwrite(out_path: string, inputs: array(string)):
+    for in_path in inputs:
+        check not same_file_identity(out_path, in_path) else linux.fail("refusing to overwrite the input media file with --png")
+    end
+end
+
 func cmd_frame(args: program.Options):
     check count(args.rest) == 2 else program.usage("frame FILE --at SEC --png OUT.png")
     let in_path = get(args.rest, 1)
     let out_path = program.option(args, "--png", "")
     let at_raw = program.option(args, "--at", "0")
     check out_path != "" else program.usage("frame FILE --at SEC --png OUT.png")
-    check out_path != in_path else linux.fail("refusing to overwrite the input media file with --png")
+    do refuse_input_overwrite(out_path, [in_path])
     let ok_at, at_ms = taev_types.parse_seconds_ms(at_raw)
     check ok_at else linux.fail(concat("invalid --at timestamp: ", text.quoted(at_raw)))
     let ok, item, why = taev_media.load_item(in_path)
@@ -94,6 +132,11 @@ func cmd_play(args: program.Options, targets: array(string)):
     if offscreen:
         let out_path = program.option(args, "--png", "")
         check out_path != "" else linux.fail("give a nonempty path after --png")
+        if count(targets) > 0:
+            let input_paths = new_array(string)
+            for it in items: do add(input_paths, it.path) end
+            do refuse_input_overwrite(out_path, input_paths)
+        end
         let proof = taev_ui.render_screen(player, w, h)
         do png.save(out_path, proof)
         do print("Wrote ", linux.one_line(out_path), " (", w, "x", h, ")")

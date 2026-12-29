@@ -62,12 +62,16 @@ record Player:
     queue_user_toggled: bool
     stream: audio.Stream
     seek_base_ms: int
+    seek_base_frame: int
     pcm_offset: int
+    audio_done: bool
     wall_base_ms: int
     wall_anchor_ms: int
     clock_buf: buffer
     frame_buf: canvas.Canvas
     cached_frame_idx: int
+    frame_valid: bool
+    frame_error: string
     last_snap_path: string
     status: string
     status_until_ms: int
@@ -125,18 +129,26 @@ func decode_current_frame(p_in: Player):
     var p = p_in
     let item = current_item(p)
     if not item.has_video or item.frame_count <= 0:
+        p.frame_valid = false
+        p.frame_error = ""
         return
     end
     let idx = avi.frame_at_ms(item.video, p.transport.cur_ms)
-    if idx == p.cached_frame_idx and p.frame_buf.width == item.width and p.frame_buf.height == item.height:
+    if idx == p.cached_frame_idx and p.frame_valid and p.frame_buf.width == item.width and p.frame_buf.height == item.height:
         return
     end
     if p.frame_buf.width != item.width or p.frame_buf.height != item.height:
         p.frame_buf = canvas.new(item.width, item.height, 0)
     end
-    let ok, _ = avi.decode_frame(item.video, idx, p.frame_buf)
+    let ok, why = avi.decode_frame(item.video, idx, p.frame_buf)
+    p.cached_frame_idx = idx
     if ok:
-        p.cached_frame_idx = idx
+        p.frame_valid = true
+        p.frame_error = ""
+    else:
+        p.frame_valid = false
+        p.frame_error = why
+        if p.frame_error == "": p.frame_error = concat("failed to decode video frame ", idx) end
     end
 end
 
@@ -154,7 +166,7 @@ func open_audio_for_current(p_in: Player):
     if p.no_audio or not item.has_audio or item.audio_clip.frames <= 0:
         return
     end
-    let st = audio.open("TAE V", item.title, item.audio_clip.rate, item.audio_clip.channels)
+    let st = audio.open("TAE V", linux.one_line(item.title), item.audio_clip.rate, item.audio_clip.channels)
     p.stream = st
     if p.stream.open:
         do audio.set_volume(p.stream, p.transport.volume_pct)
@@ -184,10 +196,14 @@ func load_track(p_in: Player, idx: int, start_paused: bool, open_stream: bool):
     p.transport = taev_types.new_transport(item.duration_ms, item.fps_num, item.fps_den,
         item.frame_count, vol, muted, paused)
     p.seek_base_ms = 0
+    p.seek_base_frame = 0
     p.pcm_offset = 0
+    p.audio_done = false
     p.wall_base_ms = 0
     p.wall_anchor_ms = now_ms(p)
     p.cached_frame_idx = -1
+    p.frame_valid = false
+    p.frame_error = ""
     if item.has_video and item.width > 0 and item.height > 0:
         p.frame_buf = canvas.new(item.width, item.height, 0)
         do decode_current_frame(p)
@@ -202,7 +218,7 @@ func start_player(items: array(MediaItem), start_idx: int, no_audio: bool, start
     let clk = linux.bytes(16)
     let dummy_tr = taev_types.new_transport(0, 0, 1, 0, 100, false, start_paused)
     let p = Player(items, 0, dummy_tr, no_audio, true, false, closed_stream(),
-        0, 0, 0, linux.clock_ms(clk), clk, canvas.new(1, 1, 0), -1,
+        0, 0, 0, false, 0, linux.clock_ms(clk), clk, canvas.new(1, 1, 0), -1, false, "",
         "", "", 0, false, false, 0, 0, true, false)
     do load_track(p, start_idx, start_paused, open_stream)
     return p
@@ -224,19 +240,23 @@ func seek_to(p_in: Player, target_ms: int):
     p.transport = Transport(next_state, clamped, tr.duration_ms, tr.fps_num, tr.fps_den, tr.frame_count,
         tr.loop_on, tr.loop_in_ms, tr.loop_out_ms, tr.volume_pct, tr.muted)
     p.seek_base_ms = clamped
+    p.seek_base_frame = 0
+    p.audio_done = false
     p.wall_base_ms = clamped
     p.wall_anchor_ms = now_ms(p)
     if item.has_audio and item.audio_clip.frames > 0:
         let frame_sz = item.audio_clip.channels * 2
         let target_frame = min(item.audio_clip.frames, floor(clamped * item.audio_clip.rate / 1000))
+        p.seek_base_frame = target_frame
         p.pcm_offset = target_frame * frame_sz
+        p.audio_done = target_frame >= item.audio_clip.frames
         if p.stream.open:
             do audio.flush(p.stream)
             let is_playing = match p.transport.state:
                 Playing => true
                 else => false
             end
-            if is_playing:
+            if is_playing and not p.audio_done:
                 p.pcm_offset = audio.pump(p.stream, item.pcm_bytes, p.pcm_offset)
             end
         end
@@ -762,6 +782,13 @@ func draw_stage(c: canvas.Canvas, p: Player, lay: UiLayout):
     var src = item.still
     if item.has_video:
         do decode_current_frame(p)
+        if not p.frame_valid:
+            do canvas.draw_text(c, "FRAME DECODE ERROR", lay.stage_x + 24, lay.stage_y + 24, 2, col_red())
+            if p.frame_error != "":
+                do canvas.draw_text(c, taev_types.ascii_cut(p.frame_error, max(20, floor((lay.stage_w - 48) / 6))), lay.stage_x + 24, lay.stage_y + 52, 1, col_muted())
+            end
+            return
+        end
         src = p.frame_buf
     end
     if src.width <= 0 or src.height <= 0:
@@ -771,7 +798,7 @@ func draw_stage(c: canvas.Canvas, p: Player, lay: UiLayout):
     let inner_w = max(16, lay.stage_w - 8)
     let inner_h = max(16, lay.stage_h - 8)
     var dst_w = inner_w
-    var dst_h = floor(inner_w * src.height / src.width)
+    var dst_h = max(1, floor(inner_w * src.height / src.width))
     if dst_h > inner_h:
         dst_h = inner_h
         dst_w = max(1, floor(inner_h * src.width / src.height))
@@ -1028,18 +1055,22 @@ end
 func save_stage_snapshot(p_in: Player) -> string:
     var p = p_in
     let item = current_item(p)
+    var pic = item.still
+    if item.has_video:
+        do decode_current_frame(p)
+        if not p.frame_valid:
+            if p.frame_error != "": return p.frame_error end
+            return "current video frame could not be decoded"
+        end
+        pic = p.frame_buf
+    elif taev_types.is_audio_only(item.kind):
+        pic = render_audio_card(item, p.transport.cur_ms)
+    end
     var n = 1
     var path = concat("taev-snap-", zeros(n, 2), ".png")
     while files.kind(path) != "nothing":
         n = n + 1
         path = concat("taev-snap-", zeros(n, 2), ".png")
-    end
-    var pic = item.still
-    if item.has_video:
-        do decode_current_frame(p)
-        pic = p.frame_buf
-    elif taev_types.is_audio_only(item.kind):
-        pic = render_audio_card(item, p.transport.cur_ms)
     end
     let why = png.try_save(path, pic)
     if why != "":
@@ -1253,13 +1284,26 @@ func tick_playback(p_in: Player, allow_audio: bool):
     let now = now_ms(p)
 
     var next_ms = p.wall_base_ms + max(0, now - p.wall_anchor_ms)
-    if item.has_audio and p.stream.open:
+    if item.has_audio and p.stream.open and not p.audio_done:
         p.pcm_offset = audio.pump(p.stream, item.pcm_bytes, p.pcm_offset)
         if p.stream.open:
-            next_ms = p.seek_base_ms + audio.position_ms(p.stream)
-            -- Keep wall anchor in sync in case the audio server disconnects later
-            p.wall_base_ms = next_ms
-            p.wall_anchor_ms = now
+            let played_total = p.seek_base_frame + audio.played_frames(p.stream)
+            if p.pcm_offset >= count(item.pcm_bytes) and played_total >= item.audio_clip.frames:
+                p.audio_done = true
+                let audio_end_ms = sound.duration_ms(item.audio_clip)
+                if not item.has_video or audio_end_ms >= p.transport.duration_ms:
+                    next_ms = p.transport.duration_ms
+                else:
+                    next_ms = max(p.transport.cur_ms, audio_end_ms)
+                end
+                p.wall_base_ms = next_ms
+                p.wall_anchor_ms = now
+            else:
+                next_ms = p.seek_base_ms + audio.position_ms(p.stream)
+                -- Keep wall anchor in sync in case the audio server disconnects later
+                p.wall_base_ms = next_ms
+                p.wall_anchor_ms = now
+            end
         end
     end
 
