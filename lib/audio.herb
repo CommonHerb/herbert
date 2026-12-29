@@ -76,9 +76,12 @@ record Stream:
     written_bytes: int
     played_bytes: int
     reported_bytes: int
+    last_rel_read: int
     last_latency_ms: int
     pending_latency_seq: int
     pending_latency_written: int
+    pending_drain_seq: int
+    drained: bool
     last_query_ms: int
     has_flushed: bool
     need_base: bool
@@ -95,7 +98,7 @@ func closed_stream(rate, channels, why):
     if false: do stderr_write(why) end
     return Stream(
         false, false, false, false, rate, channels, 100, why,
-        -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0,
+        -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, false, false, 0,
         linux.bytes(4096), 0, new_buffer(), 0, linux.bytes(8), linux.bytes(16)
     )
 end
@@ -404,6 +407,7 @@ func fail_stream(s, why):
     end
     s.open = false
     s.pending_latency_seq = 0
+    s.pending_drain_seq = 0
     do shorten(s.tx_out, 0)
     s.tx_off = 0
     s.why = why
@@ -549,16 +553,12 @@ func apply_latency_reply(s, b, pos, stop):
     end
     let rel_read = read_index
     if s.has_flushed: rel_read = read_index - s.index_base end
+    s.last_rel_read = rel_read
     let hw = max(0, rel_read - lat_bytes)
     if hw > s.written_bytes: hw = s.written_bytes end
     s.playing = playing and not s.corked
-    if s.playing:
-        if hw > s.played_bytes: s.played_bytes = hw end
-        if s.played_bytes > s.reported_bytes: s.reported_bytes = s.played_bytes end
-    else:
-        s.played_bytes = hw
-        s.reported_bytes = hw
-    end
+    if hw > s.played_bytes: s.played_bytes = hw end
+    if s.played_bytes > s.reported_bytes: s.reported_bytes = s.played_bytes end
     s.last_latency_ms = stamp_ms
 end
 
@@ -580,6 +580,18 @@ func handle_async_packet(s, cmd, rseq, b, pos, stop):
         if ok1 and sid == s.stream_id:
             do fail_stream(s, "audio stream was killed by the sound server")
         end
+        return
+    end
+    if s.pending_drain_seq != 0 and rseq == s.pending_drain_seq:
+        if cmd == cmd_reply:
+            s.drained = true
+            s.playing = false
+            s.played_bytes = s.written_bytes
+            s.reported_bytes = s.written_bytes
+            s.last_rel_read = s.written_bytes
+            s.last_latency_ms = now_ms(s)
+        end
+        s.pending_drain_seq = 0
         return
     end
     if s.pending_latency_seq != 0 and rseq == s.pending_latency_seq:
@@ -843,7 +855,7 @@ end
 
 -- Queue a non-blocking GET_PLAYBACK_LATENCY request if s.tx_out is free.
 func trigger_latency_query(s):
-    if not s.open or s.fd < 0 or s.pending_latency_seq != 0: return end
+    if not s.open or s.fd < 0 or s.corked or s.drained or s.pending_latency_seq != 0: return end
     if s.tx_off < buffer_length(s.tx_out): return end
     let now = now_ms(s)
     if now - s.last_query_ms < pa_latency_poll_ms: return end
@@ -976,10 +988,13 @@ func open_stream(app_name, media_name, rate, channels, start_corked):
     s.written_bytes = 0
     s.played_bytes = 0
     s.reported_bytes = 0
+    s.last_rel_read = 0
     s.last_latency_ms = now
     s.last_query_ms = now - pa_latency_poll_ms
     s.pending_latency_seq = 0
     s.pending_latency_written = 0
+    s.pending_drain_seq = 0
+    s.drained = false
     s.has_flushed = false
     s.need_base = false
     s.index_base = 0
@@ -1033,8 +1048,30 @@ func pump(s, pcm_bytes, byte_offset):
         byte_offset = byte_offset + want
         s.credit = s.credit - want
         s.written_bytes = s.written_bytes + want
+        s.drained = false
         sent_chunks = sent_chunks + 1
         if st == 1: break end
+    end
+
+    if s.open and not s.corked and byte_offset >= total and s.written_bytes > 0 and s.last_rel_read >= s.written_bytes and s.pending_drain_seq == 0 and not s.drained and s.tx_off >= buffer_length(s.tx_out):
+        let dseq = next_seq(s)
+        let dp = new_buffer()
+        do tag_u32(dp, cmd_drain_playback_stream)
+        do tag_u32(dp, dseq)
+        do tag_u32(dp, s.stream_id)
+        let dn = buffer_length(dp)
+        do shorten(s.tx_out, 0)
+        do put_descriptor(s.tx_out, dn, pa_channel_command)
+        let ddst = buffer_length(s.tx_out)
+        do buffer_fill(s.tx_out, dn, 0)
+        do linux.copy(s.tx_out, ddst, dp, 0, dn)
+        s.tx_off = 0
+        let dst = flush_tx_nonblocking(s)
+        if dst == 1 and s.tx_off == 0:
+            do shorten(s.tx_out, 0)
+        elif dst >= 0:
+            s.pending_drain_seq = dseq
+        end
     end
 
     do trigger_latency_query(s)
@@ -1078,9 +1115,12 @@ func flush(s):
     s.written_bytes = 0
     s.played_bytes = 0
     s.reported_bytes = 0
+    s.last_rel_read = 0
     s.playing = false
     s.pending_latency_seq = 0
     s.pending_latency_written = 0
+    s.pending_drain_seq = 0
+    s.drained = false
     s.has_flushed = true
     s.need_base = true
     s.last_latency_ms = now
@@ -1126,8 +1166,11 @@ func drain(s, timeout_ms):
     do tag_u32(p, s.stream_id)
     let r = rpc_call(s, seq, p, limit)
     if r.0 != 0: return false end
+    s.drained = true
+    s.playing = false
     s.played_bytes = s.written_bytes
     s.reported_bytes = s.written_bytes
+    s.last_rel_read = s.written_bytes
     s.last_latency_ms = now_ms(s)
     return true
 end
@@ -1149,6 +1192,7 @@ func close(s):
     end
     s.open = false
     s.pending_latency_seq = 0
+    s.pending_drain_seq = 0
     do shorten(s.tx_out, 0)
     s.tx_off = 0
 end

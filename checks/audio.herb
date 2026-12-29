@@ -257,6 +257,7 @@ func run_server(mode, sock_path, cookie_path, log_path, pcm_path):
     let flush_count = 0
     let corked = false
     let req_waves = 0
+    let lat_replies = 0
     let total_pcm = 0
 
     while true:
@@ -473,6 +474,21 @@ func run_server(mode, sock_path, cookie_path, log_path, pcm_path):
                     ri = 0
                     su = 0
                     is_playing = false
+                elif mode == "underrun-eof":
+                    ri = write_index
+                    su = 20000
+                    is_playing = false
+                elif mode == "pause-rewind":
+                    if post_flush_written >= 65536:
+                        ri = 44100
+                        su = 50000
+                        lat_replies = lat_replies + 1
+                        is_playing = lat_replies == 1 and not corked
+                    else:
+                        ri = 0
+                        su = 0
+                        is_playing = false
+                    end
                 elif flush_count == 0 and post_flush_written >= 44100:
                     ri = 44100
                     su = 50000
@@ -865,6 +881,68 @@ func case_stationary_clock():
     do process_exit(0)
 end
 
+func case_underrun_eof():
+    -- PipeWire underrun at EOF: read_index == write_index, sink_usec = 20000, playing = false.
+    -- pump() must trigger async DRAIN (12) so played_frames reaches 4000 (500 ms) cleanly.
+    let s = audio.open("herbert-underrun", "eof", 8000, 1)
+    if not s.open: do fail_case(concat("open failed: ", s.why)) end
+    let pcm = make_pattern_pcm(8000)
+    let off = pump_all(s, pcm, 0)
+    if off != 8000: do fail_case(concat("expected pump 8000 got ", off)) end
+    let pbuf = linux.bytes(8)
+    let clk = linux.bytes(16)
+    let start = linux.clock_ms(clk)
+    while s.open and audio.played_frames(s) < 4000 and linux.clock_ms(clk) - start < 2000:
+        do audio.pump(s, pcm, off)
+        if audio.played_frames(s) >= 4000: break end
+        do linux.poll(s.fd, pbuf, 1, 20)
+    end
+    if audio.played_frames(s) != 4000 or audio.position_ms(s) != 500 or not s.drained:
+        do fail_case(concat("underrun EOF stalled: frames=", audio.played_frames(s), " ms=", audio.position_ms(s), " drained=", s.drained))
+    end
+    do audio.close(s)
+    do process_exit(0)
+end
+
+func case_pause_rewind():
+    -- Interpolation ahead of hw must never rewind when playing flips false or while corked,
+    -- and pump() must not issue new latency queries while corked.
+    let s = audio.open("herbert-monotonic", "pause", 44100, 2)
+    if not s.open: do fail_case(concat("open failed: ", s.why)) end
+    let pcm = make_pattern_pcm(65536)
+    let off = pump_all(s, pcm, 0)
+    if off != 65536: do fail_case(concat("expected pump 65536 got ", off)) end
+    let pbuf = linux.bytes(8)
+    -- Wait for reply #1 (playing=true, hw=8820 frames), then interpolate for 45 ms.
+    do sleep_ms(50)
+    if not wait_latency_update(s, pcm, off, 8820):
+        do fail_case(concat("missed playing latency reply: frames=", audio.played_frames(s)))
+    end
+    do sleep_ms(45)
+    let before_drop = audio.played_frames(s)
+    if before_drop <= 9500: do fail_case(concat("expected interpolation >9500 got ", before_drop)) end
+    -- Trigger reply #2 (playing=false, hw=8820 frames < before_drop) and verify monotonic hold.
+    do audio.pump(s, pcm, off)
+    do linux.poll(s.fd, pbuf, 1, 500)
+    do audio.pump(s, pcm, off)
+    let after_drop = audio.played_frames(s)
+    if after_drop < before_drop:
+        do fail_case(concat("clock rewound on playing=false: ", before_drop, " -> ", after_drop))
+    end
+    -- Pause (corked=true), wait past latency poll interval, pump, and confirm no rewind and no new query.
+    if not audio.set_paused(s, true): do fail_case("set_paused(true) failed") end
+    let at_pause = audio.played_frames(s)
+    do sleep_ms(60)
+    do audio.pump(s, pcm, off)
+    if not audio.set_volume(s, 100): do fail_case("volume barrier failed") end
+    let after_pause = audio.played_frames(s)
+    if after_pause != at_pause or s.pending_latency_seq != 0:
+        do fail_case(concat("paused clock changed: ", at_pause, " -> ", after_pause, " pending=", s.pending_latency_seq))
+    end
+    do audio.close(s)
+    do process_exit(0)
+end
+
 -- ============================================================================
 -- Orchestrator (spawns self as server + isolated client cases with custom envp)
 -- ============================================================================
@@ -1213,6 +1291,32 @@ func run_suite(under):
         [concat("PULSE_SERVER=unix:", sock14), concat("PULSE_COOKIE=", ck1)])
     if srv14.0 > 0: do wait_pid(srv14.0) end
 
+    -- 15. PipeWire EOF underrun (read_index == write_index, sink_usec > 0, playing = false) drains cleanly.
+    let sock15 = concat(work, "/pa15.sock")
+    let srv15 = start_server(r, "underrun", "underrun-eof", sock15, ck1)
+    let ok15 = srv15.0 > 0 and run_case(r, "EOF underrun with non-zero sink_usec triggers async DRAIN and reaches full frame count",
+        ["--case", "underrun-eof"],
+        [concat("PULSE_SERVER=unix:", sock15), concat("PULSE_COOKIE=", ck1)])
+    if srv15.0 > 0: do wait_pid(srv15.0) end
+    let log15 = ""
+    if files.kind(srv15.1) == "file": log15 = files.read(srv15.1) end
+    if ok15 and not has(log15, "DRAIN sid=5 total_pcm=8000\n"):
+        do tally(r, "underrun-eof server audited async DRAIN", false, linux.one_line(log15))
+    end
+
+    -- 16. Monotonic playback clock across playing=false transition and while corked (no rewind, no corked polling).
+    let sock16 = concat(work, "/pa16.sock")
+    let srv16 = start_server(r, "monotonic", "pause-rewind", sock16, ck1)
+    let ok16 = srv16.0 > 0 and run_case(r, "playback clock stays monotonic across playing=false and corked pause without polling",
+        ["--case", "pause-rewind"],
+        [concat("PULSE_SERVER=unix:", sock16), concat("PULSE_COOKIE=", ck1)])
+    if srv16.0 > 0: do wait_pid(srv16.0) end
+    let log16 = ""
+    if files.kind(srv16.1) == "file": log16 = files.read(srv16.1) end
+    if ok16 and (not has(log16, "CORK sid=5 paused=1\n") or has(text.after(log16, "CORK sid=5 paused=1\n"), "LATENCY ")):
+        do tally(r, "corked pause emitted no extra LATENCY queries", false, linux.one_line(log16))
+    end
+
     if r.failed == 0:
         do folder.delete(dir_fd, linux.cstring(leaf))
         do linux.close(dir_fd)
@@ -1253,6 +1357,8 @@ func main():
         elif name == "play-empty": do case_play_empty()
         elif name == "killed-stream": do case_killed_stream()
         elif name == "stationary-clock": do case_stationary_clock()
+        elif name == "underrun-eof": do case_underrun_eof()
+        elif name == "pause-rewind": do case_pause_rewind()
         else: do process_exit(2) end
         return
     end
