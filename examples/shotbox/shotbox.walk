@@ -1,4 +1,4 @@
-use files, json, linux, png, program, shot_render, shot_types, text, wav
+use files, json, linux, png, program, shot_desk, shot_render, shot_types, text, wav
 use Cue, Pack, NoPreset, kind, tone_name from shot_types
 use Theme, Dawn, Dusk from shot_render
 
@@ -112,6 +112,22 @@ func export_dir(pack: Pack, dir: string):
     do print("Wrote ", linux.one_line(summary))
 end
 
+func preview(pack: Pack, args: program.Options):
+    let selected = shot_types.select_cue(pack, program.option(args, "--cue", "1"))
+    let theme = program.option(args, "--theme", "dusk") |> theme_of()
+    let desk = shot_desk.start(pack, selected, theme, program.given(args, "--guides"))
+    let w, h = program.option(args, "--size", "1120x680") |> size_of()
+    check w >= 720 and h >= 460 and w <= shot_desk.max_width and h <= shot_desk.max_height else linux.fail("desk size must be 720x460 to 4096x2304")
+    if program.given(args, "--png"):
+        let path = program.option(args, "--png", "")
+        do fresh(path)
+        do png.save(path, shot_desk.screen(desk, w, h))
+        do print("Wrote ", linux.one_line(path))
+    else:
+        do shot_desk.preview(desk, w, h)
+    end
+end
+
 func main():
     let args = program.options([
         "Shotbox  /  Broadcast graphics and cue tones",
@@ -119,27 +135,42 @@ func main():
         "  shotbox list PACK",
         "  shotbox render PACK --cue ID --png PATH [--wav PATH] [--size WIDTHxHEIGHT] [--guides] [--theme NAME]",
         "  shotbox export-dir PACK DIR",
+        "  shotbox [preview] PACK [--cue ID] [--size WIDTHxHEIGHT] [--guides] [--theme NAME] [--png PATH]",
         "",
         "  --cue ID      choose a slug or one-based cue number",
-        "  --png PATH    write a new PNG file",
+        "  --png PATH    write a new PNG (in preview, a desk proof without X11)",
         "  --wav PATH    write a 48 kHz mono cue (default pip)",
-        "  --size SIZE   render at 16:9, default 1280x720",
+        "  --size SIZE   render at 16:9 (1280x720) or set desk size (1120x680)",
         "  --guides      show the 10% safe-title frame",
         "  --theme NAME  dusk (default) or dawn",
-        "  --help        show this page"
+        "  --help        show this page",
+        "",
+        "Desk: Up/Down, 1-9 or click to select. G guides, T theme, V template.",
+        "P saves a clean 720p PNG in this folder. Q or Escape closes the desk."
     ])
-    let verb = get(args.rest, 0, "")
+    var verb = get(args.rest, 0, "")
     let n = count(args.rest)
-    let usage = "list PACK | render PACK --cue ID --png PATH | export-dir PACK DIR"
-    check (n == 2 and (verb == "list" or verb == "render")) or (n == 3 and verb == "export-dir") else program.usage(usage)
-    if verb != "render":
-        for name in args.names:
-            check not program.given(args, name) else linux.fail(concat(name, " only applies to render"))
-        end
+    let usage = "list PACK | render PACK --cue ID --png PATH | export-dir PACK DIR | [preview] PACK"
+    var path = get(args.rest, 1, "")
+    if n == 1 and not has(["list", "render", "export-dir", "preview"], verb):
+        path = verb
+        verb = "preview"
+    elif n == 3 and verb == "export-dir":
+        pass
+    elif n != 2 or not has(["list", "render", "preview"], verb):
+        do program.usage(usage)
     end
-    let pack = get(args.rest, 1) |> shot_types.read_pack()
+    if verb == "list" or verb == "export-dir":
+        for name in args.names:
+            check not program.given(args, name) else linux.fail(concat(name, " does not apply to ", verb))
+        end
+    elif verb == "preview":
+        check not program.given(args, "--wav") else linux.fail("--wav only applies to render")
+    end
+    let pack = shot_types.read_pack(path)
     if verb == "list": do shot_types.rundown(pack) end
     do shot_types.require_safe(pack)
     if verb == "render": do render(pack, args)
+    elif verb == "preview": do preview(pack, args)
     elif verb == "export-dir": do export_dir(pack, get(args.rest, 2)) end
 end

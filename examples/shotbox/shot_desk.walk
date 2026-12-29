@@ -1,0 +1,297 @@
+-- The workstation and the offscreen proof use this same canvas. Window
+-- events only change selection and preview settings, never the rundown.
+use canvas, files, linux, png, shot_render, shot_types, text, x11
+use Canvas, draw_text, rect, rgb from canvas
+use Theme, Dawn, Dusk from shot_render
+use Pack, Template, LowerThird, BreakingBanner, FullSlate, TickerCrawl from shot_types
+
+type Action = Select(int) | Guides | ChangeTheme | ChangeTemplate | Save | Quit | Ignore
+
+record Desk:
+    pack: Pack
+    selected: int
+    layout: Template
+    theme: Theme
+    guides: bool
+    message: string
+end
+
+record Layout:
+    rail: int
+    step: int
+    first: int
+    visible: int
+    x: int
+    y: int
+    w: int
+    h: int
+end
+
+constant row_top = 98
+constant max_width = 4096
+constant max_height = 2304
+
+func start(pack: Pack, selected: int, theme: Theme, guides: bool) -> Desk =
+    Desk(pack, selected, get(pack.cues, selected).layout, theme, guides, "")
+
+-- Work in whole 16x9 tiles. Centre the largest fitting picture without
+-- stretching it. Keep the selected row in the visible part of long packs.
+func fit(d: Desk, width: int, height: int) -> Layout:
+    let rail = min(300, max(204, floor(width / 4)))
+    let step = min(68, max(50, floor(height / 10)))
+    let visible = floor((height - row_top - 52) / step)
+    let first = max(0, min(d.selected - floor(visible / 2), count(d.pack.cues) - visible))
+    let room = width - rail - 48
+    let tall = height - 186
+    let k = min(floor(room / 16), floor(tall / 9))
+    let x = 32 + rail + floor((room - k * 16) / 2)
+    let y = 98 + floor((tall - k * 9) / 2)
+    return Layout(rail, step, first, visible, x, y, k * 16, k * 9)
+end
+
+func accent() -> int = rgb(68, 228, 198)
+func ink() -> int = rgb(239, 245, 251)
+func muted() -> int = rgb(150, 170, 194)
+func panel() -> int = rgb(26, 34, 47)
+
+func cut(s: string, n: int) -> string:
+    if count(s) <= n: return s end
+    return concat(slice(s, 0, n - 3), "...")
+end
+
+func button(c: Canvas, x: int, label: string, active: bool):
+    var bg = rgb(42, 54, 71)
+    var fg = ink()
+    if active:
+        bg = accent()
+        fg = panel()
+    end
+    do rect(c, x, 14, 96, 28, bg)
+    let tx = x + 48 - floor(canvas.text_width(label, 1) / 2)
+    do draw_text(c, label, tx, 24, 1, fg)
+end
+
+func masthead(c: Canvas, d: Desk):
+    do rect(c, 0, 0, c.width, 56, panel())
+    for i in 0 until 3:
+        do rect(c, 17 + 8 * i, 22 - i * 4, 5, 12 + i * 4, accent())
+    end
+    do draw_text(c, "SHOTBOX", 52, 17, 3, ink())
+    do rect(c, 194, 16, 1, 24, rgb(65, 81, 101))
+    do draw_text(c, d.pack.station, 212, 16, 2, ink())
+    do draw_text(c, concat("RUNDOWN  /  ", d.pack.stamp), 212, 35, 1, muted())
+    let name = match d.theme:
+        Dawn => "T  DAWN"
+        Dusk => "T  DUSK"
+    end
+    do button(c, c.width - 320, "G  GUIDES", d.guides)
+    do button(c, c.width - 216, name, false)
+    do button(c, c.width - 112, "P  SAVE PNG", true)
+end
+
+func cue_list(c: Canvas, d: Desk, box: Layout):
+    do draw_text(c, "CUE LIST", 16, 76, 1, muted())
+    let tally = concat(zeros(d.selected + 1, 2), " / ", zeros(count(d.pack.cues), 2))
+    do draw_text(c, tally, box.rail - 26, 76, 1, accent())
+    for slot in 0 until box.visible:
+        let i = box.first + slot
+        check i < count(d.pack.cues) else break
+        let cue = get(d.pack.cues, i)
+        let y = row_top + slot * box.step
+        let ty = y + floor((box.step - 36) / 2)
+        var bg = panel()
+        var fg = muted()
+        if i == d.selected:
+            bg = rgb(22, 68, 73)
+            fg = accent()
+        end
+        do rect(c, 16, y, box.rail, box.step - 4, bg)
+        if i == d.selected: do rect(c, 16, y, 4, box.step - 4, accent()) end
+        do draw_text(c, zeros(i + 1, 2), 28, ty, 2, fg)
+        do draw_text(c, cut(cue.title, floor((box.rail - 58) / 12)), 61, ty, 2, ink())
+        do draw_text(c, shot_types.kind(cue.layout) |> text.upper(), 61, ty + 24, 1, fg)
+        let duration = concat(cue.duration, "s")
+        do draw_text(c, duration, box.rail + 4 - canvas.text_width(duration, 1), ty + 24, 1, fg)
+    end
+end
+
+func monitor(c: Canvas, d: Desk, box: Layout):
+    let cue = get(d.pack.cues, d.selected)
+    let pic = shot_render.frame(d.pack, cue, d.layout, d.theme, box.w, box.h, d.guides)
+    do canvas.frame(c, box.x - 2, box.y - 2, box.w + 4, box.h + 4, 1, rgb(60, 76, 94))
+    -- The monitor is opaque, so whole scanlines can be copied verbatim.
+    for y in 0 until box.h:
+        let at = ((box.y + y) * c.width + box.x) * 4
+        do buffer_copy(c.pixels, at, pic.pixels, y * box.w * 4, box.w * 4)
+    end
+    do canvas.circle(c, box.x + 4, box.y - 18, 4, accent())
+    let title = concat("PREVIEW  /  ", shot_types.kind(d.layout) |> text.upper())
+    do draw_text(c, title, box.x + 17, box.y - 21, 1, ink())
+    do draw_text(c, "16:9  /  1280x720", box.x + box.w - 101, box.y - 21, 1, muted())
+    let label = concat(zeros(d.selected + 1, 2), "  /  ", cue.id |> text.upper())
+    let y = box.y + box.h + 17
+    let meta = concat(cue.duration, "s  /  ", shot_types.tone_name(cue.tone) |> text.upper())
+    let room = box.w - canvas.text_width(meta, 1) - 14
+    do draw_text(c, cut(label, floor(room / 12)), box.x, y, 2, ink())
+    do draw_text(c, meta, box.x + box.w - canvas.text_width(meta, 1), y + 4, 1, accent())
+end
+
+func screen(d: Desk, w: int, h: int) -> Canvas:
+    let box = fit(d, w, h)
+    let c = canvas.new(w, h, rgb(12, 17, 26))
+    do masthead(c, d)
+    do cue_list(c, d, box)
+    do monitor(c, d, box)
+    do rect(c, 0, h - 36, w, 36, panel())
+    var hint = "UP/DOWN  1-9  CLICK   Select    G  Guides    T  Theme    V  Template    P  Save PNG    Q / ESC  Close"
+    if d.message != "": hint = d.message end
+    do draw_text(c, cut(hint, floor((w - 32) / 6)), 16, h - 22, 1, muted())
+    return c
+end
+
+-- Read the matched field first. Install the new value only once the
+-- match has finished, without modifying any field of the selected cue.
+func next_template(d: Desk) -> Template = match d.layout:
+    LowerThird => BreakingBanner
+    BreakingBanner => TickerCrawl
+    TickerCrawl => FullSlate
+    FullSlate => LowerThird
+end
+
+func next_theme(d: Desk) -> Theme = match d.theme:
+    Dusk => Dawn
+    Dawn => Dusk
+end
+
+func save_current(d: Desk) -> string:
+    let cue = get(d.pack.cues, d.selected)
+    let stem = concat("shotbox-", cue.id)
+    var path = concat(stem, ".png")
+    var number = 2
+    while files.kind(path) != "nothing":
+        path = concat(stem, "-", number, ".png")
+        number = number + 1
+    end
+    let pic = shot_render.frame(d.pack, cue, d.layout, d.theme, 1280, 720, false)
+    let why = png.try_save(path, pic)
+    if why != "": return why end
+    return concat("Saved ", path, "  /  1280x720 without guides")
+end
+
+func click(box: Layout, width: int, x: int, y: int) -> Action:
+    if y >= 14 and y < 42:
+        if x >= width - 320 and x < width - 224: return Guides end
+        if x >= width - 216 and x < width - 120: return ChangeTheme end
+        if x >= width - 112 and x < width - 16: return Save end
+    end
+    if x >= 16 and x < 16 + box.rail and y >= row_top:
+        let row = floor((y - row_top) / box.step)
+        if row < box.visible and (y - row_top) % box.step < box.step - 4:
+            return Select(box.first + row)
+        end
+    end
+    return Ignore
+end
+
+func keyboard(d: Desk, key: int) -> Action:
+    if key == 65307 or key == 'q' or key == 'Q': return Quit end
+    if key == 65362: return Select(d.selected - 1) end
+    if key == 65364: return Select(d.selected + 1) end
+    if key >= '1' and key <= '9': return Select(key - '1') end
+    if key == 'g' or key == 'G': return Guides end
+    if key == 't' or key == 'T': return ChangeTheme end
+    if key == 'v' or key == 'V': return ChangeTemplate end
+    if key == 'p' or key == 'P': return Save end
+    return Ignore
+end
+
+-- Return (close window, redraw). Both input devices follow this path.
+func command(desk: Desk, action: Action) -> (bool, bool):
+    var d = desk
+    match action:
+        Select(i) when i >= 0 and i < count(d.pack.cues) =>
+            d.selected = i
+            d.layout = get(d.pack.cues, i).layout
+        Select(_) => return (false, false)
+        Guides => d.guides = not d.guides
+        ChangeTheme => d.theme = next_theme(d)
+        ChangeTemplate => d.layout = next_template(d)
+        Save =>
+            d.message = save_current(d)
+            return (false, true)
+        Quit => return (true, false)
+        Ignore => return (false, false)
+    end
+    d.message = ""
+    return (false, true)
+end
+
+-- PutImage (ZPixmap, depth 24). Each request, header included, must fit
+-- the 64 KiB request buffer. Present only after the last strip arrives.
+func present(win: x11.X11, c: Canvas, pixels: buffer, dx: int, dy: int):
+    do canvas.to_x11(c, pixels)
+    let stride = c.width * 4
+    let rows = floor((buffer_length(win.requests) - 24) / stride)
+    do x11.color(win, 0)
+    do x11.rect(win, 0, 0, x11.width(win), x11.height(win))
+    var y = 0
+    while y < c.height:
+        let n = min(rows, c.height - y)
+        let at = x11.request(win, 72, 2, 24 + stride * n)
+        do linux.put32(win.requests, at + 4, win.state.pixmap)
+        do linux.put32(win.requests, at + 8, win.state.gc)
+        do linux.put16(win.requests, at + 12, c.width)
+        do linux.put16(win.requests, at + 14, n)
+        do linux.put16(win.requests, at + 16, dx)
+        do linux.put16(win.requests, at + 18, dy + y)
+        do buffer_set(win.requests, at + 21, 24)
+        do buffer_copy(win.requests, at + 24, pixels, y * stride, n * stride)
+        y = y + n
+    end
+    do x11.present(win)
+end
+
+func preview(d: Desk, width: int, height: int):
+    check linux.env(linux.environment(), "DISPLAY") != "" else linux.fail("preview needs DISPLAY, or use --png PATH for a desk proof")
+    let win = x11.open(width, height, "Shotbox - Preview Desk")
+    do x11.allow_resize(win, 720, 460)
+    do x11.enable_text(win)
+    do x11.enable_pointer(win)
+    let event = linux.bytes(16)
+    let pixels = new_buffer()
+    var dirty = true
+    var done = false
+    while not done:
+        do x11.events(win)
+        if x11.closed(win): break end
+        -- Bound canvas allocations even on a wall of large displays.
+        let w = min(max_width, x11.width(win))
+        let h = min(max_height, x11.height(win))
+        let dx = floor((x11.width(win) - w) / 2)
+        let dy = floor((x11.height(win) - h) / 2)
+        if x11.exposed(win) or x11.resized(win):
+            do x11.ack_resize(win)
+            do x11.ack_expose(win)
+            dirty = true
+        end
+        while x11.next_key(win, event):
+            let key = linux.u32(event, 0)
+            var action = keyboard(d, key)
+            if key == 4294967041:
+                let x = linux.u16(event, 8) - dx
+                let y = linux.u16(event, 10) - dy
+                action = click(fit(d, w, h), w, x, y)
+            end
+            let close, changed = command(d, action)
+            if close: done = true break end
+            if changed: dirty = true end
+        end
+        if done: break end
+        if dirty:
+            do present(win, screen(d, w, h), pixels, dx, dy)
+            dirty = false
+        end
+        do linux.poll(win.state.fd, win.poll, 1, 100)
+    end
+    do x11.close(win)
+end
