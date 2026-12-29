@@ -74,8 +74,8 @@ terminal newsroom wire desk written in Walker.
 ./build/forge scope && ./build/scope
 ```
 
-- [Notes](examples/notes.md) is a plain-text editor for UTF-8 files up to 4 MiB: selection, the desktop clipboard,
-  undo, find, go to line, careful saves and crash-recovery copies. Keep your notes outside this checkout: Notes writes
+- [Notes](examples/notes.md) edits UTF-8 files up to 4 MiB each in tabs. It has selection, the desktop clipboard,
+  undo, Find, Go to line, careful saves and crash-recovery copies. Keep your notes outside this checkout. Notes writes
   its recovery and rescue copies beside the file it opens (`.herbert-notes-*/`, `herbert-rescue-*.txt`); the
   repository ignores those names in case you do not.
 - [Rundown](examples/rundown.md) lets a news producer plan a show, time the scripts, rehearse and take each row on air.

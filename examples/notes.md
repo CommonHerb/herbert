@@ -7,12 +7,49 @@ The resulting program links no foreign language runtime or graphics library.
 ```sh
 ./build/forge notes
 ./build/notes ~/my-notes.txt
+./build/notes ~/ideas.txt ~/shopping.txt ~/today.txt
 ```
 
-Keep notes outside a code checkout: Notes writes its recovery folder and rescue
-copies beside the file you open (see Session recovery below).
-Without a path it opens `notes.txt` in the current directory. A missing file
-starts empty and is created only when you save. An existing file must contain
+Keep notes outside a code checkout. Notes writes recovery and rescue
+copies beside each document (see Session recovery below).
+
+## Working with tabs
+
+Without a path Notes opens `notes.txt` in the current directory. Give it
+several paths to open them together, with the first one in front. A missing
+file starts empty and is created only when you save. If Notes cannot open
+a path at launch, it stops before opening the window and leaves every file
+unchanged.
+
+- **Ctrl+O** opens a path field at the top. Type a file name after the folder
+  or edit the path, then press **Enter**. Notes opens a new tab or switches
+  to the one already open, even if you have unsaved edits. A refused path
+  stays in the field for correction. **Escape** cancels.
+- **Ctrl+N** starts an untitled tab. **Ctrl+S** asks for a new file name
+  the first time. Choose a name that is free both on disk and in this window.
+  Until then the tab uses the folder it started in for recovery and rescue
+  copies. Saving in a different folder leaves any earlier copy in place.
+- **Ctrl+Tab** goes to the next tab and **Ctrl+Shift+Tab** to the previous
+  one, wrapping at either end. With two or more tabs you can also **click
+  a tab** at the top. The underline marks the active tab and a `*` marks
+  unsaved edits. Click the arrows to reach tabs beyond the strip.
+- **Ctrl+S** saves the active tab. **Ctrl+W** closes it. Closing the last
+  tab closes the window. **Ctrl+Q** or the window close button checks all
+  tabs for unsaved changes, asking about each unsaved tab in turn.
+
+Each tab keeps its own cursor, selection, scroll position, undo and redo
+history, last search, file permissions and recovery copy. A switch closes
+the current input field. The clipboard works across tabs. Each window
+holds up to 16 tabs to bound the memory reserved for text and history.
+
+The Open and Save as fields start in the current document's folder. Relative
+paths start from the directory where you launched Notes. If the folder name
+cannot be displayed as UTF-8 the field starts empty. Backspace removes one
+whole character. Ctrl+V and Ctrl+Shift+U work here too.
+
+## Text and editing
+
+An existing file must contain
 at most 4,194,304 bytes (4 MiB) of valid UTF-8, TAB, and either LF or CRLF newlines.
 The original UTF-8 bytes and newline style are preserved when saving, making
 rescue copies and checkpointing recovery. Enter inserts a newline in that same
@@ -57,11 +94,12 @@ Drag it up or down, or click above or below it to jump to that part of the
 document. Release the button to stop dragging.
 
 Both ways of scrolling leave the cursor and selection in place, even when
-they go out of view. The last stop is the same as Ctrl+End. The next key
-other than a modifier brings the cursor back into view. A click in the
-text lands on the row you see and the view follows the cursor again.
+they go out of view. The last stop is the same as Ctrl+End. Switching
+tabs preserves this view. The next editing or movement key brings the
+cursor back into view. A click in the text lands on the row you see
+and the view follows the cursor again.
 
-Tabs advance to the next four-column stop. Backspace/Delete remove a whole grapheme cluster, so accents and joined emoji
+The Tab key advances to the next four-column stop. Backspace/Delete remove a whole grapheme cluster, so accents and joined emoji
 are not split into broken fragments.
 **Ctrl+Z undoes; Ctrl+Y or Ctrl+Shift+Z redoes.** History retains up to 256 edits and 8,388,608 bytes of inserted/deleted text in
 fixed storage, enough for one replace of a whole document. Large edits can evict older complete history records sooner;
@@ -128,9 +166,10 @@ When selecting text, hold the pointer above or below the text to keep
 extending the selection past the screen. It scrolls one screen row
 every 50 ms while the button is held. Dragging to the side reaches the start or the last place of the
 row. Resizing or hiding the window, or opening Open, Find, Go to line, Unicode entry or the close prompt, ends a
-drag, including a scroll bar drag. While a prompt is open, clicks and the
-wheel do nothing. The wheel also waits until you let go of a drag. Keys,
-clicks and wheel notches are handled in the order they happened.
+drag, including a scroll bar drag. You can scroll while Find is open.
+Other prompts ignore clicks in the document and the wheel. A close
+confirmation also blocks switching tabs. The wheel waits until you let go
+of a drag. Keys, clicks and wheel notches are handled in order.
 
 **The clipboard is the desktop's.** Ctrl+C and Ctrl+X offer the selection to other
 applications, with LF newlines, and Ctrl+V pastes from whichever application
@@ -157,36 +196,49 @@ outlives Notes depends on the desktop. Ctrl+V also pastes into the Open and Find
 fields when the text is one line without tabs that fits; one trailing newline
 is dropped, and other text is refused whole.
 
-**Ctrl+F searches** for up to 64 UTF-8 bytes, case-sensitive and byte-exact. Matches must start
-and end on grapheme boundaries; canonically equivalent spellings are not
-automatically equated.
-Typing finds the first matching position at/after the cursor. Enter/F3 finds the
-next match; Shift+Enter/Shift+F3 finds the previous match. Search wraps at both
-ends and includes overlapping matches. Escape leaves search; F3/Shift+F3 then
-repeat the last query. F3 without a previous query opens search. Pressed in the
-document, F3 and Shift+F3 first drop any selection, as Ctrl+F does, whether or
-not there is a query, so they never select. The cursor and scrolling show the match location, and
-while Find is open the match is highlighted. It is not a selection: leaving Find leaves none. Search never changes the
-document or undo history.
+## Finding text
 
-Ctrl+S saves. Escape, Ctrl+Q or the window close button closes a clean document.
-With unsaved changes, a visible prompt requires **Y** to close without saving
-the original. A confirmed recovery copy is kept; if recovery is incomplete,
-the prompt explicitly warns that edits are being discarded. If a save of an
-unedited document was unconfirmed, the prompt instead says that saving is
-unconfirmed and no recovery copy exists. Escape returns to editing and
-Ctrl+S saves (on a read-only file the prompt names Ctrl+Shift+S, which saves a
-copy, instead). Holding a close key cannot confirm discard.
+Press **Ctrl+F** and type in the Find bar at the bottom. Notes selects
+the first match at or after the cursor as you type. The footer shows
+your position, for example `Match 2 of 5`, or `Not found`.
+
+- **Enter** or **F3** selects the next match. **Shift+Enter** or
+  **Shift+F3** selects the previous one. Both directions wrap around.
+- **Escape** closes Find and leaves the match selected. You can now
+  copy it, type to replace it, or press Escape again to drop the selection.
+  Clicking in the document also returns to editing at the point you click.
+- **F3** and **Shift+F3** still work after you close Find. With no previous
+  search in this tab, F3 opens Find.
+
+Find accepts up to 64 UTF-8 bytes on one line. It counts overlapping
+matches, so searching for `aa` in `aaa` finds two. Spelling, case and
+the exact bytes matter. Matches must start and end on whole character
+boundaries, including combining accents and joined emoji. Searching
+leaves the text and undo history unchanged.
+
+## Saving and closing
+
+With no selection or prompt, Escape asks to quit the window like Ctrl+Q.
+For each tab with unsaved changes, Notes shows the file and asks before
+closing. **Y** closes just that tab without saving. When quitting, Notes
+then shows the next unsaved tab. **Escape** cancels the remaining close
+requests. **Ctrl+S** saves the current document and returns to editing.
+If the save fails, the question stays open. On an untitled tab Ctrl+S
+takes you to the Save as field, where you can choose a name or cancel.
+**Ctrl+Shift+S** makes a rescue copy and leaves the choice to you.
+
+Notes keeps a confirmed recovery copy. If recovery is incomplete, the
+prompt warns that edits will be discarded. If a save of an unedited
+document was unconfirmed, the prompt says so and warns that no recovery
+copy exists. Holding a close key cannot confirm discard.
 
 **A read-only file is not saved over.** A file whose owner write permission is
 off (0444, 0400 or 0464, say) shows `read-only` beside Saved/UNSAVED in the
 status line. Ctrl+S on it writes nothing and says so in the footer. While
 `read-only` shows, the sentence shown after an edit, the close prompt and the
 line below it (from the moment the prompt opens) name Ctrl+Shift+S, which still
-saves a copy beside it, where they would say that Ctrl+S saves or retries;
-Ctrl+O's refusal names the copy too, and says that Ctrl+O opens another file
-only after Ctrl+S saves. The list of keys on the bottom line, shown when no
-prompt is up, still lists Ctrl+S; on a read-only file Ctrl+S refuses as above.
+saves a copy beside it. The usual list of keys on the bottom line still lists
+Ctrl+S, which refuses to overwrite a read-only file.
 There is no key to override this: to overwrite the file, make it writable and
 press Ctrl+S again. A new file, not yet on disk, is never read-only.
 
@@ -251,23 +303,6 @@ keeps the instruction of the prompt that is up in that prompt's own words
 with no recovery copy); the line below says the same, then what Ctrl+S does, or
 on a read-only file that Ctrl+Shift+S saves a copy. Y and Escape work as before.
 
-**Ctrl+O opens another file** in the same window. The Open field at the bottom
-starts with the open document's folder as an absolute path; type a name or edit
-the path, then press Enter. Escape cancels, Backspace removes one character and
-Ctrl+Shift+U entry works here too. A relative path is resolved from the directory
-Notes was started in. If the folder's name is not valid displayable UTF-8, the
-field starts empty. A name that does not exist yet opens an empty document,
-created when you save, exactly as at launch, and every launch refusal applies.
-A refused path leaves the open document, its cursor, history and recovery session
-unchanged, and the field stays open so the path can be corrected. With unsaved
-changes Ctrl+O refuses and points to Ctrl+S and Ctrl+Shift+S (on a read-only
-file, to Ctrl+Shift+S's copy and to the Ctrl+S that must save first): opening
-never discards edits. The opened document starts with empty undo history, and its first
-edit creates a new recovery session beside it; earlier session copies stay where
-they are, and the line under the path says so (see session recovery below).
-Opening allocates nothing: Notes keeps one spare file context from
-startup and swaps it with the open one.
-
 **Ctrl+Shift+S saves a rescue copy** in the same directory, named
 `herbert-rescue-<process>-<number>.txt`. The footer shows the exact resulting
 basename. This works even when another program changed the original and normal
@@ -286,8 +321,8 @@ The footer shows cursor position, on-disk byte count, LF/CRLF style, unsaved
 state, read-only and save errors. CRLF counts as two on-disk bytes, so inserting a newline
 requires two free bytes in a CRLF document.
 Text, serialization, grapheme boundaries and history use bounded buffers,
-allocated on startup and reused through edits and saves. At capacity, insertion stops with a
-message; deletion and saving remain available. This is a deliberate bound, not general runtime reclamation.
+allocated when a tab opens and reused through edits and saves. At capacity,
+insertion stops with a message. Deletion and saving remain available.
 
 Saving writes a new, exclusively created temporary file in the same directory,
 syncs its contents and permissions, closes it, then atomically renames it over
@@ -313,15 +348,14 @@ race the final conflict check and rename. A crash can leave an owned
 
 Current limits include gaps in font and keyboard coverage. There is
 no compose/IME, primary selection (middle-click paste), drag-and-drop,
-general save-as dialog, file browser or multi-file tabs. Ctrl+O replaces the open document; to edit two files at
-once, launch another instance with the other path. Two windows on one file do not
+general save-as dialog or file browser. Two windows on one file do not
 know of each other, and nothing locks the file. When one saves, the other's next
 Ctrl+S is refused, saying another program changed the file (or, for a file new in
 both, the general sentence and 17), and its Ctrl+Shift+S still saves a copy of its
 edits beside the file. The header shows the start of the path and the Open
-field shows its end. At the default width they show up to 130 bytes and
-130 characters respectively. Widen the window to see more of a path, a
-message or the list of shortcuts. Notes always uses the full path for file
+field shows its end. At the default width each shows up to 130 characters.
+Widen the window to see more of a path, a message or the list of shortcuts.
+Notes always uses the full path for file
 operations. Each edit moves the text after the cursor in one block and
 re-marks the character boundaries of the edited lines. Each batch of edits
 writes the whole recovery copy and counts the screen rows again for the
@@ -332,17 +366,19 @@ The first move to the far end of a 4 MiB line walks its screen rows once
 (about 60 ms); later moves and drawing start from rows Notes remembers, for four
 lines at a time, and a long line keeps its rows while short lines come and go
 around it. An edit in a long line makes the next move past the edit walk from
-the rows before it again. A search
-that finds nothing in 4 MiB takes about 0.2 s, each character typed in Find
-included. The bitmap letters have no descenders, so g, p, q
+the rows before it again. Changing the Find text counts matches across
+the document, which can take a moment in a large file. Repeating a search
+from a match only scans as far as the next one. The bitmap letters have no descenders, so g, p, q
 and y sit on the baseline. There is no desktop launcher or install step; start
 Notes from a terminal.
 
-**Session recovery is automatic after editing.** At the first edit, Notes creates
-a private sibling directory named `.herbert-notes-<process>-<number>` (0700).
-The window shows its relative path. Each completed input batch writes
-`recovery.txt` (0600) there using a new exclusive temporary file, file sync,
-atomic publication, and directory sync **before displaying the edited frame**.
+## Session recovery
+
+At the first edit in each tab, Notes creates a private sibling directory
+named `.herbert-notes-<process>-<number>` (0700). The window shows its
+relative path. Notes writes `recovery.txt` (0600) there **before displaying
+the edited frame** or switching away from the tab. Each write uses a new
+exclusive temporary file, file sync, atomic publication and directory sync.
 The directory holding the session is also synced after the first checkpoint.
 Existing session names are skipped, never reused. Editing allocates no new
 history, search, or recovery buffers.
@@ -362,7 +398,7 @@ Remove the named session directory yourself when you no longer need it. There
 is no cleanup timer or automatic deletion. Each edited session retains one
 snapshot of at most 4 MiB; interrupted saves can also leave a temporary file.
 These private files contain your text and continue to use disk space until you
-remove them. Clean sessions create no copy.
+remove them. Tabs you never edit create no copy.
 
 **Opening a file beside earlier copies says so.** When a file opens, at launch or
 with Ctrl+O, Notes looks in its folder for `.herbert-notes-*` session folders (a
