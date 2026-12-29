@@ -1,9 +1,9 @@
 -- A bounded plain-text editor, compiled and supported entirely in Herbert.
 -- Libraries: linux, x11_clipboard, utf8, unicode_grapheme, file_io, text_buffer,
 -- session_recovery, x11, pixel_text, unicode_display. UTF-8 + LF/CRLF + TAB.
--- App state is built once in main and updated in place.
--- It holds the open document's File and a spare one: Ctrl+O loads the spare and
--- the two swap, so opening a file allocates nothing either. The selection runs
+-- Each tab owns a NotesState, including its text, open file, recovery session
+-- and view. The window keeps one spare File for trying paths and comparing
+-- earlier recovery copies without disturbing any tab. The selection runs
 -- from anchor (-1 when there is none) to the cursor. Copied text lives in the
 -- X11 clipboard's own buffer; clip is scratch for text pasted from elsewhere,
 -- after its CRLF newlines become LF. time is the server time of the key being
@@ -20,7 +20,8 @@
 -- scan's storage, allocated here once; found is how many session folders sat
 -- beside the document when it opened, and found_differs whether the newest
 -- one's copy differs from the file (notes_recovery_scan).
--- No per-event/frame/save heap allocation.
+-- Allocate a document when a new tab opens. Edits, switching, drawing and
+-- saving reuse those buffers.
 
 use file_io, linux, pixel_text, session_recovery, text_buffer, unicode_display, unicode_grapheme, utf8, x11, x11_clipboard
 
@@ -61,7 +62,10 @@ func notes_new_find(): return NotesFind(linux.bytes(64), linux.bytes(64), 0, -1,
 
 record NotesState:
     doc: file_io.File
-    spare: file_io.File
+    text: text_buffer.Text
+    recovery: (file_io.File, buffer, buffer)
+    untitled: bool
+    naming: bool
     top: int
     dirty: bool
     confirming: bool
@@ -103,6 +107,22 @@ record NotesState:
     bar: NotesBar
 end
 
+record NotesWindow:
+    tabs: array(NotesState)
+    active: int
+    spare: file_io.File
+    width: int
+    height: int
+    serial: int
+    unnamed: int
+    quitting: bool
+end
+
+-- Each tab reserves its own full file, history and recovery buffers. Keep
+-- their combined size well inside the heap even during an open or a save.
+constant notes_tab_limit = 16
+constant notes_full = -1000
+
 -- The largest document, in bytes on disk. The number appears in the startup refusal, two status messages and the
 -- Bytes line, and the history budget (twice it) in a third message; each writes it from here, so it has one source.
 -- The status messages draw it in place (notes_status), so a frame allocates nothing.
@@ -128,11 +148,20 @@ func notes_cancel_drag(t, s):
     s.clicks.count = 0
 end
 
-func notes_sync_size(c, t, s):
+func notes_current(win): return get(win.tabs, win.active) end
+
+func notes_sync_size(c, win):
     if not x11.resized(c): return end
     do x11.ack_resize(c)
-    let w = x11.width(c)
-    let h = x11.height(c)
+    win.width = x11.width(c)
+    win.height = x11.height(c)
+    do notes_layout(notes_current(win), win.width, win.height)
+end
+
+-- Inactive tabs rewrap lazily, before accepting their first event at the
+-- new size. Their top offsets still refer to bytes in their own document.
+func notes_layout(s, w, h):
+    let t = s.text
     let cols = max(1, floor((w - 60) / 12))
     s.width = w
     s.height = h
@@ -165,10 +194,13 @@ func notes_changed(s):
     do notes_message(s, 1)
 end
 
-func notes_checkpoint(recovery, f, t, s):
+func notes_checkpoint(win, s):
     if not s.checkpoint_pending: return end
-    let checkpoint = session_recovery.save(recovery, f, text_buffer.file_bytes(t), text_buffer.file_size(t))
-    s.recovery_result = checkpoint
+    -- The session name's serial counts across the process, even when the
+    -- tabs are in different directories. Each keeps its own open snapshot.
+    do linux.put64(s.recovery.1, 0, win.serial)
+    s.recovery_result = session_recovery.save(s.recovery, s.doc, text_buffer.file_bytes(s.text), text_buffer.file_size(s.text))
+    win.serial = linux.u64(s.recovery.1, 0)
     s.recovery_attempted = true
     s.checkpoint_pending = false
     do notes_redraw(s)
@@ -178,25 +210,68 @@ func notes_recovery_current(s):
     return s.recovery_attempted and s.recovery_result == 0 and not s.checkpoint_pending
 end
 
-func notes_quit(c, f, t, s, recovery):
-    do notes_checkpoint(recovery, f, t, s)
-    do session_recovery.close(recovery)
-    do file_io.close(f)
-    do file_io.close(s.spare)
-    do x11.close(c)
-    do process_exit(0)
-end
-
-func notes_request_close(c, f, t, s, recovery):
+func notes_leave(win, s):
+    do notes_cancel_drag(s.text, s)
+    do notes_checkpoint(win, s)
+    if notes_prompted(s): do notes_message(s, 1) end
     s.unicode_input = false
     s.opening = false
+    s.naming = false
+    s.finding = false
     s.going = false
-    do notes_cancel_drag(t, s)
-    do notes_checkpoint(recovery, f, t, s)
-    do x11.ack_close(c)
-    if not s.dirty: do notes_quit(c, f, t, s, recovery) end
-    s.confirming = true
-    do notes_message(s, 5)
+end
+
+func notes_focus(win, index):
+    win.active = index
+    do notes_layout(notes_current(win), win.width, win.height)
+end
+
+func notes_switch(win, index):
+    if win.active >= 0: do notes_leave(win, notes_current(win)) end
+    do notes_focus(win, index)
+end
+
+func notes_release(s):
+    do session_recovery.close(s.recovery)
+    do file_io.close(s.doc)
+end
+
+func notes_close_tab(win):
+    let s = remove(win.tabs, win.active)
+    do notes_release(s)
+    if count(win.tabs) == 0:
+        win.active = -1
+        return
+    end
+    do notes_focus(win, min(win.active, count(win.tabs) - 1))
+end
+
+-- Every tab we leave has already attempted its checkpoint. A window close
+-- visits dirty tabs individually, beginning with the one in front. Y is
+-- consent for just the tab shown. Escape or a successful save stops the walk.
+func notes_request_close(win, all):
+    let s = notes_current(win)
+    do notes_leave(win, s)
+    if all and not s.dirty:
+        for i in 0 until count(win.tabs):
+            if get(win.tabs, i).dirty:
+                do notes_focus(win, i)
+                s = notes_current(win)
+                break
+            end
+        end
+    end
+    if s.dirty:
+        win.quitting = all
+        s.confirming = true
+        do notes_message(s, 5)
+    elif all:
+        for tab in win.tabs: do notes_release(tab) end
+        do shorten(win.tabs, 0)
+        win.active = -1
+    else:
+        do notes_close_tab(win)
+    end
 end
 
 -- An existing document whose owner write bit is off: as the file was when it
@@ -275,6 +350,7 @@ func notes_save_copy(f, t, s):
         s.finding = false
         s.unicode_input = false
         s.opening = false
+        s.naming = false
         s.going = false
     end
     if result == 0: do notes_message(s, 7) return end
@@ -612,16 +688,6 @@ func notes_search_key(t, s, key, mods):
     do notes_insert_scalar(t, s, ch)
 end
 
--- Paths are bytes; offer only a prefix the Open field can show and edit.
-func notes_path_valid(bytes, p, count):
-    while p < count:
-        let decoded = utf8.decode(bytes, p, count)
-        if linux.is_error(decoded.0) or decoded.0 == 9 or decoded.0 == 10 or not utf8.text_allowed(decoded.0): return false end
-        p = decoded.1
-    end
-    return true
-end
-
 -- The Open field starts with the open document's folder, absolute when the
 -- working directory is known, so a typed name opens beside that document.
 func notes_open_prefix(s):
@@ -642,20 +708,24 @@ func notes_open_prefix(s):
     end
     if at + folder > 4095: return 0 end
     do linux.copy(s.path, at, f.path, 0, folder)
-    if not notes_path_valid(s.path, 0, at + folder): return 0 end
+    if not notes_line_valid(s.path, 0, at + folder): return 0 end
     return at + folder
 end
 
-func notes_open_start(s):
-    if s.dirty: do notes_message(s, 22) return end
-    s.anchor = -1
+func notes_open_start(s, naming):
     s.finding = false
+    s.going = false
+    s.unicode_input = false
+    s.confirming = false
     s.opening = true
+    s.naming = naming
     s.path_count = notes_open_prefix(s)
     do notes_message(s, 19)
 end
 
 func notes_open_error(status):
+    if status == notes_full: return 22 end
+    if status == -84: return 27 end
     if status == -27: return 23 end
     if status == -40: return 24 end
     if status == -31: return 25 end
@@ -672,9 +742,8 @@ end
 -- (free at open time; at most the document capacity) and compared byte for byte
 -- with the bytes just opened. A copy that cannot be read is not called
 -- different. Line y=85 says so until the first edit (notes_draw_found).
-func notes_recovery_scan(s):
+func notes_recovery_scan(s, g):
     let f = s.doc
-    let g = s.spare
     s.found = 0
     s.found_differs = false
     let found = file_io.scan(f, s.scan, ".herbert-notes-")
@@ -687,54 +756,153 @@ func notes_recovery_scan(s):
     do file_io.close(g)
 end
 
--- Load the typed path into the spare File, then its text, and swap. A refusal
--- leaves the open document, its text, history and recovery session as they were.
-func notes_open(t, s, recovery):
-    if s.dirty: do notes_message(s, 22) return end
-    do notes_checkpoint(recovery, s.doc, t, s)
-    let g = s.spare
-    let loaded = file_io.load(g, s.path, s.path_count)
-    if loaded != 0:
-        do file_io.close(g)
-        s.open_result = loaded
-        do notes_message(s, notes_open_error(loaded))
-        return
-    end
-    let text = text_buffer.load(t, g.bytes, file_io.size(g))
-    if text != 0:
-        do file_io.close(g)
-        s.open_result = text
-        if text == -27: do notes_message(s, 23) return end
-        do notes_message(s, 27)
-        return
-    end
-    let old = s.doc
-    s.doc = g
-    s.spare = old
-    do file_io.close(old)
-    do session_recovery.reset(recovery)
-    s.top = 0
-    s.bar.total = 0
-    s.detached = false
-    s.confirming = false
-    s.save_result = 0
-    s.checkpoint_pending = false
-    s.recovery_result = 0
-    s.recovery_attempted = false
-    s.opening = false
-    s.search.at = -1
-    do notes_recovery_scan(s)
-    if g.state.exists: do notes_message(s, 20) return end
-    do notes_message(s, 21)
+func notes_window():
+    return NotesWindow(new_array(NotesState), -1, file_io.new(notes_capacity), 900, 600, 0, 0, false)
 end
 
-func notes_open_key(t, s, recovery, key, mods):
+func notes_add(win, f, t, untitled):
+    let bar = NotesBar(linux.bytes(4 * (floor(notes_capacity / notes_stride) + 1)), 0, false, 0)
+    let s = NotesState(f, t, session_recovery.new(notes_capacity), untitled, false,
+                       0, false, false, 0, 0, true, false, 0, false,
+                       false, notes_new_find(), false, false, 0, 0,
+                       false, linux.bytes(4096), 0, 0, -1, linux.bytes(65536),
+                       0, false, 0, 0, 0, false, false, 0, 0,
+                       file_io.new_scan(), 0, false, 0, 0, 0, 0, NotesClicks(0, 0, 0, 0, 0, 0), bar)
+    do add(win.tabs, s)
+    do notes_switch(win, count(win.tabs) - 1)
+    if not untitled: do notes_recovery_scan(s, win.spare) end
+    if f.state.exists: do notes_message(s, 20) else: do notes_message(s, 21) end
+end
+
+-- Untitled tabs borrow the current folder for rescue and recovery, with
+-- their own descriptor (F_DUPFD_CLOEXEC). The label is never a save target.
+func notes_new_tab(win):
+    let old = notes_current(win)
+    if count(win.tabs) >= notes_tab_limit: do notes_message(old, 22) return end
+    let fd = linux_syscall6(72, old.doc.state.dirfd, 1030, 0, 0, 0, 0)
+    if linux.is_error(fd):
+        old.open_result = fd
+        do notes_message(old, 28)
+        return
+    end
+    let f = file_io.new(notes_capacity)
+    f.state.dirfd = fd
+    let path = old.doc.path
+    let folder = file_io.path_scan(path, linux.nul_end(path, 0, buffer_length(path)), 0, -1) + 1
+    do linux.copy(f.path, 0, path, 0, folder)
+    win.unnamed = win.unnamed + 1
+    do linux.put_text(f.basename, 0, "Untitled ")
+    do linux.put_whole(f.basename, 9, win.unnamed)
+    do notes_add(win, f, text_buffer.new_with_history(notes_capacity, 2 * notes_capacity), true)
+end
+
+-- Check the held parent directory and leaf, so "./a", "a" and the Open
+-- field's absolute path agree even before the first save. Only stat scratch
+-- changes here. Never refresh an open tab's baseline on a switch.
+func notes_same_folder(a, b):
+    if linux.fstat(a.state.dirfd, a.stat) != 0 or linux.fstat(b.state.dirfd, b.stat) != 0: return false end
+    return linux.u64(a.stat, 0) == linux.u64(b.stat, 0) and linux.u64(a.stat, 8) == linux.u64(b.stat, 8)
+end
+
+func notes_existing(win, f):
+    let n = linux.nul_end(f.basename, 0, buffer_length(f.basename))
+    for i in 0 until count(win.tabs):
+        let s = get(win.tabs, i)
+        if not s.untitled and file_io.bytes_same(f.basename, s.doc.basename, n + 1, 0) and notes_same_folder(f, s.doc): return i end
+    end
+    return -1
+end
+
+-- Startup and Ctrl+O use the same validation. Only a distinct, accepted
+-- file gets new editing storage. A refusal leaves every tab in place.
+func notes_open_path(win, path, n):
+    for i in 0 until count(win.tabs):
+        let s = get(win.tabs, i)
+        let other = s.doc.path
+        if not s.untitled and n == linux.nul_end(other, 0, buffer_length(other)) and file_io.bytes_same(other, path, n, 0):
+            do notes_switch(win, i)
+            return 0
+        end
+    end
+    let f = win.spare
+    let status = file_io.load(f, path, n)
+    if status != 0:
+        do file_io.close(f)
+        return status
+    end
+    let index = notes_existing(win, f)
+    if index != -1:
+        do file_io.close(f)
+        do notes_switch(win, index)
+        return 0
+    end
+    if count(win.tabs) >= notes_tab_limit:
+        do file_io.close(f)
+        return notes_full
+    end
+    let t = text_buffer.new_with_history(notes_capacity, 2 * notes_capacity)
+    status = text_buffer.load(t, f.bytes, file_io.size(f))
+    if status != 0:
+        do file_io.close(f)
+        return status
+    end
+    win.spare = file_io.new(notes_capacity)
+    do notes_add(win, f, t, false)
+    return 0
+end
+
+-- A scratch tab's first save may only create a new name. Keep its original
+-- folder and journal until publication, including when a save fails.
+func notes_name(win, s):
+    let f = win.spare
+    let status = file_io.load(f, s.path, s.path_count)
+    if status != 0:
+        do file_io.close(f)
+        s.open_result = status
+        do notes_message(s, notes_open_error(status))
+        return
+    end
+    if f.state.exists or notes_existing(win, f) != -1:
+        do file_io.close(f)
+        do notes_message(s, 50)
+        return
+    end
+    do notes_checkpoint(win, s)
+    do notes_save(f, s.text, s)
+    if not f.state.published:
+        do file_io.close(f)
+        return
+    end
+    -- A new folder needs a new session. Keep the earlier copy, and
+    -- checkpoint beside the new name before drawing this edited tab.
+    if s.recovery_attempted and not notes_same_folder(s.doc, f):
+        do session_recovery.reset(s.recovery)
+        s.checkpoint_pending = true
+    end
+    win.spare = s.doc
+    do file_io.close(win.spare)
+    s.doc = f
+    s.untitled = false
+    s.opening = false
+    s.naming = false
+end
+
+func notes_open_key(win, s, key, mods):
     if key == 65307:
         s.opening = false
+        s.naming = false
         do notes_message(s, 1)
         return
     end
-    if key == 65293: do notes_open(t, s, recovery) return end
+    if key == 65293:
+        if s.naming: do notes_name(win, s) return end
+        let status = notes_open_path(win, s.path, s.path_count)
+        if status != 0:
+            s.open_result = status
+            do notes_message(s, notes_open_error(status))
+        end
+        return
+    end
     if (mods & 12) != 0: return end
     if key == 65288:
         let previous = unicode_grapheme.previous(s.path, s.path_count, s.path_count)
@@ -744,24 +912,47 @@ func notes_open_key(t, s, recovery, key, mods):
     end
     let ch = x11.text_scalar(key)
     if ch == -1: return end
-    do notes_insert_scalar(t, s, ch)
+    do notes_insert_scalar(s.text, s, ch)
 end
 
-func notes_key(c, t, s, recovery, key, mods):
+func notes_key(c, win, s, key, mods):
     let f = s.doc
+    let t = s.text
     let control = (mods & 4) != 0
     if control and (mods & 1) != 0 and (key == 115 or key == 83): do notes_save_copy(f, t, s) return end
-    if control and (key == 115 or key == 83): do notes_save(f, t, s) return end
+    if control and (key == 115 or key == 83):
+        if s.untitled:
+            if not s.naming: do notes_open_start(s, true) end
+        else:
+            do notes_save(f, t, s)
+        end
+        return
+    end
     if s.confirming:
         if key == 65307:
             s.confirming = false
             do notes_message(s, 1)
             return
         elif (key == 121 or key == 89) and (mods & 204) == 0:
-            do notes_quit(c, f, t, s, recovery)
+            do notes_checkpoint(win, s)
+            do notes_close_tab(win)
+            if win.quitting and count(win.tabs) > 0: do notes_request_close(win, true) end
         end
         return
     end
+    if control and (key == 'q' or key == 'Q'): do notes_request_close(win, true) return end
+    if control and (key == 'w' or key == 'W'): do notes_request_close(win, false) return end
+    if control and (key == 'n' or key == 'N'): do notes_new_tab(win) return end
+    if control and (key == 'o' or key == 'O'): do notes_open_start(s, false) return end
+    -- Shift+Tab is ISO_Left_Tab on many X11 keymaps.
+    if control and (key == 65289 or key == 65056):
+        let n = count(win.tabs)
+        let step = 1
+        if (mods & 1) != 0 or key == 65056: step = n - 1 end
+        if n > 1: do notes_switch(win, (win.active + step) % n) end
+        return
+    end
+    if not s.opening and not notes_modifier(key): do notes_attach(s) end
     if s.unicode_input: do notes_unicode_key(t, s, key, mods) return end
     if s.going: do notes_line_key(t, s, key, mods) return end
     if control and (mods & 1) != 0 and (key == 117 or key == 85):
@@ -771,15 +962,13 @@ func notes_key(c, t, s, recovery, key, mods):
         do notes_message(s, 16)
         return
     end
-    if control and (key == 113 or key == 81): do notes_request_close(c, f, t, s, recovery) return end
-    if control and (key == 111 or key == 79): do notes_open_start(s) return end
     if control and (key == 118 or key == 86):
         do notes_paste(c, t, s)
         -- A paste can read more display events while it waits for text.
-        do notes_sync_size(c, t, s)
+        do notes_sync_size(c, win)
         return
     end
-    if s.opening: do notes_open_key(t, s, recovery, key, mods) return end
+    if s.opening: do notes_open_key(win, s, key, mods) return end
     if control and (key == 102 or key == 70):
         s.anchor = -1
         s.finding = true
@@ -810,7 +999,7 @@ func notes_key(c, t, s, recovery, key, mods):
             do notes_redraw(s)
             return
         end
-        do notes_request_close(c, f, t, s, recovery)
+        do notes_request_close(win, true)
         return
     end
     if (mods & 8) != 0: return end
@@ -1102,7 +1291,8 @@ end
 -- A left press in the text places the cursor (with Shift, extends the
 -- selection); dragging selects. Find allows scrolling and a click back into
 -- the document. Other prompts ignore the pointer.
-func notes_pointer(t, s, symbol, state, code):
+func notes_pointer(win, s, symbol, state, code):
+    let t = s.text
     if symbol == 4294967043:
         -- A click (the cursor still where the press put the anchor) leaves no
         -- anchor behind; a drag or Shift+click that covered text keeps its selection.
@@ -1111,7 +1301,12 @@ func notes_pointer(t, s, symbol, state, code):
         s.bar.dragging = false
         return
     end
-    if s.opening or s.going or s.unicode_input or s.confirming: return end
+    if s.confirming: return end
+    if symbol == 4294967041:
+        let index = notes_tab_at(win, code % 65536, floor(code / 65536))
+        if index >= 0: do notes_switch(win, index) return end
+    end
+    if s.opening or s.going or s.unicode_input: return end
     if symbol == 4294967044 or symbol == 4294967045:
         if s.dragging or s.bar.dragging: return end
         s.clicks.count = 0
@@ -1201,30 +1396,38 @@ func notes_modifier(key): return (key >= 65505 and key <= 65518) or key == 65027
 -- Open, Find, Go to line, Unicode entry or the close prompt has the keyboard.
 func notes_prompted(s): return s.opening or s.finding or s.going or s.unicode_input or s.confirming end
 
-func notes_keys(c, t, s, recovery, event):
-    while x11.next_key(c, event):
+-- A single X11 batch can edit, switch, close and edit again. Resolve the
+-- active tab for each event. Checkpoint on leaving a tab and at batch end.
+func notes_keys(c, win, event):
+    while count(win.tabs) > 0 and x11.next_key(c, event):
+        let s = notes_current(win)
         let symbol = linux.u32(event, 0)
-        if symbol == 0 and linux.u32(event, 4) == 65536:
-            do notes_cancel_drag(t, s)
+        let mods = linux.u32(event, 4)
+        s.time = linux.u32(event, 12)
+        if symbol == 0 and mods == 65536:
+            do notes_cancel_drag(s.text, s)
         elif symbol >= 4294967041:
-            s.time = linux.u32(event, 12)
-            do notes_pointer(t, s, symbol, linux.u32(event, 4), linux.u32(event, 8))
+            do notes_pointer(win, s, symbol, mods, linux.u32(event, 8))
         else:
-            s.time = linux.u32(event, 12)
             if not notes_modifier(symbol):
                 s.clicks.count = 0
                 s.bar.dragging = false
-                do notes_attach(s)
             end
-            do notes_key(c, t, s, recovery, symbol, linux.u32(event, 4))
-            -- A prompt this key opened ends a held drag, so its edge scroll never
-            -- moves the cursor or the view under the prompt.
-            if notes_prompted(s): do notes_cancel_drag(t, s) end
+            do notes_key(c, win, s, symbol, mods)
+            if notes_prompted(s): do notes_cancel_drag(s.text, s) end
         end
     end
+    if count(win.tabs) == 0: return end
+    let s = notes_current(win)
     if x11.unmapped(c):
         do x11.ack_unmap(c)
-        do notes_cancel_drag(t, s)
+        do notes_cancel_drag(s.text, s)
+    end
+    do notes_checkpoint(win, s)
+    -- A queued ordinary Y must be typed before a batched window close.
+    if x11.closed(c):
+        do x11.ack_close(c)
+        if not s.confirming: do notes_request_close(win, true) end
     end
 end
 
@@ -1371,7 +1574,7 @@ end
 
 func notes_warning(message):
     if (message >= 3 and message <= 11) or message == 13 or message == 14 or message == 17 or message == 18: return true end
-    return (message >= 22 and message <= 30) or (message >= 32 and message <= 41) or message == 43 or message == 44 or (message >= 45 and message <= 49)
+    return (message >= 22 and message <= 30) or (message >= 32 and message <= 41) or message == 43 or message == 44 or (message >= 45 and message <= 50)
 end
 
 -- The refused saves and rescues: while the close prompt is pending, each says
@@ -1443,9 +1646,7 @@ func notes_status(c, f, t, s):
     if s.dirty: dirty = "UNSAVED" end
     do pixel_text.draw(c, dirty, s.width - 94, y1, 1)
     -- On a read-only document the sentence after an edit, the close prompt and the help row under it say
-    -- that Ctrl+Shift+S saves a copy where they would say that Ctrl+S saves; Ctrl+O's refusal names the
-    -- copy too, and still says that Ctrl+O opens another file only after Ctrl+S saves. The key list on
-    -- the bottom row, drawn when no prompt is up, still lists Ctrl+S, which message 45 then refuses.
+    -- that Ctrl+Shift+S saves a copy. A regular Ctrl+S still gives message 45.
     let readonly = notes_read_only(f)
     if readonly: do pixel_text.draw(c, "read-only |", s.width - 166, y1, 1) end
     let message = s.message_id
@@ -1489,13 +1690,17 @@ func notes_status(c, f, t, s):
     if message == 17: status = "Unicode entry: at most 6 hex digits. Backspace removes one." end
     if message == 18: status = "Not an allowed Unicode character. Text is unchanged." end
     if message == 9: status = "Rescue failed; no copy published this attempt. Your edits remain here." end
-    if message == 19: status = "Open: type a path. Enter opens | Esc cancels. A name that does not exist yet starts an empty file." end
-    if message == 20: status = "Opened. Original bytes and newline style are preserved." end
-    if message == 21: status = "New file. It is created when you save with Ctrl+S." end
-    if message == 22:
-        status = "Unsaved edits. Ctrl+S saves (or Ctrl+Shift+S rescues) before Ctrl+O opens another file."
-        if readonly: status = "Unsaved edits to a read-only file. Ctrl+Shift+S saves a copy; Ctrl+O opens another file after Ctrl+S saves." end
+    if message == 19:
+        status = "Type a path above. Enter opens a tab | Esc cancels. A new name starts an empty file."
+        if s.naming: status = "Type a new file name above. Enter saves | Esc cancels. Existing files are protected." end
     end
+    if message == 20: status = "Opened. Original bytes and newline style are preserved." end
+    if message == 21:
+        status = "New file. It is created when you save with Ctrl+S."
+        if s.untitled: status = "Untitled. Ctrl+S asks for a new file name." end
+    end
+    if message == 22: status = "Tab limit reached. Close a tab with Ctrl+W to open another file." end
+    if message == 50: status = "That name is already on disk or open in a tab. Choose a new name." end
     if message == 23: status = "Not opened: the file exceeds the " end
     if message == 24: status = "Not opened: symbolic links are refused. Open the intended file directly." end
     if message == 25: status = "Not opened: multiply hardlinked files are refused to preserve their links." end
@@ -1575,8 +1780,7 @@ func notes_status(c, f, t, s):
         do pixel_text.draw(c, "Go to line:", 28, y3, 1)
         if s.line_digits > 0: do pixel_text.draw_whole(c, s.line_value, 100, y3, 1) end
     elif s.opening and not s.confirming:
-        do pixel_text.draw(c, "Open:", 28, y3, 1)
-        do notes_draw_query(c, s.path, s.path_count, notes_path_start(s), 70, y3 - 2)
+        do pixel_text.draw(c, "Backspace deletes | Ctrl+V pastes | Ctrl+Shift+U enters Unicode | Esc cancels", 28, y3, 1)
     elif s.finding and not s.confirming:
         do pixel_text.draw(c, "Find:", 28, y3, 1)
         do notes_draw_query(c, s.search.query, s.search.used, 0, 70, y3 - 2)
@@ -1601,7 +1805,7 @@ func notes_status(c, f, t, s):
         do pixel_text.draw(c, closehelp, 28, y3, 1)
         do pixel_text.draw(c, tail, 28 + 6 * count(closehelp), y3, 1)
     else:
-        do notes_text_cut(c, "Ctrl+S save | Ctrl+O open | Ctrl+G line | Ctrl+X/C/V cut, copy, paste | Ctrl+Z/Y undo, redo | Ctrl+F find | Ctrl+Shift+U Unicode | Ctrl+Q close", 28, y3, cells)
+        do notes_text_cut(c, "Ctrl+S save | Ctrl+O open | Ctrl+N new | Ctrl+Tab switch | Ctrl+W close | Ctrl+F find | Ctrl+G line | Ctrl+Z/Y undo, redo | Ctrl+Q quit", 28, y3, cells)
     end
 end
 
@@ -1644,18 +1848,122 @@ func notes_draw_found(c, s):
     do notes_text_cut(c, "/recovery.txt", x, 85, floor((right - x) / 6))
 end
 
-func notes_draw(c, f, t, s, recovery, blink):
+-- The strip takes the title's place, above the unchanged path, recovery
+-- and text rows. Drawing and hit testing use the same page and slot width.
+func notes_strip(win):
+    let n = count(win.tabs)
+    let slots = max(2, floor((win.width - 96) / 108))
+    if n <= slots: return (0, n, 24, floor((win.width - 48) / n)) end
+    let first = floor(win.active / slots) * slots
+    return (first, min(slots, n - first), 48, floor((win.width - 96) / slots))
+end
+
+func notes_tab_at(win, x, y):
+    let n = count(win.tabs)
+    if n < 2 or y < 16 or y >= 48 or x < 24 or x >= win.width - 24: return -1 end
+    let first, shown, left, width = notes_strip(win)
+    if x < left: return first - 1 end
+    if x >= win.width - left and first + shown < n: return first + shown end
+    let slot = floor((x - left) / width)
+    if slot >= shown: return -1 end
+    return first + slot
+end
+
+-- Command-line names can be arbitrary bytes. Valid display text is cut
+-- only between graphemes. For other names keep the byte font's fallback.
+func notes_draw_name(c, name, cells, x, y):
+    let n = linux.nul_end(name, 0, buffer_length(name))
+    if not notes_line_valid(name, 0, n):
+        do pixel_text.draw_buffer(c, name, 0, min(n, cells), x, y, 1)
+        return
+    end
+    let stop = notes_skip(name, n, 0, cells)
+    if stop < n:
+        stop = notes_skip(name, n, 0, cells - 3)
+        do pixel_text.draw(c, "...", x + 6 * (cells - 3), y, 1)
+    end
+    do notes_draw_query(c, name, stop, 0, x, y)
+end
+
+func notes_draw_tabs(c, win, s):
+    let first, shown, left, width = notes_strip(win)
+    do x11.color(c, 15265527)
+    if first > 0: do pixel_text.draw(c, "<", 28, 25, 2) end
+    if first + shown < count(win.tabs): do pixel_text.draw(c, ">", win.width - 40, 25, 2) end
+    for slot in 0 until shown:
+        let index = first + slot
+        let tab = get(win.tabs, index)
+        let x = left + slot * width
+        do x11.color(c, 1384240)
+        if index == win.active: do x11.color(c, 3033707) end
+        do x11.rect(c, x, 16, width - 2, 32)
+        do x11.color(c, 11255503)
+        if index == win.active:
+            do x11.color(c, 15265527)
+            do x11.rect(c, x, 45, width - 2, 3)
+        end
+        do notes_draw_name(c, tab.doc.basename, floor((width - 30) / 6), x + 10, 28)
+        if tab.dirty:
+            do x11.color(c, 16173151)
+            do pixel_text.draw(c, "*", x + width - 16, 28, 1)
+        end
+    end
+    do x11.color(c, 8820395)
+    do pixel_text.draw(c, "Tab", 28, 55, 1)
+    let x = pixel_text.draw_whole(c, win.active + 1, 52, 55, 1)
+    do pixel_text.draw(c, " of ", x, 55, 1)
+    x = pixel_text.draw_whole(c, count(win.tabs), x + 24, 55, 1)
+    if s.confirming:
+        do x11.color(c, 16173151)
+        let question = "Close this tab?"
+        if win.quitting: question = "Quit Notes? Confirm each unsaved tab." end
+        do pixel_text.draw(c, question, x + 16, 55, 1)
+    else:
+        do pixel_text.draw(c, "Ctrl+Tab next | Ctrl+Shift+Tab previous | * unsaved", x + 16, 55, 1)
+    end
+end
+
+func notes_header(c, win, s):
+    if count(win.tabs) == 1:
+        do x11.color(c, 15265527)
+        do pixel_text.draw(c, "Herbert Notes", 28, 24, 3)
+        do x11.color(c, 8820395)
+        do pixel_text.draw(c, "PLAIN TEXT", s.width - 212, 39, 2)
+    else:
+        do notes_draw_tabs(c, win, s)
+    end
+    do x11.color(c, 8820395)
+    if s.opening:
+        let label = "Open:"
+        if s.naming: label = "Save as:" end
+        do pixel_text.draw(c, label, 28, 72, 1)
+        do x11.color(c, 15265527)
+        let p = notes_path_start(s)
+        do notes_draw_query(c, s.path, s.path_count, p, 86, 72)
+        do x11.rect(c, 86 + 6 * notes_graphemes(s.path, s.path_count, p, 0), 70, 1, 11)
+    elif s.untitled:
+        do notes_draw_name(c, s.doc.basename, 24, 28, 72)
+        do pixel_text.draw(c, "Folder:", 182, 72, 1)
+        if buffer_get(s.doc.path, 0) == 0:
+            do pixel_text.draw(c, "./", 236, 72, 1)
+        else:
+            do notes_draw_name(c, s.doc.path, floor((s.width - 260) / 6), 236, 72)
+        end
+    else:
+        do pixel_text.draw(c, "File:", 28, 72, 1)
+        do notes_draw_name(c, s.doc.path, notes_max_path_cells(s), 70, 72)
+    end
+end
+
+func notes_draw(c, win, blink):
+    let s = notes_current(win)
+    let t = s.text
+    let f = s.doc
+    let recovery = s.recovery
     do notes_view(t, s)
     do x11.color(c, 1054759)
     do x11.rect(c, 0, 0, s.width, s.height)
-    do x11.color(c, 15265527)
-    do pixel_text.draw(c, "Herbert Notes", 28, 24, 3)
-    do x11.color(c, 8820395)
-    do pixel_text.draw(c, "PLAIN TEXT", s.width - 212, 39, 2)
-    do pixel_text.draw(c, "File:", 28, 72, 1)
-    let pathcount = linux.nul_end(f.path, 0, buffer_length(f.path))
-    pathcount = min(pathcount, notes_max_path_cells(s))
-    do pixel_text.draw_buffer(c, f.path, 0, pathcount, 70, 72, 1)
+    do notes_header(c, win, s)
     do x11.color(c, 8820395)
     let recoverylabel = "Recovery: created on first edit; copies are kept until you remove them."
     if s.recovery_attempted:
@@ -1698,38 +2006,34 @@ func notes_draw(c, f, t, s, recovery, blink):
     if blink: do notes_caret(c, t, s, first, text_buffer.cursor(t), 0) end
     do notes_status(c, f, t, s)
     s.needs_draw = false
-    do x11.present(c)
+end
+
+func notes_start(args):
+    let win = notes_window()
+    let given = linux.argument_count(args)
+    for i in 1 until max(2, given):
+        let path = linux.argument(args, i)
+        if path == "" and given <= 2: path = "notes.txt" end
+        let status = notes_open_path(win, linux.cstring(path), count(path))
+        if status != 0:
+            if given > 2: do stderr_write(concat("notes: argument ", i, ": ", path, "\n")) end
+            if status == notes_full: do linux.die(concat("notes: at most ", notes_tab_limit, " tabs per window. No file changed.\n")) end
+            if status == -27: do linux.die(concat("notes: file exceeds the ", notes_capacity, "-byte limit. No file changed.\n")) end
+            if status == -40: do linux.die("notes: symbolic-link documents are refused. Open the intended regular file directly.\n") end
+            if status == -31: do linux.die("notes: multiply hardlinked documents are refused to preserve their link structure.\n") end
+            if status == -116: do linux.die("notes: file changed while opening. Try again after the other writer finishes.\n") end
+            if status == -84: do linux.die("notes: expected valid UTF-8 text, TAB and uniform LF or CRLF. Invalid encoding, controls and mixed endings are refused unchanged.\n") end
+            do linux.die("notes: cannot open a regular, singly linked file owned by you (or its parent). No file changed.\n")
+        end
+    end
+    do notes_switch(win, 0)
+    do notes_message(notes_current(win), 0)
+    return win
 end
 
 func main():
-    let args = linux.arguments()
-    let path = linux.argument(args, 1)
-    if path == "": path = "notes.txt" end
-    if linux.argument(args, 2) != "": do linux.die("usage: notes [plain-text-file]\n") end
-    let opened = file_io.open(path, notes_capacity)
-    if file_io.status(opened) != 0:
-        let status = file_io.status(opened)
-        do file_io.close(opened)
-        if status == -27: do linux.die(concat("notes: file exceeds the ", notes_capacity, "-byte limit. No file changed.\n")) end
-        if status == -40: do linux.die("notes: symbolic-link documents are refused. Open the intended regular file directly.\n") end
-        if status == -31: do linux.die("notes: multiply hardlinked documents are refused to preserve their link structure.\n") end
-        if status == -116: do linux.die("notes: file changed while opening. Try again after the other writer finishes.\n") end
-        do linux.die("notes: cannot open a regular, singly linked file owned by you (or its parent). No file changed.\n")
-    end
-    let t = text_buffer.new_with_history(notes_capacity, 2 * notes_capacity)
-    let loaded = text_buffer.load(t, opened.bytes, file_io.size(opened))
-    if loaded != 0:
-        do file_io.close(opened)
-        do linux.die("notes: expected valid UTF-8 text, TAB and uniform LF or CRLF. Invalid encoding, controls and mixed endings are refused unchanged.\n")
-    end
-    let f = opened
-    let bar = NotesBar(linux.bytes(4 * (floor(notes_capacity / notes_stride) + 1)), 0, false, 0)
-    let s = NotesState(f, file_io.new(notes_capacity), 0, false, false, 0, 0, false, false, 0, false, false, notes_new_find(), false, false, 0, 0, false, linux.bytes(4096), 0, 0, -1, linux.bytes(65536), 0, false, 0, 0, 0, false, false, 0, 0, file_io.new_scan(), 0, false, 900, 600, 70, 21, NotesClicks(0, 0, 0, 0, 0, 0), bar)
-    do text_buffer.wrap(t, s.cols, notes_wrap_every(s.cols))
-    do notes_recovery_scan(s)
-    let recovery = session_recovery.new(notes_capacity)
-    s.needs_draw = true
-    let c = x11.open(900, 600, "Herbert - Notes")
+    let win = notes_start(linux.arguments())
+    let c = x11.open(win.width, win.height, "Herbert - Notes")
     do x11.allow_resize(c, 600, 360)
     do x11.enable_text(c)
     do x11_clipboard.enable(c, 65536)
@@ -1738,13 +2042,16 @@ func main():
     let lastblink = -1
     while true:
         do x11.events(c)
-        do notes_sync_size(c, t, s)
+        do notes_sync_size(c, win)
         do x11_clipboard.serve(c)
-        -- Accepted typing belongs to the document before a batched WM close is
-        -- considered. In particular, a queued ordinary Y must not confirm discard.
-        do notes_keys(c, t, s, recovery, event)
-        do notes_checkpoint(recovery, s.doc, t, s)
-        if x11.closed(c): do notes_request_close(c, s.doc, t, s, recovery) end
+        do notes_keys(c, win, event)
+        if count(win.tabs) == 0:
+            do file_io.close(win.spare)
+            do x11.close(c)
+            return
+        end
+        let s = notes_current(win)
+        let t = s.text
         let now = linux.clock_ms(c.clock)
         do x11.need(not linux.is_error(now), "notes: monotonic clock failed\n")
         -- A drag held above or below the text scrolls one screen row per 50 ms;
@@ -1756,7 +2063,8 @@ func main():
         end
         let blink = floor(now / 500) % 2
         if s.needs_draw or blink != lastblink:
-            do notes_draw(c, s.doc, t, s, recovery, blink == 0)
+            do notes_draw(c, win, blink == 0)
+            do x11.present(c)
         elif x11.exposed(c):
             -- Refresh the retained pixmap after uncovering/expose without rebuilding
             -- all glyphs. Repainting and blinking allocate no new objects.
