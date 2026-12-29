@@ -1,0 +1,2399 @@
+-- MPEG-1, MPEG-2 and MPEG-2.5 Layer III (.mp3) audio decoder in pure Herbert.
+-- Implements ISO/IEC 11172-3 & ISO/IEC 13818-3 Layer III decoding, ID3v2/ID3v1
+-- metadata extraction, Xing/Info/LAME gapless delay & padding trimming, rolling
+-- bit reservoir, all 32 canonical Huffman tables + count1 quads, exact fixed-point
+-- requantization, MS/Intensity stereo, short-block reordering, antialias butterfly,
+-- fast 36-point/12-point IMDCT with all 4 window types, and fast 32-subband Lee
+-- DCT-II polyphase synthesis filterbank into signed 16-bit PCM (sound.Clip).
+
+use files, linux, sound, text
+
+constant most_bytes = 268435456
+constant decoder_delay = 529
+constant q_sig = 4194304
+constant q_coef = 16777216
+constant max_xr = 134217728
+constant max_sb = 67108864
+constant inv_sqrt2_q24 = 11863283
+
+-- Branchless signed rounded arithmetic right shifts (Herbert >> is logical).
+constant bias_24 = 4611686018435776512
+constant unbias_24 = 274877906944
+constant bias_23 = 4611686018431582208
+constant unbias_23 = 549755813888
+
+constant pi = 3.141592653589793
+constant half_pi = 1.570796326794897
+constant two_pi = 6.283185307179586
+
+-- Normative ISO/IEC 11172-3 Table B.7 Huffman lengths ('A'=1..'S'=19) for the 15 unique tables.
+constant huff_lens_data = concat(
+    "CCBAFFEEECCCAFFEEECBBBHHGFGGGGFFFFCCCAGGFFFEEEEDDDCBCCJJJJIIIIHHIIHIIHHGGGHHHHGG",
+    "GGFEFFDCCAKKJIJJIIIHHIIIIHHHGHHHHHHHHFFFDDBCCBIIHHIIHHHHGGGHHGGGGFFFFEEFFEEDDDCC",
+    "CCKKKKKKJJJJJJJKKJIIJJIIJJIJJHHIIJJIIJJHHHIIIIIIHHHHHHGGGGFFFFDCCAJJJJJJJKKJJIII",
+    "JJJJHHIIGHHHHHIIIIHGHHGGHHHIIHHHHHHGGFFGGFEDEECCCBJJIIIIIIIHHIIHHHHHHIIHHHHHIIGG",
+    "GHHHHHHGGGGHHGGGFFFFGGFEEEDDEEDCCCSSRQPPPPPPPPPPQQOOPPOOOOOOOOOOPPOPPNNOOOONNNNN",
+    "NNNNNNOONMNNMMNNMNNMNNMNNMMNNLLLMMMMMMLMMLLMMMMMMMMMMMMLLMMLLLLMMMMLMMLKLLLLLLLL",
+    "KKKKLLKKLLKLLLLKKLLKLLKLLKLLJJJKKKKKKKKJJJJKKJKKJKKKKJJKKJJKKKKKKIIJJJJJKKIIIJJI",
+    "IJJJJJJJJJJHIIIIIIJJIIIHHIIIIIIHGHHHHGGGGGFFFFDDCAMMMMLMMMMMMLMMLLLLLLLLLLLLLLLL",
+    "LLLLLLLMMKKLLLLKKKKKKLLKKKKKKKKLLKKKKKKKKKKKKKKKKKKKKKKKKKLLKKKKKKJKKKKKKJJKKJJJ",
+    "JKKJJJJJJJKKJJJJJKKIJJJJJJJJJJJJIJJJJIJJIJJJJJJJJIIIIIIIJJIIIIIIJJIIIIIIHIIIIIII",
+    "IIIHHHHIIIIIIIIHHHHHHIIHHHHHHHIIHGHHGGGGHHGGGGGFGGFFGGFFFEEEEECDDCKKKKKKKKJKKKKJ",
+    "JJJJHJJIIIIJPQQOOPPNOONNOONNOOOONOONMHIIHHMNNNNNNNNNNMMNNNNMNNMMMNNNNMMNNMNNLMMM",
+    "MMMMMMMMMMMLMMMMMMLMMLLMMKLLLLLLLMMKLLLLKLLLLLLLLKLLKKKKLLLLLLLLKLLKLLKLLKLLKJJK",
+    "KKKKKJJKKJJKKKKKKKKJKKJJJKKJJKKJJKKJIIJJJJJJIIIJJIJJIIHIIIIIIIIHHIIHHGGHHGFFFFDD",
+    "CAHHHHHHHHGHHGGHHGGGGGGGGGGGGHHIKKKKKKKKKKKKKKKKKKKKKKKKKKKKDKKKKLLKJKKJJJJKKJJJ",
+    "JKKJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJKKJJJJJJJJJJJJJKKJKKJIJJJJKKJIIJJIJJJJ",
+    "IIJJIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIJJIIIJJHIIHHHHHHHHHHHHHIIHHHHHHIIGHHGGGG",
+    "GHHGGFFGGFEEFFDDDD"
+)
+
+-- Normative ISO/IEC 11172-3 Table B.7 Huffman (x,y) symbols as 2-char hex pairs.
+constant huff_syms_data = concat(
+    "11011000220212212011011000220212212010110100332332311303302212210220110110003303",
+    "23323013312202122120011110005545545335442552155105345043332442144140042332031331",
+    "30221221022011011000555445533544255205155134435033244214410440233213310330220220",
+    "12211101100055453553540544255215513443500424423340144123321331033022021221201101",
+    "10007767765775664774566537734655546327726407706245350653441771362625521551344316",
+    "61600550244233041441402332031331302212210220110110007767767566477457555665377346",
+    "45543553277264077117703663604425520515622606166151345043332442144104402332133103",
+    "30222112022011011000776776577566477465563773552772466417710770366345544406052662",
+    "61166035532552155134435004244214334123324003301331221221022000110110fefcfdedffef",
+    "dfeecfdebffbcedcafe9ecddfacdbeeb9ff9eabddb8ff8ccae9e8e7f7ef7daadbccbf66fe85f9dd9",
+    "f5e7acbb4ff4cae6f33f8dd82ff26e9c0fc95eab7dd74ec8d63eb99baa1ff1f0bae5e48c6de3e22e",
+    "0e1ee1e05dd57cc74d8bb8d49aa96cc63dd37b2dd21db75cc5997ac3a7974bd10dd08aa84cc46bb6",
+    "3c2cc25bb5891cc1980cc0b46aa6793bb3885a2ba569a47887947776b21bb10bb0964a3aa359952a",
+    "a21aa10a68a086499339588567299257753883664774566573199109904884724664288218372717",
+    "71550770366345542662358108801661066053442552051551344350244233144104402332133103",
+    "30221221022011011000ffeffedfeefdcffcdeedbffbceecddaffabeebcddc9ff9eabddb8ff8cc9e",
+    "e97ff7addabc6fae0fcbf68ee85f9df57ee7accabbd98d4ff43ff3d8e62ff26ef01ff19cc95eabba",
+    "e57dd74ee48cc83e6dd6e39bb92eaae21ee10ee05dd57cc74d8bd4b89aa96cc63dd3d22d0d1d7bb7",
+    "d15cd0c58aa84cc46bb6990c3cc37aa7a6c00bc22c5bb51c8998c14bb46a3b79b397882b5ab2a51b",
+    "b1b069964aa478873aa359952aa21aa10aa068864994399377095885296776929119904884577538",
+    "83664728821881740880566537734627726417557107703663455426621606603561534425521551",
+    "0550344324423341140423324003133130221221022011011000effedffdcffcbffbaffa9ff9f88f",
+    "7ff76ff6ff5ff54ff4f3f03fceecdddee9ead9eeedebbecddcdbaeccadda7eaccac97d5ebdf22f0f",
+    "1ff19ebccb8ee89de7bb8dd86ee69cabbae5d74ee48cc83e6dd69bb9aae1d4b8a97bb7d0e30ee05d",
+    "d57cc74d8b9a6cc63d5cc50d8aa8994cb67a3c5b891cc09879e22e1ed32dd2d13b97881dc46bc3a7",
+    "2cc2b5c10c4bb46aa6b35aa52bb21bb10bb069964aa47887a33a592a9568a1867794495767a21a0a",
+    "a0399358852992760919919048847538836628824774188180085637736546277264550717717036",
+    "63455426621661066053354425525115053443502442331441044023321331033022122102201101",
+    "1000effedffdcffcbffbfaaf9ff9f88f7ff76ff65ff54ff43ff32ff2f11ff00feedeedceecddbeeb",
+    "cddcaeeabddbcc9ee9addabccb8ee89dd97ee7acffcabb8dd80ee00de66e9cc95ebae5ab7dd7e48c",
+    "c84e2e3e6dd6e39bb9aae21ee15dd57cc74d8bb8d49aa96cc63dd32dd21d7bb7d15cc58aa8994cc4",
+    "6bb6d00c3cc37aa72cc25bb51c8998c14bc00b3bb00a1ab46aa67997a00990b3882b5ab2a51bb169",
+    "96a44a78873aa359952aa2a168867749943993588529677692199148845775388366288218477481",
+    "08805665170770733727724664557136634554266216610660355344255215055051344324423314",
+    "410440233213310330221221022011011000"
+)
+
+record Meta:
+    ok: bool
+    why: string
+    rate: int
+    channels: int
+    kbps: int
+    frames: int
+    title: string
+    artist: string
+    album: string
+end
+
+record Tags:
+    title: string
+    artist: string
+    album: string
+    audio_start: int
+    audio_end: int
+end
+
+record FrameHeader:
+    ok: bool
+    version: int
+    lsf: int
+    sr_idx: int
+    rate: int
+    kbps: int
+    padding: int
+    channels: int
+    mode: int
+    mode_ext: int
+    crc_bytes: int
+    side_size: int
+    frame_size: int
+    spf: int
+end
+
+record ScanInfo:
+    ok: bool
+    why: string
+    audio_start: int
+    audio_end: int
+    rate: int
+    channels: int
+    kbps: int
+    raw_frames: int
+    kept_frames: int
+    start_skip: int
+    has_xing: bool
+    xing_pos: int
+    title: string
+    artist: string
+    album: string
+end
+
+record Granule:
+    part2_3_length: int
+    big_values: int
+    global_gain: int
+    scalefac_compress: int
+    block_type: int
+    mixed_block_flag: int
+    table_select: array(int)
+    subblock_gain: array(int)
+    region1_start: int
+    region2_start: int
+    preflag: int
+    scalefac_scale: int
+    count1table_select: int
+    n_long_sfb: int
+    n_short_sfb: int
+    bands: array(int)
+    scf: array(int)
+    is_pos: array(int)
+    rzero: int
+end
+
+record Decoder:
+    huff_flat: array(int)
+    huff_sub: array(int)
+    huff_tab_map: array(int)
+    huff_linbits: array(int)
+    quad_a: array(int)
+    pow43: array(int)
+    pow2_q: array(int)
+    pretab: array(int)
+    cs_aa: array(int)
+    ca_aa: array(int)
+    win36: array(int)
+    win12: array(int)
+    imdct36_ce: array(int)
+    imdct36_co: array(int)
+    imdct36_inv2c: array(int)
+    imdct12_cos: array(int)
+    dct_tw: array(int)
+    synth_d: array(int)
+    sfb_long: array(int)
+    sfb_short: array(int)
+    sfb_mixed: array(int)
+    slen1_tab: array(int)
+    slen2_tab: array(int)
+    nr_sfb: array(int)
+    mpeg1_is_l: array(int)
+    mpeg1_is_r: array(int)
+    res: buffer
+    res_len: int
+    bit_pos: int
+    bit_end: int
+    scfsi: array(int)
+    prev_scf: array(int)
+    is_buf: array(int)
+    xr: array(int)
+    reorder_tmp: array(int)
+    imdct_raw: array(int)
+    imdct_y: array(int)
+    imdct_z: array(int)
+    prev_block: array(int)
+    sb_out: array(int)
+    synth_v: array(int)
+    synth_off: array(int)
+    dct_work: array(int)
+end
+
+func zero_ints(n):
+    let a = new_array(int)
+    for i in 0 until n: do add(a, 0) end
+    return a
+end
+
+func rshift24(x):
+    return ((x + bias_24) >> 24) - unbias_24
+end
+
+func rshift23(x):
+    return ((x + bias_23) >> 23) - unbias_23
+end
+
+func clamp_int(v, lo, hi):
+    if v < lo: return lo end
+    if v > hi: return hi end
+    return v
+end
+
+-- Exact 15-digit sin/cos in decimal, used once during table initialization.
+func sin_dec(x):
+    let sign = 1.0
+    if x < 0.0:
+        sign = -1.0
+        x = -x
+    end
+    let turns = floor(x / two_pi)
+    if turns > 0: x = x - decimal(turns) * two_pi end
+    if x > pi:
+        x = x - pi
+        sign = -sign
+    end
+    if x > half_pi: x = pi - x end
+    let x2 = x * x
+    let term = x
+    let sum = x
+    for k in 1 until 11:
+        term = -term * x2 / ((2 * k) * (2 * k + 1))
+        sum = sum + term
+    end
+    return sign * sum
+end
+
+func cos_dec(x):
+    return sin_dec(x + half_pi)
+end
+
+-- Exact integer cube root rounded to nearest, for s * 2^48 (s in 1..8206).
+func icbrt_shift48(s, hint):
+    let n = s << 48
+    let x = hint
+    if x < 1: x = 65536 end
+    for i in 0 until 16:
+        let next = floor((2 * x + floor(n / (x * x))) / 3)
+        if next >= x - 1 and next <= x + 1:
+            x = next
+            break
+        end
+        x = next
+    end
+    while (x + 1) * (x + 1) * (x + 1) <= n: x = x + 1 end
+    while x * x * x > n: x = x - 1 end
+    -- Round to nearest: compare n against (x + 0.5)^3 using 8*n vs (2x+1)^3.
+    let d_lo = n - x * x * x
+    let d_hi = (x + 1) * (x + 1) * (x + 1) - n
+    if d_hi < d_lo: return x + 1 end
+    return x
+end
+
+func hex_nibble(c):
+    if c >= '0' and c <= '9': return c - '0' end
+    if c >= 'a' and c <= 'f': return c - 'a' + 10 end
+    if c >= 'A' and c <= 'F': return c - 'A' + 10 end
+    return 0
+end
+
+-- Normative ISO/IEC 11172-3 Table B.3 synthesis half-window D[0..256] scaled by 65536.
+func enwindow_half():
+    return [
+        0, -1, -1, -1, -1, -1, -1, -2, -2, -2,
+        -2, -3, -3, -4, -4, -5, -5, -6, -7, -7,
+        -8, -9, -10, -11, -13, -14, -16, -17, -19, -21,
+        -24, -26, -29, -31, -35, -38, -41, -45, -49, -53,
+        -58, -63, -68, -73, -79, -85, -91, -97, -104, -111,
+        -117, -125, -132, -139, -147, -154, -161, -169, -176, -183,
+        -190, -196, -202, -208, 213, 218, 222, 225, 227, 228,
+        228, 227, 224, 221, 215, 208, 200, 189, 177, 163,
+        146, 127, 106, 83, 57, 29, -2, -36, -72, -111,
+        -153, -197, -244, -294, -347, -401, -459, -519, -581, -645,
+        -711, -779, -848, -919, -991, -1064, -1137, -1210, -1283, -1356,
+        -1428, -1498, -1567, -1634, -1698, -1759, -1817, -1870, -1919, -1962,
+        -2001, -2032, -2057, -2075, -2085, -2087, -2080, -2063, 2037, 2000,
+        1952, 1893, 1822, 1739, 1644, 1535, 1414, 1280, 1131, 970,
+        794, 605, 402, 185, -45, -288, -545, -814, -1095, -1388,
+        -1692, -2006, -2330, -2663, -3004, -3351, -3705, -4063, -4425, -4788,
+        -5153, -5517, -5879, -6237, -6589, -6935, -7271, -7597, -7910, -8209,
+        -8491, -8755, -8998, -9219, -9416, -9585, -9727, -9838, -9916, -9959,
+        -9966, -9935, -9863, -9750, -9592, -9389, -9139, -8840, -8492, -8092,
+        -7640, -7134, 6574, 5959, 5288, 4561, 3776, 2935, 2037, 1082,
+        70, -998, -2122, -3300, -4533, -5818, -7154, -8540, -9975, -11455,
+        -12980, -14548, -16155, -17799, -19478, -21189, -22929, -24694, -26482, -28289,
+        -30112, -31947, -33791, -35640, -37489, -39336, -41176, -43006, -44821, -46617,
+        -48390, -50137, -51853, -53534, -55178, -56778, -58333, -59838, -61289, -62684,
+        -64019, -65290, -66494, -67629, -68692, -69679, -70590, -71420, -72169, -72835,
+        -73415, -73908, -74313, -74630, -74856, -74992, 75038
+    ]
+end
+
+-- =============================================================================
+-- ID3v2 / ID3v1 tag parsing
+-- =============================================================================
+
+func push_utf8(out, cp):
+    if cp < 0 or cp > 1114111: return end
+    if cp < 128:
+        do append(out, cp)
+    elif cp < 2048:
+        do append(out, 192 | (cp >> 6))
+        do append(out, 128 | (cp & 63))
+    elif cp < 65536:
+        do append(out, 224 | (cp >> 12))
+        do append(out, 128 | ((cp >> 6) & 63))
+        do append(out, 128 | (cp & 63))
+    else:
+        do append(out, 240 | (cp >> 18))
+        do append(out, 128 | ((cp >> 12) & 63))
+        do append(out, 128 | ((cp >> 6) & 63))
+        do append(out, 128 | (cp & 63))
+    end
+end
+
+func decode_latin1(b, start, stop, trim_spaces):
+    let out = new_buffer()
+    let end_at = stop
+    for i in start until stop:
+        if buffer_get(b, i) == 0:
+            end_at = i
+            break
+        end
+    end
+    if trim_spaces:
+        while end_at > start and buffer_get(b, end_at - 1) == ' ':
+            end_at = end_at - 1
+        end
+    end
+    for i in start until end_at:
+        do push_utf8(out, buffer_get(b, i))
+    end
+    return freeze(out)
+end
+
+func decode_utf16(b, start, stop, little):
+    let out = new_buffer()
+    let i = start
+    while i + 1 < stop:
+        let b0 = buffer_get(b, i)
+        let b1 = buffer_get(b, i + 1)
+        let u = (b0 << 8) | b1
+        if little: u = (b1 << 8) | b0 end
+        i = i + 2
+        if u == 0: break end
+        if u >= 55296 and u <= 56319 and i + 1 < stop:
+            let c0 = buffer_get(b, i)
+            let c1 = buffer_get(b, i + 1)
+            let u2 = (c0 << 8) | c1
+            if little: u2 = (c1 << 8) | c0 end
+            if u2 >= 56320 and u2 <= 57343:
+                i = i + 2
+                let cp = 65536 + ((u - 55296) << 10) + (u2 - 56320)
+                do push_utf8(out, cp)
+            else:
+                do push_utf8(out, 65533)
+            end
+        else:
+            do push_utf8(out, u)
+        end
+    end
+    return freeze(out)
+end
+
+func decode_id3_text(b, start, stop):
+    if start >= stop: return "" end
+    let enc = buffer_get(b, start)
+    let p = start + 1
+    if enc == 0:
+        return decode_latin1(b, p, stop, false)
+    elif enc == 1:
+        if p + 2 > stop: return "" end
+        let bom0 = buffer_get(b, p)
+        let bom1 = buffer_get(b, p + 1)
+        if bom0 == 255 and bom1 == 254:
+            return decode_utf16(b, p + 2, stop, true)
+        elif bom0 == 254 and bom1 == 255:
+            return decode_utf16(b, p + 2, stop, false)
+        end
+        return ""
+    elif enc == 2:
+        return decode_utf16(b, p, stop, false)
+    elif enc == 3:
+        let end_at = stop
+        for i in p until stop:
+            if buffer_get(b, i) == 0:
+                end_at = i
+                break
+            end
+        end
+        let out = new_buffer()
+        for i in p until end_at: do append(out, buffer_get(b, i)) end
+        return freeze(out)
+    end
+    return ""
+end
+
+func deunsync_str(s, start, stop):
+    let out = new_buffer()
+    let i = start
+    while i < stop:
+        let c = get(s, i)
+        do append(out, c)
+        if c == 255 and i + 1 < stop and get(s, i + 1) == 0:
+            i = i + 2
+        else:
+            i = i + 1
+        end
+    end
+    return out
+end
+
+func deunsync_buf(b, start, stop):
+    let out = new_buffer()
+    let i = start
+    while i < stop:
+        let c = buffer_get(b, i)
+        do append(out, c)
+        if c == 255 and i + 1 < stop and buffer_get(b, i + 1) == 0:
+            i = i + 2
+        else:
+            i = i + 1
+        end
+    end
+    return out
+end
+
+func buf_be32(b, at):
+    return (buffer_get(b, at) << 24) | (buffer_get(b, at + 1) << 16) | (buffer_get(b, at + 2) << 8) | buffer_get(b, at + 3)
+end
+
+func buf_syncsafe32(b, at):
+    return (buffer_get(b, at) << 21) | (buffer_get(b, at + 1) << 14) | (buffer_get(b, at + 2) << 7) | buffer_get(b, at + 3)
+end
+
+func str_be32(s, at):
+    return (get(s, at) << 24) | (get(s, at + 1) << 16) | (get(s, at + 2) << 8) | get(s, at + 3)
+end
+
+func str_eq_at(s, at, lit):
+    let n = count(lit)
+    if at < 0 or at + n > count(s): return false end
+    for i in 0 until n:
+        if get(s, at + i) != get(lit, i): return false end
+    end
+    return true
+end
+
+func buf_eq_at(b, at, lit):
+    let n = count(lit)
+    if at < 0 or at + n > buffer_length(b): return false end
+    for i in 0 until n:
+        if buffer_get(b, at + i) != get(lit, i): return false end
+    end
+    return true
+end
+
+func parse_id3v2_body(tags, bytes, body_start, body_end, ver, flags):
+    let unsync_all = ((flags & 128) != 0)
+    let body = new_buffer()
+    if unsync_all and ver < 4:
+        body = deunsync_str(bytes, body_start, body_end)
+    else:
+        let sz = body_end - body_start
+        body = linux.bytes(sz)
+        for i in 0 until sz: do buffer_set(body, i, get(bytes, body_start + i)) end
+    end
+    let blen = buffer_length(body)
+    let pos = 0
+    -- Optional extended header.
+    if (flags & 64) != 0 and pos + 4 <= blen:
+        if ver == 3:
+            let ext = buf_be32(body, pos)
+            pos = pos + 4 + ext
+        elif ver == 4:
+            let ext = buf_syncsafe32(body, pos)
+            if ext < 6: ext = 6 end
+            pos = pos + ext
+        end
+    end
+    if ver == 2:
+        while pos + 6 <= blen:
+            if buffer_get(body, pos) == 0: break end
+            let fsz = (buffer_get(body, pos + 3) << 16) | (buffer_get(body, pos + 4) << 8) | buffer_get(body, pos + 5)
+            let pstart = pos + 6
+            let pend = pstart + fsz
+            if fsz < 0 or pend > blen: break end
+            if buf_eq_at(body, pos, "TT2"):
+                let val = decode_id3_text(body, pstart, pend)
+                if val != "" and tags.title == "": tags.title = val end
+            elif buf_eq_at(body, pos, "TP1"):
+                let val = decode_id3_text(body, pstart, pend)
+                if val != "" and tags.artist == "": tags.artist = val end
+            elif buf_eq_at(body, pos, "TAL"):
+                let val = decode_id3_text(body, pstart, pend)
+                if val != "" and tags.album == "": tags.album = val end
+            end
+            pos = pend
+        end
+        return
+    end
+    while pos + 10 <= blen:
+        if buffer_get(body, pos) == 0: break end
+        let fsz = 0
+        if ver == 4:
+            let s0 = buffer_get(body, pos + 4)
+            let s1 = buffer_get(body, pos + 5)
+            let s2 = buffer_get(body, pos + 6)
+            let s3 = buffer_get(body, pos + 7)
+            if ((s0 | s1 | s2 | s3) & 128) == 0:
+                fsz = (s0 << 21) | (s1 << 14) | (s2 << 7) | s3
+            else:
+                fsz = (s0 << 24) | (s1 << 16) | (s2 << 8) | s3
+            end
+        else:
+            fsz = buf_be32(body, pos + 4)
+        end
+        let flg1 = buffer_get(body, pos + 9)
+        let pstart = pos + 10
+        let pend = pstart + fsz
+        if fsz < 0 or pend > blen: break end
+        let want = 0
+        if buf_eq_at(body, pos, "TIT2"): want = 1
+        elif buf_eq_at(body, pos, "TPE1"): want = 2
+        elif buf_eq_at(body, pos, "TALB"): want = 3 end
+        if want != 0:
+            let pbuf = body
+            let ps = pstart
+            let pe = pend
+            if ver == 4 and (unsync_all or ((flg1 & 2) != 0)):
+                pbuf = deunsync_buf(body, pstart, pend)
+                ps = 0
+                pe = buffer_length(pbuf)
+            end
+            if ver == 4 and ((flg1 & 1) != 0):
+                ps = ps + 4
+            end
+            let val = decode_id3_text(pbuf, ps, pe)
+            if val != "":
+                if want == 1 and tags.title == "": tags.title = val
+                elif want == 2 and tags.artist == "": tags.artist = val
+                elif want == 3 and tags.album == "": tags.album = val end
+            end
+        end
+        pos = pend
+    end
+end
+
+func parse_tags(bytes):
+    let n = count(bytes)
+    let tags = Tags("", "", "", 0, n)
+    let pos = 0
+    -- Skip/parse one or more leading ID3v2 tags.
+    while pos + 10 <= n and str_eq_at(bytes, pos, "ID3"):
+        let ver = get(bytes, pos + 3)
+        let rev = get(bytes, pos + 4)
+        let flags = get(bytes, pos + 5)
+        let s0 = get(bytes, pos + 6)
+        let s1 = get(bytes, pos + 7)
+        let s2 = get(bytes, pos + 8)
+        let s3 = get(bytes, pos + 9)
+        if ver < 2 or ver > 4 or rev == 255 or ((s0 | s1 | s2 | s3) & 128) != 0:
+            break
+        end
+        let sz = (s0 << 21) | (s1 << 14) | (s2 << 7) | s3
+        let footer = 0
+        if ver == 4 and ((flags & 16) != 0): footer = 10 end
+        let body_start = pos + 10
+        let body_end = body_start + sz
+        if body_end > n:
+            -- Truncated ID3v2 tag: advance to end so we do not sync inside broken tag.
+            pos = n
+            break
+        end
+        do parse_id3v2_body(tags, bytes, body_start, body_end, ver, flags)
+        pos = body_end + footer
+        if pos > n: pos = n end
+    end
+    tags.audio_start = pos
+    -- Trailing 128-byte ID3v1 tag.
+    if n - pos >= 128 and str_eq_at(bytes, n - 128, "TAG"):
+        let v1_at = n - 128
+        let v1 = linux.bytes(128)
+        for i in 0 until 128: do buffer_set(v1, i, get(bytes, v1_at + i)) end
+        if tags.title == "": tags.title = decode_latin1(v1, 3, 33, true) end
+        if tags.artist == "": tags.artist = decode_latin1(v1, 33, 63, true) end
+        if tags.album == "": tags.album = decode_latin1(v1, 63, 93, true) end
+        tags.audio_end = v1_at
+    end
+    return tags
+end
+
+-- =============================================================================
+-- Frame header parsing & Xing/Info/LAME detection
+-- =============================================================================
+
+func bitrate_for(lsf, idx):
+    if lsf == 0:
+        if idx == 1: return 32
+        elif idx == 2: return 40
+        elif idx == 3: return 48
+        elif idx == 4: return 56
+        elif idx == 5: return 64
+        elif idx == 6: return 80
+        elif idx == 7: return 96
+        elif idx == 8: return 112
+        elif idx == 9: return 128
+        elif idx == 10: return 160
+        elif idx == 11: return 192
+        elif idx == 12: return 224
+        elif idx == 13: return 256
+        elif idx == 14: return 320 end
+        return 0
+    end
+    if idx == 1: return 8
+    elif idx == 2: return 16
+    elif idx == 3: return 24
+    elif idx == 4: return 32
+    elif idx == 5: return 40
+    elif idx == 6: return 48
+    elif idx == 7: return 56
+    elif idx == 8: return 64
+    elif idx == 9: return 80
+    elif idx == 10: return 96
+    elif idx == 11: return 112
+    elif idx == 12: return 128
+    elif idx == 13: return 144
+    elif idx == 14: return 160 end
+    return 0
+end
+
+func sample_rate_for(sr_idx):
+    if sr_idx == 0: return 44100
+    elif sr_idx == 1: return 48000
+    elif sr_idx == 2: return 32000
+    elif sr_idx == 3: return 22050
+    elif sr_idx == 4: return 24000
+    elif sr_idx == 5: return 16000
+    elif sr_idx == 6: return 11025
+    elif sr_idx == 7: return 12000 end
+    return 8000
+end
+
+func parse_frame_header(bytes, pos, stop):
+    let bad = FrameHeader(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    if pos < 0 or pos + 4 > stop: return bad end
+    let h0 = get(bytes, pos)
+    let h1 = get(bytes, pos + 1)
+    if h0 != 255 or (h1 & 224) != 224: return bad end
+    let ver_bits = (h1 >> 3) & 3
+    if ver_bits == 1: return bad end
+    let layer = (h1 >> 1) & 3
+    if layer != 1: return bad end
+    let crc_bytes = 0
+    if (h1 & 1) == 0: crc_bytes = 2 end
+    let h2 = get(bytes, pos + 2)
+    let br_idx = (h2 >> 4) & 15
+    if br_idx == 0 or br_idx == 15: return bad end
+    let sr_bits = (h2 >> 2) & 3
+    if sr_bits == 3: return bad end
+    let padding = (h2 >> 1) & 1
+    let h3 = get(bytes, pos + 3)
+    let mode = (h3 >> 6) & 3
+    let mode_ext = (h3 >> 4) & 3
+    let version = 1
+    let lsf = 0
+    let sr_base = 0
+    if ver_bits == 3:
+        version = 1
+        lsf = 0
+        sr_base = 0
+    elif ver_bits == 2:
+        version = 2
+        lsf = 1
+        sr_base = 3
+    else:
+        version = 3
+        lsf = 1
+        sr_base = 6
+    end
+    let sr_idx = sr_base + sr_bits
+    let rate = sample_rate_for(sr_idx)
+    let kbps = bitrate_for(lsf, br_idx)
+    let channels = 2
+    if mode == 3: channels = 1 end
+    let spf = 1152
+    let frame_size = floor(144000 * kbps / rate) + padding
+    let side_size = 32
+    if lsf == 0:
+        if channels == 1: side_size = 17 end
+    else:
+        spf = 576
+        frame_size = floor(72000 * kbps / rate) + padding
+        if channels == 1: side_size = 9 else: side_size = 17 end
+    end
+    if frame_size < 4 + crc_bytes + side_size: return bad end
+    return FrameHeader(true, version, lsf, sr_idx, rate, kbps, padding, channels, mode, mode_ext, crc_bytes, side_size, frame_size, spf)
+end
+
+func parse_xing_lame(bytes, frame_pos, hdr):
+    let frame_end = frame_pos + hdr.frame_size
+    let xoff = frame_pos + 4 + hdr.crc_bytes + hdr.side_size
+    if xoff + 8 > frame_end: return (false, 0, 0) end
+    if not str_eq_at(bytes, xoff, "Xing") and not str_eq_at(bytes, xoff, "Info"):
+        return (false, 0, 0)
+    end
+    let flags = str_be32(bytes, xoff + 4)
+    let p = xoff + 8
+    if (flags & 1) != 0: p = p + 4 end
+    if (flags & 2) != 0: p = p + 4 end
+    if (flags & 4) != 0: p = p + 100 end
+    if (flags & 8) != 0: p = p + 4 end
+    let enc_delay = 0
+    let enc_padding = 0
+    if p + 24 <= frame_end:
+        let has_tag = str_eq_at(bytes, p, "LAME") or str_eq_at(bytes, p, "Lavc") or str_eq_at(bytes, p, "Lavf") or str_eq_at(bytes, p, "GOGO") or str_eq_at(bytes, p, "L3.9")
+        if has_tag:
+            let b0 = get(bytes, p + 21)
+            let b1 = get(bytes, p + 22)
+            let b2 = get(bytes, p + 23)
+            let d = (b0 << 4) | (b1 >> 4)
+            let pad = ((b1 & 15) << 8) | b2
+            if d < 3000 and pad < 3000:
+                enc_delay = d
+                enc_padding = pad
+            end
+        end
+    end
+    return (true, enc_delay, enc_padding)
+end
+
+func scan_stream(bytes):
+    let bad = ScanInfo(false, "not a valid MP3 stream", 0, 0, 0, 0, 0, 0, 0, 0, false, -1, "", "", "")
+    let n = count(bytes)
+    if n < 4:
+        bad.why = "MP3 input is too short"
+        return bad
+    end
+    let tags = parse_tags(bytes)
+    let start = tags.audio_start
+    let stop = tags.audio_end
+    if stop - start < 4:
+        bad.why = "no MP3 audio frames found"
+        return bad
+    end
+    -- Locate the first corroborated valid Layer III frame header.
+    let first_pos = -1
+    let first_hdr = FrameHeader(false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    let limit_scan = start + 65536
+    if limit_scan > stop - 3: limit_scan = stop - 3 end
+    let p = start
+    while p < limit_scan:
+        if get(bytes, p) == 255 and (get(bytes, p + 1) & 224) == 224:
+            let h = parse_frame_header(bytes, p, stop)
+            if h.ok and p + h.frame_size <= stop:
+                let next_p = p + h.frame_size
+                if next_p == stop:
+                    first_pos = p
+                    first_hdr = h
+                    break
+                elif next_p + 4 <= stop:
+                    let h2 = parse_frame_header(bytes, next_p, stop)
+                    if h2.ok and h2.version == h.version and h2.sr_idx == h.sr_idx and h2.channels == h.channels:
+                        first_pos = p
+                        first_hdr = h
+                        break
+                    end
+                end
+            end
+        end
+        p = p + 1
+    end
+    if first_pos < 0:
+        bad.why = "no valid MPEG Layer III frame sync found"
+        return bad
+    end
+    -- Check if the first frame is a Xing / Info metadata frame.
+    let has_xing, enc_delay, enc_padding = parse_xing_lame(bytes, first_pos, first_hdr)
+    let xing_pos = -1
+    if has_xing: xing_pos = first_pos end
+    let rate = first_hdr.rate
+    let channels = first_hdr.channels
+    let audio_frames = 0
+    let kbps_sum = 0
+    let raw_pcm_frames = 0
+    let pos = first_pos
+    while pos + 4 <= stop:
+        let h = parse_frame_header(bytes, pos, stop)
+        if not h.ok or h.rate != rate or h.channels != channels or pos + h.frame_size > stop:
+            -- Try resyncing only if more bytes remain; stop on trailing truncated frame or junk.
+            if h.ok and h.rate == rate and h.channels == channels and pos + h.frame_size > stop:
+                break
+            end
+            let found = -1
+            let s = pos + 1
+            let s_lim = pos + 4096
+            if s_lim > stop - 3: s_lim = stop - 3 end
+            while s < s_lim:
+                if get(bytes, s) == 255 and (get(bytes, s + 1) & 224) == 224:
+                    let hs = parse_frame_header(bytes, s, stop)
+                    if hs.ok and hs.rate == rate and hs.channels == channels and s + hs.frame_size <= stop:
+                        let np = s + hs.frame_size
+                        if np == stop or (np + 4 <= stop and parse_frame_header(bytes, np, stop).ok):
+                            found = s
+                            break
+                        end
+                    end
+                end
+                s = s + 1
+            end
+            if found < 0: break end
+            pos = found
+            continue
+        end
+        if pos != xing_pos:
+            audio_frames = audio_frames + 1
+            kbps_sum = kbps_sum + h.kbps
+            raw_pcm_frames = raw_pcm_frames + h.spf
+        end
+        pos = pos + h.frame_size
+    end
+    if audio_frames == 0:
+        bad.why = "MP3 stream contains no audio frames"
+        return bad
+    end
+    let avg_kbps = floor((kbps_sum + floor(audio_frames / 2)) / audio_frames)
+    let start_skip = 0
+    let end_trim = 0
+    if has_xing and (enc_delay > 0 or enc_padding > 0):
+        start_skip = enc_delay + decoder_delay
+        if enc_padding > decoder_delay:
+            end_trim = enc_padding - decoder_delay
+        end
+    end
+    let kept = raw_pcm_frames - start_skip - end_trim
+    if kept < 0: kept = 0 end
+    return ScanInfo(true, "", first_pos, stop, rate, channels, avg_kbps, raw_pcm_frames, kept, start_skip, has_xing, xing_pos, tags.title, tags.artist, tags.album)
+end
+
+-- =============================================================================
+-- Decoder table initialization (run once per decode call)
+-- =============================================================================
+
+func build_huffman_tables():
+    let sizes = [4, 9, 9, 16, 16, 36, 36, 36, 64, 64, 64, 256, 256, 256, 256]
+    let flat = zero_ints(16 * 256)
+    let sub = new_array(int)
+    let pos = 0
+    for ti in 0 until 15:
+        let t = ti + 1
+        let n = get(sizes, ti)
+        let base = t * 256
+        let code = 0
+        for j in 0 until n:
+            let l = get(huff_lens_data, pos + j) - 'A' + 1
+            let s_hi = hex_nibble(get(huff_syms_data, (pos + j) * 2))
+            let s_lo = hex_nibble(get(huff_syms_data, (pos + j) * 2 + 1))
+            let sym = (s_hi << 4) | s_lo
+            let step = 1 << (20 - l)
+            if l <= 8:
+                let val = (sym << 5) | l
+                let p0 = code >> 12
+                let p1 = (code + step) >> 12
+                for p in p0 until p1: do set(flat, base + p, val) end
+            elif l <= 14:
+                let p = code >> 12
+                if get(flat, base + p) == 0:
+                    let l2_off = count(sub)
+                    for k in 0 until 64: do add(sub, 0) end
+                    do set(flat, base + p, -(l2_off + 1))
+                end
+                let l2_off = -get(flat, base + p) - 1
+                let val = (sym << 5) | (l - 8)
+                let q0 = (code >> 6) & 63
+                let q1 = q0 + (1 << (14 - l))
+                for q in q0 until q1: do set(sub, l2_off + q, val) end
+            else:
+                let p = code >> 12
+                if get(flat, base + p) == 0:
+                    let l2_off = count(sub)
+                    for k in 0 until 64: do add(sub, 0) end
+                    do set(flat, base + p, -(l2_off + 1))
+                end
+                let l2_off = -get(flat, base + p) - 1
+                let q = (code >> 6) & 63
+                if get(sub, l2_off + q) == 0:
+                    let l3_off = count(sub)
+                    for k in 0 until 32: do add(sub, 0) end
+                    do set(sub, l2_off + q, -(l3_off + 1))
+                end
+                let l3_off = -get(sub, l2_off + q) - 1
+                let val = (sym << 5) | (l - 14)
+                let r0 = (code >> 1) & 31
+                let r1 = r0 + (1 << (19 - l))
+                for r in r0 until r1: do set(sub, l3_off + r, val) end
+            end
+            code = code + step
+        end
+        pos = pos + n
+    end
+    return (flat, sub)
+end
+
+func build_quad_a():
+    let codes = [1, 5, 4, 5, 6, 5, 4, 4, 7, 3, 6, 0, 7, 2, 3, 1]
+    let bits = [1, 4, 4, 5, 4, 6, 5, 6, 4, 5, 5, 6, 5, 6, 6, 6]
+    let tab = zero_ints(64)
+    for sym in 0 until 16:
+        let c = get(codes, sym)
+        let b = get(bits, sym)
+        let shift = 6 - b
+        let start = c << shift
+        let span = 1 << shift
+        let val = (sym << 4) | b
+        for k in 0 until span: do set(tab, start + k, val) end
+    end
+    return tab
+end
+
+func init_decoder():
+    let huff_flat, huff_sub = build_huffman_tables()
+    let huff_tab_map = [
+        0, 1, 2, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 13,
+        14, 14, 14, 14, 14, 14, 14, 14,
+        15, 15, 15, 15, 15, 15, 15, 15
+    ]
+    let huff_linbits = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 2, 3, 4, 6, 8, 10, 13,
+        4, 5, 6, 7, 8, 9, 11, 13
+    ]
+    let quad_a = build_quad_a()
+
+    -- Precompute s^(4/3) * 2^16 for s = 0..1023 (larger s up to 8206 computed on demand).
+    let pow43 = zero_ints(1024)
+    let hint = 65536
+    for s in 1 until 1024:
+        hint = icbrt_shift48(s, hint)
+        do set(pow43, s, s * hint)
+    end
+    -- 2^(r/4) * 2^24 for r = 0..3.
+    let pow2_q = [16777216, 19951585, 23726566, 28215802]
+    let pretab = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+    let cs_aa = [14386344, 14793176, 15932125, 16497281, 16702017, 16763133, 16775525, 16777101]
+    let ca_aa = [-8631806, -7914349, -5257601, -3051997, -1586692, -687288, -238212, -62075]
+
+    -- 4 IMDCT36 windows (Q24) + 12-point short window (Q24).
+    let win36 = zero_ints(4 * 36)
+    for i in 0 until 36:
+        let s36 = round(sin_dec(pi / 36.0 * (decimal(i) + 0.5)) * q_coef)
+        do set(win36, i, s36)
+    end
+    for i in 0 until 18: do set(win36, 36 + i, get(win36, i)) end
+    for i in 18 until 24: do set(win36, 36 + i, q_coef) end
+    for i in 24 until 30:
+        do set(win36, 36 + i, round(sin_dec(pi / 12.0 * (decimal(i - 18) + 0.5)) * q_coef))
+    end
+    for i in 6 until 12:
+        do set(win36, 3 * 36 + i, round(sin_dec(pi / 12.0 * (decimal(i - 6) + 0.5)) * q_coef))
+    end
+    for i in 12 until 18: do set(win36, 3 * 36 + i, q_coef) end
+    for i in 18 until 36: do set(win36, 3 * 36 + i, get(win36, i)) end
+
+    let win12 = zero_ints(12)
+    for i in 0 until 12:
+        do set(win12, i, round(sin_dec(pi / 12.0 * (decimal(i) + 0.5)) * q_coef))
+    end
+
+    -- Fast 2x9 IMDCT36 cosine tables + 1/(2*cos) factors (Q24).
+    let imdct36_ce = zero_ints(81)
+    let imdct36_co = zero_ints(81)
+    for r in 0 until 9:
+        for m in 0 until 9:
+            do set(imdct36_ce, r * 9 + m, round(cos_dec(decimal(m * (2 * r + 1)) * pi / 18.0) * q_coef))
+            do set(imdct36_co, r * 9 + m, round(cos_dec(decimal((2 * m + 1) * (2 * r + 1)) * pi / 36.0) * q_coef))
+        end
+    end
+    let imdct36_inv2c = zero_ints(18)
+    for r in 0 until 18:
+        do set(imdct36_inv2c, r, round(decimal(q_coef) / (2.0 * cos_dec(decimal(2 * r + 1) * pi / 72.0))))
+    end
+
+    -- 12-point IMDCT cosine table (6 unique rows x 6 cols, Q24).
+    let imdct12_cos = zero_ints(36)
+    for r in 0 until 6:
+        let idx = r
+        if r >= 3: idx = r + 3 end
+        for k in 0 until 6:
+            do set(imdct12_cos, r * 6 + k, round(cos_dec(pi / 24.0 * decimal((2 * idx + 7) * (2 * k + 1))) * q_coef))
+        end
+    end
+
+    -- Lee 32-point DCT-II twiddles: 1/(2*cos((2i+1)*pi/(2n))) for n = 2, 4, 8, 16, 32 (31 entries, Q24).
+    let dct_tw = zero_ints(31)
+    let tw_at = 0
+    let n_sz = 2
+    while n_sz <= 32:
+        let half = n_sz >> 1
+        for i in 0 until half:
+            do set(dct_tw, tw_at + i, round(decimal(q_coef) / (2.0 * cos_dec(decimal(2 * i + 1) * pi / decimal(2 * n_sz)))))
+        end
+        tw_at = tw_at + half
+        n_sz = n_sz * 2
+    end
+
+    -- ISO Table B.3 synthesis window D[0..511] (Q16).
+    let half_w = enwindow_half()
+    let synth_d = zero_ints(512)
+    for i in 0 until 257:
+        let v = get(half_w, i)
+        do set(synth_d, i, v)
+        if i != 0:
+            let sym_v = v
+            if (i & 63) != 0: sym_v = -v end
+            do set(synth_d, 512 - i, sym_v)
+        end
+    end
+
+    -- Normative ISO/IEC 11172-3 Table B.8 & ISO/IEC 13818-3 Table B.1 scalefactor band widths (9 rates).
+    let sfb_long = [
+        -- 44100 (0)
+        4, 4, 4, 4, 4, 4, 6, 6, 8, 8, 10, 12, 16, 20, 24, 28, 34, 42, 50, 54, 76, 158,
+        -- 48000 (1)
+        4, 4, 4, 4, 4, 4, 6, 6, 6, 8, 10, 12, 16, 18, 22, 28, 34, 40, 46, 54, 54, 192,
+        -- 32000 (2)
+        4, 4, 4, 4, 4, 4, 6, 6, 8, 10, 12, 16, 20, 24, 30, 38, 46, 56, 68, 84, 102, 26,
+        -- 22050 (3)
+        6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 38, 46, 52, 60, 68, 58, 54,
+        -- 24000 (4)
+        6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 18, 22, 26, 32, 38, 46, 54, 62, 70, 76, 36,
+        -- 16000 (5)
+        6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 38, 46, 52, 60, 68, 58, 54,
+        -- 11025 (6)
+        6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 38, 46, 52, 60, 68, 58, 54,
+        -- 12000 (7)
+        6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 38, 46, 52, 60, 68, 58, 54,
+        -- 8000 (8)
+        12, 12, 12, 12, 12, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 76, 90, 2, 2, 2, 2, 2
+    ]
+    let sfb_short = [
+        -- 44100 (0)
+        4, 4, 4, 4, 6, 8, 10, 12, 14, 18, 22, 30, 56,
+        -- 48000 (1)
+        4, 4, 4, 4, 6, 6, 10, 12, 14, 16, 20, 26, 66,
+        -- 32000 (2)
+        4, 4, 4, 4, 6, 8, 12, 16, 20, 26, 34, 42, 12,
+        -- 22050 (3)
+        4, 4, 4, 6, 6, 8, 10, 14, 18, 26, 32, 42, 18,
+        -- 24000 (4)
+        4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 32, 44, 12,
+        -- 16000 (5)
+        4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 30, 40, 18,
+        -- 11025 (6)
+        4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 30, 40, 18,
+        -- 12000 (7)
+        4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 30, 40, 18,
+        -- 8000 (8)
+        8, 8, 8, 12, 16, 20, 24, 28, 36, 2, 2, 2, 26
+    ]
+    let sfb_mixed = zero_ints(9 * 38)
+    for sr in 0 until 9:
+        let n_long = 6
+        if sr < 3: n_long = 8 end
+        for i in 0 until n_long:
+            do set(sfb_mixed, sr * 38 + i, get(sfb_long, sr * 22 + i))
+        end
+        let k = n_long
+        for sfb in 3 until 13:
+            let w = get(sfb_short, sr * 13 + sfb)
+            do set(sfb_mixed, sr * 38 + k, w)
+            do set(sfb_mixed, sr * 38 + k + 1, w)
+            do set(sfb_mixed, sr * 38 + k + 2, w)
+            k = k + 3
+        end
+    end
+
+    let slen1_tab = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+    let slen2_tab = [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+    -- MPEG-2/2.5 nr_of_sfb_block[6][3][4] flattened: index = (part_idx * 3 + bt) * 4 + i (bt: 0=long, 1=short, 2=mixed).
+    let nr_sfb = [
+        6, 5, 5, 5,    9, 9, 9, 9,      6, 9, 9, 9,
+        6, 5, 7, 3,    9, 9, 12, 6,     6, 9, 12, 6,
+        11, 10, 0, 0,  18, 18, 0, 0,    15, 18, 0, 0,
+        7, 7, 7, 0,    12, 12, 12, 0,   6, 15, 12, 0,
+        6, 6, 6, 3,    12, 9, 9, 6,     6, 12, 9, 6,
+        8, 8, 5, 0,    15, 12, 9, 0,    6, 18, 9, 0
+    ]
+    -- MPEG-1 intensity stereo panning ratios k_l = tan(i*pi/12)/(1+tan), k_r = 1/(1+tan) in Q24.
+    let mpeg1_is_l = [0, 3545443, 6140887, 8388608, 10636329, 13231773, 16777216]
+    let mpeg1_is_r = [16777216, 13231773, 10636329, 8388608, 6140887, 3545443, 0]
+
+    return Decoder(
+        huff_flat, huff_sub, huff_tab_map, huff_linbits, quad_a,
+        pow43, pow2_q, pretab, cs_aa, ca_aa,
+        win36, win12, imdct36_ce, imdct36_co, imdct36_inv2c, imdct12_cos,
+        dct_tw, synth_d, sfb_long, sfb_short, sfb_mixed,
+        slen1_tab, slen2_tab, nr_sfb, mpeg1_is_l, mpeg1_is_r,
+        linux.bytes(8192 + 16), 0, 0, 0,
+        zero_ints(8), zero_ints(80), zero_ints(576), zero_ints(2 * 576),
+        zero_ints(576), zero_ints(36), zero_ints(18), zero_ints(18),
+        zero_ints(2 * 576), zero_ints(2 * 576), zero_ints(2 * 1024), zero_ints(2),
+        zero_ints(128)
+    )
+end
+
+func new_granule():
+    return Granule(
+        0, 0, 0, 0, 0, 0,
+        zero_ints(3), zero_ints(3),
+        0, 0, 0, 0, 0, 0, 0,
+        zero_ints(40), zero_ints(40), zero_ints(40), 0
+    )
+end
+
+-- =============================================================================
+-- Bit readers (string for side info, reservoir buffer for main data)
+-- =============================================================================
+
+func str_bits(bytes, bit_pos, nbits):
+    let val = 0
+    let bp = bit_pos
+    for i in 0 until nbits:
+        let b = get(bytes, bp >> 3)
+        let bit = (b >> (7 - (bp & 7))) & 1
+        val = (val << 1) | bit
+        bp = bp + 1
+    end
+    return val
+end
+
+func res_bits(dec, nbits):
+    if nbits <= 0: return 0 end
+    let val = 0
+    let bp = dec.bit_pos
+    let lim = dec.bit_end
+    for i in 0 until nbits:
+        if bp >= lim:
+            val = val << 1
+        else:
+            let b = buffer_get(dec.res, bp >> 3)
+            let bit = (b >> (7 - (bp & 7))) & 1
+            val = (val << 1) | bit
+            bp = bp + 1
+        end
+    end
+    dec.bit_pos = bp
+    return val
+end
+
+-- =============================================================================
+-- Side info & scalefactors
+-- =============================================================================
+
+func fill_granule_bands(dec, g, hdr):
+    let sr = hdr.sr_idx
+    if g.block_type == 2:
+        if g.mixed_block_flag == 0:
+            g.n_long_sfb = 0
+            g.n_short_sfb = 39
+            let k = 0
+            for sfb in 0 until 13:
+                let w = get(dec.sfb_short, sr * 13 + sfb)
+                do set(g.bands, k, w)
+                do set(g.bands, k + 1, w)
+                do set(g.bands, k + 2, w)
+                k = k + 3
+            end
+            do set(g.bands, 39, 0)
+        else:
+            let n_long = 6
+            if hdr.lsf == 0: n_long = 8 end
+            g.n_long_sfb = n_long
+            g.n_short_sfb = 30
+            let total = n_long + 30
+            for i in 0 until total:
+                do set(g.bands, i, get(dec.sfb_mixed, sr * 38 + i))
+            end
+            do set(g.bands, total, 0)
+        end
+    else:
+        g.n_long_sfb = 22
+        g.n_short_sfb = 0
+        for i in 0 until 22:
+            do set(g.bands, i, get(dec.sfb_long, sr * 22 + i))
+        end
+        do set(g.bands, 22, 0)
+    end
+end
+
+func sum_bands(bands, n):
+    let total = 0
+    for i in 0 until n:
+        let w = get(bands, i)
+        if w == 0: break end
+        total = total + w
+    end
+    if total > 576: return 576 end
+    return total
+end
+
+func parse_side_info(dec, bytes, side_pos, hdr, grs):
+    let bp = side_pos * 8
+    let mdb = 0
+    if hdr.lsf == 0:
+        mdb = str_bits(bytes, bp, 9)
+        bp = bp + 9
+        if hdr.channels == 1: bp = bp + 5 else: bp = bp + 3 end
+        for ch in 0 until hdr.channels:
+            for band in 0 until 4:
+                do set(dec.scfsi, ch * 4 + band, str_bits(bytes, bp, 1))
+                bp = bp + 1
+            end
+        end
+    else:
+        mdb = str_bits(bytes, bp, 8)
+        bp = bp + 8
+        if hdr.channels == 1: bp = bp + 1 else: bp = bp + 2 end
+        for i in 0 until 8: do set(dec.scfsi, i, 0) end
+    end
+    let n_gr = 2
+    if hdr.lsf == 1: n_gr = 1 end
+    for gr in 0 until n_gr:
+        for ch in 0 until hdr.channels:
+            let g = get(grs, gr * 2 + ch)
+            g.part2_3_length = str_bits(bytes, bp, 12)
+            bp = bp + 12
+            let bv = str_bits(bytes, bp, 9)
+            bp = bp + 9
+            if bv > 288: bv = 288 end
+            g.big_values = bv
+            g.global_gain = str_bits(bytes, bp, 8)
+            bp = bp + 8
+            if hdr.lsf == 0:
+                g.scalefac_compress = str_bits(bytes, bp, 4)
+                bp = bp + 4
+            else:
+                g.scalefac_compress = str_bits(bytes, bp, 9)
+                bp = bp + 9
+            end
+            let ws = str_bits(bytes, bp, 1)
+            bp = bp + 1
+            if ws == 1:
+                g.block_type = str_bits(bytes, bp, 2)
+                bp = bp + 2
+                g.mixed_block_flag = str_bits(bytes, bp, 1)
+                bp = bp + 1
+                do set(g.table_select, 0, str_bits(bytes, bp, 5))
+                bp = bp + 5
+                do set(g.table_select, 1, str_bits(bytes, bp, 5))
+                bp = bp + 5
+                do set(g.table_select, 2, 0)
+                for w in 0 until 3:
+                    do set(g.subblock_gain, w, str_bits(bytes, bp, 3))
+                    bp = bp + 3
+                end
+                if g.block_type == 0: return -1 end
+                do fill_granule_bands(dec, g, hdr)
+                let r0 = 7
+                if g.block_type == 2 and g.mixed_block_flag == 0: r0 = 8 end
+                g.region1_start = sum_bands(g.bands, r0 + 1)
+                g.region2_start = 576
+            else:
+                g.block_type = 0
+                g.mixed_block_flag = 0
+                for t in 0 until 3:
+                    do set(g.table_select, t, str_bits(bytes, bp, 5))
+                    bp = bp + 5
+                end
+                let r0 = str_bits(bytes, bp, 4)
+                bp = bp + 4
+                let r1 = str_bits(bytes, bp, 3)
+                bp = bp + 3
+                for w in 0 until 3: do set(g.subblock_gain, w, 0) end
+                do fill_granule_bands(dec, g, hdr)
+                g.region1_start = sum_bands(g.bands, r0 + 1)
+                g.region2_start = sum_bands(g.bands, r0 + r1 + 2)
+            end
+            if hdr.lsf == 0:
+                g.preflag = str_bits(bytes, bp, 1)
+                bp = bp + 1
+            else:
+                if g.scalefac_compress >= 500: g.preflag = 1 else: g.preflag = 0 end
+            end
+            g.scalefac_scale = str_bits(bytes, bp, 1)
+            bp = bp + 1
+            g.count1table_select = str_bits(bytes, bp, 1)
+            bp = bp + 1
+            g.rzero = 0
+        end
+    end
+    return mdb
+end
+
+func decode_scalefactors(dec, g, hdr, gr, ch):
+    for i in 0 until 40:
+        do set(g.scf, i, 0)
+        do set(g.is_pos, i, 64)
+    end
+    if hdr.lsf == 0:
+        let slen1 = get(dec.slen1_tab, g.scalefac_compress)
+        let slen2 = get(dec.slen2_tab, g.scalefac_compress)
+        if g.block_type == 2:
+            if g.mixed_block_flag == 1:
+                for i in 0 until 8:
+                    let v = res_bits(dec, slen1)
+                    do set(g.scf, i, v)
+                    do set(g.is_pos, i, v)
+                end
+                for i in 8 until 17:
+                    let v = res_bits(dec, slen1)
+                    do set(g.scf, i, v)
+                    do set(g.is_pos, i, v)
+                end
+                for i in 17 until 35:
+                    let v = res_bits(dec, slen2)
+                    do set(g.scf, i, v)
+                    do set(g.is_pos, i, v)
+                end
+            else:
+                for i in 0 until 18:
+                    let v = res_bits(dec, slen1)
+                    do set(g.scf, i, v)
+                    do set(g.is_pos, i, v)
+                end
+                for i in 18 until 36:
+                    let v = res_bits(dec, slen2)
+                    do set(g.scf, i, v)
+                    do set(g.is_pos, i, v)
+                end
+            end
+        else:
+            let pbase = ch * 40
+            let sbase = ch * 4
+            for grp in 0 until 4:
+                let b0 = 0
+                let b1 = 6
+                let blen = slen1
+                if grp == 1:
+                    b0 = 6
+                    b1 = 11
+                elif grp == 2:
+                    b0 = 11
+                    b1 = 16
+                    blen = slen2
+                elif grp == 3:
+                    b0 = 16
+                    b1 = 21
+                    blen = slen2
+                end
+                if gr == 0 or get(dec.scfsi, sbase + grp) == 0:
+                    for i in b0 until b1:
+                        let v = res_bits(dec, blen)
+                        do set(g.scf, i, v)
+                        do set(g.is_pos, i, v)
+                        if gr == 0: do set(dec.prev_scf, pbase + i, v) end
+                    end
+                else:
+                    for i in b0 until b1:
+                        let v = get(dec.prev_scf, pbase + i)
+                        do set(g.scf, i, v)
+                        do set(g.is_pos, i, v)
+                    end
+                end
+            end
+        end
+        return
+    end
+    -- MPEG-2 / MPEG-2.5 scalefactor decoding.
+    let is_int = (hdr.mode == 1 and ((hdr.mode_ext & 1) != 0) and ch == 1)
+    let bt = 0
+    if g.block_type == 2:
+        if g.mixed_block_flag == 1: bt = 2 else: bt = 1 end
+    end
+    let sl0 = 0
+    let sl1 = 0
+    let sl2 = 0
+    let sl3 = 0
+    let part_idx = 0
+    let s = g.scalefac_compress
+    if not is_int:
+        if s < 400:
+            let hi = s >> 4
+            sl0 = floor(hi / 5)
+            sl1 = hi % 5
+            sl2 = (s & 15) >> 2
+            sl3 = s & 3
+            part_idx = 0
+        elif s < 500:
+            let s2 = s - 400
+            let hi = s2 >> 2
+            sl0 = floor(hi / 5)
+            sl1 = hi % 5
+            sl2 = s2 & 3
+            sl3 = 0
+            part_idx = 1
+        else:
+            let s2 = s - 500
+            sl0 = floor(s2 / 3)
+            sl1 = s2 % 3
+            sl2 = 0
+            sl3 = 0
+            part_idx = 2
+        end
+    else:
+        let is_s = s >> 1
+        if is_s < 180:
+            sl0 = floor(is_s / 36)
+            let rem = is_s % 36
+            sl1 = floor(rem / 6)
+            sl2 = rem % 6
+            sl3 = 0
+            part_idx = 3
+        elif is_s < 244:
+            let s2 = is_s - 180
+            sl0 = (s2 & 63) >> 4
+            sl1 = (s2 & 15) >> 2
+            sl2 = s2 & 3
+            sl3 = 0
+            part_idx = 4
+        else:
+            let s2 = is_s - 244
+            sl0 = floor(s2 / 3)
+            sl1 = s2 % 3
+            sl2 = 0
+            sl3 = 0
+            part_idx = 5
+        end
+    end
+    let nr_base = (part_idx * 3 + bt) * 4
+    let idx = 0
+    for p in 0 until 4:
+        let cnt = get(dec.nr_sfb, nr_base + p)
+        let bits = sl0
+        if p == 1: bits = sl1
+        elif p == 2: bits = sl2
+        elif p == 3: bits = sl3 end
+        if bits == 0:
+            for k in 0 until cnt:
+                do set(g.scf, idx, 0)
+                do set(g.is_pos, idx, 0)
+                idx = idx + 1
+            end
+        else:
+            let illegal = (1 << bits) - 1
+            for k in 0 until cnt:
+                let v = res_bits(dec, bits)
+                do set(g.scf, idx, v)
+                if v == illegal: do set(g.is_pos, idx, 64) else: do set(g.is_pos, idx, v) end
+                idx = idx + 1
+            end
+        end
+    end
+end
+
+-- =============================================================================
+-- Huffman decoding (all 32 canonical tables + count1 A/B) with strict bit budget
+-- =============================================================================
+
+func decode_huffman(dec, g, gr_end):
+    let is_buf = dec.is_buf
+    let cur_bit = dec.bit_pos
+    if cur_bit >= gr_end:
+        g.rzero = 0
+        return
+    end
+    let res = dec.res
+    let res_pad = dec.res_len + 8
+    let bpos = cur_bit >> 3
+    let boff = cur_bit & 7
+    let hold = buffer_get(res, bpos) & ((1 << (8 - boff)) - 1)
+    let nbits = 8 - boff
+    bpos = bpos + 1
+
+    let huff_flat = dec.huff_flat
+    let huff_sub = dec.huff_sub
+    let bv_end = g.big_values * 2
+    if bv_end > 576: bv_end = 576 end
+    let reg0_end = min(bv_end, g.region1_start)
+    let reg1_end = min(bv_end, g.region2_start)
+    let idx = 0
+
+    for reg in 0 until 3:
+        let stop_at = bv_end
+        if reg == 0: stop_at = reg0_end
+        elif reg == 1: stop_at = reg1_end end
+        let t_raw = get(g.table_select, reg)
+        let t_id = get(dec.huff_tab_map, t_raw)
+        let linbits = get(dec.huff_linbits, t_raw)
+        let linmask = (1 << linbits) - 1
+        let t_base = t_id * 256
+        if t_id == 0:
+            while idx < stop_at:
+                do set(is_buf, idx, 0)
+                do set(is_buf, idx + 1, 0)
+                idx = idx + 2
+            end
+        else:
+            while idx < stop_at and cur_bit < gr_end:
+                while nbits < 24 and bpos < res_pad:
+                    hold = (hold << 8) | buffer_get(res, bpos)
+                    bpos = bpos + 1
+                    nbits = nbits + 8
+                end
+                let w = (hold >> (nbits - 20)) & 1048575
+                let e = get(huff_flat, t_base + (w >> 12))
+                let clen = 0
+                let sym = 0
+                if e > 0:
+                    clen = e & 31
+                    sym = e >> 5
+                elif e < 0:
+                    let e2 = get(huff_sub, (-e - 1) + ((w >> 6) & 63))
+                    if e2 > 0:
+                        clen = 8 + (e2 & 31)
+                        sym = e2 >> 5
+                    elif e2 < 0:
+                        let e3 = get(huff_sub, (-e2 - 1) + ((w >> 1) & 31))
+                        clen = 14 + (e3 & 31)
+                        sym = e3 >> 5
+                    end
+                end
+                if clen == 0 or cur_bit + clen > gr_end:
+                    cur_bit = gr_end
+                    break
+                end
+                nbits = nbits - clen
+                cur_bit = cur_bit + clen
+                let x = (sym >> 4) & 15
+                let y = sym & 15
+                while nbits < 32 and bpos < res_pad:
+                    hold = (hold << 8) | buffer_get(res, bpos)
+                    bpos = bpos + 1
+                    nbits = nbits + 8
+                end
+                if x == 15 and linbits > 0:
+                    if cur_bit + linbits > gr_end:
+                        cur_bit = gr_end
+                        break
+                    end
+                    x = x + ((hold >> (nbits - linbits)) & linmask)
+                    nbits = nbits - linbits
+                    cur_bit = cur_bit + linbits
+                end
+                if x != 0:
+                    if cur_bit >= gr_end: break end
+                    if ((hold >> (nbits - 1)) & 1) == 1: x = -x end
+                    nbits = nbits - 1
+                    cur_bit = cur_bit + 1
+                end
+                if y == 15 and linbits > 0:
+                    if cur_bit + linbits > gr_end:
+                        cur_bit = gr_end
+                        break
+                    end
+                    y = y + ((hold >> (nbits - linbits)) & linmask)
+                    nbits = nbits - linbits
+                    cur_bit = cur_bit + linbits
+                end
+                if y != 0:
+                    if cur_bit >= gr_end: break end
+                    if ((hold >> (nbits - 1)) & 1) == 1: y = -y end
+                    nbits = nbits - 1
+                    cur_bit = cur_bit + 1
+                end
+                do set(is_buf, idx, x)
+                do set(is_buf, idx + 1, y)
+                idx = idx + 2
+            end
+        end
+        if cur_bit >= gr_end: break end
+    end
+
+    -- Count1 region (quadruples of -1, 0, +1).
+    let quad_a = dec.quad_a
+    let use_b = (g.count1table_select == 1)
+    while idx + 3 < 576 and cur_bit < gr_end:
+        while nbits < 16 and bpos < res_pad:
+            hold = (hold << 8) | buffer_get(res, bpos)
+            bpos = bpos + 1
+            nbits = nbits + 8
+        end
+        let qlen = 4
+        let qsym = 0
+        if use_b:
+            qsym = ((hold >> (nbits - 4)) & 15) ^ 15
+        else:
+            let qe = get(quad_a, (hold >> (nbits - 6)) & 63)
+            qlen = qe & 15
+            qsym = qe >> 4
+        end
+        if cur_bit + qlen > gr_end: break end
+        let v = (qsym >> 3) & 1
+        let w = (qsym >> 2) & 1
+        let x = (qsym >> 1) & 1
+        let y = qsym & 1
+        let signs = v + w + x + y
+        if cur_bit + qlen + signs > gr_end: break end
+        nbits = nbits - qlen
+        cur_bit = cur_bit + qlen
+        if v != 0:
+            if ((hold >> (nbits - 1)) & 1) == 1: v = -1 end
+            nbits = nbits - 1
+            cur_bit = cur_bit + 1
+        end
+        if w != 0:
+            if ((hold >> (nbits - 1)) & 1) == 1: w = -1 end
+            nbits = nbits - 1
+            cur_bit = cur_bit + 1
+        end
+        if x != 0:
+            if ((hold >> (nbits - 1)) & 1) == 1: x = -1 end
+            nbits = nbits - 1
+            cur_bit = cur_bit + 1
+        end
+        if y != 0:
+            if ((hold >> (nbits - 1)) & 1) == 1: y = -1 end
+            nbits = nbits - 1
+            cur_bit = cur_bit + 1
+        end
+        do set(is_buf, idx, v)
+        do set(is_buf, idx + 1, w)
+        do set(is_buf, idx + 2, x)
+        do set(is_buf, idx + 3, y)
+        idx = idx + 4
+    end
+    g.rzero = idx
+end
+
+-- =============================================================================
+-- Requantization, Stereo (MS + Intensity), Short-block Reorder, Antialias
+-- =============================================================================
+
+func requant_sample(dec, s, exp_q):
+    if s == 0: return 0 end
+    let neg = false
+    let a = s
+    if a < 0:
+        neg = true
+        a = -a
+    end
+    let p43 = 0
+    if a < 1024:
+        p43 = get(dec.pow43, a)
+    else:
+        p43 = a * icbrt_shift48(a, 660000)
+    end
+    let shift = floor(exp_q / 4)
+    let rem = exp_q % 4
+    let mag = p43 * get(dec.pow2_q, rem)
+    let rshift = 18 - shift
+    let val = 0
+    if rshift >= 60:
+        val = 0
+    elif rshift > 0:
+        val = (mag + (1 << (rshift - 1))) >> rshift
+    elif rshift == 0:
+        val = mag
+    else:
+        let lshift = -rshift
+        if lshift >= 30 or mag >= (max_xr >> lshift):
+            val = max_xr
+        else:
+            val = mag << lshift
+        end
+    end
+    if val > max_xr: val = max_xr end
+    if neg: return -val end
+    return val
+end
+
+func requantize(dec, g, ch, ms_only):
+    let xr = dec.xr
+    let xbase = ch * 576
+    let is_buf = dec.is_buf
+    let rzero = g.rzero
+    let gg = g.global_gain - 210
+    if ms_only: gg = gg - 2 end
+    let sf_mult = 2 << g.scalefac_scale
+    let n_long = g.n_long_sfb
+    let n_total = n_long + g.n_short_sfb
+    let idx = 0
+    for b in 0 until n_total:
+        let w = get(g.bands, b)
+        let stop = idx + w
+        if idx >= rzero:
+            while idx < stop:
+                do set(xr, xbase + idx, 0)
+                idx = idx + 1
+            end
+        else:
+            let exp_q = gg
+            if b < n_long:
+                let scf_v = get(g.scf, b)
+                if g.preflag != 0 and g.n_short_sfb == 0:
+                    scf_v = scf_v + get(dec.pretab, b)
+                end
+                exp_q = gg - sf_mult * scf_v
+            else:
+                let win = (b - n_long) % 3
+                exp_q = gg - 8 * get(g.subblock_gain, win) - sf_mult * get(g.scf, b)
+            end
+            let hi = stop
+            if hi > rzero: hi = rzero end
+            while idx < hi:
+                let s = get(is_buf, idx)
+                if s == 0:
+                    do set(xr, xbase + idx, 0)
+                else:
+                    do set(xr, xbase + idx, requant_sample(dec, s, exp_q))
+                end
+                idx = idx + 1
+            end
+            while idx < stop:
+                do set(xr, xbase + idx, 0)
+                idx = idx + 1
+            end
+        end
+    end
+    while idx < 576:
+        do set(xr, xbase + idx, 0)
+        idx = idx + 1
+    end
+end
+
+func pow2_neg_q24(shift_q):
+    -- Computes 2^(-shift_q / 4) in Q24.
+    let q = floor(shift_q / 4)
+    let r = shift_q % 4
+    let base = 16777216
+    if r == 1: base = 14107901
+    elif r == 2: base = 11863283
+    elif r == 3: base = 9975792 end
+    if q >= 25: return 0 end
+    if q == 0: return base end
+    return (base + (1 << (q - 1))) >> q
+end
+
+func process_stereo(dec, g0, g1, hdr):
+    if hdr.channels != 2 or hdr.mode != 1: return end
+    let ms = ((hdr.mode_ext & 2) != 0)
+    let is_on = ((hdr.mode_ext & 1) != 0)
+    if not ms and not is_on: return end
+    let xr = dec.xr
+
+    if ms and not is_on:
+        -- Pure MS stereo (requantize already applied 1/sqrt(2) via global_gain - 2).
+        let n = max(g0.rzero, g1.rzero)
+        for i in 0 until n:
+            let m = get(xr, i)
+            let s = get(xr, 576 + i)
+            do set(xr, i, m + s)
+            do set(xr, 576 + i, m - s)
+        end
+        g0.rzero = n
+        g1.rzero = n
+        return
+    end
+
+    -- Intensity stereo (optionally combined with MS stereo on lower bands).
+    let n_sfb = g0.n_long_sfb + g0.n_short_sfb
+    let max_band = [-1, -1, -1]
+    let pos = 0
+    for b in 0 until n_sfb:
+        let w = get(g0.bands, b)
+        let nonzero = false
+        for k in 0 until w:
+            if get(xr, 576 + pos + k) != 0:
+                nonzero = true
+                break
+            end
+        end
+        if nonzero:
+            if b < g0.n_long_sfb:
+                do set(max_band, 0, b)
+                do set(max_band, 1, b)
+                do set(max_band, 2, b)
+            else:
+                let win = (b - g0.n_long_sfb) % 3
+                do set(max_band, win, b)
+            end
+        end
+        pos = pos + w
+    end
+    if g0.n_long_sfb > 0 and g0.n_short_sfb == 0:
+        let top = max(get(max_band, 0), max(get(max_band, 1), get(max_band, 2)))
+        do set(max_band, 0, top)
+        do set(max_band, 1, top)
+        do set(max_band, 2, top)
+    end
+    -- Fill trailing non-transmitted band(s): band 21 (long) or band 12 x 3 (short/mixed).
+    let max_blocks = 1
+    if g0.n_short_sfb > 0: max_blocks = 3 end
+    let default_pos = 0
+    if hdr.lsf == 0: default_pos = 3 end
+    for i in 0 until max_blocks:
+        let itop = n_sfb - max_blocks + i
+        let prev = itop - max_blocks
+        let mb = get(max_band, i)
+        if prev >= 0 and mb < prev:
+            do set(g1.is_pos, itop, get(g1.is_pos, prev))
+        else:
+            do set(g1.is_pos, itop, default_pos)
+        end
+    end
+
+    let max_pos = 64
+    if hdr.lsf == 0: max_pos = 7 end
+    let mpeg2_sh = g1.scalefac_compress & 1
+    pos = 0
+    let max_nz = max(g0.rzero, g1.rzero)
+    for b in 0 until n_sfb:
+        let w = get(g0.bands, b)
+        let win = 0
+        if b >= g0.n_long_sfb and g0.n_short_sfb > 0:
+            win = (b - g0.n_long_sfb) % 3
+        end
+        let ipos = get(g1.is_pos, b)
+        if b > get(max_band, win) and ipos < max_pos:
+            let kl = q_coef
+            let kr = q_coef
+            if hdr.lsf == 0:
+                kl = get(dec.mpeg1_is_l, ipos)
+                kr = get(dec.mpeg1_is_r, ipos)
+            else:
+                let shift_q = ((ipos + 1) >> 1) << mpeg2_sh
+                let fac = pow2_neg_q24(shift_q)
+                if (ipos & 1) == 1:
+                    kl = fac
+                    kr = q_coef
+                else:
+                    kl = q_coef
+                    kr = fac
+                end
+            end
+            for k in 0 until w:
+                let v = get(xr, pos + k)
+                do set(xr, pos + k, rshift24(v * kl))
+                do set(xr, 576 + pos + k, rshift24(v * kr))
+            end
+            if pos + w > max_nz: max_nz = pos + w end
+        elif ms:
+            for k in 0 until w:
+                let m = get(xr, pos + k)
+                let s = get(xr, 576 + pos + k)
+                do set(xr, pos + k, rshift24((m + s) * inv_sqrt2_q24))
+                do set(xr, 576 + pos + k, rshift24((m - s) * inv_sqrt2_q24))
+            end
+        end
+        pos = pos + w
+    end
+    g0.rzero = max_nz
+    g1.rzero = max_nz
+end
+
+func reorder_short(dec, g, ch):
+    if g.block_type != 2: return end
+    let xr = dec.xr
+    let xbase = ch * 576
+    let tmp = dec.reorder_tmp
+    let start_line = 0
+    for i in 0 until g.n_long_sfb: start_line = start_line + get(g.bands, i) end
+    let src = start_line
+    let dst = start_line
+    let b = g.n_long_sfb
+    let n_total = g.n_long_sfb + g.n_short_sfb
+    while b + 2 < n_total:
+        let w = get(g.bands, b)
+        for k in 0 until w:
+            do set(tmp, dst, get(xr, xbase + src + k))
+            do set(tmp, dst + 1, get(xr, xbase + src + w + k))
+            do set(tmp, dst + 2, get(xr, xbase + src + 2 * w + k))
+            dst = dst + 3
+        end
+        src = src + 3 * w
+        b = b + 3
+    end
+    for i in start_line until 576:
+        do set(xr, xbase + i, get(tmp, i))
+    end
+    -- Short-block reordering spreads nonzeros across subbands up to the end of touched sfb.
+    g.rzero = 576
+end
+
+func antialias(dec, g, ch):
+    let sb_limit = 31
+    if g.block_type == 2:
+        if g.mixed_block_flag == 0: return end
+        sb_limit = 1
+    end
+    let xr = dec.xr
+    let xbase = ch * 576
+    let cs = dec.cs_aa
+    let ca = dec.ca_aa
+    for sb in 1 until sb_limit + 1:
+        let base = xbase + sb * 18
+        for i in 0 until 8:
+            let bu = get(xr, base - 1 - i)
+            let bd = get(xr, base + i)
+            let c = get(cs, i)
+            let a = get(ca, i)
+            do set(xr, base - 1 - i, rshift24(bu * c - bd * a))
+            do set(xr, base + i, rshift24(bd * c + bu * a))
+        end
+    end
+end
+
+-- =============================================================================
+-- Fast IMDCT36 (2x9 split), IMDCT12, Overlap-Add & Frequency Inversion
+-- =============================================================================
+
+func imdct36_subband(dec, xbase, sb, bt, pbase, obase):
+    let xr = dec.xr
+    let in_off = xbase + sb * 18
+    let all_zero = true
+    for k in 0 until 18:
+        if get(xr, in_off + k) != 0:
+            all_zero = false
+            break
+        end
+    end
+    let prev = dec.prev_block
+    let sb_out = dec.sb_out
+    let flip_odd = ((sb & 1) == 1)
+    if all_zero:
+        for i in 0 until 18:
+            let v = get(prev, pbase + i)
+            if flip_odd and ((i & 1) == 1): v = -v end
+            do set(sb_out, obase + i * 32 + sb, v)
+            do set(prev, pbase + i, 0)
+        end
+        return
+    end
+    let y = dec.imdct_y
+    let x0 = get(xr, in_off)
+    do set(y, 0, x0)
+    let prev_x = x0
+    for k in 1 until 18:
+        let xk = get(xr, in_off + k)
+        do set(y, k, xk + prev_x)
+        prev_x = xk
+    end
+    let ce = dec.imdct36_ce
+    let co = dec.imdct36_co
+    let inv2c = dec.imdct36_inv2c
+    let z = dec.imdct_z
+    let y0 = get(y, 0)
+    let y1 = get(y, 1)
+    let y2 = get(y, 2)
+    let y3 = get(y, 3)
+    let y4 = get(y, 4)
+    let y5 = get(y, 5)
+    let y6 = get(y, 6)
+    let y7 = get(y, 7)
+    let y8 = get(y, 8)
+    let y9 = get(y, 9)
+    let y10 = get(y, 10)
+    let y11 = get(y, 11)
+    let y12 = get(y, 12)
+    let y13 = get(y, 13)
+    let y14 = get(y, 14)
+    let y15 = get(y, 15)
+    let y16 = get(y, 16)
+    let y17 = get(y, 17)
+    for r in 0 until 9:
+        let rb = r * 9
+        let e = y0 * get(ce, rb) + y2 * get(ce, rb + 1) + y4 * get(ce, rb + 2) + y6 * get(ce, rb + 3) + y8 * get(ce, rb + 4) + y10 * get(ce, rb + 5) + y12 * get(ce, rb + 6) + y14 * get(ce, rb + 7) + y16 * get(ce, rb + 8)
+        let o = y1 * get(co, rb) + y3 * get(co, rb + 1) + y5 * get(co, rb + 2) + y7 * get(co, rb + 3) + y9 * get(co, rb + 4) + y11 * get(co, rb + 5) + y13 * get(co, rb + 6) + y15 * get(co, rb + 7) + y17 * get(co, rb + 8)
+        do set(z, r, rshift24(rshift24(e + o) * get(inv2c, r)))
+        do set(z, 17 - r, rshift24(rshift24(e - o) * get(inv2c, 17 - r)))
+    end
+    let win = dec.win36
+    let woff = bt * 36
+    for i in 0 until 9:
+        let z_hi = get(z, 9 + i)
+        let z_lo = -get(z, 8 - i)
+        -- Output samples i (0..8) and 17-i (9..17) with overlap-add.
+        let s_a = rshift24(z_hi * get(win, woff + i)) + get(prev, pbase + i)
+        let s_b = rshift24((-z_hi) * get(win, woff + 17 - i)) + get(prev, pbase + 17 - i)
+        if flip_odd:
+            if (i & 1) == 1: s_a = -s_a else: s_b = -s_b end
+        end
+        do set(sb_out, obase + i * 32 + sb, s_a)
+        do set(sb_out, obase + (17 - i) * 32 + sb, s_b)
+        -- Save second half into prev_block.
+        do set(prev, pbase + i, rshift24(z_lo * get(win, woff + 18 + i)))
+        do set(prev, pbase + 17 - i, rshift24(z_lo * get(win, woff + 35 - i)))
+    end
+end
+
+func imdct12_subband(dec, xbase, sb, pbase, obase):
+    let xr = dec.xr
+    let in_off = xbase + sb * 18
+    let raw = dec.imdct_raw
+    for i in 0 until 36: do set(raw, i, 0) end
+    let c12 = dec.imdct12_cos
+    let w12 = dec.win12
+    for win in 0 until 3:
+        let x0 = get(xr, in_off + win)
+        let x1 = get(xr, in_off + win + 3)
+        let x2 = get(xr, in_off + win + 6)
+        let x3 = get(xr, in_off + win + 9)
+        let x4 = get(xr, in_off + win + 12)
+        let x5 = get(xr, in_off + win + 15)
+        if x0 != 0 or x1 != 0 or x2 != 0 or x3 != 0 or x4 != 0 or x5 != 0:
+            let base = 6 + win * 6
+            for r in 0 until 3:
+                let rb = r * 6
+                let v0 = rshift24(x0 * get(c12, rb) + x1 * get(c12, rb + 1) + x2 * get(c12, rb + 2) + x3 * get(c12, rb + 3) + x4 * get(c12, rb + 4) + x5 * get(c12, rb + 5))
+                let rb2 = (r + 3) * 6
+                let v1 = rshift24(x0 * get(c12, rb2) + x1 * get(c12, rb2 + 1) + x2 * get(c12, rb2 + 2) + x3 * get(c12, rb2 + 3) + x4 * get(c12, rb2 + 4) + x5 * get(c12, rb2 + 5))
+                do set(raw, base + r, get(raw, base + r) + rshift24(v0 * get(w12, r)))
+                do set(raw, base + 5 - r, get(raw, base + 5 - r) + rshift24((-v0) * get(w12, 5 - r)))
+                do set(raw, base + 6 + r, get(raw, base + 6 + r) + rshift24(v1 * get(w12, 6 + r)))
+                do set(raw, base + 11 - r, get(raw, base + 11 - r) + rshift24(v1 * get(w12, 11 - r)))
+            end
+        end
+    end
+    let prev = dec.prev_block
+    let sb_out = dec.sb_out
+    let flip_odd = ((sb & 1) == 1)
+    for i in 0 until 18:
+        let v = get(raw, i) + get(prev, pbase + i)
+        if flip_odd and ((i & 1) == 1): v = -v end
+        do set(sb_out, obase + i * 32 + sb, v)
+        do set(prev, pbase + i, get(raw, 18 + i))
+    end
+end
+
+func hybrid_synthesis(dec, g, ch):
+    let xbase = ch * 576
+    let obase = ch * 576
+    let long_sbs = 32
+    if g.block_type == 2:
+        if g.mixed_block_flag == 1:
+            long_sbs = 2
+        else:
+            long_sbs = 0
+        end
+    end
+    for sb in 0 until 32:
+        let pbase = ch * 576 + sb * 18
+        if sb < long_sbs:
+            let bt = g.block_type
+            if bt == 2: bt = 0 end
+            do imdct36_subband(dec, xbase, sb, bt, pbase, obase)
+        else:
+            do imdct12_subband(dec, xbase, sb, pbase, obase)
+        end
+    end
+end
+
+-- =============================================================================
+-- Fast 32-point Lee DCT-II & 512-tap Polyphase Synthesis Filterbank
+-- =============================================================================
+
+func lee_dct(buf, dst, n, scratch, tw):
+    if n == 2:
+        let u = get(buf, dst)
+        let v = get(buf, dst + 1)
+        do set(buf, dst, u + v)
+        do set(buf, dst + 1, rshift24((u - v) * get(tw, 0)))
+        return
+    end
+    let half = n >> 1
+    let tw_base = half - 1
+    for i in 0 until half:
+        let u = get(buf, dst + i)
+        let v = get(buf, dst + n - 1 - i)
+        do set(buf, scratch + i, u + v)
+        do set(buf, scratch + half + i, rshift24((u - v) * get(tw, tw_base + i)))
+    end
+    let next_scratch = scratch + n
+    do lee_dct(buf, scratch, half, next_scratch, tw)
+    do lee_dct(buf, scratch + half, half, next_scratch, tw)
+    for i in 0 until half:
+        do set(buf, dst + 2 * i, get(buf, scratch + i))
+    end
+    for i in 0 until half - 1:
+        do set(buf, dst + 2 * i + 1, get(buf, scratch + half + i) + get(buf, scratch + half + i + 1))
+    end
+    do set(buf, dst + n - 1, get(buf, scratch + n - 1))
+end
+
+func synth_slot(dec, ch, sb_slot_off, pcm, out_frame, kept_frames, channels):
+    let sb_out = dec.sb_out
+    let work = dec.dct_work
+    for k in 0 until 32:
+        let v = get(sb_out, sb_slot_off + k)
+        if v > max_sb: v = max_sb
+        elif v < -max_sb: v = -max_sb end
+        do set(work, k, v)
+    end
+    do lee_dct(work, 0, 32, 32, dec.dct_tw)
+
+    let vbuf = dec.synth_v
+    let vbase = ch * 1024
+    let voff = (get(dec.synth_off, ch) - 64) & 1023
+    do set(dec.synth_off, ch, voff)
+
+    -- Expand 32-point DCT-II Y[0..31] into 64-entry polyphase ring slot V[voff..voff+63].
+    for i in 0 until 16: do set(vbuf, vbase + voff + i, get(work, 16 + i)) end
+    do set(vbuf, vbase + voff + 16, 0)
+    for i in 17 until 48: do set(vbuf, vbase + voff + i, -get(work, 48 - i)) end
+    do set(vbuf, vbase + voff + 48, -get(work, 0))
+    for i in 49 until 64: do set(vbuf, vbase + voff + i, -get(work, i - 48)) end
+
+    -- Skip window dot-product if all 32 output frames of this slot lie outside [0, kept_frames).
+    if out_frame + 32 <= 0 or out_frame >= kept_frames: return end
+
+    let d = dec.synth_d
+    let p0 = vbase + voff
+    let p1 = vbase + ((voff + 96) & 1023)
+    let p2 = vbase + ((voff + 128) & 1023)
+    let p3 = vbase + ((voff + 224) & 1023)
+    let p4 = vbase + ((voff + 256) & 1023)
+    let p5 = vbase + ((voff + 352) & 1023)
+    let p6 = vbase + ((voff + 384) & 1023)
+    let p7 = vbase + ((voff + 480) & 1023)
+    let p8 = vbase + ((voff + 512) & 1023)
+    let p9 = vbase + ((voff + 608) & 1023)
+    let p10 = vbase + ((voff + 640) & 1023)
+    let p11 = vbase + ((voff + 736) & 1023)
+    let p12 = vbase + ((voff + 768) & 1023)
+    let p13 = vbase + ((voff + 864) & 1023)
+    let p14 = vbase + ((voff + 896) & 1023)
+    let p15 = vbase + ((voff + 992) & 1023)
+
+    let j_start = 0
+    if out_frame < 0: j_start = -out_frame end
+    let j_end = 32
+    if out_frame + 32 > kept_frames: j_end = kept_frames - out_frame end
+    for j in j_start until j_end:
+        let acc = get(vbuf, p0 + j) * get(d, j) + get(vbuf, p1 + j) * get(d, 32 + j) + get(vbuf, p2 + j) * get(d, 64 + j) + get(vbuf, p3 + j) * get(d, 96 + j) + get(vbuf, p4 + j) * get(d, 128 + j) + get(vbuf, p5 + j) * get(d, 160 + j) + get(vbuf, p6 + j) * get(d, 192 + j) + get(vbuf, p7 + j) * get(d, 224 + j) + get(vbuf, p8 + j) * get(d, 256 + j) + get(vbuf, p9 + j) * get(d, 288 + j) + get(vbuf, p10 + j) * get(d, 320 + j) + get(vbuf, p11 + j) * get(d, 352 + j) + get(vbuf, p12 + j) * get(d, 384 + j) + get(vbuf, p13 + j) * get(d, 416 + j) + get(vbuf, p14 + j) * get(d, 448 + j) + get(vbuf, p15 + j) * get(d, 480 + j)
+        let sample = clamp_int(rshift23(acc), -32768, 32767)
+        let byte_off = ((out_frame + j) * channels + ch) * 2
+        do buffer_set(pcm, byte_off, sample & 255)
+        do buffer_set(pcm, byte_off + 1, (sample >> 8) & 255)
+    end
+end
+
+func decode_frame(dec, bytes, frame_pos, hdr, grs, pcm, out_frame, kept_frames):
+    let side_pos = frame_pos + 4 + hdr.crc_bytes
+    let main_pos = side_pos + hdr.side_size
+    let main_size = hdr.frame_size - 4 - hdr.crc_bytes - hdr.side_size
+    let mdb = parse_side_info(dec, bytes, side_pos, hdr, grs)
+
+    -- Compact reservoir if needed (keep at least 2048 recent bytes; max mdb is 511).
+    if dec.res_len > 2048:
+        let drop = dec.res_len - 2048
+        do buffer_copy(dec.res, 0, dec.res, drop, 2048)
+        dec.res_len = 2048
+    end
+    let frame_data_start = dec.res_len
+    if main_size > 0 and dec.res_len + main_size <= 8192:
+        for i in 0 until main_size:
+            do buffer_set(dec.res, dec.res_len + i, get(bytes, main_pos + i))
+        end
+        dec.res_len = dec.res_len + main_size
+    end
+    -- Sentinel zero bytes past res_len so bitreader refill never reads uninitialized memory.
+    for i in 0 until 8: do buffer_set(dec.res, dec.res_len + i, 0) end
+
+    -- If side info was corrupt or initial reservoir lacks required main_data_begin bytes,
+    -- flush silence through overlap-add/filterbank without crashing or corrupting reservoir.
+    if mdb < 0 or mdb > frame_data_start:
+        let n_gr = 2
+        if hdr.lsf == 1: n_gr = 1 end
+        let cur_f = out_frame
+        for gr in 0 until n_gr:
+            for ch in 0 until hdr.channels:
+                let obase = ch * 576
+                for i in 0 until 576: do set(dec.sb_out, obase + i, 0) end
+                for ss in 0 until 18:
+                    do synth_slot(dec, ch, obase + ss * 32, pcm, cur_f + ss * 32, kept_frames, hdr.channels)
+                end
+            end
+            cur_f = cur_f + 576
+        end
+        return
+    end
+
+    dec.bit_pos = (frame_data_start - mdb) * 8
+    dec.bit_end = dec.res_len * 8
+
+    let n_gr = 2
+    if hdr.lsf == 1: n_gr = 1 end
+    let ms_only = (hdr.channels == 2 and hdr.mode == 1 and ((hdr.mode_ext & 2) != 0) and ((hdr.mode_ext & 1) == 0))
+    let cur_f = out_frame
+
+    for gr in 0 until n_gr:
+        for ch in 0 until hdr.channels:
+            let g = get(grs, gr * 2 + ch)
+            let gr_start = dec.bit_pos
+            let gr_end = gr_start + g.part2_3_length
+            if gr_end > dec.bit_end: gr_end = dec.bit_end end
+            let saved_end = dec.bit_end
+            dec.bit_end = gr_end
+            if g.part2_3_length == 0:
+                -- Reuse scfsi on granule 1 if flagged, otherwise zero scalefactors and spectrum.
+                let def_is = 64
+                if hdr.lsf == 1: def_is = 0 end
+                for i in 0 until 40:
+                    do set(g.scf, i, 0)
+                    do set(g.is_pos, i, def_is)
+                end
+                if hdr.lsf == 0 and gr == 1 and g.block_type != 2:
+                    let pbase = ch * 40
+                    let sbase = ch * 4
+                    for grp in 0 until 4:
+                        if get(dec.scfsi, sbase + grp) != 0:
+                            let b0 = 0
+                            let b1 = 6
+                            if grp == 1:
+                                b0 = 6
+                                b1 = 11
+                            elif grp == 2:
+                                b0 = 11
+                                b1 = 16
+                            elif grp == 3:
+                                b0 = 16
+                                b1 = 21
+                            end
+                            for i in b0 until b1:
+                                let v = get(dec.prev_scf, pbase + i)
+                                do set(g.scf, i, v)
+                                do set(g.is_pos, i, v)
+                            end
+                        end
+                    end
+                end
+                g.rzero = 0
+                let xbase = ch * 576
+                for i in 0 until 576: do set(dec.xr, xbase + i, 0) end
+            else:
+                do decode_scalefactors(dec, g, hdr, gr, ch)
+                do decode_huffman(dec, g, gr_end)
+                do requantize(dec, g, ch, ms_only)
+            end
+            dec.bit_end = saved_end
+            dec.bit_pos = gr_end
+        end
+
+        let g0 = get(grs, gr * 2)
+        let g1 = get(grs, gr * 2 + 1)
+        if hdr.channels == 2:
+            do process_stereo(dec, g0, g1, hdr)
+        end
+        for ch in 0 until hdr.channels:
+            let g = get(grs, gr * 2 + ch)
+            do reorder_short(dec, g, ch)
+            do antialias(dec, g, ch)
+            do hybrid_synthesis(dec, g, ch)
+            let obase = ch * 576
+            for ss in 0 until 18:
+                do synth_slot(dec, ch, obase + ss * 32, pcm, cur_f + ss * 32, kept_frames, hdr.channels)
+            end
+        end
+        cur_f = cur_f + 576
+    end
+end
+
+-- =============================================================================
+-- Public API: inspect, decode, read, must_read
+-- =============================================================================
+
+func bad_meta(why):
+    return Meta(false, why, 0, 0, 0, 0, "", "", "")
+end
+
+func failure(why):
+    return (false, sound.silence(44100, 1, 0), bad_meta(why))
+end
+
+func inspect(bytes):
+    if false: do stderr_write(bytes) end
+    let info = scan_stream(bytes)
+    if not info.ok: return bad_meta(info.why) end
+    return Meta(true, "", info.rate, info.channels, info.kbps, info.kept_frames, info.title, info.artist, info.album)
+end
+
+func decode(bytes):
+    if false: do stderr_write(bytes) end
+    let info = scan_stream(bytes)
+    if not info.ok: return failure(info.why) end
+    if info.kept_frames > floor(sound.most_samples / info.channels):
+        return failure("the MP3 clip is too large")
+    end
+    let clip = sound.new(info.rate, info.channels, info.kept_frames)
+    let dec = init_decoder()
+    let grs = [new_granule(), new_granule(), new_granule(), new_granule()]
+    let pos = info.audio_start
+    let stop = info.audio_end
+    let out_frame = -info.start_skip
+
+    while pos + 4 <= stop and out_frame < info.kept_frames:
+        let h = parse_frame_header(bytes, pos, stop)
+        if not h.ok or h.rate != info.rate or h.channels != info.channels or pos + h.frame_size > stop:
+            if h.ok and h.rate == info.rate and h.channels == info.channels and pos + h.frame_size > stop:
+                break
+            end
+            let found = -1
+            let s = pos + 1
+            let s_lim = pos + 4096
+            if s_lim > stop - 3: s_lim = stop - 3 end
+            while s < s_lim:
+                if get(bytes, s) == 255 and (get(bytes, s + 1) & 224) == 224:
+                    let hs = parse_frame_header(bytes, s, stop)
+                    if hs.ok and hs.rate == info.rate and hs.channels == info.channels and s + hs.frame_size <= stop:
+                        let np = s + hs.frame_size
+                        if np == stop or (np + 4 <= stop and parse_frame_header(bytes, np, stop).ok):
+                            found = s
+                            break
+                        end
+                    end
+                end
+                s = s + 1
+            end
+            if found < 0: break end
+            dec.res_len = 0
+            pos = found
+            continue
+        end
+        if pos != info.xing_pos:
+            do decode_frame(dec, bytes, pos, h, grs, clip.pcm, out_frame, info.kept_frames)
+            out_frame = out_frame + h.spf
+        end
+        pos = pos + h.frame_size
+    end
+
+    let meta = Meta(true, "", info.rate, info.channels, info.kbps, info.kept_frames, info.title, info.artist, info.album)
+    return (true, clip, meta)
+end
+
+func take(fd):
+    let facts = linux.bytes(144)
+    let status = linux.fstat(fd, facts)
+    if status != 0: return (new_buffer(), files.reason(status)) end
+    if files.facts_kind(facts) != linux.s_ifreg(): return (new_buffer(), "it is not a regular file") end
+    let size = files.size(facts)
+    if size < 0 or size > most_bytes: return (new_buffer(), "the file is too large") end
+    let b = linux.bytes(size + 1)
+    let error, used = linux.read_file_loop(fd, b, 0, size)
+    if error != 0: return (b, files.reason(error)) end
+    do shorten(b, used)
+    return (b, "")
+end
+
+func read(path):
+    if false: do stderr_write(path) end
+    let trouble = files.unfit("read", path)
+    if trouble != "": return failure(trouble) end
+    let fd = linux.open(linux.cstring(path), linux.o_cloexec() + linux.o_nonblock(), 0)
+    if linux.is_error(fd): return failure(files.cannot("read", path, files.reason(fd))) end
+    let b, why = take(fd)
+    let closed = linux.close(fd)
+    if why != "": return failure(files.cannot("read", path, why)) end
+    if closed != 0: return failure(files.cannot("read", path, files.reason(closed))) end
+    let ok, clip, meta = decode(freeze(b))
+    if not ok:
+        return (false, clip, bad_meta(files.cannot("read", path, meta.why)))
+    end
+    return (true, clip, meta)
+end
+
+func must_read(path):
+    if false: do stderr_write(path) end
+    let ok, clip, meta = read(path)
+    if not ok: do linux.fail(meta.why) end
+    return clip
+end

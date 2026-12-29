@@ -63,6 +63,8 @@ chance, in calls that stop by themselves and say why.
   and `text`. Included in `SUPPORT=sound`.
 - [`flac.herb`](#flacherb) reads FLAC tags and audio and saves 16-bit FLAC files.
   For a program that uses it, give Forge `SUPPORT="everyday sound flac"`.
+- [`mp3.herb`](#mp3herb) inspects and decodes MPEG-1, MPEG-2 and MPEG-2.5 Layer III (`.mp3`) audio into
+  a `sound.Clip` using `files`, `linux`, `sound` and `text`.
 - [`web.herb`](#webherb) fetches pages and JSON over HTTPS or HTTP. Use `web.page` and `web.page_json`
   for a single request, or keep a `web.new()` client to reuse its buffers. See [weather](../examples/weather.md)
   and [feedsheet](../examples/feedsheet.md).
@@ -1824,6 +1826,31 @@ the optional whole-stream MD5. The writer leaves that field all zero,
 writes the exact frame count and chooses constant samples, fixed prediction
 with Rice coding or verbatim samples for each channel of each block.
 Give UTF-8 tags that fit together in one FLAC comment block.
+
+### mp3.herb
+
+Inspect and decode MPEG-1, MPEG-2 and MPEG-2.5 Layer III (`.mp3`) audio into a
+signed 16-bit [clip](#soundherb). Handles CBR and VBR streams across all nine
+ISO sample rates (8000 to 48000 Hz), mono, stereo, dual-channel and joint
+stereo (Mid/Side and Intensity Stereo), long, start, stop, short and mixed
+blocks, rolling bit reservoir, CRC frames, Xing/Info/LAME gapless delay and
+padding trimming, and ID3v2.2/v2.3/v2.4 (ISO-8859-1, UTF-16 BOM, UTF-16BE and
+UTF-8) plus ID3v1 fallback metadata.
+
+`mp3.Meta` holds `ok: bool`, `why: string`, `rate: int`, `channels: int`,
+`kbps: int`, `frames: int`, `title: string`, `artist: string` and
+`album: string`.
+
+| Function | Gives |
+| --- | --- |
+| `mp3.inspect(bytes)` | `mp3.Meta` parsed from ID3 tags and valid Layer III frame headers without IMDCT decoding. On failure, `ok` is `false` with a one-line `why` |
+| `mp3.decode(bytes)` | `(true, clip, meta)` for a valid MP3 byte string. On failure, `(false, clip, meta)` with a one-line `meta.why` and an empty mono clip at 44100 Hz |
+| `mp3.read(path)` | the same three values from a regular file of at most 256 MiB. A reason names the file |
+| `mp3.must_read(path)` | the clip alone. Stops with the reason if the read fails |
+
+Refuses empty, truncated, non-MP3, Layer I/II and free-format inputs cleanly
+without crashing, and enforces `sound.most_samples` before allocating PCM
+storage. No call opens an audio device for playback.
 
 ### web.herb
 
