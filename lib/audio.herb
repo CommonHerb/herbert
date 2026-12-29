@@ -38,8 +38,10 @@ constant cmd_get_playback_latency = 14
 constant cmd_set_sink_input_volume = 37
 constant cmd_cork_playback_stream = 41
 constant cmd_flush_playback_stream = 42
-constant cmd_request = 59
-constant cmd_underflow = 61
+constant cmd_request = 61
+constant cmd_overflow = 62
+constant cmd_underflow = 63
+constant cmd_playback_stream_killed = 64
 
 constant t_string = 116
 constant t_string_null = 78
@@ -61,6 +63,7 @@ record Stream:
     open: bool
     corked: bool
     muted: bool
+    playing: bool
     rate: int
     channels: int
     volume_pct: int
@@ -72,6 +75,7 @@ record Stream:
     credit: int
     written_bytes: int
     played_bytes: int
+    reported_bytes: int
     last_latency_ms: int
     pending_latency_seq: int
     pending_latency_written: int
@@ -90,8 +94,8 @@ end
 func closed_stream(rate, channels, why):
     if false: do stderr_write(why) end
     return Stream(
-        false, false, false, rate, channels, 100, why,
-        -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0,
+        false, false, false, false, rate, channels, 100, why,
+        -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0,
         linux.bytes(4096), 0, new_buffer(), 0, linux.bytes(8), linux.bytes(16)
     )
 end
@@ -340,7 +344,6 @@ func load_cookie(env):
     if count(explicit) > 0:
         let got = try_read_cookie(explicit)
         if got.0: return got.1 end
-        return linux.bytes(256)
     end
     let home = linux.env(env, "HOME")
     if count(home) > 0:
@@ -539,12 +542,19 @@ func apply_latency_reply(s, b, pos, stop):
     if su > 10000000000: su = 10000000000 end
     let lat_bytes = floor(su * byte_rate / 1000000)
 
+    let now = now_ms(s)
+    let stamp_ms = s.last_query_ms
+    if stamp_ms <= 0 or stamp_ms > now or now - stamp_ms > 5000:
+        stamp_ms = now
+    end
     let rel_read = read_index
     if s.has_flushed: rel_read = read_index - s.index_base end
     let hw = max(0, rel_read - lat_bytes)
     if hw > s.written_bytes: hw = s.written_bytes end
     if hw > s.played_bytes: s.played_bytes = hw end
-    s.last_latency_ms = now_ms(s)
+    if s.played_bytes > s.reported_bytes: s.reported_bytes = s.played_bytes end
+    s.playing = playing and not s.corked
+    s.last_latency_ms = stamp_ms
 end
 
 func handle_async_packet(s, cmd, rseq, b, pos, stop):
@@ -560,6 +570,13 @@ func handle_async_packet(s, cmd, rseq, b, pos, stop):
         end
         return
     end
+    if cmd == cmd_playback_stream_killed:
+        let ok1, sid, p1 = read_u32(b, pos, stop)
+        if ok1 and sid == s.stream_id:
+            do fail_stream(s, "audio stream was killed by the sound server")
+        end
+        return
+    end
     if s.pending_latency_seq != 0 and rseq == s.pending_latency_seq:
         if cmd == cmd_reply:
             do apply_latency_reply(s, b, pos, stop)
@@ -567,8 +584,8 @@ func handle_async_packet(s, cmd, rseq, b, pos, stop):
         s.pending_latency_seq = 0
         return
     end
-    -- Cleanly ignore other async server events (cmd >= 58 such as UNDERFLOW,
-    -- PLAYBACK_STREAM_MOVED, etc.) and stale replies.
+    -- Cleanly ignore other async server events (such as OVERFLOW=62,
+    -- UNDERFLOW=63, PLAYBACK_STREAM_MOVED=74, etc.) and stale replies.
 end
 
 -- Drain all complete packets currently in s.rx_buf without waiting for any seq.
@@ -594,6 +611,10 @@ func dispatch_buffered_async(s):
                 return
             end
             do handle_async_packet(s, cmd, rseq, s.rx_buf, p2, pend)
+            if s.fd < 0:
+                do compact_rx(s, pend)
+                return
+            end
         end
         at = pend
     end
@@ -675,6 +696,10 @@ func wait_reply(s, wanted_seq, timeout_ms):
                     return (1, out)
                 end
                 do handle_async_packet(s, cmd, rseq, s.rx_buf, p2, pend)
+                if s.fd < 0:
+                    do compact_rx(s, pend)
+                    return (3, new_buffer())
+                end
             end
             at = pend
         end
@@ -797,15 +822,17 @@ end
 
 func estimated_played_bytes(s):
     if s.written_bytes <= 0: return 0 end
-    let base = s.played_bytes
-    if not s.open or s.corked: return min(s.written_bytes, base) end
+    let base = max(s.played_bytes, s.reported_bytes)
+    if not s.open or s.corked or not s.playing: return min(s.written_bytes, base) end
     let dt = now_ms(s) - s.last_latency_ms
     if dt <= 0: return min(s.written_bytes, base) end
     if dt > 1000000000: dt = 1000000000 end
     let frame_bytes = max(2, s.channels * 2)
     let extra = floor(dt * s.rate * frame_bytes / 1000)
-    let est = base + extra
+    let est = s.played_bytes + extra
+    if est < base: est = base end
     if est > s.written_bytes: est = s.written_bytes end
+    if est > s.reported_bytes: s.reported_bytes = est end
     return est
 end
 
@@ -926,11 +953,16 @@ func open_stream(app_name, media_name, rate, channels, start_corked):
         do fail_stream(s, "audio server sent malformed CREATE_PLAYBACK_STREAM reply")
         return s
     end
+    if sid == pa_channel_command:
+        do fail_stream(s, "audio server returned reserved command channel as playback stream ID")
+        return s
+    end
 
     let now = now_ms(s)
     s.open = true
     s.corked = start_corked
     s.muted = false
+    s.playing = not start_corked
     s.volume_pct = 100
     s.why = ""
     s.stream_id = sid
@@ -938,6 +970,7 @@ func open_stream(app_name, media_name, rate, channels, start_corked):
     s.credit = req_bytes
     s.written_bytes = 0
     s.played_bytes = 0
+    s.reported_bytes = 0
     s.last_latency_ms = now
     s.last_query_ms = now - pa_latency_poll_ms
     s.pending_latency_seq = 0
@@ -1007,6 +1040,7 @@ func set_paused(s, paused):
     if not s.open or s.fd < 0: return false end
     if paused and not s.corked:
         s.played_bytes = estimated_played_bytes(s)
+        s.reported_bytes = s.played_bytes
     end
     let seq = next_seq(s)
     let p = new_buffer()
@@ -1017,6 +1051,7 @@ func set_paused(s, paused):
     let r = rpc_call(s, seq, p, pa_rpc_timeout_ms)
     if r.0 != 0: return false end
     s.corked = paused
+    s.playing = not paused
     s.last_latency_ms = now_ms(s)
     return true
 end
@@ -1033,6 +1068,8 @@ func flush(s):
     let now = now_ms(s)
     s.written_bytes = 0
     s.played_bytes = 0
+    s.reported_bytes = 0
+    s.playing = not s.corked
     s.pending_latency_seq = 0
     s.pending_latency_written = 0
     s.has_flushed = true
@@ -1081,6 +1118,7 @@ func drain(s, timeout_ms):
     let r = rpc_call(s, seq, p, limit)
     if r.0 != 0: return false end
     s.played_bytes = s.written_bytes
+    s.reported_bytes = s.written_bytes
     s.last_latency_ms = now_ms(s)
     return true
 end

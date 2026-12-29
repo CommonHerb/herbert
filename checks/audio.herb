@@ -180,7 +180,7 @@ end
 
 func s_send_request(fd, sid, add_bytes, pollbuf, clockbuf):
     let p = new_buffer()
-    do s_tag_u32(p, 59)
+    do s_tag_u32(p, 61)
     do s_tag_u32(p, pa_invalid)
     do s_tag_u32(p, sid)
     do s_tag_u32(p, add_bytes)
@@ -247,6 +247,8 @@ func run_server(mode, sock_path, cookie_path, log_path, pcm_path):
     if mode == "mono-play":
         stream_id = 0
         sink_input = 0
+    elif mode == "reserved-chan":
+        stream_id = pa_invalid
     end
     let credit_out = 0
     let write_index = 0
@@ -379,8 +381,19 @@ func run_server(mode, sock_path, cookie_path, log_path, pcm_path):
                 do s_tag_u32(rep, prebuf)
                 do s_tag_u32(rep, minreq)
                 do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
-                -- Send an unsolicited async event (PLAYBACK_STREAM_MOVED=73) to verify client ignores it.
-                do s_send_async_event(cfd, 73, stream_id, pollbuf, clockbuf)
+                -- Send unsolicited async events (PLAYBACK_STREAM_SUSPENDED=73, obsolete opcode 59)
+                -- to verify client ignores non-REQUEST events; in kill-stream mode send KILLED=64.
+                if mode == "kill-stream":
+                    do s_send_async_event(cfd, 64, stream_id, pollbuf, clockbuf)
+                else:
+                    do s_send_async_event(cfd, 73, stream_id, pollbuf, clockbuf)
+                    let bogus = new_buffer()
+                    do s_tag_u32(bogus, 59)
+                    do s_tag_u32(bogus, pa_invalid)
+                    do s_tag_u32(bogus, stream_id)
+                    do s_tag_u32(bogus, 4096)
+                    do s_send_packet(cfd, pa_channel_cmd, bogus, pollbuf, clockbuf)
+                end
 
             elif cmd == 41:
                 -- CORK_PLAYBACK_STREAM
@@ -455,7 +468,12 @@ func run_server(mode, sock_path, cookie_path, log_path, pcm_path):
                 end
                 let ri = base_index
                 let su = 0
-                if flush_count == 0 and post_flush_written >= 44100:
+                let is_playing = not corked
+                if mode == "stationary-clock":
+                    ri = 0
+                    su = 0
+                    is_playing = false
+                elif flush_count == 0 and post_flush_written >= 44100:
                     ri = 44100
                     su = 50000
                 elif flush_count >= 1 and post_flush_written >= 26460:
@@ -468,7 +486,7 @@ func run_server(mode, sock_path, cookie_path, log_path, pcm_path):
                 do s_tag_u32(rep, seq)
                 do s_tag_usec(rep, su)
                 do s_tag_usec(rep, 0)
-                do s_tag_bool(rep, not corked)
+                do s_tag_bool(rep, is_playing)
                 do s_tag_timeval(rep, tsec, tusec)
                 do s_tag_timeval(rep, tsec, tusec)
                 do s_tag_s64(rep, write_index)
@@ -536,7 +554,7 @@ func run_server(mode, sock_path, cookie_path, log_path, pcm_path):
             if credit_out <= 0:
                 req_waves = req_waves + 1
                 if (req_waves % 2) == 0:
-                    do s_send_async_event(cfd, 61, stream_id, pollbuf, clockbuf)
+                    do s_send_async_event(cfd, 63, stream_id, pollbuf, clockbuf)
                 end
                 credit_out = credit_out + 4096
                 do s_send_request(cfd, stream_id, 4096, pollbuf, clockbuf)
@@ -679,7 +697,7 @@ func case_full_stereo(expected_pcm_path):
     let dt_nb = linux.clock_ms(clk) - t0
     if dt_nb > 50: do fail_case(concat("pump blocked for ", dt_nb, " ms")) end
 
-    -- 2. Pump remaining chunks across async REQUEST (59) pacing.
+    -- 2. Pump remaining chunks across async REQUEST (61) pacing.
     let off_done = pump_all(s, pcm, off_nb)
     if off_done != 65536 or not s.open:
         do fail_case(concat("pump_all incomplete: ", off_done, " why=", s.why))
@@ -804,6 +822,41 @@ func case_play_empty():
     let empty = sound.silence(44100, 2, 0)
     let ok, why = audio.play(empty, "herbert-empty")
     if not ok or why != "": do fail_case(concat("empty clip play failed: ", why)) end
+    do process_exit(0)
+end
+
+func case_killed_stream():
+    let s = audio.open("herbert-kill", "probe", 8000, 1)
+    if not s.open: do fail_case(concat("open failed: ", s.why)) end
+    let pbuf = linux.bytes(8)
+    do linux.poll(s.fd, pbuf, 1, 200)
+    let consumed = audio.pump(s, "abcd", 0)
+    if s.open or s.fd != -1 or consumed != 0 or not has(s.why, "killed"):
+        do fail_case(concat("expected killed close: open=", s.open, " fd=", s.fd, " consumed=", consumed, " why=", s.why))
+    end
+    do audio.close(s)
+    do process_exit(0)
+end
+
+func case_stationary_clock():
+    let s = audio.open("herbert-stationary", "probe", 8000, 1)
+    if not s.open: do fail_case(concat("open failed: ", s.why)) end
+    let pbuf = linux.bytes(8)
+    let pcm = make_pattern_pcm(4096)
+    let off = audio.pump(s, pcm, 0)
+    if off != 4096: do fail_case(concat("expected pump 4096 got ", off)) end
+    do linux.poll(s.fd, pbuf, 1, 1000)
+    do audio.pump(s, pcm, off)
+    do sleep_ms(80)
+    let before = audio.played_frames(s)
+    do audio.pump(s, pcm, off)
+    do linux.poll(s.fd, pbuf, 1, 1000)
+    do audio.pump(s, pcm, off)
+    let after = audio.played_frames(s)
+    if before != 0 or after != 0 or not s.open:
+        do fail_case(concat("stationary clock drifted: before=", before, " after=", after, " open=", s.open))
+    end
+    do audio.close(s)
     do process_exit(0)
 end
 
@@ -1119,6 +1172,42 @@ func run_suite(under):
         [concat("PULSE_SERVER=unix:", sock10), concat("PULSE_COOKIE=", ck1)])
     if srv10.0 > 0: do wait_pid(srv10.0) end
 
+    -- 11. Missing PULSE_COOKIE falls through to $HOME/.config/pulse/cookie (never skips to zeros).
+    let sock11 = concat(work, "/pa11.sock")
+    let srv11 = start_server(r, "ckfall", "normal", sock11, ck3)
+    let ok11 = srv11.0 > 0 and run_case(r, "missing explicit PULSE_COOKIE falls through to $HOME/.config/pulse/cookie",
+        ["--case", "connect-close"],
+        [concat("PULSE_SERVER=unix:", sock11), concat("PULSE_COOKIE=", work, "/no-such-cookie"), concat("HOME=", home1)])
+    if srv11.0 > 0: do wait_pid(srv11.0) end
+    let log11 = ""
+    if files.kind(srv11.1) == "file": log11 = files.read(srv11.1) end
+    do tally(r, "PULSE_COOKIE missing fallback authenticated HOME cookie byte-for-byte",
+        ok11 and has(log11, "AUTH ok=1 ver=35 cklen=256\n"), linux.one_line(log11))
+
+    -- 12. Server returning reserved command channel 0xFFFFFFFF as stream_id is refused cleanly.
+    let sock12 = concat(work, "/pa12.sock")
+    let srv12 = start_server(r, "reserved", "reserved-chan", sock12, ck1)
+    let ok12 = srv12.0 > 0 and run_case(r, "refuses CREATE_PLAYBACK_STREAM returning reserved command channel 0xFFFFFFFF",
+        ["--case", "open-fail", "reserved"],
+        [concat("PULSE_SERVER=unix:", sock12), concat("PULSE_COOKIE=", ck1)])
+    if srv12.0 > 0: do wait_pid(srv12.0) end
+
+    -- 13. Async PLAYBACK_STREAM_KILLED (64) closes stream with reason and consumes 0 PCM bytes.
+    let sock13 = concat(work, "/pa13.sock")
+    let srv13 = start_server(r, "killed", "kill-stream", sock13, ck1)
+    let ok13 = srv13.0 > 0 and run_case(r, "async PLAYBACK_STREAM_KILLED (64) closes stream with reason and 0 bytes sent",
+        ["--case", "killed-stream"],
+        [concat("PULSE_SERVER=unix:", sock13), concat("PULSE_COOKIE=", ck1)])
+    if srv13.0 > 0: do wait_pid(srv13.0) end
+
+    -- 14. Latency reply with playing=false freezes interpolation clock cleanly without moving or reversing.
+    let sock14 = concat(work, "/pa14.sock")
+    let srv14 = start_server(r, "stationary", "stationary-clock", sock14, ck1)
+    let ok14 = srv14.0 > 0 and run_case(r, "latency reply with playing=false holds played_frames stationary without jumping",
+        ["--case", "stationary-clock"],
+        [concat("PULSE_SERVER=unix:", sock14), concat("PULSE_COOKIE=", ck1)])
+    if srv14.0 > 0: do wait_pid(srv14.0) end
+
     if r.failed == 0:
         do folder.delete(dir_fd, linux.cstring(leaf))
         do linux.close(dir_fd)
@@ -1157,6 +1246,8 @@ func main():
         elif name == "drop-midstream": do case_drop_midstream()
         elif name == "edge-behaviors": do case_edge_behaviors()
         elif name == "play-empty": do case_play_empty()
+        elif name == "killed-stream": do case_killed_stream()
+        elif name == "stationary-clock": do case_stationary_clock()
         else: do process_exit(2) end
         return
     end
