@@ -388,6 +388,13 @@ func marker_at(r):
     return get(s, r.at - 1)
 end
 
+-- The last entropy byte before a restart or the end of a scan has
+-- at most seven unused bits. Each must be one.
+func padded(r):
+    let mask = (1 << r.left) - 1
+    return r.left < 8 and (r.bits & mask) == mask
+end
+
 func scan(f, r, s):
     if f.width == 0 or count(s) < 6: return "missing JPEG frame or short scan header" end
     let n = get(s, 0)
@@ -439,7 +446,8 @@ func scan(f, r, s):
     for y in 0 until rows:
         for x in 0 until cols:
             if f.interval != 0 and next == 0:
-                if r.left > 7 or marker_at(r) != 208 + rst: return "missing or out of order JPEG restart" end
+                if not padded(r): return "bad JPEG padding before restart" end
+                if marker_at(r) != 208 + rst: return "missing or out of order JPEG restart" end
                 rst = (rst + 1) & 7
                 next = f.interval
                 r.left = 0
@@ -460,7 +468,7 @@ func scan(f, r, s):
             next = next - 1
         end
     end
-    if r.left > 7: return "extra bytes after JPEG scan" end
+    if not padded(r): return "bad padding or extra bytes after JPEG scan" end
     r.left = 0
     return ""
 end
@@ -797,10 +805,16 @@ func put_word(b, n):
     do append(b, n & 255)
 end
 
-func encode(pic, quality):
+func picture_trouble(pic):
     if not dimensions(pic.width, pic.height) or buffer_length(pic.pixels) < pic.width * pic.height * 4:
-        do stop("jpeg.encode: use a complete canvas up to 8192 by 8192 and 16777216 pixels")
+        return "use a complete canvas with sides from 1 to 8192 and at most 16777216 pixels"
     end
+    return ""
+end
+
+func encode(pic, quality):
+    let trouble = picture_trouble(pic)
+    if trouble != "": do stop("jpeg.encode: ", trouble) end
     quality = max(1, min(100, quality))
     let luma = quantization(quality, false)
     let chroma = quantization(quality, true)
@@ -843,7 +857,11 @@ func encode(pic, quality):
     return freeze(b)
 end
 
-func try_save(path, pic, quality): return files.try_save(path, encode(pic, quality)) end
+func try_save(path, pic, quality):
+    let why = picture_trouble(pic)
+    if why != "": return files.cannot("save", path, why) end
+    return files.try_save(path, encode(pic, quality))
+end
 
 func save(path, pic, quality):
     let why = try_save(path, pic, quality)
