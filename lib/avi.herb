@@ -76,6 +76,7 @@ record Tracks:
     audio: string
     video_length: int
     audio_rate: int
+    audio_length: int
     channels: int
     bits: int
     samples: buffer
@@ -113,7 +114,7 @@ func video_header(v, t, number, h, f):
     return ""
 end
 
-func audio_header(v, t, number, f):
+func audio_header(v, t, number, h, f):
     if t.audio != "": return "use an AVI with at most one audio stream" end
     if count(f) < 16: return "short AVI audio format" end
     if count(f) >= 18 and u16(f, 16) > count(f) - 18: return "short AVI audio format extension" end
@@ -127,6 +128,10 @@ func audio_header(v, t, number, f):
         if t.bits != 8 and t.bits != 16: return "use 8-bit or 16-bit PCM in this AVI" end
         let step = t.channels * floor(t.bits / 8)
         if u16(f, 12) != step or u32(f, 8) != step * t.audio_rate: return "wrong AVI PCM sample size or byte rate" end
+        -- When one stream tick is one PCM frame, dwLength is an
+        -- independent check that we found every audio chunk.
+        if u32(h, 20) == 0 or u32(h, 24) == 0: return "the AVI audio rate and scale must be positive" end
+        if u32(h, 24) == t.audio_rate * u32(h, 20): t.audio_length = u32(h, 32) end
     elif v.audio_format != 85:
         return "use PCM or MP3 audio in this AVI"
     end
@@ -153,7 +158,7 @@ func stream(v, t, number, pos, limit):
     end
     if h == "": return "missing AVI stream header" end
     if tag(h, 0) == "vids": return video_header(v, t, number, h, f) end
-    if tag(h, 0) == "auds": return audio_header(v, t, number, f) end
+    if tag(h, 0) == "auds": return audio_header(v, t, number, h, f) end
     return ""
 end
 
@@ -260,6 +265,7 @@ func movie(v, t, pos, limit):
         let step = 2 * t.channels
         let n = buffer_length(t.samples)
         if n % step != 0: return "AVI audio ends within a PCM frame" end
+        if t.audio_length != 0 and t.audio_length * step != n: return "wrong AVI audio frame count" end
         v.audio_clip = sound.Clip(t.audio_rate, t.channels, floor(n / step), t.samples)
     elif v.audio_format == 85:
         v.audio_raw = freeze(t.samples)
@@ -295,7 +301,7 @@ func from_bytes(bytes):
     if u32(bytes, 4) + 8 != count(bytes): return failure("the AVI RIFF size does not match the file") end
     let v = failure("")
     v.data = bytes
-    let t = Tracks("", "", 0, 0, 0, 0, new_buffer())
+    let t = Tracks("", "", 0, 0, 0, 0, 0, new_buffer())
     let start = 0
     let limit = 0
     let index = 0
