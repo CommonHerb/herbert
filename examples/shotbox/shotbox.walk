@@ -1,13 +1,145 @@
-use program, shot_types
+use files, json, linux, png, program, shot_render, shot_types, text, wav
+use Cue, Pack, NoPreset, kind, tone_name from shot_types
+use Theme, Dawn, Dusk from shot_render
+
+func size_of(raw: string) -> (int, int):
+    let parts = raw |> text.lower() |> text.split("x")
+    let why = "give --size as WIDTHxHEIGHT, e.g. 1280x720"
+    check count(parts) == 2 else linux.fail(why)
+    for part in parts:
+        check count(part) <= 4 and shot_types.digits(part) else linux.fail(why)
+    end
+    return (text.whole(get(parts, 0)), text.whole(get(parts, 1)))
+end
+
+func theme_of(name: string) -> Theme:
+    if name == "dawn": return Dawn end
+    check name == "dusk" else linux.fail("choose --theme dusk or dawn")
+    return Dusk
+end
+
+-- Check every destination before starting a batch. An already delivered
+-- image or a producer's source pack must not be replaced by a later take.
+func fresh(path: string):
+    check path != "" else linux.fail("give a nonempty output path")
+    check files.kind(path) == "nothing" else linux.fail(concat("output already exists: ", path))
+    let why = files.save_trouble(path)
+    check why == "" else linux.fail(why)
+end
+
+-- Different spellings such as "out" and "./out" can name one new file.
+func destination(path: string) -> (int, int, string):
+    let dir = files.folder_of(path)
+    let facts = linux.bytes(144)
+    let status = files.look(4, linux.cstring(concat(dir, ".")), facts)
+    check status == 0 else linux.fail(files.cannot("inspect", path, files.reason(status)))
+    return (linux.u64(facts, 0), linux.u64(facts, 8), slice(path, count(dir), count(path)))
+end
+
+func take(pack: Pack, cue: Cue, image: string, audio: string, w: int, h: int, theme: Theme, guides: bool):
+    let pic = shot_render.frame(pack, cue, cue.layout, theme, w, h, guides)
+    do png.save(image, pic)
+    if audio != "":
+        do wav.save(audio, shot_render.sting(cue.tone))
+        do print("Wrote ", linux.one_line(image), " and ", linux.one_line(audio))
+    else:
+        do print("Wrote ", linux.one_line(image))
+    end
+end
+
+func render(pack: Pack, args: program.Options):
+    let selector = program.option(args, "--cue", "")
+    let image = program.option(args, "--png", "")
+    let audio = program.option(args, "--wav", "")
+    check selector != "" and image != "" else program.usage("render PACK --cue ID --png PATH [--wav PATH] [--size WIDTHxHEIGHT] [--guides]")
+    let cue = get(pack.cues, shot_types.select_cue(pack, selector))
+    let w, h = program.option(args, "--size", "1280x720") |> size_of()
+    check w >= 480 and w <= 3840 and w * 9 == h * 16 else linux.fail("size must be 16:9 from 480x270 to 3840x2160")
+    let theme = program.option(args, "--theme", "dusk") |> theme_of()
+    do fresh(image)
+    if program.given(args, "--wav"):
+        do fresh(audio)
+        check destination(audio) != destination(image) else linux.fail("give different paths for PNG and WAV")
+    end
+    do take(pack, cue, image, audio, w, h, theme, program.given(args, "--guides"))
+end
+
+func entry(cue: Cue, number: int, stem: string) -> json.Json:
+    let item = json.of("{}")
+    do json.put_whole(item, "index", number)
+    do json.put_text(item, "id", cue.id)
+    do json.put_text(item, "kind", kind(cue.layout))
+    do json.put_text(item, "tag", cue.tag)
+    do json.put_text(item, "title", cue.title)
+    do json.put_text(item, "subtitle", cue.subtitle)
+    do json.put_whole(item, "duration", cue.duration)
+    do json.put_text(item, "tone", tone_name(cue.tone))
+    do json.put_text(item, "png", concat(stem, ".png"))
+    if cue.tone != NoPreset: do json.put_text(item, "wav", concat(stem, ".wav")) end
+    return item
+end
+
+func export_dir(pack: Pack, dir: string):
+    do files.make_folder(dir)
+    let summary = concat(dir, "/manifest.json")
+    do fresh(summary)
+    let outputs = new_array((string, string))
+    let entries = json.of("[]")
+    for i, cue in pack.cues:
+        let stem = concat(zeros(i + 1, 2), "-", cue.id)
+        let image = concat(dir, "/", stem, ".png")
+        do fresh(image)
+        var audio = ""
+        if cue.tone != NoPreset:
+            audio = concat(dir, "/", stem, ".wav")
+            do fresh(audio)
+        end
+        do add(outputs, (image, audio))
+        do json.put(entries, "", entry(cue, i + 1, stem))
+    end
+    for i, cue in pack.cues:
+        let image, audio = get(outputs, i)
+        do take(pack, cue, image, audio, 1280, 720, Dusk, false)
+    end
+    -- Publish the manifest last so it never promises an unfinished take.
+    let manifest = json.of("{}")
+    do json.put_text(manifest, "station", pack.station)
+    do json.put_text(manifest, "clock", pack.stamp)
+    do json.put_whole(manifest, "width", 1280)
+    do json.put_whole(manifest, "height", 720)
+    do json.put(manifest, "cues", entries)
+    do json.save(summary, manifest)
+    do print("Wrote ", linux.one_line(summary))
+end
 
 func main():
-    let asked = program.options([
+    let args = program.options([
         "Shotbox  /  Broadcast graphics and cue tones",
+        "",
         "  shotbox list PACK",
-        "  --help  show this page"
+        "  shotbox render PACK --cue ID --png PATH [--wav PATH] [--size WIDTHxHEIGHT] [--guides] [--theme NAME]",
+        "  shotbox export-dir PACK DIR",
+        "",
+        "  --cue ID      choose a slug or one-based cue number",
+        "  --png PATH    write a new PNG file",
+        "  --wav PATH    write a 48 kHz mono cue (default pip)",
+        "  --size SIZE   render at 16:9, default 1280x720",
+        "  --guides      show the 10% safe-title frame",
+        "  --theme NAME  dusk (default) or dawn",
+        "  --help        show this page"
     ])
-    check count(asked.rest) == 2 and get(asked.rest, 0) == "list" else program.usage("list PACK")
-    let pack = get(asked.rest, 1) |> shot_types.read_pack()
-    do shot_types.rundown(pack)
+    let verb = get(args.rest, 0, "")
+    let n = count(args.rest)
+    let usage = "list PACK | render PACK --cue ID --png PATH | export-dir PACK DIR"
+    check (n == 2 and (verb == "list" or verb == "render")) or (n == 3 and verb == "export-dir") else program.usage(usage)
+    if verb != "render":
+        for name in args.names:
+            check not program.given(args, name) else linux.fail(concat(name, " only applies to render"))
+        end
+    end
+    let pack = get(args.rest, 1) |> shot_types.read_pack()
+    if verb == "list": do shot_types.rundown(pack) end
     do shot_types.require_safe(pack)
+    if verb == "render": do render(pack, args)
+    elif verb == "export-dir": do export_dir(pack, get(args.rest, 2)) end
 end
