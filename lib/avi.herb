@@ -393,3 +393,195 @@ func get_frame(v, idx):
     let ok, issue = decode_frame(v, idx, dst)
     return (ok, dst, issue)
 end
+
+-- A writer appends compressed pictures and the corresponding PCM as it
+-- goes. Remember the header positions whose sizes are not yet known.
+record Writer:
+    width: int
+    height: int
+    fps: int
+    quality: int
+    audio_clip: sound.Clip
+    data: buffer
+    index: buffer
+    main_header: int
+    video_header: int
+    audio_header: int
+    movi: int
+    frames: int
+    audio_frames: int
+    max_picture: int
+    max_audio: int
+    closed: bool
+end
+
+func fixed(b, name, size):
+    let pos = buffer_length(b)
+    do extend(b, name)
+    do buffer_fill(b, 4 + size, 0)
+    do linux.put32(b, pos + 4, size)
+    return pos + 8
+end
+
+func start_list(b, kind):
+    let at = fixed(b, "LIST", 0)
+    do extend(b, kind)
+    return at
+end
+
+func end_list(b, at): do linux.put32(b, at - 4, buffer_length(b) - at) end
+
+func video_stream(b, width, height, fps, quality):
+    let list = start_list(b, "strl")
+    let h = fixed(b, "strh", 56)
+    do linux.put_text(b, h, "vidsMJPG")
+    do linux.put32(b, h + 20, 1)
+    do linux.put32(b, h + 24, fps)
+    do linux.put32(b, h + 40, quality * 100)
+    do linux.put16(b, h + 52, width)
+    do linux.put16(b, h + 54, height)
+    let f = fixed(b, "strf", 40)
+    do linux.put32(b, f, 40)
+    do linux.put32(b, f + 4, width)
+    do linux.put32(b, f + 8, height)
+    do linux.put16(b, f + 12, 1)
+    do linux.put16(b, f + 14, 24)
+    do linux.put_text(b, f + 16, "MJPG")
+    do linux.put32(b, f + 20, 3 * width * height)
+    do end_list(b, list)
+    return h
+end
+
+func audio_stream(b, clip):
+    let list = start_list(b, "strl")
+    let h = fixed(b, "strh", 56)
+    let step = 2 * clip.channels
+    do linux.put_text(b, h, "auds")
+    do linux.put32(b, h + 20, 1)
+    do linux.put32(b, h + 24, clip.rate)
+    do linux.put32(b, h + 32, clip.frames)
+    do linux.put32(b, h + 40, -1)
+    do linux.put32(b, h + 44, step)
+    let f = fixed(b, "strf", 16)
+    do linux.put16(b, f, 1)
+    do linux.put16(b, f + 2, clip.channels)
+    do linux.put32(b, f + 4, clip.rate)
+    do linux.put32(b, f + 8, clip.rate * step)
+    do linux.put16(b, f + 12, step)
+    do linux.put16(b, f + 14, 16)
+    do end_list(b, list)
+    return h
+end
+
+func new_writer(width, height, fps, quality, audio_clip):
+    if not jpeg.dimensions(width, height): do stop("avi.new_writer: use dimensions from 1 to 8192 and at most 16777216 pixels") end
+    if fps < 1 or fps > 1000000: do stop("avi.new_writer: use 1 to 1000000 frames per second") end
+    quality = max(1, min(100, quality))
+    let clip = audio_clip
+    if clip.frames < 0: do stop("avi.new_writer: the audio frame count cannot be negative") end
+    if clip.frames > 0:
+        if clip.channels < 1 or clip.channels > 2 or clip.rate < 8000 or clip.rate > 192000:
+            do stop("avi.new_writer: use mono or stereo audio at 8000 to 192000 Hz")
+        end
+        if clip.frames > floor(sound.most_samples / clip.channels) or buffer_length(clip.pcm) != 2 * clip.frames * clip.channels:
+            do stop("avi.new_writer: use a complete sound clip")
+        end
+    end
+    let b = new_buffer()
+    do extend(b, "RIFF\0\0\0\0AVI ")
+    let hdrl = start_list(b, "hdrl")
+    let main = fixed(b, "avih", 56)
+    do linux.put32(b, main, floor((1000000 + floor(fps / 2)) / fps))
+    do linux.put32(b, main + 12, 16)
+    do linux.put32(b, main + 24, 1)
+    do linux.put32(b, main + 32, width)
+    do linux.put32(b, main + 36, height)
+    let video = video_stream(b, width, height, fps, quality)
+    let audio = 0
+    if clip.frames > 0:
+        do linux.put32(b, main + 12, 272)
+        do linux.put32(b, main + 24, 2)
+        audio = audio_stream(b, clip)
+    end
+    do end_list(b, hdrl)
+    let movi = start_list(b, "movi")
+    return Writer(width, height, fps, quality, clip, b, new_buffer(), main, video, audio, movi, 0, 0, 0, 0, false)
+end
+
+-- idx1 offsets point to chunk headers, measured from the m of movi.
+-- The size excludes both the eight-byte header and any pad byte.
+func start_chunk(w, name, size):
+    let pos = buffer_length(w.data)
+    let entry = buffer_length(w.index)
+    if pos + size + (size & 1) + entry + 32 > 536870912:
+        do stop("avi.add_frame: start a new AVI before the file exceeds 512 MiB")
+    end
+    do extend(w.index, name)
+    do buffer_fill(w.index, 12, 0)
+    do linux.put32(w.index, entry + 4, 16)
+    do linux.put32(w.index, entry + 8, pos - w.movi)
+    do linux.put32(w.index, entry + 12, size)
+    do extend(w.data, name)
+    do buffer_fill(w.data, 4, 0)
+    do linux.put32(w.data, pos + 4, size)
+end
+
+func write_audio(w, until_frame):
+    if until_frame <= w.audio_frames: return end
+    let step = 2 * w.audio_clip.channels
+    let size = step * (until_frame - w.audio_frames)
+    do start_chunk(w, "01wb", size)
+    do text.add_span(w.data, w.audio_clip.pcm, w.audio_frames * step, size)
+    w.audio_frames = until_frame
+    w.max_audio = max(w.max_audio, size)
+end
+
+func add_frame(w, frame):
+    if w.closed: do stop("avi.add_frame: start a new writer after finish") end
+    if frame.width != w.width or frame.height != w.height: do stop("avi.add_frame: use a canvas the size of the video") end
+    let bytes = jpeg.encode(frame, w.quality)
+    do start_chunk(w, "00dc", count(bytes))
+    do extend(w.data, bytes)
+    if (count(bytes) & 1) != 0: do append(w.data, 0) end
+    w.max_picture = max(w.max_picture, count(bytes))
+    w.frames = w.frames + 1
+    -- Divide the cumulative count once, so fractional samples do not
+    -- drift away from the picture when the sample rate is not a multiple.
+    let clip = w.audio_clip
+    do write_audio(w, min(clip.frames, floor(w.frames * clip.rate / w.fps)))
+end
+
+func finish(w):
+    if w.frames == 0: do stop("avi.finish: add at least one frame first") end
+    if w.closed: return freeze(w.data) end
+    -- A clip may outlast the picture. Keep its tail in bounded chunks.
+    while w.audio_frames < w.audio_clip.frames:
+        do write_audio(w, min(w.audio_clip.frames, w.audio_frames + 4096))
+    end
+    let b = w.data
+    do end_list(b, w.movi)
+    let bytes_per_second = (w.max_picture + w.max_audio + 18) * w.fps
+    do linux.put32(b, w.main_header + 4, min(4294967295, bytes_per_second))
+    do linux.put32(b, w.main_header + 16, w.frames)
+    do linux.put32(b, w.main_header + 28, max(w.max_picture, w.max_audio))
+    do linux.put32(b, w.video_header + 32, w.frames)
+    do linux.put32(b, w.video_header + 36, w.max_picture)
+    if w.audio_header != 0: do linux.put32(b, w.audio_header + 36, w.max_audio) end
+    let n = buffer_length(w.index)
+    let at = fixed(b, "idx1", n)
+    do buffer_copy(b, at, w.index, 0, n)
+    do linux.put32(b, 4, buffer_length(b) - 8)
+    w.index = new_buffer()
+    w.closed = true
+    return freeze(b)
+end
+
+func try_save(path, w):
+    if w.frames == 0: return files.cannot("save", path, "add at least one AVI frame first") end
+    return files.try_save(path, finish(w))
+end
+
+func save(path, w):
+    let why = try_save(path, w)
+    if why != "": do linux.fail(why) end
+end
