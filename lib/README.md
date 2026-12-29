@@ -52,6 +52,8 @@ chance, in calls that stop by themselves and say why.
 - [`png.herb`](#pngherb) reads and saves PNG pictures using `canvas`, `files` and `inflate`.
   See [chart](../examples/chart.md) for a spreadsheet turned into a picture.
   `./build/forge program SOURCE=examples/chart.herb SUPPORT=pictures` includes the everyday and picture libraries.
+- [`jpeg.herb`](#jpegherb) reads sequential JPEG pictures and saves baseline JFIF files.
+  It uses `canvas`, `files`, `linux` and `text`. For a manual build use `SUPPORT='everyday canvas jpeg'`.
 - [`sound.herb`](#soundherb) makes, shapes, filters and mixes mono and stereo samples in memory.
   It needs `linux.herb` and `text.herb`.
 - [`wav.herb`](#wavherb) reads and saves WAVE files using `files`, `linux`, `sound` and `text`.
@@ -65,6 +67,8 @@ chance, in calls that stop by themselves and say why.
   For a program that uses it, give Forge `SUPPORT="everyday sound flac"`.
 - [`mp3.herb`](#mp3herb) inspects and decodes MPEG-1, MPEG-2 and MPEG-2.5 Layer III (`.mp3`) audio into
   a `sound.Clip` using `files`, `linux`, `sound` and `text`.
+- [`avi.herb`](#aviherb) reads AVI pictures on demand and writes Motion JPEG with optional PCM audio.
+  It uses `canvas`, `files`, `jpeg`, `linux`, `sound` and `text`. For a manual build use `SUPPORT='everyday canvas jpeg sound avi'`.
 - [`web.herb`](#webherb) fetches pages and JSON over HTTPS or HTTP. Use `web.page` and `web.page_json`
   for a single request, or keep a `web.new()` client to reuse its buffers. See [weather](../examples/weather.md)
   and [feedsheet](../examples/feedsheet.md).
@@ -1645,6 +1649,45 @@ The writer tries five ways to filter each row, then packs the rows with a 32 KiB
 window and fixed Huffman codes. Leave room in memory for the picture, the rows
 and the packed file together. Saving also makes a text of the file's bytes.
 
+### jpeg.herb
+
+Read a JPEG as an opaque [canvas](#canvasherb), or write a canvas as a baseline
+JFIF file. Paths and file bytes are strings. Each side can be 1 to 8,192 pixels,
+with at most 16,777,216 pixels in all. A failed read gives a clear 1 by 1 canvas
+and a reason. Check the first answer before using the picture.
+
+```herbert
+use jpeg
+
+func main():
+    let ok, pic, why = jpeg.read("photo.jpg")
+    if not ok: do print(why) return end
+    do print(pic.width, " by ", pic.height)
+    do jpeg.save("copy.jpg", pic, 85)
+end
+```
+
+| Function | Gives |
+| --- | --- |
+| `jpeg.decode(bytes)` | `(true, pic, "")` on success or `(false, pic, why)` on failure |
+| `jpeg.read(path)` | the same three answers from a regular file of at most 256 MiB. A reason names the file |
+| `jpeg.must_read(path)` | the picture alone. Stops with the reason on failure |
+| `jpeg.encode(pic, quality)` | a string containing the complete JPEG. Stops on an invalid picture size |
+| `jpeg.try_save(path, pic, quality)` | `""` on success or a reason on failure |
+| `jpeg.save(path, pic, quality)` | nothing. Replaces the file in one step as `files.save` does, stopping on failure |
+
+The reader takes baseline and extended sequential Huffman JPEG (SOF0 and SOF1).
+It reads gray or YCbCr with full color resolution, half across, half down or
+half both ways. It handles separate scans, 8- and 16-bit quantization tables,
+restart markers and the default Huffman tables for Motion JPEG. It rounds
+12-bit samples to eight bits. Progressive, arithmetic and CMYK pictures are
+refused. Comments, color profiles and orientation metadata are skipped.
+
+The writer keeps full color resolution (4:4:4) and drops alpha. Paint over
+a background first if transparency matters. The whole-number quality is
+limited to 1 through 100. Higher values usually keep more detail and take
+more space. Even 100 can change colors slightly.
+
 ### sound.herb
 
 Make audio in memory. A `sound.Clip` holds a sample rate (`rate`), one or two
@@ -1851,6 +1894,85 @@ UTF-8) plus ID3v1 fallback metadata.
 Refuses empty, truncated, non-MP3, Layer I/II and free-format inputs cleanly
 without crashing, and enforces `sound.most_samples` before allocating PCM
 storage. No call opens an audio device for playback.
+
+### avi.herb
+
+Read a classic RIFF AVI movie or make one from [pictures](#canvasherb) and
+a [sound clip](#soundherb). Paths and file bytes are strings. Frame numbers
+start at zero. Opening a movie keeps the file bytes, indexes the pictures
+and gathers the audio. Only a request for a frame decodes that picture.
+Reuse one canvas when stepping through a movie.
+
+```herbert
+use avi, canvas, jpeg
+
+func main():
+    let movie = avi.open("trip.avi")
+    if not movie.ok: do print(movie.why) return end
+    let pic = canvas.new(movie.width, movie.height, 0)
+    let i = avi.frame_at_ms(movie, 1500)
+    let ok, why = avi.decode_frame(movie, i, pic)
+    if not ok: do print(why) return end
+    do jpeg.save("still.jpg", pic, 90)
+end
+```
+
+| Function | Gives |
+| --- | --- |
+| `avi.from_bytes(bytes)` | an `avi.Video`. Check `v.ok` first. On failure `v.why` gives the reason |
+| `avi.open(path)` | the same from a regular file of at most 1 GiB |
+| `avi.frame_at_ms(v, ms)` | the frame covering this time, limited to the first or last frame outside the movie. Zero for an empty video |
+| `avi.frame_ms(v, idx)` | the start time in whole milliseconds, rounded down. Negative indices give zero. A time too large for an integer gives its largest value |
+| `avi.decode_frame(v, idx, dst)` | `(true, "")` after filling a canvas of the movie's size or `(false, why)` for a bad frame, number or destination |
+| `avi.get_frame(v, idx)` | `(true, pic, "")` with a new canvas or `(false, pic, why)` on failure |
+| `avi.new_writer(width, height, fps, quality, audio_clip)` | an `avi.Writer` for Motion JPEG at a whole number of frames per second. Use a clip with zero frames for a silent movie |
+| `avi.add_frame(w, frame)` | nothing. Compresses the picture now and adds it and the corresponding PCM samples. The canvas can be reused immediately |
+| `avi.finish(w)` | the complete AVI as a string, including the index. Finishes the writer. Calling again gives the same bytes |
+| `avi.try_save(path, w)` | finishes the movie and gives `""` after saving or a reason on failure |
+| `avi.save(path, w)` | nothing. Finishes and saves the movie in one step as `files.save` does, stopping on failure |
+
+A video gives `width`, `height`, `frame_count`, `duration_ms` and its rate
+`fps_num / fps_den`. The duration is the end of the last picture, rounded
+down to whole milliseconds. The reader accepts Motion JPEG (`MJPG`, `mjpg`,
+`JPEG`, `jpeg`) and uncompressed 24-bit BGR or 32-bit BGRA, top down or
+bottom up. The corresponding `codec` is `"MJPG"` or `"DIB "`. For bitmaps
+`frame_is_rgb` is true and `rgb_bpp` and `rgb_top_down` describe the layout.
+An empty video chunk repeats the preceding picture. Leave `data`,
+`frame_offsets` and `frame_sizes` unchanged. A damaged JPEG can be reported
+when its frame is requested even after opening the movie succeeded.
+
+With audio, `has_audio` is true. For PCM (`audio_format == 1`), `audio_clip`
+holds the unsigned 8-bit or signed 16-bit samples converted to the clip's
+signed 16-bit format. PCM can have one or two channels at 8,000 to 192,000 Hz
+and up to `sound.most_samples` samples. For MP3 (`audio_format == 85`),
+`audio_raw` holds the joined stream, up to 256 MiB, and the clip is empty.
+The reader handles one movie list, up to 16,777,216 frames, one video
+stream and at most one audio stream. It checks an old-style `idx1` index
+when present and can also read a movie without it.
+
+```herbert
+use avi, canvas, sound
+
+func main():
+    let silent = sound.silence(44100, 1, 0)
+    let w = avi.new_writer(160, 90, 25, 85, silent)
+    let pic = canvas.new(160, 90, 0)
+    for i in 0 until 25:
+        do canvas.clear(pic, canvas.rgb(16, 28, 52))
+        do canvas.circle(pic, 8 + 6 * i, 45, 6, canvas.rgb(245, 200, 40))
+        do avi.add_frame(w, pic)
+    end
+    do avi.save("crossing.avi", w)
+end
+```
+
+The [JPEG size and quality limits](#jpegherb) apply. Use 1 to 1,000,000
+frames per second and at least one picture. Keep the clip unchanged until
+the writer finishes. It keeps all the samples even if the sound ends earlier
+or later than the pictures. The writer holds compressed chunks in memory,
+up to 512 MiB including the headers and index. Leave room for a string copy
+when finishing. Invalid settings, adding a picture of the wrong size,
+adding one after finishing or exceeding the size limit stop the program.
 
 ### web.herb
 
