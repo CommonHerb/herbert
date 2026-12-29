@@ -70,6 +70,7 @@ terminal newsroom wire desk written in Walker.
 ./build/forge rundown && ./build/rundown
 ./build/forge wireboard && ./build/wireboard
 ./build/forge shotbox && ./build/shotbox list examples/shotbox/sample_pack.json
+./build/forge tae-v && ./build/tae-v
 ./build/forge maze && ./build/maze
 ./build/forge first-steps && ./build/first-steps
 ./build/forge scope && ./build/scope
@@ -86,6 +87,10 @@ terminal newsroom wire desk written in Walker.
   wire cards.
 - [Shotbox](examples/shotbox.md) turns a graphics rundown into numbered PNG stills, optional WAV cues and a JSON
   manifest. Preview lower thirds, breaking banners, tickers and slates in the Walker desktop or export them headlessly.
+- [TAE V](examples/tae_v.md) is a sovereign desktop and CLI audio/video media player written in [Walker](docs/WALKER.md).
+  It plays AVI (Motion JPEG / RGB with PCM or MP3 audio), MP3, FLAC, WAV, PNG and JPEG using pure-Herbert codecs and
+  PulseAudio/PipeWire native protocol v35 audio, with a live waveform, 24-band spectrum and dual VU audio console,
+  A/B looping, frame stepping, PNG snapshots and a built-in broadcast demo reel.
 - [Maze](examples/maze.md) is a small game played on an editable text map.
 - [First steps](examples/first_steps.md) is the first, smallest window: one character to move.
 - [Scope](examples/scope.md) is a window to leave open: this computer's name, how busy its processor is and

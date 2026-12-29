@@ -23,6 +23,8 @@ From a Herbert checkout root:
 ./build/forge wireboard       # builds ./build/wireboard from examples/wireboard/*.walk via ./build/walker
 ./build/forge shotbox         # builds the broadcast graphics desk and CLI
 ./build/forge shotbox-check   # checks Shotbox media, desk controls and the window when Xvfb is available
+./build/forge tae-v           # builds TAE V, the sovereign audio/video media player
+./build/forge tae-v-check     # checks TAE V CLI, codecs, Walker controls, and live headless Xvfb playback
 ./build/forge install         # installs herbert, walker, compiler, and lib/*.herb under ~/.local
                               # (or pass PREFIX=/path; ./build/forge uninstall removes them)
 ```
@@ -49,6 +51,9 @@ walker emit  FILE.walk                  # writes lowered nominal Herbert source 
 [Shotbox](../examples/shotbox.md) is a four-module example. Follow a cue from JSON through the `Template`
 sum in `shot_types.walk`, the canvas and audio pipelines in `shot_render.walk`, and the `Action` match
 shared by the keyboard and mouse in `shot_desk.walk`.
+[TAE V](../examples/tae_v.md) is a four-module sovereign audio/video media player in Walker combining
+`lib/audio.herb`, `lib/avi.herb`, `lib/flac.herb`, `lib/mp3.herb`, `lib/jpeg.herb`, `lib/png.herb`,
+`lib/wav.herb`, and `lib/x11.herb`.
 
 ---
 

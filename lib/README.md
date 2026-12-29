@@ -53,7 +53,7 @@ chance, in calls that stop by themselves and say why.
   See [chart](../examples/chart.md) for a spreadsheet turned into a picture.
   `./build/forge program SOURCE=examples/chart.herb SUPPORT=pictures` includes the everyday and picture libraries.
 - [`jpeg.herb`](#jpegherb) reads sequential JPEG pictures and saves baseline JFIF files.
-  It uses `canvas`, `files`, `linux` and `text`. For a manual build use `SUPPORT='everyday canvas jpeg'`.
+  It uses `canvas`, `files`, `linux` and `text`. Included in `SUPPORT=pictures` and `SUPPORT=media`.
 - [`sound.herb`](#soundherb) makes, shapes, filters and mixes mono and stereo samples in memory.
   It needs `linux.herb` and `text.herb`.
 - [`wav.herb`](#wavherb) reads and saves WAVE files using `files`, `linux`, `sound` and `text`.
@@ -62,13 +62,13 @@ chance, in calls that stop by themselves and say why.
 - [`audio.herb`](#audioherb) plays signed 16-bit PCM directly to a local Linux PulseAudio or PipeWire
   (`pipewire-pulse`) `AF_UNIX` server over PulseAudio native protocol v35, with non-blocking streaming,
   pause/resume, flush, volume/mute and hardware-synced playback position. Uses `files`, `linux`, `sound`
-  and `text`. Included in `SUPPORT=sound`.
+  and `text`. Included in `SUPPORT=sound` and `SUPPORT=media`.
 - [`flac.herb`](#flacherb) reads FLAC tags and audio and saves 16-bit FLAC files.
-  For a program that uses it, give Forge `SUPPORT="everyday sound flac"`.
+  Included in `SUPPORT=sound` and `SUPPORT=media`.
 - [`mp3.herb`](#mp3herb) inspects and decodes MPEG-1, MPEG-2 and MPEG-2.5 Layer III (`.mp3`) audio into
-  a `sound.Clip` using `files`, `linux`, `sound` and `text`.
+  a `sound.Clip` using `files`, `linux`, `sound` and `text`. Included in `SUPPORT=sound` and `SUPPORT=media`.
 - [`avi.herb`](#aviherb) reads AVI pictures on demand and writes Motion JPEG with optional PCM audio.
-  It uses `canvas`, `files`, `jpeg`, `linux`, `sound` and `text`. For a manual build use `SUPPORT='everyday canvas jpeg sound avi'`.
+  It uses `canvas`, `files`, `jpeg`, `linux`, `sound` and `text`. Included in `SUPPORT=media`.
 - [`web.herb`](#webherb) fetches pages and JSON over HTTPS or HTTP. Use `web.page` and `web.page_json`
   for a single request, or keep a `web.new()` client to reuse its buffers. See [weather](../examples/weather.md)
   and [feedsheet](../examples/feedsheet.md).

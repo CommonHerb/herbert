@@ -106,7 +106,7 @@ Forge asks Git which files and folders it must protect.
 
 `SUPPORT` names [library units](../lib/README.md), which the compiler is given with the source, in any order. `everyday`
 stands for all of [the everyday library](../lib/README.md#the-everyday-library), and others may be named beside it.
-On its own, `web`, `pictures` or `sound` includes the everyday library and that group of units.
+On its own, `web`, `pictures`, `sound` or `media` includes the everyday library and that group of units.
 For individual names, also list each unit they need. The compiler names a missing file (`ERR 483`).
 Notes, the longest list:
 
