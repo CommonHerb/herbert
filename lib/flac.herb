@@ -165,3 +165,383 @@ func metadata(bytes):
 end
 
 func inspect(bytes): return metadata(bytes).meta end
+
+-- Both CRCs start at zero and take the high bit first. The header uses
+-- x^8 + x^2 + x + 1, the whole frame x^16 + x^15 + x^2 + 1.
+func crc_table(width, polynomial):
+    let table = new_array(int)
+    let limit = 1 << width
+    for byte in 0 until 256:
+        let c = byte << (width - 8)
+        for i in 0 until 8:
+            c = c * 2
+            if c >= limit: c = (c - limit) ^ polynomial end
+        end
+        do add(table, c)
+    end
+    return table
+end
+
+func in_text(b, at): return get(b, at) end
+func in_buffer(b, at): return buffer_get(b, at) end
+
+func checksum(table, shift, byte_at, b, start, stop):
+    let c = 0
+    let mask = (256 << shift) - 1
+    for i in start until stop:
+        c = ((c << 8) & mask) ^ get(table, (c >> shift) ^ byte_at(b, i))
+    end
+    return c
+end
+
+-- Only the low 'left' bits of hold are still to be read. A read takes at
+-- most 33 bits (a side channel), leaving at most seven. Remember EOF even
+-- when the missing bits would all have been zeros.
+record Bits:
+    bytes: string
+    at: int
+    hold: int
+    left: int
+    cut: bool
+end
+
+func take(r, n):
+    while r.left < n:
+        if r.at == count(r.bytes):
+            r.cut = true
+            return 0
+        end
+        r.hold = (r.hold << 8) | get(r.bytes, r.at)
+        r.at = r.at + 1
+        r.left = r.left + 8
+    end
+    r.left = r.left - n
+    return (r.hold >> r.left) & ((1 << n) - 1)
+end
+
+func signed(r, n):
+    if n == 0: return 0 end
+    let sign = 1 << (n - 1)
+    return (take(r, n) ^ sign) - sign
+end
+
+-- Count zeros up to the next one. Never look beyond the input for it.
+func unary(r, limit):
+    let n = 0
+    while n <= limit:
+        if r.left == 0:
+            if r.at == count(r.bytes):
+                r.cut = true
+                return -1
+            end
+            r.hold = get(r.bytes, r.at)
+            r.at = r.at + 1
+            r.left = 8
+        end
+        if (r.hold & ((1 << r.left) - 1)) == 0:
+            n = n + r.left
+            r.left = 0
+        else:
+            while take(r, 1) == 0: n = n + 1 end
+            if n <= limit: return n end
+        end
+    end
+    return -1
+end
+
+-- The UTF-8-like integer here can have seven bytes. It represents a
+-- frame index for fixed blocks and a sample index for variable blocks.
+func coded_number(r):
+    let first = take(r, 8)
+    if first < 128: return first end
+    let size = 0
+    while (first & (128 >> size)) != 0: size = size + 1 end
+    if size < 2 or size > 7: return -1 end
+    let value = first & (127 >> size)
+    for i in 1 until size:
+        let byte = take(r, 8)
+        if (byte & 192) != 128: return -1 end
+        value = value * 64 + (byte & 63)
+    end
+    if value < 128 or (size > 2 and value < (1 << (5 * size - 4))): return -1 end
+    return value
+end
+
+func block_size(r, code):
+    if code == 0: return 0 end
+    if code == 1: return 192 end
+    if code < 6: return 576 << (code - 2) end
+    if code == 6: return take(r, 8) + 1 end
+    if code == 7: return take(r, 16) + 1 end
+    return 256 << (code - 8)
+end
+
+func sample_rate(r, code, rate):
+    if code == 12: return take(r, 8) * 1000 end
+    if code == 13: return take(r, 16) end
+    if code == 14: return take(r, 16) * 10 end
+    if code == 15: return 0 end
+    return get([rate, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000], code)
+end
+
+func header(s, r, crc8, number, used):
+    let start = r.at
+    let sync = take(r, 16)
+    if sync != 65528 and sync != 65529: return ("expected a FLAC frame header", 0, 0) end
+    let variable = sync == 65529
+    if get(r.bytes, start + 1) != get(r.bytes, s.start + 1): return ("the blocking strategy changed", 0, 0) end
+    let size_code = take(r, 4)
+    let rate_code = take(r, 4)
+    let mode = take(r, 4)
+    let m = s.meta
+    let width = get([m.bits, 8, 12, 0, 16, 20, 24, 32], take(r, 3))
+    if take(r, 1) != 0: return ("the reserved header bit is set", 0, 0) end
+    let index = coded_number(r)
+    let n = block_size(r, size_code)
+    let rate = sample_rate(r, rate_code, m.rate)
+    let check = take(r, 8)
+    if r.cut: return ("the frame header is cut short", 0, 0) end
+    if checksum(crc8, 0, in_text, r.bytes, start, r.at - 1) != check: return ("the header CRC-8 is wrong", 0, 0) end
+    if (variable and index != used) or (not variable and index != number):
+        return ("unexpected frame or sample number", 0, 0)
+    end
+    if n == 0 or n > s.max_block: return ("invalid block size", 0, 0) end
+    if m.frames > 0 and used + n > m.frames: return ("too many samples for STREAMINFO", 0, 0) end
+    if (used + n) * m.channels > sound.most_samples: return ("the FLAC clip is too large", 0, 0) end
+    if rate != m.rate or width != m.bits: return ("sample format differs from STREAMINFO", 0, 0) end
+    if mode > 10 or (mode < 8 and mode + 1 != m.channels) or (mode >= 8 and m.channels != 2):
+        return ("invalid channel assignment", 0, 0)
+    end
+    return ("", n, mode)
+end
+
+-- Append residuals after the warm-up samples. Only the first partition
+-- loses places to the predictor. Rice and Rice2 differ in parameter width.
+func residuals(r, samples, n, order):
+    let method = take(r, 2)
+    if method > 1: return "unknown residual coding method" end
+    let width = 4 + method
+    let escape = (1 << width) - 1
+    let parts = 1 << take(r, 4)
+    let step = floor(n / parts)
+    if n % parts != 0 or step <= order: return "invalid Rice partition order" end
+    for p in 0 until parts:
+        let k = take(r, width)
+        let stop = (p + 1) * step
+        if k == escape:
+            let raw = take(r, 5)
+            while count(samples) < stop:
+                do add(samples, signed(r, raw))
+                if r.cut: return "a raw residual is cut short" end
+            end
+        else:
+            while count(samples) < stop:
+                -- A residual must fit in a signed 32-bit word, excluding -2^31.
+                let q = unary(r, 4294967294 >> k)
+                if r.cut: return "a Rice quotient is cut short" end
+                if q < 0: return "a Rice quotient is too large" end
+                let u = (q << k) | take(r, k)
+                if r.cut: return "a Rice remainder is cut short" end
+                if u > 4294967294: return "a Rice residual is too large" end
+                do add(samples, (u >> 1) ^ (-(u & 1)))
+            end
+        end
+    end
+    return ""
+end
+
+func predicted(r, samples, n, kind, width):
+    let order = kind - 8
+    if kind >= 32: order = kind - 31 end
+    if order >= n: return "the predictor order must be smaller than the block" end
+    for i in 0 until order: do add(samples, signed(r, width)) end
+    let coefficients = new_array(int)
+    let shift = 0
+    if kind < 32:
+        coefficients = get([new_array(int), [1], [2, -1], [3, -3, 1], [4, -6, 4, -1]], order)
+    else:
+        let precision = take(r, 4) + 1
+        if precision == 16: return "invalid LPC coefficient precision" end
+        shift = signed(r, 5)
+        if shift < 0: return "the LPC shift cannot be negative" end
+        for i in 0 until order: do add(coefficients, signed(r, precision)) end
+    end
+    if r.cut: return "the predictor is cut short" end
+    let why = residuals(r, samples, n, order)
+    if why != "": return why end
+    -- Even a side channel has at most 33 bits. With 32 signed 15-bit
+    -- coefficients the sum fits in 64 bits. Check each sample before using
+    -- it in the next prediction. floor gives a signed arithmetic shift.
+    let limit = 1 << (width - 1)
+    let divisor = 1 << shift
+    for i in order until n:
+        let sum = 0
+        for j in 0 until order:
+            sum = sum + get(coefficients, j) * get(samples, i - j - 1)
+        end
+        let value = floor(sum / divisor) + get(samples, i)
+        if value < -limit or value >= limit: return "a predicted sample is out of range" end
+        do set(samples, i, value)
+    end
+    return ""
+end
+
+func subframe(r, samples, n, width):
+    do shorten(samples, 0)
+    if take(r, 1) != 0: return "the subframe padding bit is set" end
+    let kind = take(r, 6)
+    let wasted = 0
+    if take(r, 1) != 0:
+        wasted = unary(r, width - 2) + 1
+        if wasted == 0: return "invalid wasted bit count" end
+        width = width - wasted
+    end
+    if r.cut: return "the subframe header is cut short" end
+    if kind == 0:
+        let value = signed(r, width)
+        if r.cut: return "a constant sample is cut short" end
+        for i in 0 until n: do add(samples, value) end
+    elif kind == 1:
+        for i in 0 until n:
+            do add(samples, signed(r, width))
+            if r.cut: return "a verbatim sample is cut short" end
+        end
+    elif (kind >= 8 and kind <= 12) or kind >= 32:
+        let why = predicted(r, samples, n, kind, width)
+        if why != "": return why end
+    else:
+        return "unknown subframe type"
+    end
+    if wasted > 0:
+        for i in 0 until n: do set(samples, i, get(samples, i) << wasted) end
+    end
+    return ""
+end
+
+func scaled(sample, width):
+    if width <= 16: return sample << (16 - width) end
+    return floor(sample / (1 << (width - 16)))
+end
+
+-- The side is left minus right. Recover both original samples at full
+-- precision before taking their high 16 bits, even for a 33-bit side.
+func unpack(c, a, b, mode, width):
+    let limit = 1 << (width - 1)
+    let base = c.frames
+    c.frames = base + count(a)
+    do buffer_fill(c.pcm, 2 * c.channels * count(a), 0)
+    for i in 0 until count(a):
+        let left = get(a, i)
+        if c.channels == 2:
+            let right = get(b, i)
+            if mode == 8:
+                right = left - right
+            elif mode == 9:
+                left = left + right
+            elif mode == 10:
+                let side = right
+                right = left - floor(side / 2)
+                left = right + side
+            end
+            if left < -limit or left >= limit or right < -limit or right >= limit:
+                return "a stereo sample is out of range"
+            end
+            do sound.set_sample(c, base + i, 1, scaled(right, width))
+        end
+        do sound.set_sample(c, base + i, 0, scaled(left, width))
+    end
+    return ""
+end
+
+func frame(s, r, number, c, a, b, crc8, crc16):
+    let start = r.at
+    let why, n, mode = header(s, r, crc8, number, c.frames)
+    if why != "": return why end
+    let first = s.meta.bits
+    let second = first
+    if mode == 9: first = first + 1 end
+    if mode == 8 or mode == 10: second = second + 1 end
+    why = subframe(r, a, n, first)
+    if why != "": return why end
+    if c.channels == 2:
+        why = subframe(r, b, n, second)
+        if why != "": return why end
+    end
+    if take(r, r.left) != 0: return "the frame padding must be zero" end
+    let check = take(r, 16)
+    if r.cut: return "the frame footer is cut short" end
+    if checksum(crc16, 8, in_text, r.bytes, start, r.at - 2) != check: return "the frame CRC-16 is wrong" end
+    let size = r.at - start
+    if size < s.min_frame or (s.max_frame > 0 and size > s.max_frame): return "frame size differs from STREAMINFO" end
+    -- Only the last block may be short, even with an unknown total count.
+    if r.at < count(r.bytes) and (n < s.min_block or (get(r.bytes, start + 1) == 248 and n != s.max_block)):
+        return "a block before the last is too short"
+    end
+    return unpack(c, a, b, mode, s.meta.bits)
+end
+
+func failure(why): return (false, sound.silence(44100, 1, 0), bad(why)) end
+
+func decode(bytes):
+    let s = metadata(bytes)
+    let m = s.meta
+    if not m.ok: return failure(m.why) end
+    if m.channels > 2: return failure("only mono and stereo FLAC files can be read") end
+    if m.rate > 384000: return failure("use a FLAC sample rate up to 384000 Hz") end
+    if m.frames * m.channels > sound.most_samples: return failure("the FLAC clip is too large") end
+    -- Grow only by verified blocks. STREAMINFO may give no total at all.
+    let c = sound.new(m.rate, m.channels, 0)
+    let r = Bits(bytes, s.start, 0, 0, false)
+    let a = new_array(int)
+    let b = new_array(int)
+    let crc8 = crc_table(8, 7)
+    let crc16 = crc_table(16, 32773)
+    let number = 0
+    while r.at < count(bytes):
+        let start = r.at
+        let why = frame(s, r, number, c, a, b, crc8, crc16)
+        if why != "": return failure(concat("FLAC frame at byte ", start, ": ", why)) end
+        number = number + 1
+    end
+    if m.frames != 0 and m.frames != c.frames: return failure("the FLAC audio ends before its stated sample count") end
+    m.frames = c.frames
+    return (true, c, m)
+end
+
+-- A large clip can use four bytes per sample on disk, plus metadata.
+-- Probe one byte beyond the stated size so growth is never silently lost.
+func contents(fd):
+    let facts = linux.bytes(144)
+    let status = linux.fstat(fd, facts)
+    if status != 0: return ("", files.reason(status)) end
+    if files.facts_kind(facts) != linux.s_ifreg(): return ("", "it is not a regular file") end
+    let size = files.size(facts)
+    if size < 0 or size > 536870912: return ("", "the FLAC file is too large") end
+    let b = linux.bytes(size + 1)
+    let error, used = linux.read_file_loop(fd, b, 0, size)
+    if error != 0: return ("", files.reason(error)) end
+    do shorten(b, used)
+    return (freeze(b), "")
+end
+
+func read(path):
+    if false: do stderr_write(path) end
+    let trouble = files.unfit("read", path)
+    if trouble != "": return failure(trouble) end
+    let fd = linux.open(linux.cstring(path), linux.o_cloexec() + linux.o_nonblock(), 0)
+    if linux.is_error(fd): return failure(files.cannot("read", path, files.reason(fd))) end
+    let bytes, why = contents(fd)
+    let closed = linux.close(fd)
+    if why != "": return failure(files.cannot("read", path, why)) end
+    if closed != 0: return failure(files.cannot("read", path, files.reason(closed))) end
+    let ok, c, m = decode(bytes)
+    if not ok: m.why = files.cannot("read", path, m.why) end
+    return (ok, c, m)
+end
+
+func must_read(path):
+    if false: do stderr_write(path) end
+    let ok, c, m = read(path)
+    if not ok: do stop(m.why) end
+    return c
+end

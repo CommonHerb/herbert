@@ -1070,4 +1070,153 @@ stdout until ----
 (3025, 3025, true, 10, 10, 10000, -10000)
 ----
 end
-cases 52
+case flac: inspect the metadata alone, skip other blocks and read mixed-case tags
+libs linux text sha256 files sound flac
+source until ----
+use flac, linux
+func main():
+    let info = concat("fLaC\0\0\0\x22\0\x10\0\x10", freeze(linux.bytes(6)),
+                      "\x0a\xc4\x40\xf0\0\0\0\x10", freeze(linux.bytes(16)))
+    let tags = concat("\x84\0\0\x32\x03\0\0\0ben\x03\0\0\0",
+                      "\x09\0\0\0tiTLe=One\x0a\0\0\0ArTist=A=B\x08\0\0\0AlBuM=LP")
+    let b = concat(info, "\x01\0\0\x02\0\0\x02\0\0\x04TEST\x03\0\0\0", tags)
+    let m = flac.inspect(b)
+    do print((m.ok, m.why, m.rate, m.channels, m.bits, m.frames, m.title, m.artist, m.album))
+    for i in 0 until count(b):
+        if flac.inspect(slice(b, 0, i)).ok: do stop("metadata cut short") end
+    end
+    do print((flac.decode(b).0, flac.inspect(concat(info, info, tags)).ok))
+    let bad = concat(info, "\x84\0\0\x08\xff\xff\xff\xff\0\0\0\0")
+    do print((flac.inspect(bad).ok, flac.inspect(concat(info, "\xff\0\0\0")).ok))
+end
+----
+stdout until ----
+(true, "", 44100, 1, 16, 16, "One", "A=B", "LP")
+(false, false)
+(false, false)
+----
+end
+case flac: independent, left-side, right-side and mid-side stereo with a negative odd difference
+libs linux text sha256 files sound flac
+source until ----
+use flac, linux, sound
+func main():
+    let info = concat("fLaC\x80\0\0\x22\0\x10\0\x10", freeze(linux.bytes(6)),
+                      "\x0a\xc4\x42\xf0\0\0\0\x10", freeze(linux.bytes(16)))
+    -- Each frame holds sixteen pairs (-3, 2). The side is -5 in 17 bits and the mid is -1.
+    for frame in ["\xff\xf8\x69\x18\x00\x0f\x92\x00\xff\xfd\x00\x00\x02\xa0\x0a",
+                  "\xff\xf8\x69\x88\x00\x0f\x3b\x00\xff\xfd\x00\xff\xfd\x80\xe3\x33",
+                  "\xff\xf8\x69\x98\x00\x0f\x99\x00\xff\xfd\x80\x00\x01\x00\x13\xfa",
+                  "\xff\xf8\x69\xa8\x00\x0f\x78\x00\xff\xff\x00\xff\xfd\x80\x7a\x5d"]:
+        let ok, c, m = flac.decode(concat(info, frame))
+        if not ok: do stop(m.why) end
+        for i in 0 until 16:
+            if sound.sample(c, i, 0) != -3 or sound.sample(c, i, 1) != 2: do stop("stereo") end
+        end
+        do print((c.channels, c.frames, m.ok))
+    end
+end
+----
+stdout until ----
+(2, 16, true)
+(2, 16, true)
+(2, 16, true)
+(2, 16, true)
+----
+end
+case flac: LPC, a wasted bit, two Rice2 partitions and both widths of escape code
+libs linux text sha256 files sound flac
+source until ----
+use flac, linux, sound
+func samples(info, frame):
+    let ok, c, m = flac.decode(concat(info, frame))
+    if not ok: do stop(m.why) end
+    let a = new_array(int)
+    for i in 0 until c.frames: do add(a, sound.sample(c, i, 0)) end
+    do print(a)
+end
+func main():
+    let info = concat("fLaC\x80\0\0\x22\0\x10\0\x10", freeze(linux.bytes(6)),
+                      "\x0a\xc4\x40\xf0\0\0\0\x10", freeze(linux.bytes(16)))
+    -- Start with -2, -1. Predict (4 * last - 2 * previous) / 2. Six Rice zeros,
+    -- then eight with an escape of width zero. Put one low zero bit back.
+    do samples(info, "\xff\xf8\x69\x08\x00\x0f\x30\x43\xff\xfe\xff\xfe\x61\x4e\x44\x1f\xfc\x00\xb0\x3a")
+    -- Fixed order zero, Rice escape with three signed bits per sample.
+    do samples(info, "\xff\xf8\x69\x08\x00\x0f\x30\x10\x03\xc7\x2e\xe0\xa7\x2e\xe0\xa6\x61\xa5")
+end
+----
+stdout until ----
+[-4, -2, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26]
+[-4, -3, -2, -1, 0, 1, 2, 3, -4, -3, -2, -1, 0, 1, 2, 3]
+----
+end
+case flac: variable blocks with unknown total, coded sample number, extended sizes and rates
+libs linux text sha256 files sound flac
+source until ----
+use flac, linux, sound
+func main():
+    let info = concat("fLaC\x80\0\0\x22\0\x10\0\x80", freeze(linux.bytes(6)),
+                      "\x0b\xb8\0\x70", freeze(linux.bytes(20)))
+    let first = "\xff\xf9\x6c\x02\x00\x7f\x30\xfa\x00\x80\x83\x95"
+    let last = "\xff\xf9\x7e\x02\xc2\x80\x00\x0f\x12\xc0\xd6\x00\x7f\xff\xf1"
+    let b = concat(info, first, last)
+    let ok, c, m = flac.decode(b)
+    do print((ok, c.rate, m.bits, flac.inspect(b).frames, m.frames, c.frames))
+    do print((sound.sample(c, 127, 0), sound.sample(c, 128, 0), sound.sample(c, 143, 0)))
+    do print(flac.decode(concat(info, last)).0)
+end
+----
+stdout until ----
+(true, 48000, 8, 0, 144, 144)
+(-32768, 32512, 32512)
+false
+----
+end
+case flac: refuse each short prefix, either bad CRC, bad residuals, bad LPC and extra bytes
+libs linux text sha256 files sound flac
+source until ----
+use flac, linux
+func refused(s):
+    let ok, c, m = flac.decode(s)
+    if ok or m.ok or m.why == "": do stop("expected a reason") end
+    if c.rate != 44100 or c.channels != 1 or c.frames != 0: do stop("expected silence") end
+end
+func main():
+    let info = concat("fLaC\x80\0\0\x22\0\x10\0\x10", freeze(linux.bytes(6)),
+                      "\x0a\xc4\x40\xf0\0\0\0\x10", freeze(linux.bytes(16)))
+    let frame = "\xff\xf8\x69\x08\x00\x0f\x30\x00\xff\xf9\xc6\x99"
+    let b = concat(info, frame)
+    do print(flac.decode(b).0)
+    for i in 0 until count(b): do refused(slice(b, 0, i)) end
+    -- The first has the right footer for the damaged header. The second changes just the footer.
+    do refused(concat(info, "\xff\xf8\x69\x08\x00\x0f\x31\x00\xff\xf9\x52\x9a"))
+    do refused(concat(info, "\xff\xf8\x69\x08\x00\x0f\x30\x00\xff\xf9\xc6\x98"))
+    -- Too many partitions, negative shift and order 32 with only 16 samples.
+    do refused(concat(info, "\xff\xf8\x69\x08\x00\x0f\x30\x10\x3c\x3f\xff\xc0\x23\x0f"))
+    do refused(concat(info, "\xff\xf8\x69\x08\x00\x0f\x30\x40\x00\x00\x0f\x80\x0f\xff\xe0\x1c\xa0"))
+    do refused(concat(info, "\xff\xf8\x69\x08\x00\x0f\x30\x7e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x90\x18"))
+    do refused(concat(b, frame))
+    do refused(concat(b, "\0"))
+    do refused(concat(slice(info, 0, 20), "\x44", slice(b, 21, count(b))))
+    do print("all refused")
+end
+----
+stdout until ----
+true
+all refused
+----
+end
+case flac: the stopping reader names the missing file
+libs linux text sha256 files sound flac
+source until ----
+use flac
+func main(): do flac.must_read("sound-missing.flac") end
+----
+stdout until ----
+----
+stderr until ----
+a.out: cannot read sound-missing.flac: there is no such file or folder
+----
+status 1
+end
+cases 58
