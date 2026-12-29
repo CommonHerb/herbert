@@ -38,8 +38,8 @@ with **Escape**, **Q** or the window's close button. It is 552 pixels tall plus 
   use and free, and `df /` shows the same percent. A disk with no room left for the owner, every free block kept back,
   shows 100 %.
 - **Temperatures**: one line at the bottom of the panel, for example `DRIVE 35 C  PROCESSOR 39 C`, in whole degrees
-  Celsius, to the nearest, a half rounding up. There is no degree sign: the letters Scope draws have none (see the
-  limits). The drive is the computer's NVMe drive, and its figure is the one the drive judges its own limits by (its
+  Celsius, to the nearest, a half rounding up. Scope writes plain ASCII `C` without a degree sign (see the limits).
+  The drive is the computer's NVMe drive, and its figure is the one the drive judges its own limits by (its
   "Composite" temperature). It is drawn
   - in **green** while it is more than 10 °C under the drive's own warning limit,
   - in **amber** from 10 °C under that limit up to it,
@@ -162,8 +162,8 @@ as before.
 - The whole processor only: no figure per processor, and nothing on swap or the network. One disk, the one holding
   `/`; another disk, or a part of this one mounted elsewhere, is not shown. One temperature each for the drive and the
   processor, and none for other parts (the graphics, the board).
-- No degree sign: Scope's letters (`lib/pixel_text.herb`) have none, and adding one would change what Notes draws for
-  that byte in its status line, so the line says `35 C`.
+- No degree sign: Scope keeps its temperature readings in plain ASCII (`35 C`), even though `lib/pixel_text.herb` now
+  draws `°`.
 - Only the first 64 hwmon devices are looked at, and only when Scope starts: a drive added later is not shown until
   Scope is started again. A reading is up to 31 bytes of plain decimal; anything else is `n/a`.
 - Reading the drive's temperature makes Linux ask the drive itself, which takes about 3 ms on the owner's computer.
