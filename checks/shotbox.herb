@@ -1,0 +1,366 @@
+-- Run the standalone Walker program without a display. Inspect its actual
+-- table, refusals, PNG pixels, PCM samples, manifest and offscreen desk.
+-- Exercise the same desk handlers from Walker, then drive the real window
+-- through Wireboard's private Xvfb/XTEST harness when a server can start.
+use canvas, child, files, folder, json, linux, png, program, sound, text, wav, wireboard, x11
+use count_exact_rgba, xh_now, xh_press, xh_sleep, xh_check_pid, xh_stop_pid from wireboard
+
+record Suite:
+    work_dir: string
+    app: string
+    xvfb_bin: string
+    runner: child.Child
+    passed: int
+end
+
+func absolute(path):
+    if text.begins(path, "/"): return path end
+    let buf = linux.bytes(4096)
+    let n = linux_syscall6(79, buffer_address(buf), buffer_length(buf), 0, 0, 0, 0)
+    if n <= 1: do linux.fail("cannot determine working directory") end
+    do shorten(buf, n - 1)
+    return concat(freeze(buf), "/", path)
+end
+
+func at(s, leaf): return concat(s.work_dir, "/", leaf) end
+
+func expect(s, ok, label):
+    if not ok:
+        do linux.fail(concat("FAIL  ", label, " (evidence in ", s.work_dir, ")"))
+    end
+    s.passed = s.passed + 1
+    do print("  PASS  ", label)
+end
+
+func argv(words):
+    let ptrs = child.new_arguments(count(words))
+    for i, arg in words: do child.put_argument(ptrs, i, linux.cstring(arg)) end
+    return ptrs
+end
+
+-- No inherited DISPLAY or current-directory dependence. All three
+-- filenames below are interpreted after the child's change of folder.
+func run(s, binary, args, status, diagnostic):
+    let words = [binary]
+    for arg in args: do add(words, arg) end
+    let ran = child.run(s.runner, linux.cstring(s.work_dir), linux.cstring(binary),
+        argv(words), s.runner.none, linux.cstring("stdout"), linux.cstring("stderr"), 60)
+    let err = ""
+    if files.there(at(s, "stderr")): err = files.read(at(s, "stderr")) end
+    let expected = err == ""
+    if diagnostic != "": expected = has(err, diagnostic) end
+    if ran != (0, status) or not expected:
+        do linux.fail(concat("unexpected result ", ran, " for ", words, ": ", err, " (evidence in ", s.work_dir, ")"))
+    end
+    return files.read(at(s, "stdout"))
+end
+
+func good(s, args): return run(s, s.app, args, 0, "") end
+func refuse(s, args, why): return run(s, s.app, args, 1, why) end
+
+func picture(s, leaf, w, h):
+    let c, why = png.read(at(s, leaf))
+    if why != "" or c.width != w or c.height != h:
+        do linux.fail(concat("expected ", w, "x", h, " PNG at ", at(s, leaf), " got ", c.width, "x", c.height, " ", why))
+    end
+    return c
+end
+
+func single(s):
+    let help = good(s, ["--help"])
+    do expect(s, has(help, "export-dir") and has(help, "preview") and has(help, "--guides"), "command help")
+    let table = good(s, ["list", "pack.json"])
+    let lines = text.split_lines(table)
+    let header = get(lines, 1, "")
+    let aligned = count(lines) == 7 and has(header, "SAFE-TITLE") and has(header, "DURATION")
+    for i in 2 until count(lines):
+        let row = get(lines, i)
+        aligned = aligned and find(row, "OK 10%") == find(header, "SAFE-TITLE")
+        let ends = find(header, "DURATION") + 7
+        aligned = aligned and get(row, ends, 0) == 's'
+    end
+    do expect(s, aligned and has(table, "01  harbor    lower-third") and has(table, "8s  pip")
+        and has(table, "Maya Chen") and has(table, "Harbor correspondent") and has(table, "60s  none"),
+        "list numbers five cues and aligns safe-title, duration and copy")
+    do good(s, ["render", "pack.json", "--cue", "harbor", "--png", "first take.png", "--wav", "first.wav"])
+    let pic = picture(s, "first take.png", 1280, 720)
+    let white = canvas.rgb(247, 250, 255)
+    let navy = canvas.rgb(13, 28, 58)
+    let mint = canvas.rgb(66, 230, 211)
+    do expect(s, canvas.at(pic, 1120, 540) == white and canvas.at(pic, 1120, 600) == navy
+        and canvas.at(pic, 134, 550) == mint and canvas.at(pic, 150, 465) == mint
+        and canvas.at(pic, 870, 92) == mint and canvas.at(pic, 1034, 92) == navy,
+        "1280x720 lower third has exact bar, pill, stripe and station colors")
+    do expect(s, count_exact_rgba(pic, 152, 512, 420, 56, navy) > 6000
+        and count_exact_rgba(pic, 152, 598, 976, 21, white) > 2000
+        and count_exact_rgba(pic, 1037, 100, 87, 21, canvas.rgb(255, 255, 255)) > 400,
+        "headline, subline and clock have foreground ink")
+    let raw = files.read(at(s, "first.wav"))
+    let ok, why, clip = wav.read(at(s, "first.wav"))
+    do expect(s, ok and why == "" and text.begins(raw, "RIFF") and slice(raw, 8, 16) == "WAVEfmt "
+        and get(raw, 34) == 16 and count(raw) == 44 + 2 * 8640
+        and clip.rate == 48000 and clip.channels == 1 and clip.frames == 8640,
+        "RIFF WAVE is 180 ms of 48 kHz mono PCM16")
+    do expect(s, sound.sample(clip, 0, 0) == 0 and sound.sample(clip, 750, 0) == -12000
+        and sound.sample(clip, 1050, 0) == 12000 and sound.sample(clip, 8639, 0) == 0
+        and sound.peak(clip) == 12000, "880 Hz pip has exact peaks and silent endpoints")
+    do good(s, ["render", "pack.json", "--cue", "02", "--size", "640x360", "--guides", "--theme", "dawn", "--png", "small.png"])
+    let small = picture(s, "small.png", 640, 360)
+    let guide = canvas.rgb(103, 255, 144)
+    do expect(s, canvas.at(small, 64, 36) == guide and canvas.at(small, 575, 323) == guide
+        and canvas.at(small, 20, 250) == canvas.rgb(201, 30, 56) and canvas.at(small, 435, 46) == canvas.rgb(255, 195, 89)
+        and canvas.at(pic, 128, 72) != guide, "one-based selection, dawn theme and scaled 10% guides")
+end
+
+func batch(s):
+    do good(s, ["export-dir", "pack.json", "show"])
+    let manifest = json.read(at(s, "show/manifest.json"))
+    let rows = json.items(manifest, "cues")
+    let names = rising(files.names(at(s, "show")))
+    do expect(s, join(names, " ") == "01-harbor.png 01-harbor.wav 02-bridge.png 02-bridge.wav 03-schools.png 04-forecast.png 04-forecast.wav 05-standby.png manifest.json"
+        and count(rows) == 5 and json.as_text(manifest, "station") == "BAY 7"
+        and json.as_text(manifest, "cues.1.wav") == "02-bridge.wav" and not json.there(manifest, "cues.2.wav")
+        and json.as_text(manifest, "cues.3.png") == "04-forecast.png" and json.whole(manifest, "cues.4.duration") == 60,
+        "manifest and numbered files include WAVs only for presets")
+    do expect(s, files.read(at(s, "show/01-harbor.png")) == files.read(at(s, "first take.png"))
+        and files.read(at(s, "show/01-harbor.wav")) == files.read(at(s, "first.wav")),
+        "batch and single outputs match byte for byte")
+    let banner = picture(s, "show/02-bridge.png", 1280, 720)
+    let ticker = picture(s, "show/03-schools.png", 1280, 720)
+    let slate = picture(s, "show/04-forecast.png", 1280, 720)
+    let hold = picture(s, "show/05-standby.png", 1280, 720)
+    do expect(s, canvas.at(banner, 30, 540) == canvas.rgb(201, 30, 56)
+        and canvas.at(ticker, 35, 602) == canvas.rgb(255, 200, 65)
+        and canvas.at(slate, 620, 188) == canvas.rgb(66, 230, 211)
+        and count_exact_rgba(hold, 152, 300, 976, 110, canvas.rgb(247, 250, 255)) > 12000,
+        "breaking, ticker and both full-screen slates decode with distinct layouts")
+    let alert = wav.must_read(at(s, "show/02-bridge.wav"))
+    let twice = wav.must_read(at(s, "show/04-forecast.wav"))
+    do expect(s, alert.frames == 15360 and twice.frames == 15360
+        and sound.sample(alert, 492, 0) == 12000 and sound.sample(alert, 6666, 0) == 0
+        and sound.sample(alert, 10020, 0) == 12000 and sound.sample(twice, 600, 0) == 12000
+        and sound.sample(twice, 10200, 0) == 12000, "alert and double presets have distinct samples around the gap")
+end
+
+func malformed(s):
+    let sample = files.read(at(s, "pack.json"))
+    let bad = at(s, "bad.json")
+    let render = ["render", "bad.json", "--cue", "1", "--png", "bad.png", "--wav", "bad.wav"]
+    do files.save(bad, "{")
+    do refuse(s, render, "bad.json")
+    for substitution in [
+        ("lower-third", "headline", "unknown kind"),
+        ("pip", "chord", "unknown tone"),
+        ("harbor", "../hidden", "lowercase slug"),
+        ("bridge", "harbor", "duplicate cue id"),
+        ("18:30", "24:00", "HH:MM"),
+        ("18:30", "10:60", "HH:MM"),
+        ("Maya Chen", "  ", "title"),
+        ("Maya Chen", "Maya\\nChen", "printable ASCII"),
+        ("\"duration\": 8", "\"duration\": 0", "duration"),
+        ("\"duration\": 8", "\"duration\": \"8\"", "duration"),
+        ("\"id\": \"harbor\"", "\"id\": \"one\", \"id\": \"two\"", "duplicate field")
+    ]:
+        do files.save(bad, text.replace(sample, substitution.0, substitution.1))
+        do refuse(s, render, substitution.2)
+    end
+    do files.save(bad, "{\"station\":\"TV\",\"clock\":\"08:30\",\"cues\":[]}")
+    do refuse(s, render, "1 to 99")
+    do expect(s, not files.there(at(s, "bad.png")) and not files.there(at(s, "bad.wav")),
+        "malformed JSON, fields, IDs, templates, tones, clock and durations fail before writes")
+
+    -- The last cue must be checked before the first file is created.
+    for change in [("Please stand by", 41, "title"), ("Live coverage will resume shortly", 55, "subtitle"),
+                   ("FIRST FORECAST", 19, "tag")]:
+        do files.save(bad, text.replace(sample, change.0, text.repeat("W", change.1)))
+        let out = refuse(s, ["list", "bad.json"], "safe-title")
+        do refuse(s, render, concat(change.2, " exceeds"))
+        do refuse(s, ["export-dir", "bad.json", "unsafe"], "safe-title")
+        do expect(s, has(out, "OVER") and not files.there(at(s, "unsafe")) and not files.there(at(s, "bad.png")),
+            concat("safe-title refuses oversized ", change.2, " in list, render and batch"))
+    end
+    let edge = text.replace(sample, "Maya Chen", text.repeat("W", 40))
+    do files.save(bad, text.replace(edge, "Harbor correspondent  /  Port Alder", text.repeat("W", 54)))
+    do good(s, ["render", "bad.json", "--cue", "1", "--png", "edge.png", "--guides"])
+    let c = picture(s, "edge.png", 1280, 720)
+    let white = canvas.rgb(247, 250, 255)
+    let navy = canvas.rgb(13, 28, 58)
+    do expect(s, canvas.at(c, 1107, 526) == navy and canvas.at(c, 1120, 598) == white
+        and count_exact_rgba(c, 1128, 500, 20, 80, navy) == 0
+        and count_exact_rgba(c, 1128, 580, 20, 56, white) == 0,
+        "last glyphs fit at the limit and leave the inner right margin clear")
+
+    do refuse(s, ["render", "pack.json", "--cue", "0", "--png", "bad.png"], "unknown cue")
+    do refuse(s, ["render", "pack.json", "--cue", "missing", "--png", "bad.png"], "unknown cue")
+    do refuse(s, ["render", "pack.json", "--cue", "1", "--png", "bad.png", "--size", "800x600"], "16:9")
+    do refuse(s, ["render", "pack.json", "--cue", "1", "--png", "bad.png", "--size", "1x2x3"], "--size")
+    do refuse(s, ["render", "pack.json", "--cue", "1", "--png", "bad.png", "--wav", "./bad.png"], "different paths")
+    do refuse(s, ["render", "pack.json", "--cue", "1", "--png", "pack.json"], "already exists")
+    do files.make_folder(at(s, "partial"))
+    do files.save(at(s, "partial/05-standby.png"), "keep")
+    do refuse(s, ["export-dir", "pack.json", "partial"], "already exists")
+    do expect(s, count(files.names(at(s, "partial"))) == 1 and files.read(at(s, "partial/05-standby.png")) == "keep"
+        and not files.there(at(s, "bad.png")) and files.read(at(s, "pack.json")) == sample,
+        "invalid selection, dimensions, aliased paths and late batch collisions preserve files")
+end
+
+func desk_proofs(s):
+    do refuse(s, ["preview", "pack.json"], "DISPLAY")
+    do refuse(s, ["pack.json"], "DISPLAY")
+    do good(s, ["preview", "pack.json", "--png", "desk.png"])
+    let desk = picture(s, "desk.png", 1120, 680)
+    do good(s, ["pack.json", "--cue", "2", "--png", "small-desk.png", "--size", "720x460", "--guides", "--theme", "dawn"])
+    let small = picture(s, "small-desk.png", 720, 460)
+    do expect(s, canvas.at(desk, 18, 100) == canvas.rgb(68, 228, 198)
+        and canvas.at(desk, 980, 450) == canvas.rgb(247, 250, 255)
+        and canvas.at(small, 18, 156) == canvas.rgb(68, 228, 198)
+        and canvas.at(small, 284, 130) == canvas.rgb(103, 255, 144)
+        and canvas.at(small, 250, 290) == canvas.rgb(201, 30, 56),
+        "default and 720x460 desk proofs show the scaled cue, selection and guides")
+
+    -- Walker resolves sibling modules. Stage them next to the test entry
+    -- point in our own folder, leaving the source checkout untouched.
+    for unit in ["shot_types.walk", "shot_render.walk", "shot_desk.walk"]:
+        do files.save(at(s, unit), files.read(concat("examples/shotbox/", unit)))
+    end
+    do files.save(at(s, "controls.walk"), files.read("checks/shotbox_controls.walk"))
+    do run(s, absolute("build/walker"), ["build", "controls.walk", "to", at(s, "controls")], 0, "")
+    let line = run(s, at(s, "controls"), new_array(string), 0, "")
+    let saved = picture(s, "shotbox-bridge.png", 1280, 720)
+    do expect(s, line == "desk controls OK\n" and canvas.at(saved, 35, 602) == canvas.rgb(255, 200, 65)
+        and canvas.at(saved, 870, 92) == canvas.rgb(255, 195, 89) and canvas.at(saved, 128, 72) != canvas.rgb(103, 255, 144)
+        and files.read(at(s, "shotbox-bridge.png")) == files.read(at(s, "shotbox-bridge-2.png")),
+        "Walker handlers navigate, scroll, switch templates and themes, save clean takes and quit")
+end
+
+-- A round trip to the X server is not a redraw barrier for another
+-- client. Wait for the expected pixel, with a deadline for each change.
+func shown(h, x, y, color):
+    let until = xh_now(h) + 5000
+    while xh_now(h) < until:
+        let ok, c = wireboard.xh_capture(h, x, y, 1, 1)
+        if ok and canvas.at(c, 0, 0) == color: return true end
+        do xh_sleep(h, 20)
+    end
+    return false
+end
+
+func drive(s, h):
+    let until = xh_now(h) + 5000
+    while h.app_win == 0 and xh_now(h) < until:
+        let w = wireboard.xh_find_mapped_window(h)
+        if w != 0 and wireboard.xh_focus(h, w): h.app_win = w
+        else: do xh_sleep(h, 20) end
+    end
+    if h.app_win == 0: return "no mapped window" end
+    let mark = canvas.rgb(68, 228, 198)
+    if wireboard.xh_geometry(h, h.app_win) != (true, 1120, 680) or not shown(h, 18, 100, mark):
+        return "initial window"
+    end
+    let ok, cap = wireboard.xh_capture(h, 0, 0, 1120, 680)
+    let proof = picture(s, "desk.png", 1120, 680)
+    if not ok or freeze(cap.pixels) != freeze(proof.pixels): return "X11 pixels differ from the proof" end
+    do xh_press(h, 65364, false)
+    if not shown(h, 18, 170, mark): return "Down" end
+    do xh_press(h, 65362, false)
+    if not shown(h, 18, 100, mark): return "Up" end
+    do xh_press(h, '4', false)
+    if not shown(h, 18, 310, mark): return "4" end
+    do wireboard.xh_resize(h, h.app_win, 720, 460)
+    if not shown(h, 18, 254, mark) or wireboard.xh_geometry(h, h.app_win) != (true, 720, 460):
+        return "resize"
+    end
+    do wireboard.xh_click(h, 60, 160)
+    if not shown(h, 18, 156, mark): return "cue click" end
+    do xh_press(h, 'g', false)
+    do xh_press(h, 't', false)
+    if not shown(h, 284, 130, canvas.rgb(103, 255, 144)) or not shown(h, 554, 138, canvas.rgb(255, 195, 89)):
+        return "guides or theme"
+    end
+    do xh_press(h, 'v', false)
+    if not shown(h, 250, 320, canvas.rgb(255, 200, 65)): return "template" end
+    do xh_press(h, 'p', false)
+    let file = at(s, "shotbox-bridge-3.png")
+    until = xh_now(h) + 5000
+    while not files.there(file) and xh_now(h) < until: do xh_sleep(h, 20) end
+    if not files.there(file) or files.read(file) != files.read(at(s, "shotbox-bridge.png")):
+        return "P export differs from the Walker control test"
+    end
+    do xh_press(h, 'q', false)
+    until = xh_now(h) + 5000
+    while xh_now(h) < until:
+        let result = xh_check_pid(h, h.app_pid)
+        if result.0 != 0:
+            h.app_pid = 0
+            if result == (1, 0): return "" end
+            return concat("exit ", result)
+        end
+        do xh_sleep(h, 20)
+    end
+    return "Q timeout"
+end
+
+func window(s):
+    if not files.there(s.xvfb_bin):
+        do print("  SKIP  X11 display unavailable (Xvfb missing)")
+        return
+    end
+    let h = wireboard.xh_new()
+    if not wireboard.xh_start_xvfb(s, h):
+        do xh_stop_pid(h, h.xvfb_pid, 15)
+        do print("  SKIP  X11 display unavailable (Xvfb could not start or bind a socket)")
+        return
+    end
+    do files.make_folder(at(s, "xhome"))
+    do wireboard.xh_connect(s, h)
+    h.xtest_op = wireboard.xh_extension(h, "XTEST")
+    let why = "XTEST unavailable"
+    if h.xtest_op != 0:
+        let args = argv([s.app, "preview", "pack.json"])
+        let env = argv([concat("DISPLAY=:", h.display_num), concat("HOME=", at(s, "xhome"))])
+        h.app_pid = wireboard.xh_spawn_in(h, s.work_dir, s.app, args, env, at(s, "preview.log"), 9, -1)
+        why = "cannot launch preview"
+        if h.app_pid > 1: why = drive(s, h) end
+        if h.app_pid > 1: do xh_stop_pid(h, h.app_pid, 9) end
+    end
+    do x11.close(h.c)
+    do xh_stop_pid(h, h.xvfb_pid, 15)
+    if why != "": do linux.fail(concat("X11 failed at ", why, " (evidence in ", s.work_dir, ")")) end
+    do expect(s, why == "", "Xvfb pixels, keys, resize, click, guides, theme, template, PNG and clean exit")
+end
+
+func main():
+    let opts = program.options([
+        "Check Shotbox from the checkout root",
+        "  --tmpdir DIR   place a private workspace under DIR",
+        "  --shotbox BIN  path to the standalone program (default ./build/shotbox)",
+        "  --xvfb BIN     Xvfb path (default /usr/bin/Xvfb)",
+        "  --no-display   run all offscreen checks and skip Xvfb",
+        "  --help         show this page"
+    ])
+    if count(opts.rest) != 0: do program.usage("[--tmpdir DIR] [--no-display]") end
+    let under = linux.env(linux.environment(), "TMPDIR")
+    if under == "": under = "/tmp" end
+    under = program.option(opts, "--tmpdir", under)
+    if under == "": do linux.fail("give a folder after --tmpdir") end
+    let error, dir, leaf, fd = folder.own(absolute(under), "herbert-shotbox")
+    if error != 0: do files.fail("make a private folder in", under, error) end
+    let app = absolute(program.option(opts, "--shotbox", "./build/shotbox"))
+    let server = absolute(program.option(opts, "--xvfb", "/usr/bin/Xvfb"))
+    let s = Suite(dir, app, server, child.new(), 0)
+    do print("=== Shotbox verification ===")
+    do files.save(at(s, "pack.json"), files.read("examples/shotbox/sample_pack.json"))
+    do single(s)
+    do batch(s)
+    do malformed(s)
+    do desk_proofs(s)
+    if program.given(opts, "--no-display"):
+        do print("  SKIP  X11 display disabled (--no-display)")
+    else:
+        do window(s)
+    end
+    let removed = folder.delete(fd, linux.cstring(leaf))
+    do linux.close(fd)
+    if removed != 0: do files.fail("remove test folder", dir, removed) end
+    do print("=== Shotbox: ", s.passed, " passed, 0 failed ===")
+end
