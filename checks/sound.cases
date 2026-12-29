@@ -1292,4 +1292,78 @@ a.out: cannot read sound-missing.flac: there is no such file or folder
 ----
 status 1
 end
-cases 60
+case flac: restore the side channel at full width before scaling to 16 bits
+libs linux text sha256 files sound flac
+source until ----
+use flac, linux, sound
+func rails(format, frame):
+    let info = concat("fLaC\x80\0\0\x22\0\x10\0\x10", freeze(linux.bytes(6)),
+                      "\x0a\xc4", format, "\0\0\0\x10", freeze(linux.bytes(16)))
+    let ok, c, m = flac.decode(concat(info, frame))
+    if not ok: do stop(m.why) end
+    do print((m.bits, sound.sample(c, 0, 0), sound.sample(c, 15, 1)))
+end
+func main():
+    -- Each mid is -1. Each side is the most negative sample minus the most positive.
+    do rails("\x42\xb0", "\xff\xf8\x69\xa4\x00\x0f\x82\x00\xff\xf0\x08\x00\x80\x5f\x05")
+    do rails("\x43\x30", "\xff\xf8\x69\xaa\x00\x0f\xae\x00\xff\xff\xf0\x08\x00\x00\x80\x0e\x29")
+    do rails("\x43\x70", "\xff\xf8\x69\xac\x00\x0f\xd3\x00\xff\xff\xff\x00\x80\x00\x00\x80\x66\x9c")
+    do rails("\x43\xf0", "\xff\xf8\x69\xae\x00\x0f\x05\x00\xff\xff\xff\xff\x00\x80\x00\x00\x00\x80\xb6\xe3")
+end
+----
+stdout until ----
+(12, -32768, 32752)
+(20, -32768, 32767)
+(24, -32768, 32767)
+(32, -32768, 32767)
+----
+end
+case flac: LPC order 32 with a 47-bit sum and a signed shift that must round down
+libs linux text sha256 files sound flac
+source until ----
+use flac, linux, sound
+func last(n, frame):
+    let info = concat("fLaC\x80\0\0\x22\0\x40\0\x40", freeze(linux.bytes(6)),
+                      "\x0a\xc4\x41\xf0\0\0\0", letter(n), freeze(linux.bytes(16)))
+    let ok, c, m = flac.decode(concat(info, frame))
+    if not ok: do stop(m.why) end
+    do print((m.bits, c.frames, sound.sample(c, n - 1, 0)))
+end
+func main():
+    -- Each warm-up is -2^31. All 32 coefficients are 1024 in 15 bits.
+    -- Shift the sum by 15 to give their mean. All residuals are zero.
+    let b = new_buffer()
+    do extend(b, "\xff\xf8\x69\x0e\x00\x3f\xdd\x7e")
+    for i in 0 until 32: do extend(b, "\x80\0\0\0") end
+    do extend(b, "\xe7\x84")
+    for i in 0 until 3: do extend(b, "\0\x08\0\x10\0\x20\0\x40\0\x80\x01\0\x02\0\x04") end
+    do extend(b, "\0\x08\0\x10\0\x20\0\x40\0\x80\x01\0\x02\0\0\x1f\xff\xff\xff\xe0\xc3\xd3")
+    do last(64, freeze(b))
+    -- Order one, warm-up -1, coefficient one. Halving -1 keeps it at -1.
+    do last(16, "\xff\xf8\x69\x0e\x00\x0f\x4d\x40\xff\xff\xff\xff\x10\xa0\x07\xff\xf0\x88\x16")
+end
+----
+stdout until ----
+(32, 64, -32768)
+(32, 16, -1)
+----
+end
+case flac: refuse inconsistent fixed block sizes and a vendor string outside UTF-8
+libs linux text sha256 files sound flac
+source until ----
+use flac, linux
+func main():
+    let info = concat("\0\x10\0\x20", freeze(linux.bytes(6)),
+                      "\x0a\xc4\x40\xf0\0\0\0\x10", freeze(linux.bytes(16)))
+    let fixed = "\xff\xf8\x69\x08\x00\x0f\x30\x00\xff\xf9\xc6\x99"
+    let vendor = "\x84\0\0\x09\x01\0\0\0\xff\0\0\0\0"
+    do print(flac.decode(concat("fLaC\x80\0\0\x22", info, fixed)).0)
+    do print(flac.inspect(concat("fLaC\0\0\0\x22", info, vendor)).ok)
+end
+----
+stdout until ----
+false
+false
+----
+end
+cases 63
