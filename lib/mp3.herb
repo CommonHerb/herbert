@@ -561,8 +561,21 @@ func parse_id3v2_body(tags, bytes, body_start, body_end, ver, flags):
                 ps = 0
                 pe = buffer_length(pbuf)
             end
-            if ver == 4 and ((flg1 & 1) != 0):
-                ps = ps + 4
+            if ver == 3:
+                -- ID3v2.3 §3.3.1: 0x80 compression, 0x40 encryption, 0x20 grouping identity (1 byte).
+                if (flg1 & 192) != 0:
+                    ps = pe
+                elif (flg1 & 32) != 0:
+                    ps = ps + 1
+                end
+            elif ver == 4:
+                -- ID3v2.4 §4.1.2: 0x40 grouping (1 byte), 0x08 compression, 0x04 encryption, 0x01 DLI (4 bytes).
+                if (flg1 & 12) != 0:
+                    ps = pe
+                else:
+                    if (flg1 & 64) != 0: ps = ps + 1 end
+                    if (flg1 & 1) != 0: ps = ps + 4 end
+                end
             end
             let val = decode_id3_text(pbuf, ps, pe)
             if val != "":
@@ -728,10 +741,16 @@ end
 
 func parse_xing_lame(bytes, frame_pos, hdr):
     let frame_end = frame_pos + hdr.frame_size
-    let xoff = frame_pos + 4 + hdr.crc_bytes + hdr.side_size
-    if xoff + 8 > frame_end: return (false, 0, 0) end
-    if not str_eq_at(bytes, xoff, "Xing") and not str_eq_at(bytes, xoff, "Info"):
-        return (false, 0, 0)
+    let xoff = frame_pos + 4 + hdr.side_size
+    if xoff + 8 > frame_end or (not str_eq_at(bytes, xoff, "Xing") and not str_eq_at(bytes, xoff, "Info")):
+        if hdr.crc_bytes > 0:
+            xoff = frame_pos + 4 + hdr.crc_bytes + hdr.side_size
+            if xoff + 8 > frame_end or (not str_eq_at(bytes, xoff, "Xing") and not str_eq_at(bytes, xoff, "Info")):
+                return (false, 0, 0)
+            end
+        else:
+            return (false, 0, 0)
+        end
     end
     let flags = str_be32(bytes, xoff + 4)
     let p = xoff + 8
@@ -816,9 +835,10 @@ func scan_stream(bytes):
     while pos + 4 <= stop:
         let h = parse_frame_header(bytes, pos, stop)
         if not h.ok or h.rate != rate or h.channels != channels or pos + h.frame_size > stop:
-            -- Try resyncing only if more bytes remain; stop on trailing truncated frame or junk.
+            -- Refuse a valid matching frame header whose payload is truncated before stop.
             if h.ok and h.rate == rate and h.channels == channels and pos + h.frame_size > stop:
-                break
+                bad.why = "MP3 stream is truncated"
+                return bad
             end
             let found = -1
             let s = pos + 1
@@ -847,6 +867,10 @@ func scan_stream(bytes):
             raw_pcm_frames = raw_pcm_frames + h.spf
         end
         pos = pos + h.frame_size
+    end
+    if pos + 2 <= stop and get(bytes, pos) == 255 and (get(bytes, pos + 1) & 224) == 224:
+        bad.why = "MP3 stream is truncated"
+        return bad
     end
     if audio_frames == 0:
         bad.why = "MP3 stream contains no audio frames"
@@ -1284,9 +1308,12 @@ func parse_side_info(dec, bytes, side_pos, hdr, grs):
                 end
                 if g.block_type == 0: return -1 end
                 do fill_granule_bands(dec, g, hdr)
-                let r0 = 7
-                if g.block_type == 2 and g.mixed_block_flag == 0: r0 = 8 end
-                g.region1_start = sum_bands(g.bands, r0 + 1)
+                let r0_bands = 8
+                if g.block_type == 2:
+                    if g.mixed_block_flag == 0: r0_bands = 9
+                    else: r0_bands = g.n_long_sfb end
+                end
+                g.region1_start = sum_bands(g.bands, r0_bands)
                 g.region2_start = 576
             else:
                 g.block_type = 0
@@ -2225,38 +2252,9 @@ func decode_frame(dec, bytes, frame_pos, hdr, grs, pcm, out_frame, kept_frames):
             let saved_end = dec.bit_end
             dec.bit_end = gr_end
             if g.part2_3_length == 0:
-                -- Reuse scfsi on granule 1 if flagged, otherwise zero scalefactors and spectrum.
-                let def_is = 64
-                if hdr.lsf == 1: def_is = 0 end
-                for i in 0 until 40:
-                    do set(g.scf, i, 0)
-                    do set(g.is_pos, i, def_is)
-                end
-                if hdr.lsf == 0 and gr == 1 and g.block_type != 2:
-                    let pbase = ch * 40
-                    let sbase = ch * 4
-                    for grp in 0 until 4:
-                        if get(dec.scfsi, sbase + grp) != 0:
-                            let b0 = 0
-                            let b1 = 6
-                            if grp == 1:
-                                b0 = 6
-                                b1 = 11
-                            elif grp == 2:
-                                b0 = 11
-                                b1 = 16
-                            elif grp == 3:
-                                b0 = 16
-                                b1 = 21
-                            end
-                            for i in b0 until b1:
-                                let v = get(dec.prev_scf, pbase + i)
-                                do set(g.scf, i, v)
-                                do set(g.is_pos, i, v)
-                            end
-                        end
-                    end
-                end
+                -- Decode scalefactors with a 0-bit window so implicit zero scalefactors,
+                -- MPEG-1 intensity positions, and prev_scf / scfsi state match explicit zeros.
+                do decode_scalefactors(dec, g, hdr, gr, ch)
                 g.rzero = 0
                 let xbase = ch * 576
                 for i in 0 until 576: do set(dec.xr, xbase + i, 0) end
