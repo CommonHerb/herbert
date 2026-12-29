@@ -14,7 +14,7 @@
 -- Lines wrap to the columns that fit the window. top is the start of the
 -- top screen row, and nothing scrolls sideways.
 -- detached is true while the wheel or scroll bar has moved the view away from the cursor;
--- the next key (other than a bare modifier), click or drag re-attaches it, and
+-- the next editing or movement key, text click or drag re-attaches it, and
 -- the view follows the cursor every frame as before. going is the Go to line
 -- field, with the number typed so far and its digit count. scan is the folder
 -- scan's storage, allocated here once; found is how many session folders sat
@@ -83,6 +83,7 @@ record NotesState:
     unicode_digits: int
     opening: bool
     path: buffer
+    field_marks: buffer
     path_count: int
     open_result: int
     anchor: int
@@ -402,6 +403,8 @@ func notes_find(t, s, backward, advance):
     s.anchor = -1
     if q.used == 0:
         q.at = -1
+        q.rank = 0
+        q.total = 0
         s.finding = true
         do notes_message(s, 15)
         return
@@ -765,7 +768,7 @@ func notes_add(win, f, t, untitled):
     let s = NotesState(f, t, session_recovery.new(notes_capacity), untitled, false,
                        0, false, false, 0, 0, true, false, 0, false,
                        false, notes_new_find(), false, false, 0, 0,
-                       false, linux.bytes(4096), 0, 0, -1, linux.bytes(65536),
+                       false, linux.bytes(4096), linux.bytes(4096), 0, 0, -1, linux.bytes(65536),
                        0, false, 0, 0, 0, false, false, 0, 0,
                        file_io.new_scan(), 0, false, 0, 0, 0, 0, NotesClicks(0, 0, 0, 0, 0, 0), bar)
     do add(win.tabs, s)
@@ -924,6 +927,7 @@ func notes_key(c, win, s, key, mods):
         if s.untitled:
             if not s.naming: do notes_open_start(s, true) end
         else:
+            do notes_attach(s)
             do notes_save(f, t, s)
         end
         return
@@ -970,11 +974,8 @@ func notes_key(c, win, s, key, mods):
     end
     if s.opening: do notes_open_key(win, s, key, mods) return end
     if control and (key == 102 or key == 70):
-        s.anchor = -1
-        s.finding = true
         s.search.used = 0
-        s.search.at = -1
-        do notes_message(s, 15)
+        do notes_find(t, s, false, false)
         return
     end
     if control and (key == 103 or key == 71):
@@ -1381,10 +1382,9 @@ func notes_bottom(t, s, top):
     return top
 end
 
--- A view scrolled away comes back at the next key that is not a bare
--- modifier, or the next press in the text (notes_pointer), before that input
--- is handled: whatever it does to the cursor, the next frame follows the
--- cursor again. A press lands on the row it was seen on, the view as drawn.
+-- Editing and movement keys bring the cursor back into view. Switching
+-- tabs leaves a scrolled view where it was. A press in the text lands on
+-- the row where it was seen (notes_pointer).
 func notes_attach(s):
     if not s.detached: return end
     s.detached = false
@@ -1515,51 +1515,44 @@ func notes_caret(c, t, s, p, cursor, row):
     end
 end
 
-func notes_draw_query(c, query, count, p, x, y):
-    while p < count:
-        let next = unicode_grapheme.next(query, count, p)
-        do unicode_display.draw_cluster(c, query, p, next, x, y, 1)
-        p = next
-        x = x + 6
+-- Mark a field once per draw. Repeated unicode_grapheme.next calls from
+-- the start would rescan a 4095-byte path for every displayed character.
+-- Editable fields keep their tail in view, labels keep their beginning.
+func notes_draw_field(c, s, bytes, n, cells, tail, x, y):
+    let marks = s.field_marks
+    if unicode_grapheme.mark(bytes, n, marks) != 0:
+        -- A command-line file name can contain arbitrary bytes.
+        do pixel_text.draw_buffer(c, bytes, 0, min(n, cells), x, y + 2, 1)
+        return x + 6 * min(n, cells)
     end
-end
-
--- Inspect the query before drawing the status line so its fallback label is
--- current in the same frame. Call only while the Find field is visible.
-func notes_query_missing(query, count, p):
-    while p < count:
-        let next = unicode_grapheme.next(query, count, p)
-        if not unicode_display.supported(query, p, next): return true end
-        p = next
+    let total = 0
+    for i in 0 until n: total = total + buffer_get(marks, i) end
+    let skip = 0
+    let dots = total > cells and not tail
+    if tail: skip = max(0, total - cells) end
+    if dots: cells = cells - 3 end
+    let p = 0
+    for i in 1 until n + 1:
+        if buffer_get(marks, i) == 0: continue end
+        if skip > 0:
+            skip = skip - 1
+        else:
+            if cells == 0: break end
+            if not unicode_display.supported(bytes, p, i): s.missing_glyphs = true end
+            do unicode_display.draw_cluster(c, bytes, p, i, x, y, 1)
+            x = x + 6
+            cells = cells - 1
+        end
+        p = i
     end
-    return false
-end
-
-func notes_graphemes(bytes, count, p, n):
-    while p < count:
-        p = unicode_grapheme.next(bytes, count, p)
-        n = n + 1
+    if dots:
+        do pixel_text.draw(c, "...", x, y + 2, 1)
+        x = x + 18
     end
-    return n
-end
-
-func notes_skip(bytes, count, p, n):
-    while n != 0 and p < count:
-        p = unicode_grapheme.next(bytes, count, p)
-        n = n - 1
-    end
-    return p
+    return x
 end
 
 func notes_max_path_cells(s): return max(20, floor((s.width - 120) / 6)) end
-
--- The Open field shows the end of the path as it is typed.
-func notes_path_start(s):
-    let cells = notes_max_path_cells(s)
-    let total = notes_graphemes(s.path, s.path_count, 0, 0)
-    if total <= cells: return 0 end
-    return notes_skip(s.path, s.path_count, 0, total - cells)
-end
 
 func notes_draw_hex(c, value, digits, x, y):
     while digits != 0:
@@ -1603,6 +1596,9 @@ func notes_draw_marks(c, t, s, p, row, a, b):
             if c1 > s.cols: c1 = s.cols end
             let width = 0
             if c1 > c0: width = (c1 - c0) * 12 end
+            -- A trailing blank can hang beyond a full row. Give it the
+            -- same visible stub as a newline, even when it alone matched.
+            if c0 == s.cols and to > from: width = 6 end
             if bound.1 and b > e and e < text_buffer.size(t): width = width + 6 end
             if width > 0: do x11.rect(c, 28 + c0 * 12, 100 + y * 20, width, 20) end
         end
@@ -1781,12 +1777,6 @@ func notes_status(c, f, t, s):
         if s.line_digits > 0: do pixel_text.draw_whole(c, s.line_value, 100, y3, 1) end
     elif s.opening and not s.confirming:
         do pixel_text.draw(c, "Backspace deletes | Ctrl+V pastes | Ctrl+Shift+U enters Unicode | Esc cancels", 28, y3, 1)
-    elif s.finding and not s.confirming:
-        do pixel_text.draw(c, "Find:", 28, y3, 1)
-        do notes_draw_query(c, s.search.query, s.search.used, 0, 70, y3 - 2)
-        if s.width - 330 >= 76 + s.search.used * 6:
-            do pixel_text.draw(c, "Enter next | Shift+Enter previous | Esc done", s.width - 330, y3, 1)
-        end
     elif message == 7 or message == 8:
         do pixel_text.draw(c, "Sibling file:", 28, y3, 1)
         let name = file_io.copy_name(f)
@@ -1804,7 +1794,7 @@ func notes_status(c, f, t, s):
         if readonly: tail = " | Esc returns | Ctrl+Shift+S saves a copy" end
         do pixel_text.draw(c, closehelp, 28, y3, 1)
         do pixel_text.draw(c, tail, 28 + 6 * count(closehelp), y3, 1)
-    else:
+    elif not s.finding:
         do notes_text_cut(c, "Ctrl+S save | Ctrl+O open | Ctrl+N new | Ctrl+Tab switch | Ctrl+W close | Ctrl+F find | Ctrl+G line | Ctrl+Z/Y undo, redo | Ctrl+Q quit", 28, y3, cells)
     end
 end
@@ -1869,20 +1859,9 @@ func notes_tab_at(win, x, y):
     return first + slot
 end
 
--- Command-line names can be arbitrary bytes. Valid display text is cut
--- only between graphemes. For other names keep the byte font's fallback.
-func notes_draw_name(c, name, cells, x, y):
+func notes_draw_name(c, s, name, cells, x, y):
     let n = linux.nul_end(name, 0, buffer_length(name))
-    if not notes_line_valid(name, 0, n):
-        do pixel_text.draw_buffer(c, name, 0, min(n, cells), x, y, 1)
-        return
-    end
-    let stop = notes_skip(name, n, 0, cells)
-    if stop < n:
-        stop = notes_skip(name, n, 0, cells - 3)
-        do pixel_text.draw(c, "...", x + 6 * (cells - 3), y, 1)
-    end
-    do notes_draw_query(c, name, stop, 0, x, y)
+    do notes_draw_field(c, s, name, n, cells, false, x, y)
 end
 
 func notes_draw_tabs(c, win, s):
@@ -1902,7 +1881,7 @@ func notes_draw_tabs(c, win, s):
             do x11.color(c, 15265527)
             do x11.rect(c, x, 45, width - 2, 3)
         end
-        do notes_draw_name(c, tab.doc.basename, floor((width - 30) / 6), x + 10, 28)
+        do notes_draw_name(c, s, tab.doc.basename, floor((width - 30) / 6), x + 10, 28)
         if tab.dirty:
             do x11.color(c, 16173151)
             do pixel_text.draw(c, "*", x + width - 16, 28, 1)
@@ -1938,20 +1917,19 @@ func notes_header(c, win, s):
         if s.naming: label = "Save as:" end
         do pixel_text.draw(c, label, 28, 72, 1)
         do x11.color(c, 15265527)
-        let p = notes_path_start(s)
-        do notes_draw_query(c, s.path, s.path_count, p, 86, 72)
-        do x11.rect(c, 86 + 6 * notes_graphemes(s.path, s.path_count, p, 0), 70, 1, 11)
+        let after = notes_draw_field(c, s, s.path, s.path_count, notes_max_path_cells(s), true, 86, 70)
+        do x11.rect(c, after, 70, 1, 11)
     elif s.untitled:
-        do notes_draw_name(c, s.doc.basename, 24, 28, 72)
+        do notes_draw_name(c, s, s.doc.basename, 24, 28, 70)
         do pixel_text.draw(c, "Folder:", 182, 72, 1)
         if buffer_get(s.doc.path, 0) == 0:
             do pixel_text.draw(c, "./", 236, 72, 1)
         else:
-            do notes_draw_name(c, s.doc.path, floor((s.width - 260) / 6), 236, 72)
+            do notes_draw_name(c, s, s.doc.path, floor((s.width - 260) / 6), 236, 70)
         end
     else:
         do pixel_text.draw(c, "File:", 28, 72, 1)
-        do notes_draw_name(c, s.doc.path, notes_max_path_cells(s), 70, 72)
+        do notes_draw_name(c, s, s.doc.path, notes_max_path_cells(s), 70, 70)
     end
 end
 
@@ -1963,6 +1941,7 @@ func notes_draw(c, win, blink):
     do notes_view(t, s)
     do x11.color(c, 1054759)
     do x11.rect(c, 0, 0, s.width, s.height)
+    s.missing_glyphs = false
     do notes_header(c, win, s)
     do x11.color(c, 8820395)
     let recoverylabel = "Recovery: created on first edit; copies are kept until you remove them."
@@ -1991,16 +1970,15 @@ func notes_draw(c, win, blink):
         do notes_draw_marks(c, t, s, first, 0, notes_from(t, s), notes_to(t, s))
     end
     do x11.color(c, 15265527)
-    s.missing_glyphs = false
     do notes_draw_rows(c, t, s, first, 0)
+    -- Draw the query before the Boxed indicator so it counts its glyphs.
     if s.finding and not s.unicode_input and not s.confirming:
-        if notes_query_missing(s.search.query, s.search.used, 0):
-            s.missing_glyphs = true
-        end
-    end
-    if s.opening and not s.unicode_input and not s.confirming:
-        if notes_query_missing(s.path, s.path_count, notes_path_start(s)):
-            s.missing_glyphs = true
+        let y = s.height - 20
+        do pixel_text.draw(c, "Find:", 28, y, 1)
+        let after = notes_draw_field(c, s, s.search.query, s.search.used, 64, true, 70, y - 2)
+        do x11.rect(c, after, y - 2, 1, 11)
+        if s.width - 330 >= after + 6:
+            do pixel_text.draw(c, "Enter next | Shift+Enter previous | Esc done", s.width - 330, y, 1)
         end
     end
     if blink: do notes_caret(c, t, s, first, text_buffer.cursor(t), 0) end
