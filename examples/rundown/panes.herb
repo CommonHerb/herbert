@@ -70,6 +70,7 @@ record Panes:
     clip: buffer
     drawing: bool
     resized: bool
+    cancelled: bool
     dirty: bool
     closing: bool
     now: int
@@ -146,7 +147,7 @@ func open(width, height, title, look, size, min_width, min_height):
     let line = linux.bytes(4096)
     let text = linux.bytes(4096)
     let menu = PanesMenu(0, new_array(string), 0, 0, 0, -1, false, false, -1, 0, 0)
-    let w = Panes(c, l, look, width, height, size, size, f, f, f, [PanesFont(size, false, f)], linux.bytes(16), line, text, linux.bytes(65536), false, false, true, false, 0, -1, -1, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", menu, x11.intern(c, "_NET_WM_NAME"))
+    let w = Panes(c, l, look, width, height, size, size, f, f, f, [PanesFont(size, false, f)], linux.bytes(16), line, text, linux.bytes(65536), false, false, false, true, false, 0, -1, -1, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", menu, x11.intern(c, "_NET_WM_NAME"))
     let class = x11.property(c, 67, 31, 8, 9 + count(title))
     do linux.put_text(c.requests, class, "herbert")
     do linux.put_text(c.requests, class + 8, title)
@@ -220,6 +221,7 @@ func next(w):
     end
     w.what = 0
     w.resized = false
+    w.cancelled = false
     w.key = 0
     w.mouse = 0
     w.seen = 0
@@ -234,11 +236,15 @@ func next(w):
             do x11.ack_expose(c)
             w.dirty = true
         end
+        if x11.unmapped(c):
+            do x11.ack_unmap(c)
+            do cancel(w)
+        end
         -- Rewrap, scroll and place even an open cell before a click already in the queue.
         if x11.resized(c): do resize(w) end
-        if not w.resized and x11.next_key(c, w.event):
+        if not w.resized and not w.cancelled and x11.next_key(c, w.event):
             if event(w): return end
-        elif not w.resized and x11.closed(c):
+        elif not w.resized and not w.cancelled and x11.closed(c):
             do x11.ack_close(c)
             w.closing = true
             return
@@ -269,8 +275,18 @@ func next(w):
     end
 end
 
--- X11 has already replaced the pixmap. Rebind the letters to it and forget every
--- press, repeat and menu tied to the old coordinates, keeping the keyboard focus.
+-- Forget every press, repeat and menu tied to a drag or old coordinates, keeping the keyboard focus.
+func cancel(w):
+    w.cancelled = true
+    w.dirty = true
+    w.held = 0
+    w.again = -1
+    w.clicks = 0
+    w.over = 0
+    w.menu.open = 0
+end
+
+-- X11 has already replaced the pixmap. Rebind the letters to it and cancel any active drag or menu.
 func resize(w):
     let c = w.c
     w.width = x11.width(c)
@@ -278,12 +294,7 @@ func resize(w):
     do x11.ack_resize(c)
     do letters.surface(w.l)
     w.resized = true
-    w.dirty = true
-    w.held = 0
-    w.again = -1
-    w.clicks = 0
-    w.over = 0
-    w.menu.open = 0
+    do cancel(w)
 end
 
 -- Take one entry from the window's queue. False when it is nothing for a page: a Shift key alone, say.
@@ -293,6 +304,11 @@ func event(w):
     w.mods = linux.u32(w.event, 4)
     w.time = linux.u32(w.event, 12)
     if symbol < 4294967041:
+        if symbol == 0 and w.mods == 65536:
+            w.mods = 0
+            do cancel(w)
+            return true
+        end
         if (symbol >= 65505 and symbol <= 65518) or symbol == 65027 or symbol == 65407 or symbol == 0: return false end
         w.what = 6
         w.key = keypad(w, symbol, code)
@@ -1280,17 +1296,20 @@ func grid_choose(g, row):
     g.follow = true
 end
 
+-- Cancel any in-progress row drag without losing the chosen row.
+func grid_cancel(g):
+    g.moving = false
+    g.from = -1
+    g.to = -1
+end
+
 -- The grid's frame and heading, and what was done to it in this pass: 0 nothing, 1 another cell was chosen, 2 the
 -- chosen one was opened (Enter or a double click), 3 row g.from was dragged to stand before row g.to. The program
 -- then draws the rows from g.top up to, not including, grid_end(g), each with row and a cell for
 -- each column, and calls grid_done. Keys with Ctrl or Alt are left to the program.
 func grid(w, id, g, rows, x, y, width, height):
-    if w.resized:
-        g.moving = false
-        g.from = -1
-        g.to = -1
-        if g.chosen >= g.top and g.chosen < g.top + g.seen: g.follow = true end
-    end
+    if w.cancelled: do grid_cancel(g) end
+    if w.resized and g.chosen >= g.top and g.chosen < g.top + g.seen: g.follow = true end
     let high = g.row
     if high == 0: high = w.body.height + 6 end
     let head = w.small.height + 8

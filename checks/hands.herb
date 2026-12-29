@@ -1628,6 +1628,15 @@ func hands_practice(h, program, limit):
     return ""
 end
 
+-- Find the first pixel of colour in a vertical strip (x, y..y+height-1), or -1.
+func hands_find_y(h, x, y, height, colour):
+    if hands_ink(h, x, y, 1, height, colour) <= 0: return -1 end
+    for i in 0 until height:
+        if (linux.u32(h.c.replies, 32 + i * 4) & 16777215) == colour: return y + i end
+    end
+    return -1
+end
+
 -- Find a line of amber script in the window. A smooth letter may
 -- have no solid pixel. Even at half ink its red exceeds its blue by 60.
 func hands_cue_y(h, x, y):
@@ -1708,11 +1717,110 @@ func hands_rundown_resize(h, program, limit):
     if not smaller or not sent: return "the display refused the queued resize and click" end
     why = hands_passage(h, file, concat(open, "notes: resized\n", script), limit)
     if why != "": return hands_at("typing in NOTES on the resized grid", why) end
+    -- Widen to 1400 by 900 so the reading-speed side panel appears inside the
+    -- 1280-wide display, then verify hit-testing on its + and Mark ready buttons.
+    if not hands_resize(h, 1400, 900): return "the display refused the widened 1400 by 900 rundown" end
+    if hands_wait_ink(h, 1063, 700, 1, 32, line, 32, limit) != 32: return "the side panel did not appear at 1400 by 900" end
+    let btn = 43 * 65536 + 49 * 256 + 59
+    let plus_y = hands_find_y(h, 1030, 620, 220, btn)
+    if plus_y < 0: return "could not find the + speed button at 1400 by 900" end
+    do hands_point(h, 1030, plus_y + 10)
+    do hands_button(h, 1, true)
+    do hands_button(h, 1, false)
+    do hands_press(h, 's', true)
+    why = hands_passage(h, file, "words a minute: 165\n", limit)
+    if why != "": return hands_at("clicking + speed at 1400 by 900", why) end
+    let time_y = hands_find_y(h, 800, plus_y + 20, 120, btn)
+    if time_y < 0: return "could not find Time my reading at 1400 by 900" end
+    let ready_y = hands_find_y(h, 800, time_y + 34, 80, btn)
+    if ready_y < 0: return "could not find Mark ready at 1400 by 900" end
+    do hands_point(h, 800, ready_y + 10)
+    do hands_button(h, 1, true)
+    do hands_button(h, 1, false)
+    do hands_press(h, 's', true)
+    why = hands_passage(h, file, concat(open, "ready: yes\nnotes: resized\n", script), limit)
+    if why != "": return hands_at("clicking Mark ready at 1400 by 900", why) end
     do hands_press(h, 'q', true)
     why = hands_expect_close(h, limit)
     if why != "": return hands_at("closing after resizing", why) end
     if hands_stat(h, spare).0: return "a clean close left a spare" end
     if hands_file(h, hands_earlier(h, "resized-show", "Six"), first) != 0: return "resizing lost the original show" end
+    return ""
+end
+
+-- Unmapping Rundown while a script edge-scroll drag or a grid row drag is held
+-- must cancel both cleanly so a lost button release neither keeps scrolling the
+-- script nor leaves a grid drag bar stuck after the window returns.
+func hands_rundown_unmap(h, program, limit):
+    do hands_dir(h, "unmap-show")
+    let lines = "L01\nL02\nL03\nL04\nL05\nL06\nL07\nL08\nL09\nL10\nL11\nL12\nL13\nL14\nL15\nL16\n"
+    let first = concat("show: Six\ndate: 2026-12-24\nstart: 6:00 PM\nend: 6:30 PM\n",
+        ">>> OPEN\nest: 0:20\nscript:\n", lines, "\n>>> MIDDLE\nest: 0:15\n>>> CLOSE\nest: 0:10\n")
+    let file = hands_put(h, "unmap-show/Six.txt", first, 384)
+    let spare = hands_keep(h, hands_path(h.work, "unmap-show/.Six.txt.unsaved"), false)
+    let why = hands_show(h, program, file, h.none, limit)
+    if why != "": return why end
+    let line = 46 * 65536 + 52 * 256 + 62
+    let accent = 92 * 65536 + 162 * 256 + 255
+    let chosen = 33 * 65536 + 66 * 256 + 110
+    if not hands_resize(h, 820, 500): return "the display refused 820 by 500" end
+    if hands_wait_ink(h, 811, 430, 1, 32, line, 32, limit) != 32: return "window did not draw at 820 by 500" end
+    do hands_point(h, 24, 392)
+    do hands_button(h, 1, true)
+    if hands_wait_ink(h, 8, 430, 1, 32, accent, 32, limit) != 32:
+        do hands_button(h, 1, false)
+        return "click missed the script at 820 by 500"
+    end
+    do hands_point(h, 24, 495)
+    let u = x11.request(h.c, 10, 0, 8)
+    do linux.put32(h.c.requests, u + 4, h.window)
+    if not hands_settled(h):
+        do hands_button(h, 1, false)
+        return "the display refused to unmap Rundown"
+    end
+    do hands_button(h, 1, false)
+    do hands_sleep(h, 450)
+    let m = x11.request(h.c, 8, 0, 8)
+    do linux.put32(h.c.requests, m + 4, h.window)
+    if not hands_settled(h) or not hands_focus(h, h.window): return "the display refused to remap Rundown" end
+    if hands_wait_ink(h, 811, 430, 1, 32, line, 32, limit) != 32: return "window did not redraw after remap" end
+    do hands_type(h, "!")
+    do hands_press(h, 's', true)
+    why = hands_passage(h, file, "!", limit)
+    if why != "": return hands_at("saving after unmap during script drag", why) end
+    let n = hands_slurp(file, h.got)
+    if n <= 0 or n >= h.cap: return "could not read saved show after unmap" end
+    if not has(text.of(h.got, 0, n), "L14\nL15\nL16\n"): return "unmap did not cancel script edge-scroll drag" end
+    do hands_press(h, 65307, false)
+    if hands_wait_ink(h, 795, 110, 1, 90, chosen, 1, limit) <= 0: return "could not find the chosen row after unmap" end
+    let r0 = hands_find_y(h, 795, 110, 90, chosen)
+    if r0 < 0: return "could not locate the chosen row after unmap" end
+    do hands_point(h, 120, r0 + 8)
+    do hands_button(h, 1, true)
+    do hands_point(h, 120, r0 + 55)
+    if hands_wait_ink(h, 15, r0 + 10, 10, 90, accent, 20, limit) < 20:
+        do hands_button(h, 1, false)
+        return "grid row drag bar did not appear"
+    end
+    let u2 = x11.request(h.c, 10, 0, 8)
+    do linux.put32(h.c.requests, u2 + 4, h.window)
+    if not hands_settled(h):
+        do hands_button(h, 1, false)
+        return "the display refused the second unmap"
+    end
+    do hands_button(h, 1, false)
+    do hands_sleep(h, 100)
+    let m2 = x11.request(h.c, 8, 0, 8)
+    do linux.put32(h.c.requests, m2 + 4, h.window)
+    if not hands_settled(h) or not hands_focus(h, h.window): return "the display refused the second remap" end
+    if hands_wait_ink(h, 811, 430, 1, 32, line, 32, limit) != 32: return "window did not redraw after second remap" end
+    if hands_ink(h, 15, r0 + 10, 10, 90, accent) != 0: return "unmap left grid row drag bar stuck" end
+    do hands_press(h, 's', true)
+    do hands_press(h, 'q', true)
+    why = hands_expect_close(h, limit)
+    if why != "": return hands_at("closing after unmap", why) end
+    if hands_stat(h, spare).0: return "a clean close left a spare" end
+    if hands_file(h, hands_earlier(h, "unmap-show", "Six"), first) != 0: return "unmap lost the original show" end
     return ""
 end
 
@@ -3618,6 +3726,7 @@ func main():
     do hands_tally(h, "Rundown --sheet", hands_sheet(h, rundown, 20000), "")
     do hands_tally(h, "Rundown on its first start and during edits", hands_practice(h, rundown, 20000), "")
     do hands_tally(h, "Rundown resizes, wraps, ends a drag and saves script and grid clicks", hands_rundown_resize(h, rundown, 20000), "")
+    do hands_tally(h, "Rundown ends script and grid drags cleanly on unmap", hands_rundown_unmap(h, rundown, 20000), "")
     do hands_tally(h, "Rundown shortcuts with a menu open", hands_shortcuts(h, rundown, 20000), "")
     do hands_tally(h, "Rundown killed with a read-only show and an unsaved script", hands_spare(h, rundown, 20000), "")
     do hands_tally(h, "nothing left behind", hands_left(h, h.failed == 0), "")
