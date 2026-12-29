@@ -1,0 +1,364 @@
+-- Notes without a display. Feed the actual X11 queue, drain the same batch
+-- as the editor, and inspect its drawing requests before presentation. The
+-- files live in a fresh folder inside Forge's own temporary workspace.
+use file_io, linux, notes, text_buffer, x11
+
+func expect(ok, why):
+    if not ok: do stop("FAIL Notes: ", why) end
+end
+
+func put(path, content, mode):
+    let fd = linux.open(linux.cstring(path), 193, 384)
+    do expect(fd >= 0, "cannot create fixture")
+    do expect(linux.write_all(fd, linux.cstring(content), 0, count(content)) == 0, "cannot write fixture")
+    do expect(linux_syscall6(91, fd, mode, 0, 0, 0, 0) == 0 and linux.close(fd) == 0, "cannot finish fixture")
+end
+
+func check_file(path, content):
+    let status, bytes, size = linux.read_file(path, count(content))
+    do expect(status == 0 and size == count(content) and freeze(bytes) == content, concat("unexpected bytes in ", path))
+end
+
+func journal(s):
+    do expect(notes.notes_recovery_current(s), "missing checkpoint")
+    let path = s.recovery.2
+    return linux.string_loop(path, 0, linux.nul_end(path, 0, buffer_length(path)), new_buffer())
+end
+
+func display():
+    let idle = x11.Clip(false, false, 0, 0, 0, 0, 0, 0, 0, 0, new_buffer(), 0, new_buffer(), 0, false, 0, false, 0, 0, 0, 0, 0, 0, new_buffer(), 0, 0, false)
+    let st = x11.State(-1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 0, 900, 600, 0, 8, 255, true, false, 0, false, true, 0, 0, 0, false, idle, true)
+    st.resizable = true
+    st.min_width = 600
+    st.min_height = 360
+    return x11.X11(st, linux.bytes(1048576), linux.bytes(32), new_buffer(), new_buffer(), linux.bytes(256), linux.bytes(1024), linux.bytes(1024), linux.bytes(4096))
+end
+
+func key(c, symbol, mods):
+    do linux.put32(c.keymap, 40, symbol)
+    do linux.put32(c.shifted, 40, symbol)
+    do x11.queue_key(c, 10, mods, 10)
+end
+
+func type(c, word):
+    for byte in word: do key(c, byte, 0) end
+end
+
+func click(c, x, y, time):
+    do x11.queue_pointer(c, 4, x, y, 0, time)
+    do x11.queue_pointer(c, 5, x, y, 0, time + 10)
+end
+
+func resize(c, width, height):
+    do buffer_set(c.replies, 0, 22)
+    do linux.put32(c.replies, 8, c.state.window)
+    do linux.put16(c.replies, 20, width)
+    do linux.put16(c.replies, 22, height)
+    do x11.dispatch(c)
+end
+
+func drain(c, win):
+    do notes.notes_sync_size(c, win)
+    do notes.notes_keys(c, win, linux.bytes(16))
+    if count(win.tabs) > 0:
+        c.state.batch = 0
+        do notes.notes_draw(c, win, true)
+        let s = notes.notes_current(win)
+        do expect(text_buffer.boundary(s.text, text_buffer.cursor(s.text)), "caret split a grapheme")
+        do expect(s.anchor == -1 or text_buffer.boundary(s.text, s.anchor), "selection split a grapheme")
+        do expect(text_buffer.wrap_start(s.text, s.top) == s.top, "view split a wrapped row")
+    end
+end
+
+-- Look at the rectangle coordinates and foreground color asked of X11.
+func rectangle(c, color, x, y, width, height):
+    let p = 0
+    let ink = 0
+    while p < c.state.batch:
+        let op = buffer_get(c.requests, p)
+        if op == 56: ink = linux.u32(c.requests, p + 12) end
+        if op == 70 and ink == color and linux.u16(c.requests, p + 12) == x and linux.u16(c.requests, p + 14) == y and linux.u16(c.requests, p + 16) == width and linux.u16(c.requests, p + 18) == height: return true end
+        p = p + 4 * linux.u16(c.requests, p + 2)
+    end
+    return false
+end
+
+func start(words):
+    let args = linux.cstring(words)
+    return notes.notes_start((args, buffer_length(args)))
+end
+
+func open_tab(c, name):
+    do key(c, 'o', 4)
+    do type(c, name)
+    do key(c, 65293, 0)
+end
+
+func tabs():
+    do put("a", "red red red\r\n", 416)
+    do put("b", "other\n", 384)
+    do put("bad", "\xff", 384)
+    let win = start("notes\0a\0b\0./a\0c")
+    let c = display()
+    do expect(count(win.tabs) == 3 and win.active == 0, "command line order or duplicate")
+    let a = get(win.tabs, 0)
+    let b = get(win.tabs, 1)
+    do key(c, 'f', 4)
+    do type(c, "red")
+    do key(c, 65472, 0)
+    do key(c, 65307, 0)
+    do drain(c, win)
+    do expect(not a.finding and a.search.rank == 2 and a.search.total == 3, "F3 count or Escape")
+    do expect(rectangle(c, 3033707, 76, 100, 36, 20), "Escape lost the highlighted second match")
+    do key(c, 65289, 4)
+    do key(c, 'B', 0)
+    do key(c, 65056, 5)
+    do key(c, 'X', 0)
+    do key(c, 's', 4)
+    do drain(c, win)
+    do check_file("a", "red X red\r\n")
+    do check_file("b", "other\n")
+    do expect(not a.dirty and b.dirty and a.doc.state.mode == 416, "independent dirty flags or permissions")
+    let first = journal(a)
+    let second = journal(b)
+    do expect(first != second, "shared journal")
+    do check_file(first, "red X red\r\n")
+    do check_file(second, "Bother\n")
+    do key(c, 'z', 4)
+    do open_tab(c, "b")
+    do key(c, 'z', 4)
+    do key(c, 's', 4)
+    do key(c, 65289, 5)
+    do key(c, 'y', 4)
+    do drain(c, win)
+    do expect(win.active == 0 and count(win.tabs) == 3 and a.dirty and not b.dirty, "reopen, previous or undo")
+    do check_file(first, "red X red\r\n")
+    do check_file(second, "other\n")
+    do open_tab(c, "bad")
+    do drain(c, win)
+    do expect(a.opening and a.message_id == 27 and win.active == 0 and count(win.tabs) == 3, "refused open changed tabs")
+    do key(c, 65307, 0)
+    do click(c, 700, 30, 100)
+    do key(c, 'C', 0)
+    do key(c, 'w', 4)
+    do click(c, 40, 30, 200)
+    do key(c, 65289, 4)
+    do key(c, 'y', 4)
+    do drain(c, win)
+    let third = notes.notes_current(win)
+    do expect(win.active == 2 and third.confirming and not win.quitting, "dirty close allowed a switch or Ctrl+Y")
+    let last = journal(third)
+    do check_file(last, "C")
+    do key(c, 65307, 0)
+    do key(c, 65289, 5)
+    do key(c, 'q', 4)
+    do drain(c, win)
+    do expect(win.active == 0 and a.confirming and win.quitting, "quit missed a background edit")
+    do key(c, 'y', 0)
+    do drain(c, win)
+    do expect(count(win.tabs) == 2 and third.confirming and win.active == 1, "Y discarded another dirty tab")
+    do key(c, 65307, 0)
+    do key(c, 'w', 4)
+    do key(c, 'y', 0)
+    do drain(c, win)
+    do expect(count(win.tabs) == 1 and not b.dirty, "Ctrl+W closed more than one tab")
+    do expect(linux.read_file("c", 4).0 == -2, "discard published a new file")
+    do check_file(last, "C")
+    do expect(a.doc.state.dirfd == -1 and a.recovery.0.state.dirfd == -1, "closed tab leaked descriptors")
+    do key(c, 'w', 4)
+    do drain(c, win)
+    do expect(count(win.tabs) == 0 and b.doc.state.dirfd == -1, "last close")
+end
+
+-- Selections include both edges of a grapheme, even when the first keys
+-- are only part of it. Test both forms of wrap and a repeat after an edit.
+func searching():
+    do put("search", "aaaa e\xcc\x81 e\xcc\x81 👩‍💻", 384)
+    let win = start("notes\0search")
+    let c = display()
+    let s = notes.notes_current(win)
+    do key(c, 65472, 0)
+    do type(c, "aa")
+    do key(c, 65472, 1)
+    do drain(c, win)
+    do expect(s.finding and s.search.rank == 3 and s.search.total == 3 and s.anchor == 4, "backward overlap wrap")
+    do key(c, 65293, 0)
+    do drain(c, win)
+    do expect(s.search.rank == 1 and text_buffer.cursor(s.text) == 0, "Enter wrap")
+    do key(c, 65307, 0)
+    do key(c, 65472, 0)
+    do drain(c, win)
+    do expect(not s.finding and s.search.rank == 2 and s.anchor == 3, "repeat outside Find")
+    do key(c, 'f', 4)
+    do key(c, 'e', 0)
+    do drain(c, win)
+    do expect(s.message_id == 13 and s.anchor == -1, "matched part of an accent")
+    do key(c, 16777216 + 769, 0)
+    do key(c, 65472, 1)
+    do drain(c, win)
+    do expect(s.search.rank == 2 and notes.notes_from(s.text, s) == 9 and notes.notes_to(s.text, s) == 12, "combining sequence")
+    do key(c, 65288, 0)
+    do key(c, 16777216 + 128105, 0)
+    do drain(c, win)
+    do expect(s.message_id == 13 and s.anchor == -1, "matched part of joined emoji")
+    do key(c, 16777216 + 8205, 0)
+    do key(c, 16777216 + 128187, 0)
+    do key(c, 65307, 0)
+    do drain(c, win)
+    do expect(notes.notes_from(s.text, s) == 13 and notes.notes_to(s.text, s) == 24, "joined emoji")
+    do expect(not s.dirty and not s.recovery_attempted and s.text.state.retained == 0, "Find made an edit")
+    do key(c, '!', 0)
+    do key(c, 65472, 0)
+    do drain(c, win)
+    do expect(s.message_id == 13 and s.anchor == -1, "stale match after replacement")
+    do key(c, 's', 4)
+    do key(c, 'q', 4)
+    do drain(c, win)
+    do check_file("search", "aaaa e\xcc\x81 e\xcc\x81 !")
+end
+
+func geometry():
+    let tail = new_buffer()
+    for i in 0 until 40: do append(tail, 10) end
+    for i in 0 until 44: do append(tail, 'a') end
+    do extend(tail, "XY")
+    for i in 0 until 44: do append(tail, 'b') end
+    let rest = freeze(tail)
+    do put("long", concat("abc", rest), 384)
+    let win = start("notes\0long")
+    let s = notes.notes_current(win)
+    let c = display()
+    do click(c, 40, 110, 100)
+    do click(c, 40, 110, 200)
+    do drain(c, win)
+    do expect(rectangle(c, 3033707, 28, 100, 36, 20), "double click")
+    do expect(rectangle(c, 8820395, 882, 100, 11, 210), "default thumb")
+    do open_tab(c, "b")
+    do drain(c, win)
+    do resize(c, 600, 360)
+    do key(c, 65289, 4)
+    do drain(c, win)
+    do expect(s.cols == 45 and s.rows == 9 and s.bar.total == 42, "inactive tab rewrap")
+    do expect(rectangle(c, 8820395, 582, 100, 11, 38), "minimum thumb")
+    do click(c, 587, 278, 500)
+    do key(c, 65289, 4)
+    do key(c, 65289, 4)
+    do drain(c, win)
+    do expect(s.detached and s.top == 36 and text_buffer.cursor(s.text) == 3, "lost scroll or selection on switch")
+    do expect(rectangle(c, 8820395, 582, 242, 11, 38), "thumb at bottom")
+    do x11.queue_pointer(c, 4, 587, 250, 0, 600)
+    do x11.queue_pointer(c, 6, 587, 100, 0, 650)
+    do x11.queue_pointer(c, 5, 587, 100, 0, 700)
+    do drain(c, win)
+    do expect(s.top == 0 and s.anchor == 0 and not s.bar.dragging, "dragging back lost the selection")
+    for i in 0 until 3: do click(c, 40, 110, 1000 + 100 * i) end
+    do drain(c, win)
+    do expect(notes.notes_from(s.text, s) == 0 and notes.notes_to(s.text, s) == 4, "triple click missed newline")
+    do key(c, 'f', 4)
+    do type(c, "XY")
+    do drain(c, win)
+    do expect(s.top == 36 and s.search.total == 1, "wrapped hit was not fully on screen")
+    do expect(rectangle(c, 3033707, 556, 240, 12, 20) and rectangle(c, 3033707, 28, 260, 12, 20), "wrapped highlight")
+    do x11.queue_wheel(c, true, 0, 1700)
+    do drain(c, win)
+    do expect(s.top == 33 and s.finding, "wheel during Find")
+    do click(c, 28, 110, 1800)
+    do drain(c, win)
+    do expect(not s.finding and text_buffer.cursor(s.text) == 33, "click did not return to editing")
+    do key(c, 'w', 4)
+    do key(c, 'q', 4)
+    do drain(c, win)
+end
+
+func scratch():
+    let win = start("notes")
+    let c = display()
+    let original = notes.notes_current(win)
+    do expect(file_io.bytes_same(original.doc.path, linux.cstring("notes.txt"), 10, 0), "no-argument document")
+    do open_tab(c, "new")
+    do key(c, 'n', 4)
+    do type(c, "draft")
+    do key(c, 's', 4)
+    do type(c, "b")
+    do key(c, 65293, 0)
+    do drain(c, win)
+    let s = notes.notes_current(win)
+    let kept = journal(s)
+    do expect(s.untitled and s.dirty and s.naming and s.message_id == 50, "scratch overwrote a file")
+    do check_file("b", "other\n")
+    do check_file(kept, "draft")
+    do key(c, 65288, 0)
+    do type(c, "new")
+    do key(c, 65293, 0)
+    do drain(c, win)
+    do expect(s.untitled and s.message_id == 50 and linux.read_file("new", 16).0 == -2, "scratch stole an open name")
+    do key(c, 65307, 0)
+    do key(c, 'w', 4)
+    do key(c, 's', 4)
+    do type(c, "named")
+    do key(c, 65293, 0)
+    do drain(c, win)
+    do expect(not s.untitled and not s.dirty and not s.confirming and not s.opening and journal(s) == kept, "naming from close prompt")
+    do check_file("named", "draft")
+    do key(c, 'z', 4)
+    do key(c, 's', 4)
+    do key(c, 'w', 4)
+    do key(c, 'w', 4)
+    c.state.closing = true
+    do key(c, 'Y', 0)
+    do drain(c, win)
+    do check_file("named", "draf")
+    do check_file(kept, "draf")
+    do expect(count(win.tabs) == 1 and original.confirming and not x11.closed(c), "queued Y confirmed a window close")
+    do check_file(journal(original), "Y")
+    do key(c, 'y', 0)
+    do drain(c, win)
+    do expect(count(win.tabs) == 0 and linux.read_file("notes.txt", 1).0 == -2, "discard saved the default file")
+end
+
+func permissions():
+    do put("locked", "unchanged", 292)
+    do put("changed", "before", 384)
+    let win = start("notes\0locked\0changed")
+    let c = display()
+    let locked = get(win.tabs, 0)
+    let changed = get(win.tabs, 1)
+    do key(c, 'L', 0)
+    do key(c, 65289, 4)
+    do key(c, 'C', 0)
+    do drain(c, win)
+    let outside = file_io.open("changed", 32)
+    do expect(file_io.save(outside, linux.cstring("after"), 5) == 0 and file_io.close(outside) == 0, "outside edit")
+    do open_tab(c, "locked")
+    do key(c, 'w', 4)
+    do key(c, 's', 4)
+    do drain(c, win)
+    do expect(locked.message_id == 45 and locked.confirming and locked.dirty, "read-only save lost its guard")
+    do key(c, 65307, 0)
+    do open_tab(c, "changed")
+    do key(c, 's', 4)
+    do drain(c, win)
+    do expect(count(win.tabs) == 2 and changed.message_id == 46 and changed.dirty, "reopen lost the original baseline")
+    do check_file("locked", "unchanged")
+    do check_file("changed", "after")
+    do check_file(journal(locked), "Lunchanged")
+    do check_file(journal(changed), "Cbefore")
+    do key(c, 'q', 4)
+    do key(c, 'y', 0)
+    do drain(c, win)
+    do expect(locked.confirming and count(win.tabs) == 1, "remaining dirty file was not shown")
+    do key(c, 'y', 0)
+    do drain(c, win)
+    do expect(count(win.tabs) == 0, "quit did not finish")
+end
+
+func main():
+    let folder = linux.cstring("notes-desk")
+    do expect(linux_syscall6(83, buffer_address(folder), 448, 0, 0, 0, 0) == 0 and linux_syscall6(80, buffer_address(folder), 0, 0, 0, 0, 0) == 0, "need a fresh folder")
+    do tabs()
+    do searching()
+    do geometry()
+    do scratch()
+    do permissions()
+    do print("Notes event queue passed")
+end
