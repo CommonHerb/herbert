@@ -545,3 +545,217 @@ func must_read(path):
     if not ok: do stop(m.why) end
     return c
 end
+
+-- Writing. A block of 4096 samples fits the streamable subset at both
+-- 44100 and 48000 Hz. Only the last block can be shorter.
+constant block_length = 4096
+
+record Writer:
+    bytes: buffer
+    hold: int
+    used: int
+end
+
+func put(w, value, width):
+    w.hold = (w.hold << width) | (value & ((1 << width) - 1))
+    w.used = w.used + width
+    while w.used >= 8:
+        w.used = w.used - 8
+        do append(w.bytes, (w.hold >> w.used) & 255)
+    end
+end
+
+func put_little(b, value):
+    let at = buffer_length(b)
+    do buffer_fill(b, 4, 0)
+    do linux.put32(b, at, value)
+end
+
+func put_info(w, c, title, artist, size):
+    let b = w.bytes
+    do extend(b, "fLaC")
+    if size == 0: do append(b, 128) else: do append(b, 0) end
+    do put(w, 34, 24)
+    do put(w, block_length, 16)
+    do put(w, block_length, 16)
+    do buffer_fill(b, 6, 0)     -- frame byte sizes unknown
+    do put(w, c.rate, 20)
+    do put(w, c.channels - 1, 3)
+    do put(w, 15, 5)
+    do put(w, c.frames, 36)
+    do buffer_fill(b, 16, 0)    -- no MD5 supplied (RFC 9639 section 8.2)
+    if size == 0: return end
+    do append(b, 132)
+    do put(w, size, 24)
+    do put_little(b, 7)
+    do extend(b, "Herbert")
+    if title != "" and artist != "": do put_little(b, 2) else: do put_little(b, 1) end
+    if title != "":
+        do put_little(b, 6 + count(title))
+        do extend(b, "TITLE=", title)
+    end
+    if artist != "":
+        do put_little(b, 7 + count(artist))
+        do extend(b, "ARTIST=", artist)
+    end
+end
+
+-- At most 2^26 samples, hence at most 16384 fixed blocks.
+func put_number(b, n):
+    if n < 128:
+        do append(b, n)
+    else:
+        if n < 2048:
+            do append(b, 192 + (n >> 6))
+        else:
+            do append(b, 224 + (n >> 12))
+            do append(b, 128 + ((n >> 6) & 63))
+        end
+        do append(b, 128 + (n & 63))
+    end
+end
+
+func folded(value):
+    if value < 0: return -2 * value - 1 end
+    return 2 * value
+end
+
+-- Each extra order of fixed prediction takes another difference. Work
+-- backwards so the previous value is still there when we need it.
+func difference(row, order):
+    let i = count(row) - 1
+    while i >= order:
+        do set(row, i, get(row, i) - get(row, i - 1))
+        i = i - 1
+    end
+end
+
+-- Choose a Rice parameter near the mean folded residual, then count
+-- the actual bits, including warm-ups and the 10 bits for one partition.
+-- Keep verbatim unless a predictor saves space.
+func choose(samples):
+    let n = count(samples)
+    let row = slice(samples, 0, n)
+    let best = n * 16
+    let order = -1
+    let parameter = 0
+    for d in 0 until min(n, 5):
+        if d > 0: do difference(row, d) end
+        let total = 0
+        for i in d until n: total = total + folded(get(row, i)) end
+        let k = 0
+        while k < 14 and ((n - d) << (k + 1)) <= total: k = k + 1 end
+        let cost = d * 16 + 10 + (n - d) * (k + 1)
+        for i in d until n: cost = cost + (folded(get(row, i)) >> k) end
+        if cost < best:
+            best = cost
+            order = d
+            parameter = k
+        end
+    end
+    return (order, parameter)
+end
+
+func put_channel(w, c, start, n, ch):
+    let samples = new_array(int)
+    let first = sound.sample(c, start, ch)
+    let same = true
+    for i in start until start + n:
+        let value = sound.sample(c, i, ch)
+        if value != first: same = false end
+        do add(samples, value)
+    end
+    if same:
+        do put(w, 0, 8)
+        do put(w, first, 16)
+        return
+    end
+    let order, k = choose(samples)
+    if order < 0:
+        do put(w, 2, 8)
+        for value in samples: do put(w, value, 16) end
+        return
+    end
+    do put(w, 16 + 2 * order, 8)
+    for i in 0 until order: do put(w, get(samples, i), 16) end
+    do put(w, k, 10)    -- method 0, partition order 0, four bits for k
+    for d in 1 until order + 1: do difference(samples, d) end
+    for i in order until n:
+        let u = folded(get(samples, i))
+        let zeros = u >> k
+        while zeros >= 32:
+            do put(w, 0, 32)
+            zeros = zeros - 32
+        end
+        do put(w, 0, zeros)
+        do put(w, 1, 1)
+        do put(w, u, k)
+    end
+end
+
+func put_frame(w, c, base, n, number, crc8, crc16):
+    let b = w.bytes
+    let start = buffer_length(b)
+    do extend(b, "\xff\xf8")
+    -- Use the STREAMINFO rate and independent 16-bit channels.
+    if n == block_length: do append(b, 192)
+    elif n <= 256: do append(b, 96)
+    else: do append(b, 112) end
+    do append(b, 16 * (c.channels - 1) + 8)
+    do put_number(b, number)
+    if n <= 256: do put(w, n - 1, 8)
+    elif n != block_length: do put(w, n - 1, 16) end
+    do append(b, checksum(crc8, 0, in_buffer, b, start, buffer_length(b)))
+    for ch in 0 until c.channels: do put_channel(w, c, base, n, ch) end
+    if w.used != 0: do put(w, 0, 8 - w.used) end
+    do put(w, checksum(crc16, 8, in_buffer, b, start, buffer_length(b)), 16)
+end
+
+func encoded(c, title, artist):
+    if c.channels < 1 or c.channels > 2: return ("use a mono or stereo clip", "") end
+    if c.rate < 1 or c.rate > 384000: return ("use a sample rate from 1 to 384000 Hz", "") end
+    if c.frames < 0 or c.frames > sound.most_samples or c.frames * c.channels > sound.most_samples:
+        return ("invalid FLAC clip length", "")
+    end
+    if buffer_length(c.pcm) != c.frames * c.channels * 2: return ("the clip has the wrong number of samples", "") end
+    let size = 0
+    if title != "" or artist != "":
+        size = 15
+        if title != "": size = size + 10 + count(title) end
+        if artist != "": size = size + 11 + count(artist) end
+        if size > 16777215: return ("the FLAC tags are too long", "") end
+        if not text.is_utf8(title) or not text.is_utf8(artist): return ("use UTF-8 for FLAC tags", "") end
+    end
+    let w = Writer(new_buffer(), 0, 0)
+    do put_info(w, c, title, artist, size)
+    let crc8 = crc_table(8, 7)
+    let crc16 = crc_table(16, 32773)
+    let base = 0
+    let number = 0
+    while base < c.frames:
+        let n = min(block_length, c.frames - base)
+        do put_frame(w, c, base, n, number, crc8, crc16)
+        base = base + n
+        number = number + 1
+    end
+    return ("", freeze(w.bytes))
+end
+
+func encode(clip, title, artist):
+    let why, bytes = encoded(clip, title, artist)
+    if why != "": do stop(why) end
+    return bytes
+end
+
+func try_save(path, clip, title, artist):
+    if false: do stderr_write(path) end
+    let why, bytes = encoded(clip, title, artist)
+    if why != "": return files.cannot("save", path, why) end
+    return files.try_save(path, bytes)
+end
+
+func save(path, clip, title, artist):
+    if false: do stderr_write(path) end
+    let why = try_save(path, clip, title, artist)
+    if why != "": do stop(why) end
+end
