@@ -1,0 +1,642 @@
+-- Sequential Huffman JPEG. A scan may carry one colour or several.
+-- Coefficients travel in zigzag order. The transforms work in rows and columns.
+use canvas, files, linux, text
+
+func zigzag():
+    return [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+            12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+            35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+            58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+end
+
+-- T.81 Annex K, tables K.3 to K.6, in DHT order. Also the defaults for
+-- Motion JPEG pictures sent without their tables.
+constant defaults = concat(
+    "\0\0\x01\x05\x01\x01\x01\x01\x01\x01\0\0\0\0\0\0\0",
+    "\0\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b",
+    "\x01\0\x03\x01\x01\x01\x01\x01\x01\x01\x01\x01\0\0\0\0\0",
+    "\0\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b",
+    "\x10\0\x02\x01\x03\x03\x02\x04\x03\x05\x05\x04\x04\0\0\x01\x7d",
+    "\x01\x02\x03\0\x04\x11\x05\x12\x21\x31\x41\x06\x13\x51\x61\x07",
+    "\x22\x71\x14\x32\x81\x91\xa1\x08\x23\x42\xb1\xc1\x15\x52\xd1\xf0",
+    "\x24\x33\x62\x72\x82\x09\x0a\x16\x17\x18\x19\x1a\x25\x26\x27\x28",
+    "\x29\x2a\x34\x35\x36\x37\x38\x39\x3a\x43\x44\x45\x46\x47\x48\x49",
+    "\x4a\x53\x54\x55\x56\x57\x58\x59\x5a\x63\x64\x65\x66\x67\x68\x69",
+    "\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x83\x84\x85\x86\x87\x88\x89",
+    "\x8a\x92\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7",
+    "\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5",
+    "\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe1\xe2",
+    "\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8",
+    "\xf9\xfa",
+    "\x11\0\x02\x01\x02\x04\x04\x03\x04\x07\x05\x04\x04\0\x01\x02\x77",
+    "\0\x01\x02\x03\x11\x04\x05\x21\x31\x06\x12\x41\x51\x07\x61\x71",
+    "\x13\x22\x32\x81\x08\x14\x42\x91\xa1\xb1\xc1\x09\x23\x33\x52\xf0",
+    "\x15\x62\x72\xd1\x0a\x16\x24\x34\xe1\x25\xf1\x17\x18\x19\x1a\x26",
+    "\x27\x28\x29\x2a\x35\x36\x37\x38\x39\x3a\x43\x44\x45\x46\x47\x48",
+    "\x49\x4a\x53\x54\x55\x56\x57\x58\x59\x5a\x63\x64\x65\x66\x67\x68",
+    "\x69\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x82\x83\x84\x85\x86\x87",
+    "\x88\x89\x8a\x92\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5",
+    "\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3",
+    "\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda",
+    "\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf2\xf3\xf4\xf5\xf6\xf7\xf8",
+    "\xf9\xfa")
+
+func numbers(n):
+    let a = new_array(int)
+    for i in 0 until n: do add(a, 0) end
+    return a
+end
+
+func word(s, at): return get(s, at) * 256 + get(s, at + 1) end
+
+record Codes:
+    quick: array(int)
+    limit: array(int)
+    base: array(int)
+    symbols: string
+    writing: array(int)
+end
+
+func empty_codes(): return Codes(new_array(int), [0], [0], "", new_array(int)) end
+
+-- One consecutive range per length. No code may be all ones, since ones
+-- fill out the last byte. Short codes are looked up nine bits at a time.
+func huffman(tables, s, writing):
+    let at = 0
+    if count(s) == 0: return "empty JPEG Huffman segment" end
+    while at < count(s):
+        if count(s) - at < 17: return "short JPEG Huffman table" end
+        let id = get(s, at)
+        if id > 19 or (id & 15) > 3: return "bad JPEG Huffman table number" end
+        let t = empty_codes()
+        if writing: t.writing = numbers(256) else: t.quick = numbers(512) end
+        let code = 0
+        let used = 0
+        for n in 1 until 17:
+            let many = get(s, at + n)
+            if code + many >= (1 << n): return "overfull JPEG Huffman table" end
+            if used + many > 256 or at + 17 + used + many > count(s): return "wrong JPEG Huffman symbol count" end
+            do add(t.limit, code + many)
+            do add(t.base, used - code)
+            for i in 0 until many:
+                let symbol = get(s, at + 17 + used)
+                if id < 4 and symbol > 15: return "bad JPEG DC length" end
+                if writing:
+                    do set(t.writing, symbol, (code << 5) | n)
+                elif n <= 9:
+                    let first = code << (9 - n)
+                    for j in first until first + (1 << (9 - n)): do set(t.quick, j, (symbol << 5) | n) end
+                end
+                used = used + 1
+                code = code + 1
+            end
+            code = code * 2
+        end
+        if used == 0: return "empty JPEG Huffman table" end
+        at = at + 17
+        t.symbols = slice(s, at, at + used)
+        at = at + used
+        do set(tables, (id & 3) + (id >> 4) * 4, t)
+    end
+    return ""
+end
+
+func code_slots():
+    let a = new_array(Codes)
+    for i in 0 until 8: do add(a, empty_codes()) end
+    return a
+end
+
+record Bits:
+    data: string
+    at: int
+    bits: int
+    left: int
+end
+
+-- Leave a marker's FF for the scan or restart reader. Only FF 00 is data.
+func refill(r):
+    let s = r.data
+    let at = r.at
+    let n = r.left
+    let bits = r.bits
+    while n < 32 and at < count(s):
+        let byte = get(s, at)
+        if byte == 255:
+            if at + 1 == count(s) or get(s, at + 1) != 0: break end
+            at = at + 1
+        end
+        bits = (bits << 8) | byte
+        at = at + 1
+        n = n + 8
+    end
+    r.bits = bits
+    r.at = at
+    r.left = n
+end
+
+func symbol(r, t):
+    if r.left < 16: do refill(r) end
+    let n = r.left
+    if n >= 9:
+        let hit = get(t.quick, (r.bits >> (n - 9)) & 511)
+        if hit != 0:
+            r.left = n - (hit & 31)
+            return hit >> 5
+        end
+    end
+    let start = 1
+    if n >= 9: start = 10 end
+    for size in start until min(16, n) + 1:
+        let code = (r.bits >> (n - size)) & ((1 << size) - 1)
+        if code < get(t.limit, size):
+            r.left = n - size
+            return get(t.symbols, code + get(t.base, size))
+        end
+    end
+    return -1
+end
+
+-- JPEG negative magnitudes are complemented, so a nonempty magnitude
+-- can never give zero. Reserve that answer for a short read.
+func magnitude(r, n):
+    if r.left < n: do refill(r) end
+    if r.left < n: return 0 end
+    r.left = r.left - n
+    let mask = (1 << n) - 1
+    let value = (r.bits >> r.left) & mask
+    if value < (1 << (n - 1)): return value - mask end
+    return value
+end
+
+-- Loeffler inverse transform, cosine factors scaled by 8192. The even
+-- half combines a four-point transform with a rotation of terms 2 and 6.
+func inverse(a, i, step):
+    let x0 = get(a, i)
+    let x1 = get(a, i + step)
+    let x2 = get(a, i + 2 * step)
+    let x3 = get(a, i + 3 * step)
+    let x4 = get(a, i + 4 * step)
+    let x5 = get(a, i + 5 * step)
+    let x6 = get(a, i + 6 * step)
+    let x7 = get(a, i + 7 * step)
+    if (x1 | x2 | x3 | x4 | x5 | x6 | x7) == 0:
+        let dc = x0 * 8192
+        return (dc, dc, dc, dc, dc, dc, dc, dc)
+    end
+    let turn = (x2 + x6) * 4433
+    let high = turn - x6 * 15137
+    let low = turn + x2 * 6270
+    let sum = (x0 + x4) * 8192
+    let diff = (x0 - x4) * 8192
+    let a0 = sum + low
+    let a1 = diff + high
+    let a2 = diff - high
+    let a3 = sum - low
+    let common = (x1 + x3 + x5 + x7) * 9633
+    let p = (x7 + x1) * -7373
+    let q = (x5 + x3) * -20995
+    let r = common - (x7 + x3) * 16069
+    let s = common - (x5 + x1) * 3196
+    let b0 = x1 * 12299 + p + s
+    let b1 = x3 * 25172 + q + r
+    let b2 = x5 * 16819 + q + s
+    let b3 = x7 * 2446 + p + r
+    return (a0 + b0, a1 + b1, a2 + b2, a3 + b3, a3 - b3, a2 - b2, a1 - b1, a0 - b0)
+end
+
+-- Keep two fractional bits between the passes. The final division also
+-- removes the factor of eight from the two transforms and centres the
+-- samples. Twelve-bit sequential pictures are rounded to eight bits here.
+func idct(block, work, dst, at, stride, scale):
+    for i in 0 until 8:
+        let v = inverse(block, i, 8)
+        do set(work, i, floor((v.0 + 1024) / 2048))
+        do set(work, i + 8, floor((v.1 + 1024) / 2048))
+        do set(work, i + 16, floor((v.2 + 1024) / 2048))
+        do set(work, i + 24, floor((v.3 + 1024) / 2048))
+        do set(work, i + 32, floor((v.4 + 1024) / 2048))
+        do set(work, i + 40, floor((v.5 + 1024) / 2048))
+        do set(work, i + 48, floor((v.6 + 1024) / 2048))
+        do set(work, i + 56, floor((v.7 + 1024) / 2048))
+    end
+    let unit = 262144 * scale
+    let bias = 131072 * scale
+    for row in 0 until 8:
+        let v = inverse(work, row * 8, 1)
+        do buffer_set(dst, at, canvas.channel(128 + floor((v.0 + bias) / unit)))
+        do buffer_set(dst, at + 1, canvas.channel(128 + floor((v.1 + bias) / unit)))
+        do buffer_set(dst, at + 2, canvas.channel(128 + floor((v.2 + bias) / unit)))
+        do buffer_set(dst, at + 3, canvas.channel(128 + floor((v.3 + bias) / unit)))
+        do buffer_set(dst, at + 4, canvas.channel(128 + floor((v.4 + bias) / unit)))
+        do buffer_set(dst, at + 5, canvas.channel(128 + floor((v.5 + bias) / unit)))
+        do buffer_set(dst, at + 6, canvas.channel(128 + floor((v.6 + bias) / unit)))
+        do buffer_set(dst, at + 7, canvas.channel(128 + floor((v.7 + bias) / unit)))
+        at = at + stride
+    end
+end
+
+record Plane:
+    id: int
+    h: int
+    v: int
+    table: int
+    width: int
+    height: int
+    stride: int
+    samples: buffer
+    seen: bool
+    dc: Codes
+    ac: Codes
+    quant: array(int)
+    previous: int
+end
+
+record Frame:
+    width: int
+    height: int
+    precision: int
+    across: int
+    down: int
+    planes: array(Plane)
+    tables: array(Codes)
+    quant: array(array(int))
+    have_codes: bool
+    interval: int
+    order: array(int)
+    block: array(int)
+    work: array(int)
+end
+
+func read_block(f, r, p, at):
+    let n = symbol(r, p.dc)
+    if n < 0 or n > f.precision + 3: return false end
+    if n != 0:
+        let change = magnitude(r, n)
+        if change == 0: return false end
+        p.previous = p.previous + change
+        if abs(p.previous) >= (1 << (f.precision + 3)): return false end
+    end
+    let a = f.block
+    let q = p.quant
+    do set(a, 0, p.previous * get(q, 0))
+    let k = 1
+    while k < 64:
+        let run = symbol(r, p.ac)
+        if run == 0: break end
+        if run < 0: return false end
+        let size = run & 15
+        if size == 0:
+            if run != 240 or k > 48: return false end
+            k = k + 16
+        else:
+            k = k + (run >> 4)
+            if k >= 64 or size > f.precision + 2: return false end
+            let value = magnitude(r, size)
+            if value == 0: return false end
+            do set(a, get(f.order, k), value * get(q, k))
+            k = k + 1
+        end
+    end
+    let scale = 1 << (f.precision - 8)
+    if k == 1:
+        let shade = canvas.channel(128 + floor((get(a, 0) + 4 * scale) / (8 * scale)))
+        for y in 0 until 8:
+            for x in 0 until 8: do buffer_set(p.samples, at + x, shade) end
+            at = at + p.stride
+        end
+    else:
+        do idct(a, f.work, p.samples, at, p.stride, scale)
+        -- Only the part reached by this block can hold nonzero AC values.
+        for i in 1 until k: do set(a, get(f.order, i), 0) end
+    end
+    return true
+end
+
+func dimensions(width, height):
+    return width > 0 and height > 0 and width <= 8192 and height <= 8192 and width * height <= 16777216
+end
+
+func quantizers(f, s):
+    let at = 0
+    if count(s) == 0: return "empty JPEG quantization segment" end
+    while at < count(s):
+        let id = get(s, at)
+        at = at + 1
+        let step = 1 + (id >> 4)
+        if step > 2 or (id & 15) > 3: return "bad JPEG quantization table number or precision" end
+        if count(s) - at < step * 64: return "short JPEG quantization table" end
+        let q = new_array(int)
+        for k in 0 until 64:
+            let value = get(s, at)
+            if step == 2: value = word(s, at) end
+            if value == 0: return "a JPEG quantizer cannot be zero" end
+            do add(q, value)
+            at = at + step
+        end
+        do set(f.quant, id & 15, q)
+    end
+    return ""
+end
+
+func ceiling(value, unit): return floor((value + unit - 1) / unit) end
+
+func frame_header(f, marker, s):
+    if f.width != 0: return "more than one JPEG frame header" end
+    if count(s) < 6: return "short JPEG frame header" end
+    f.precision = get(s, 0)
+    if f.precision != 8 and (marker != 193 or f.precision != 12): return "use 8-bit or extended 12-bit sequential JPEG" end
+    f.height = word(s, 1)
+    f.width = word(s, 3)
+    if not dimensions(f.width, f.height): return "JPEG dimensions must be 1 to 8192 with at most 16777216 pixels" end
+    let n = get(s, 5)
+    if n != 1 and n != 3: return "use a greyscale or YCbCr JPEG" end
+    if count(s) != 6 + 3 * n: return "wrong JPEG frame header length" end
+    let empty = empty_codes()
+    for i in 0 until n:
+        let at = 6 + i * 3
+        let id = get(s, at)
+        for old in f.planes:
+            if old.id == id: return "repeated JPEG component number" end
+        end
+        let h = get(s, at + 1) >> 4
+        let v = get(s, at + 1) & 15
+        let q = get(s, at + 2)
+        if h < 1 or h > 4 or v < 1 or v > 4 or q > 3: return "bad JPEG sampling factors or table number" end
+        if i == 0:
+            f.across = h
+            f.down = v
+        else:
+            if (h != f.across and 2 * h != f.across) or (v != f.down and 2 * v != f.down):
+                return "use JPEG chroma at full or half width and height"
+            end
+        end
+        let w = ceiling(f.width * h, f.across)
+        let rows = ceiling(f.height * v, f.down)
+        let stride = ceiling(f.width, 8 * f.across) * h * 8
+        do add(f.planes, Plane(id, h, v, q, w, rows, stride, new_buffer(), false, empty, empty, new_array(int), 0))
+    end
+    return ""
+end
+
+func marker_at(r):
+    let s = r.data
+    if r.at >= count(s) or get(s, r.at) != 255: return -1 end
+    while r.at < count(s) and get(s, r.at) == 255: r.at = r.at + 1 end
+    if r.at == count(s): return -1 end
+    r.at = r.at + 1
+    return get(s, r.at - 1)
+end
+
+func scan(f, r, s):
+    if f.width == 0 or count(s) < 6: return "missing JPEG frame or short scan header" end
+    let n = get(s, 0)
+    if n == 0 or n > count(f.planes) or count(s) != 4 + 2 * n: return "wrong JPEG scan length" end
+    if not text.ends(s, "\0\x3f\0"): return "use sequential JPEG scans" end
+    if not f.have_codes:
+        let why = huffman(f.tables, defaults, false)
+        if why != "": return why end
+        f.have_codes = true
+    end
+    let parts = new_array(Plane)
+    let blocks = 0
+    let cols = ceiling(f.width, 8 * f.across)
+    let rows = ceiling(f.height, 8 * f.down)
+    for i in 0 until n:
+        let id = get(s, 1 + i * 2)
+        let selectors = get(s, 2 + i * 2)
+        if (selectors & 204) != 0: return "bad JPEG scan table number" end
+        for p in f.planes:
+            if p.id != id: continue end
+            if p.seen: return "a sequential JPEG component is repeated" end
+            p.seen = true
+            p.dc = get(f.tables, selectors >> 4)
+            p.ac = get(f.tables, 4 + (selectors & 3))
+            p.quant = get(f.quant, p.table)
+            if count(p.quant) == 0 or p.dc.symbols == "" or p.ac.symbols == "": return "missing JPEG coding table" end
+            if n == 1:
+                -- A non-interleaved scan has one block per MCU, even if
+                -- that component occupies several in an interleaved scan.
+                cols = ceiling(p.width, 8)
+                rows = ceiling(p.height, 8)
+                p.h = 1
+                p.v = 1
+            end
+            blocks = blocks + p.h * p.v
+            do add(parts, p)
+        end
+        if count(parts) != i + 1: return "unknown JPEG scan component" end
+    end
+    if blocks > 10: return "too many blocks per JPEG coding unit" end
+    if cols * rows * blocks > (count(r.data) - r.at) * 4: return "cut short JPEG scan" end
+    for p in parts: do buffer_fill(p.samples, p.stride * rows * p.v * 8, 0) end
+    let next = f.interval
+    let rst = 0
+    for y in 0 until rows:
+        for x in 0 until cols:
+            if f.interval != 0 and next == 0:
+                if r.left > 7 or marker_at(r) != 208 + rst: return "missing or out of order JPEG restart" end
+                rst = (rst + 1) & 7
+                next = f.interval
+                r.left = 0
+                for p in parts: p.previous = 0 end
+            end
+            for p in parts:
+                for dy in 0 until p.v:
+                    let at = ((y * p.v + dy) * p.stride + x * p.h) * 8
+                    for dx in 0 until p.h:
+                        if not read_block(f, r, p, at + dx * 8): return "invalid or incomplete JPEG block" end
+                    end
+                end
+            end
+            next = next - 1
+        end
+    end
+    if r.left > 7: return "extra bytes after JPEG scan" end
+    r.left = 0
+    return ""
+end
+
+-- Interpolate between centred chroma samples with weights 3:1. Keep
+-- the vertical sums unrounded until after the horizontal pass. Repeat
+-- the true edge sample, never the padding of the last block.
+func chroma_row(p, y, width, height, out):
+    let src = p.samples
+    let row = y
+    let near = y
+    let vertical = p.height < height
+    if vertical:
+        row = y >> 1
+        near = max(0, min(p.height - 1, row + (y & 1) * 2 - 1))
+    end
+    let at = row * p.stride
+    let other = near * p.stride
+    if p.width == width:
+        if not vertical:
+            do buffer_copy(out, 0, src, at, width)
+        else:
+            for x in 0 until width:
+                do buffer_set(out, x, (3 * buffer_get(src, at + x) + buffer_get(src, other + x) + 1 + (y & 1)) >> 2)
+            end
+        end
+        return
+    end
+    if p.width <= 2:
+        for x in 0 until width: do buffer_set(out, x, buffer_get(src, at + (x >> 1))) end
+        return
+    end
+    let current = 3 * buffer_get(src, at) + buffer_get(src, other)
+    let before = current
+    let bias = 8
+    if not vertical: bias = 4 end
+    for x in 0 until p.width:
+        let after = current
+        if x + 1 < p.width: after = 3 * buffer_get(src, at + x + 1) + buffer_get(src, other + x + 1) end
+        do buffer_set(out, 2 * x, (3 * current + before + bias) >> 4)
+        if 2 * x + 1 < width: do buffer_set(out, 2 * x + 1, (3 * current + after + 15 - bias) >> 4) end
+        before = current
+        current = after
+    end
+end
+
+func paint(f, dst):
+    let y_plane = get(f.planes, 0)
+    let pixels = dst.pixels
+    let cb = linux.bytes(f.width)
+    let cr = linux.bytes(f.width)
+    let grey = count(f.planes) == 1
+    let i = 0
+    for y in 0 until f.height:
+        if not grey:
+            do chroma_row(get(f.planes, 1), y, f.width, f.height, cb)
+            do chroma_row(get(f.planes, 2), y, f.width, f.height, cr)
+        end
+        let row = y * y_plane.stride
+        for x in 0 until f.width:
+            let luma = buffer_get(y_plane.samples, row + x)
+            if grey:
+                do buffer_set(pixels, i, luma)
+                do buffer_set(pixels, i + 1, luma)
+                do buffer_set(pixels, i + 2, luma)
+            else:
+                let u = buffer_get(cb, x) - 128
+                let v = buffer_get(cr, x) - 128
+                do buffer_set(pixels, i, canvas.channel(luma + floor((91881 * v + 32768) / 65536)))
+                do buffer_set(pixels, i + 1, canvas.channel(luma + floor((32768 - 22554 * u - 46802 * v) / 65536)))
+                do buffer_set(pixels, i + 2, canvas.channel(luma + floor((116130 * u + 32768) / 65536)))
+            end
+            do buffer_set(pixels, i + 3, 255)
+            i = i + 4
+        end
+    end
+end
+
+-- A caller with a canvas (AVI playback) needs no second RGBA picture.
+-- Only write it once the entire JPEG has been checked, through EOI.
+func decode_into(bytes, dst):
+    if not text.begins(bytes, "\xff\xd8"): return "expected a JPEG start marker" end
+    let r = Bits(bytes, 2, 0, 0)
+    let q = new_array(array(int))
+    for i in 0 until 4: do add(q, new_array(int)) end
+    let f = Frame(0, 0, 0, 0, 0, new_array(Plane), code_slots(), q, false, 0, zigzag(), numbers(64), numbers(64))
+    let adobe = -1
+    while true:
+        let marker = marker_at(r)
+        if marker == 217:
+            if f.width == 0: return "no JPEG frame" end
+            for p in f.planes:
+                if not p.seen: return "missing JPEG scan" end
+            end
+            if count(f.planes) == 3 and adobe != -1 and adobe != 1: return "use YCbCr colour in this JPEG" end
+            if dst.width == 0:
+                dst.width = f.width
+                dst.height = f.height
+                dst.pixels = linux.bytes(f.width * f.height * 4)
+            end
+            do paint(f, dst)
+            return ""
+        end
+        if marker <= 0 or r.at + 2 > count(bytes): return "missing or incomplete JPEG marker" end
+        let length = word(bytes, r.at)
+        if length < 2 or r.at + length > count(bytes): return "wrong JPEG segment length" end
+        let s = slice(bytes, r.at + 2, r.at + length)
+        r.at = r.at + length
+        let why = ""
+        if marker == 192 or marker == 193:
+            why = frame_header(f, marker, s)
+            if why == "" and dst.width != 0:
+                if dst.width != f.width or dst.height != f.height or buffer_length(dst.pixels) < f.width * f.height * 4:
+                    return "JPEG dimensions do not match the destination"
+                end
+            end
+        elif marker == 194:
+            return "save the progressive JPEG as sequential JPEG"
+        elif marker == 196:
+            why = huffman(f.tables, s, false)
+            f.have_codes = true
+        elif marker == 219:
+            why = quantizers(f, s)
+        elif marker == 221:
+            if count(s) != 2: return "wrong JPEG restart interval length" end
+            f.interval = word(s, 0)
+        elif marker == 218:
+            why = scan(f, r, s)
+        elif marker == 238 and count(s) >= 12 and text.begins(s, "Adobe"):
+            adobe = get(s, 11)
+        elif (marker < 224 or marker > 239) and marker != 254:
+            return "use sequential Huffman JPEG without arithmetic coding"
+        end
+        if why != "": return why end
+    end
+end
+
+func failure(why): return (false, canvas.new(1, 1, 0), why) end
+
+func decode(bytes):
+    let pic = canvas.Canvas(0, 0, new_buffer())
+    let why = decode_into(bytes, pic)
+    if why != "": return failure(why) end
+    return (true, pic, "")
+end
+
+-- Shared by JPEG and AVI. Open without waiting on pipes, check the open
+-- file itself, and leave a spare byte to detect growth during the read.
+func take(fd, limit):
+    let facts = linux.bytes(144)
+    let status = linux.fstat(fd, facts)
+    if status != 0: return ("", files.reason(status)) end
+    if files.facts_kind(facts) != linux.s_ifreg(): return ("", "it is not a regular file") end
+    let size = files.size(facts)
+    if size < 0 or size > limit: return ("", "the file is too large") end
+    let b = linux.bytes(size + 1)
+    let error, used = linux.read_file_loop(fd, b, 0, size)
+    if error != 0: return ("", files.reason(error)) end
+    do shorten(b, used)
+    return (freeze(b), "")
+end
+
+func file_bytes(path, limit):
+    let trouble = files.unfit("read", path)
+    if trouble != "": return ("", trouble) end
+    let fd = linux.open(linux.cstring(path), linux.o_cloexec() + linux.o_nonblock(), 0)
+    if linux.is_error(fd): return ("", files.cannot("read", path, files.reason(fd))) end
+    let data, why = take(fd, limit)
+    let closed = linux.close(fd)
+    if why != "": return ("", files.cannot("read", path, why)) end
+    if closed != 0: return ("", files.cannot("read", path, files.reason(closed))) end
+    return (data, "")
+end
+
+func read(path):
+    let data, why = file_bytes(path, 268435456)
+    if why != "": return failure(why) end
+    let ok, pic, damage = decode(data)
+    if not ok: return (false, pic, files.cannot("read", path, damage)) end
+    return (true, pic, "")
+end
+
+func must_read(path):
+    let ok, pic, why = read(path)
+    if not ok: do linux.fail(why) end
+    return pic
+end
