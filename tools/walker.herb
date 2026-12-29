@@ -214,6 +214,7 @@ record CheckState:
     func_mutated_fields: map(string, array(string))
     heap_fields: map(string, array(string))
     heap_children: map(string, array(string))
+    heap_edges: array(int)
     origin_type: map(string, string)
     prov_call_site: string
     prov_active: array(string)
@@ -2374,6 +2375,14 @@ func union_provs_changed(dst, src):
     return chg
 end
 
+func heap_edge_count(cs):
+    return get(cs.heap_edges, 0)
+end
+
+func bump_heap_edges(cs):
+    do set(cs.heap_edges, 0, get(cs.heap_edges, 0) + 1)
+end
+
 func note_heap_child(cs, origin, val_provs):
     if origin == "" or count(val_provs) == 0:
         return false
@@ -2381,7 +2390,11 @@ func note_heap_child(cs, origin, val_provs):
     if not has(cs.heap_children, origin):
         do set(cs.heap_children, origin, new_array(string))
     end
-    return union_provs_changed(get(cs.heap_children, origin), val_provs)
+    let chg = union_provs_changed(get(cs.heap_children, origin), val_provs)
+    if chg:
+        do bump_heap_edges(cs)
+    end
+    return chg
 end
 
 func note_heap_field(cs, origin, fname, val_provs):
@@ -2393,6 +2406,9 @@ func note_heap_field(cs, origin, fname, val_provs):
         do set(cs.heap_fields, fkey, new_array(string))
     end
     let c1 = union_provs_changed(get(cs.heap_fields, fkey), val_provs)
+    if c1:
+        do bump_heap_edges(cs)
+    end
     let c2 = note_heap_child(cs, origin, val_provs)
     return c1 or c2
 end
@@ -2585,6 +2601,9 @@ func collect_stmt_ret_provs(cs, env, cur_depth, stmts, ret_out):
             let ap = new_array(string)
             for arm in st.arms:
                 do bind_match_arm_provs(cs, env, cur_depth, sp, arm)
+                if count(arm.guard) == 1:
+                    do expr_provenance(cs, env, get(arm.guard, 0))
+                end
                 if count(arm.expr_val) == 1:
                     do union_provs_into(ap, expr_provenance(cs, env, get(arm.expr_val, 0)))
                 end
@@ -2602,6 +2621,9 @@ func collect_stmt_ret_provs(cs, env, cur_depth, stmts, ret_out):
                 let sp = expr_provenance(cs, env, get(st.exprs, 0))
                 for arm in st.arms:
                     do bind_match_arm_provs(cs, env, cur_depth, sp, arm)
+                    if count(arm.guard) == 1:
+                        do expr_provenance(cs, env, get(arm.guard, 0))
+                    end
                     if count(arm.expr_val) == 1:
                         do union_provs_into(get(env, bidx).prov, expr_provenance(cs, env, get(arm.expr_val, 0)))
                     end
@@ -2627,6 +2649,9 @@ func collect_stmt_ret_provs(cs, env, cur_depth, stmts, ret_out):
             let ce = get(st.exprs, 0)
             if ce.kind == "CALL" and find_binding(env, ce.op) < 0 and not has(cs.func_map, ce.op) and not has(cs.herb_imported_names, ce.op) and (ce.op == "add" or ce.op == "insert" or ce.op == "set") and count(ce.kids) >= 2:
                 let c_p = expr_provenance(cs, env, get(ce.kids, 0))
+                for ki in 1 until count(ce.kids) - 1:
+                    do expr_provenance(cs, env, get(ce.kids, ki))
+                end
                 let v_p = expr_provenance(cs, env, get(ce.kids, count(ce.kids) - 1))
                 for co in c_p:
                     do note_heap_child(cs, co, v_p)
@@ -2635,23 +2660,31 @@ func collect_stmt_ret_provs(cs, env, cur_depth, stmts, ret_out):
                 do expr_provenance(cs, env, ce)
             end
         elif st.kind == "RETURN":
-            do union_provs_into(ret_out, expr_provenance(cs, env, get(st.exprs, 0)))
+            if count(st.exprs) > 0:
+                do union_provs_into(ret_out, expr_provenance(cs, env, get(st.exprs, 0)))
+            end
         elif st.kind == "RETURN_MATCH":
             let sp = expr_provenance(cs, env, get(st.exprs, 0))
             for arm in st.arms:
                 do bind_match_arm_provs(cs, env, cur_depth, sp, arm)
+                if count(arm.guard) == 1:
+                    do expr_provenance(cs, env, get(arm.guard, 0))
+                end
                 if count(arm.expr_val) == 1:
                     do union_provs_into(ret_out, expr_provenance(cs, env, get(arm.expr_val, 0)))
                 end
                 do pop_bindings_above(env, cur_depth)
             end
         elif st.kind == "CHECK":
+            do expr_provenance(cs, env, get(st.exprs, 0))
             do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
             do pop_bindings_above(env, cur_depth)
         elif st.kind == "IF":
+            do expr_provenance(cs, env, get(st.exprs, 0))
             do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
             do pop_bindings_above(env, cur_depth)
             for ea in st.elifs:
+                do expr_provenance(cs, env, ea.cond)
                 do collect_stmt_ret_provs(cs, env, cur_depth + 1, ea.body, ret_out)
                 do pop_bindings_above(env, cur_depth)
             end
@@ -2663,27 +2696,31 @@ func collect_stmt_ret_provs(cs, env, cur_depth, stmts, ret_out):
             let sp = expr_provenance(cs, env, get(st.exprs, 0))
             for arm in st.arms:
                 do bind_match_arm_provs(cs, env, cur_depth, sp, arm)
+                if count(arm.guard) == 1:
+                    do expr_provenance(cs, env, get(arm.guard, 0))
+                end
                 do collect_stmt_ret_provs(cs, env, cur_depth + 1, arm.body, ret_out)
                 do pop_bindings_above(env, cur_depth)
             end
         elif st.kind == "WHILE":
-            do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st.body)
+            do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st, -1)
             do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
             do pop_bindings_above(env, cur_depth)
         elif st.kind == "FOR_UNTIL":
             do add(env, Binding(get(st.names, 0), "int", false, cur_depth + 1, st.line, new_array(string)))
-            do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st.body)
+            do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st, -1)
             do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
             do pop_bindings_above(env, cur_depth)
         elif st.kind == "FOR_IN":
             let ep = lookup_elem_provs(cs, expr_provenance(cs, env, get(st.exprs, 0)))
             if count(st.names) == 1:
-                do add(env, Binding(get(st.names, 0), "any", false, cur_depth + 1, st.line, ep))
+                do add(env, Binding(get(st.names, 0), "any", false, cur_depth + 1, st.line, copy_str_array(ep)))
             else:
                 do add(env, Binding(get(st.names, 0), "any", false, cur_depth + 1, st.line, new_array(string)))
-                do add(env, Binding(get(st.names, 1), "any", false, cur_depth + 1, st.line, ep))
+                do add(env, Binding(get(st.names, 1), "any", false, cur_depth + 1, st.line, copy_str_array(ep)))
             end
-            do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st.body)
+            let item_bidx = count(env) - 1
+            do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st, item_bidx)
             do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
             do pop_bindings_above(env, cur_depth)
         end
@@ -2722,6 +2759,7 @@ func eval_walk_func_provenance(caller_cs, fd, arg_provs, call_line, call_col):
         target_cs = get(caller_cs.dep_chks, fd.mod_owner)
         target_cs.heap_fields = caller_cs.heap_fields
         target_cs.heap_children = caller_cs.heap_children
+        target_cs.heap_edges = caller_cs.heap_edges
         target_cs.origin_type = caller_cs.origin_type
         target_cs.prov_active = caller_cs.prov_active
         target_cs.prov_cache = caller_cs.prov_cache
@@ -2737,7 +2775,8 @@ func eval_walk_func_provenance(caller_cs, fd, arg_provs, call_line, call_col):
     if eff_site == "" and not is_prim_or_void_type(orig_fd.ret_ann):
         eff_site = concat("@", caller_cs.path, ":", call_line, ":", call_col)
     end
-    let cache_k = concat(pkey, "|", eff_site, "|", encode_provs_key(arg_provs))
+    let edge_ver = heap_edge_count(caller_cs)
+    let cache_k = concat(pkey, "|", eff_site, "|", show(edge_ver), "|", encode_provs_key(arg_provs))
     if has(caller_cs.prov_cache, cache_k):
         return copy_str_array(get(caller_cs.prov_cache, cache_k))
     end
@@ -2759,12 +2798,17 @@ func eval_walk_func_provenance(caller_cs, fd, arg_provs, call_line, call_col):
     if is_prim_or_void_type(orig_fd.ret_ann):
         ret_out = new_array(string)
     end
-    do set(caller_cs.prov_cache, cache_k, copy_str_array(ret_out))
+    if heap_edge_count(caller_cs) == edge_ver:
+        do set(caller_cs.prov_cache, cache_k, copy_str_array(ret_out))
+    end
     return ret_out
 end
 
 func opaque_call_provenance(cs, env, args, known_ret_ty):
     if is_prim_or_void_type(known_ret_ty):
+        for a in args:
+            do expr_provenance(cs, env, a)
+        end
         return new_array(string)
     end
     let out = new_array(string)
@@ -2778,7 +2822,13 @@ func opaque_call_provenance(cs, env, args, known_ret_ty):
 end
 
 func expr_provenance(cs, env, e):
-    if e.kind == "INT" or e.kind == "CHAR" or e.kind == "DEC" or e.kind == "STR" or e.kind == "BOOL" or e.kind == "MOD_VAL" or e.kind == "UNARY" or e.kind == "BIN":
+    if e.kind == "INT" or e.kind == "CHAR" or e.kind == "DEC" or e.kind == "STR" or e.kind == "BOOL" or e.kind == "MOD_VAL":
+        return new_array(string)
+    end
+    if e.kind == "UNARY" or e.kind == "BIN":
+        for k in e.kids:
+            do expr_provenance(cs, env, k)
+        end
         return new_array(string)
     end
     if e.kind == "PAREN":
@@ -2892,12 +2942,20 @@ func expr_provenance(cs, env, e):
         end
         if is_known_builtin(e.op):
             if (e.op == "get" or e.op == "remove") and count(e.kids) == 2:
-                return lookup_elem_provs(cs, expr_provenance(cs, env, get(e.kids, 0)))
+                let c_p = expr_provenance(cs, env, get(e.kids, 0))
+                do expr_provenance(cs, env, get(e.kids, 1))
+                return lookup_elem_provs(cs, c_p)
             end
             if (e.op == "values" or e.op == "slice" or e.op == "rising" or e.op == "falling") and count(e.kids) >= 1:
                 let o = make_alloc_origin(cs, "arr", e.line, e.col, "")
                 do note_heap_child(cs, o, lookup_elem_provs(cs, expr_provenance(cs, env, get(e.kids, 0))))
+                for ki in 1 until count(e.kids):
+                    do expr_provenance(cs, env, get(e.kids, ki))
+                end
                 return [o]
+            end
+            for k in e.kids:
+                do expr_provenance(cs, env, k)
             end
             return new_array(string)
         end
@@ -3068,6 +3126,7 @@ func specialize_poly_call(caller_cs, fd, arg_types, arg_provs, static_ret, call_
         target_cs = get(caller_cs.dep_chks, fd.mod_owner)
         target_cs.heap_fields = caller_cs.heap_fields
         target_cs.heap_children = caller_cs.heap_children
+        target_cs.heap_edges = caller_cs.heap_edges
         target_cs.origin_type = caller_cs.origin_type
         target_cs.prov_active = caller_cs.prov_active
         target_cs.prov_cache = caller_cs.prov_cache
@@ -3112,7 +3171,7 @@ func specialize_poly_call(caller_cs, fd, arg_types, arg_provs, static_ret, call_
         for lf in caller_cs.locked_fields:
             do add(lparts, concat(lf.rec_ty, ".", lf.field_name, ":", join(lf.provs, ",")))
         end
-        cache_key = concat(spec_key, "|P=", encode_provs_key(arg_provs), "|L=", join(lparts, ";"))
+        cache_key = concat(spec_key, "|E=", show(heap_edge_count(caller_cs)), "|P=", encode_provs_key(arg_provs), "|L=", join(lparts, ";"))
     end
     if has(caller_cs.poly_cache, cache_key):
         return get(caller_cs.poly_cache, cache_key)
@@ -4346,21 +4405,41 @@ func record_func_return_ty(cs, line_no, col_no, rty):
     end
 end
 
-func prepropagate_loop_step(cs, env, inner_depth, stmts):
-    -- Return the shallowest binding depth whose provenance grew (-1 if heap
-    -- edges grew, 999999 if nothing changed). Only changes at depth < loop_depth
-    -- survive across iterations; loop-local vars are popped after each pass.
-    let min_chg = 999999
+func loop_memo_prov(loop_memo, site_ctr, vname, init_provs):
+    let sid = get(site_ctr, 0)
+    do set(site_ctr, 0, sid + 1)
+    let key = concat(show(sid), ":", vname)
+    if not has(loop_memo, key):
+        let arr = copy_str_array(init_provs)
+        do set(loop_memo, key, arr)
+        return (arr, false)
+    end
+    let arr = get(loop_memo, key)
+    let chg = union_provs_changed(arr, init_provs)
+    return (arr, chg)
+end
+
+func prepropagate_loop_step(cs, env, inner_depth, stmts, loop_memo, site_ctr):
+    -- Single linear AST pass over the loop body. Local bindings share their
+    -- persistent monotonic provenance arrays in loop_memo across passes so
+    -- nested loops converge in O(AST * fixpoint_passes) instead of restarting
+    -- inner loops exponentially.
+    let chg = false
     for st in stmts:
         if st.kind == "LET":
             let vname = get(st.names, 0)
             let p = expr_provenance(cs, env, get(st.exprs, 0))
-            do add(env, Binding(vname, st.type_ann, st.is_mut, inner_depth, st.line, p))
+            let mp = loop_memo_prov(loop_memo, site_ctr, vname, p)
+            if mp.1: chg = true end
+            do add(env, Binding(vname, st.type_ann, st.is_mut, inner_depth, st.line, mp.0))
         elif st.kind == "LET_TUPLE":
             let rp = expr_provenance(cs, env, get(st.exprs, 0))
             for idx, nm in st.names:
                 if nm != "_":
-                    do add(env, Binding(nm, "any", st.is_mut, inner_depth, st.line, lookup_field_provs(cs, rp, show(idx))))
+                    let fp = lookup_field_provs(cs, rp, show(idx))
+                    let mp = loop_memo_prov(loop_memo, site_ctr, nm, fp)
+                    if mp.1: chg = true end
+                    do add(env, Binding(nm, "any", st.is_mut, inner_depth, st.line, mp.0))
                 end
             end
         elif st.kind == "LET_MATCH":
@@ -4369,41 +4448,44 @@ func prepropagate_loop_step(cs, env, inner_depth, stmts):
             let ap = new_array(string)
             for arm in st.arms:
                 do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
+                if count(arm.guard) == 1:
+                    do expr_provenance(cs, env, get(arm.guard, 0))
+                end
                 if count(arm.expr_val) == 1:
                     do union_provs_into(ap, expr_provenance(cs, env, get(arm.expr_val, 0)))
                 end
                 do pop_bindings_above(env, inner_depth)
             end
-            do add(env, Binding(vname, st.type_ann, st.is_mut, inner_depth, st.line, ap))
+            let mp = loop_memo_prov(loop_memo, site_ctr, vname, ap)
+            if mp.1: chg = true end
+            do add(env, Binding(vname, st.type_ann, st.is_mut, inner_depth, st.line, mp.0))
         elif st.kind == "ASSIGN":
             let bidx = find_binding(env, get(st.names, 0))
+            let rhs_p = expr_provenance(cs, env, get(st.exprs, 0))
             if bidx >= 0:
-                let b = get(env, bidx)
-                if union_provs_changed(b.prov, expr_provenance(cs, env, get(st.exprs, 0))):
-                    if b.depth < min_chg:
-                        min_chg = b.depth
-                    end
+                if union_provs_changed(get(env, bidx).prov, rhs_p):
+                    chg = true
                 end
             end
         elif st.kind == "ASSIGN_MATCH":
             let bidx = find_binding(env, get(st.names, 0))
-            if bidx >= 0:
-                let b = get(env, bidx)
-                let sp = expr_provenance(cs, env, get(st.exprs, 0))
-                for arm in st.arms:
-                    do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
-                    if count(arm.expr_val) == 1:
-                        if union_provs_changed(b.prov, expr_provenance(cs, env, get(arm.expr_val, 0))):
-                            if b.depth < min_chg:
-                                min_chg = b.depth
-                            end
-                        end
-                    end
-                    do pop_bindings_above(env, inner_depth)
+            let sp = expr_provenance(cs, env, get(st.exprs, 0))
+            for arm in st.arms:
+                do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
+                if count(arm.guard) == 1:
+                    do expr_provenance(cs, env, get(arm.guard, 0))
                 end
+                if count(arm.expr_val) == 1:
+                    let rhs_p = expr_provenance(cs, env, get(arm.expr_val, 0))
+                    if bidx >= 0 and union_provs_changed(get(env, bidx).prov, rhs_p):
+                        chg = true
+                    end
+                end
+                do pop_bindings_above(env, inner_depth)
             end
         elif st.kind == "FIELD_ASSIGN":
             let bidx = find_binding(env, get(st.names, 0))
+            let rhs_p = expr_provenance(cs, env, get(st.exprs, 0))
             if bidx >= 0 and count(st.names) >= 2:
                 let cur_p = copy_str_array(get(env, bidx).prov)
                 let step = 1
@@ -4412,10 +4494,9 @@ func prepropagate_loop_step(cs, env, inner_depth, stmts):
                     step = step + 1
                 end
                 let last_f = get(st.names, count(st.names) - 1)
-                let rhs_p = expr_provenance(cs, env, get(st.exprs, 0))
                 for co in cur_p:
                     if note_heap_field(cs, co, last_f, rhs_p):
-                        min_chg = -1
+                        chg = true
                     end
                 end
             end
@@ -4423,81 +4504,130 @@ func prepropagate_loop_step(cs, env, inner_depth, stmts):
             let ce = get(st.exprs, 0)
             if ce.kind == "CALL" and find_binding(env, ce.op) < 0 and not has(cs.func_map, ce.op) and not has(cs.herb_imported_names, ce.op) and (ce.op == "add" or ce.op == "insert" or ce.op == "set") and count(ce.kids) >= 2:
                 let c_p = expr_provenance(cs, env, get(ce.kids, 0))
+                for ki in 1 until count(ce.kids) - 1:
+                    do expr_provenance(cs, env, get(ce.kids, ki))
+                end
                 let v_p = expr_provenance(cs, env, get(ce.kids, count(ce.kids) - 1))
                 for co in c_p:
                     if note_heap_child(cs, co, v_p):
-                        min_chg = -1
+                        chg = true
                     end
                 end
             else:
                 do expr_provenance(cs, env, ce)
             end
+        elif st.kind == "RETURN":
+            if count(st.exprs) > 0:
+                do expr_provenance(cs, env, get(st.exprs, 0))
+            end
+        elif st.kind == "RETURN_MATCH":
+            let sp = expr_provenance(cs, env, get(st.exprs, 0))
+            for arm in st.arms:
+                do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
+                if count(arm.guard) == 1:
+                    do expr_provenance(cs, env, get(arm.guard, 0))
+                end
+                if count(arm.expr_val) == 1:
+                    do expr_provenance(cs, env, get(arm.expr_val, 0))
+                end
+                do pop_bindings_above(env, inner_depth)
+            end
         elif st.kind == "CHECK":
-            let sub = prepropagate_loop_step(cs, env, inner_depth + 1, st.body)
-            if sub < min_chg: min_chg = sub end
+            do expr_provenance(cs, env, get(st.exprs, 0))
+            if prepropagate_loop_step(cs, env, inner_depth + 1, st.body, loop_memo, site_ctr):
+                chg = true
+            end
         elif st.kind == "IF":
-            let sub_if = prepropagate_loop_step(cs, env, inner_depth + 1, st.body)
-            if sub_if < min_chg: min_chg = sub_if end
+            do expr_provenance(cs, env, get(st.exprs, 0))
+            if prepropagate_loop_step(cs, env, inner_depth + 1, st.body, loop_memo, site_ctr):
+                chg = true
+            end
             for ea in st.elifs:
-                let sub_ei = prepropagate_loop_step(cs, env, inner_depth + 1, ea.body)
-                if sub_ei < min_chg: min_chg = sub_ei end
+                do expr_provenance(cs, env, ea.cond)
+                if prepropagate_loop_step(cs, env, inner_depth + 1, ea.body, loop_memo, site_ctr):
+                    chg = true
+                end
             end
             if count(st.else_body) > 0:
-                let sub_el = prepropagate_loop_step(cs, env, inner_depth + 1, st.else_body)
-                if sub_el < min_chg: min_chg = sub_el end
+                if prepropagate_loop_step(cs, env, inner_depth + 1, st.else_body, loop_memo, site_ctr):
+                    chg = true
+                end
             end
         elif st.kind == "MATCH":
             let sp = expr_provenance(cs, env, get(st.exprs, 0))
             for arm in st.arms:
                 do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
-                let sub_m = prepropagate_loop_step(cs, env, inner_depth + 2, arm.body)
-                if sub_m < min_chg: min_chg = sub_m end
+                if count(arm.guard) == 1:
+                    do expr_provenance(cs, env, get(arm.guard, 0))
+                end
+                if prepropagate_loop_step(cs, env, inner_depth + 2, arm.body, loop_memo, site_ctr):
+                    chg = true
+                end
                 do pop_bindings_above(env, inner_depth)
             end
         elif st.kind == "WHILE":
-            let sub_depth = inner_depth + 1
-            let sub_again = true
-            while sub_again:
-                let sub_w = prepropagate_loop_step(cs, env, sub_depth, st.body)
-                if sub_w < min_chg: min_chg = sub_w end
-                sub_again = sub_w < sub_depth
+            do expr_provenance(cs, env, get(st.exprs, 0))
+            if prepropagate_loop_step(cs, env, inner_depth + 1, st.body, loop_memo, site_ctr):
+                chg = true
             end
         elif st.kind == "FOR_UNTIL":
+            do expr_provenance(cs, env, get(st.exprs, 0))
+            do expr_provenance(cs, env, get(st.exprs, 1))
             do add(env, Binding(get(st.names, 0), "int", false, inner_depth + 1, st.line, new_array(string)))
-            let sub_depth = inner_depth + 2
-            let sub_again = true
-            while sub_again:
-                let sub_fu = prepropagate_loop_step(cs, env, sub_depth, st.body)
-                if sub_fu < min_chg: min_chg = sub_fu end
-                sub_again = sub_fu < sub_depth
+            if prepropagate_loop_step(cs, env, inner_depth + 2, st.body, loop_memo, site_ctr):
+                chg = true
             end
             do pop_bindings_above(env, inner_depth)
         elif st.kind == "FOR_IN":
             let ep = lookup_elem_provs(cs, expr_provenance(cs, env, get(st.exprs, 0)))
             if count(st.names) == 1:
-                do add(env, Binding(get(st.names, 0), "any", false, inner_depth + 1, st.line, ep))
+                let mp = loop_memo_prov(loop_memo, site_ctr, get(st.names, 0), ep)
+                if mp.1: chg = true end
+                do add(env, Binding(get(st.names, 0), "any", false, inner_depth + 1, st.line, mp.0))
             else:
                 do add(env, Binding(get(st.names, 0), "any", false, inner_depth + 1, st.line, new_array(string)))
-                do add(env, Binding(get(st.names, 1), "any", false, inner_depth + 1, st.line, ep))
+                let mp = loop_memo_prov(loop_memo, site_ctr, get(st.names, 1), ep)
+                if mp.1: chg = true end
+                do add(env, Binding(get(st.names, 1), "any", false, inner_depth + 1, st.line, mp.0))
             end
-            let sub_depth = inner_depth + 2
-            let sub_again = true
-            while sub_again:
-                let sub_fi = prepropagate_loop_step(cs, env, sub_depth, st.body)
-                if sub_fi < min_chg: min_chg = sub_fi end
-                sub_again = sub_fi < sub_depth
+            if prepropagate_loop_step(cs, env, inner_depth + 2, st.body, loop_memo, site_ctr):
+                chg = true
             end
             do pop_bindings_above(env, inner_depth)
         end
     end
     do pop_bindings_above(env, inner_depth - 1)
-    return min_chg
+    return chg
 end
 
-func prepropagate_loop_fixpoint(cs, env, inner_depth, stmts):
+func prepropagate_loop_fixpoint(cs, env, inner_depth, loop_st, for_in_item_bidx):
+    let loop_memo = new_map(string, array(string))
+    let site_ctr = [0]
     let again = true
     while again:
-        again = prepropagate_loop_step(cs, env, inner_depth, stmts) < inner_depth
+        let edges_before = heap_edge_count(cs)
+        let chg = false
+        if loop_st.kind == "WHILE":
+            do expr_provenance(cs, env, get(loop_st.exprs, 0))
+        elif loop_st.kind == "FOR_UNTIL":
+            do expr_provenance(cs, env, get(loop_st.exprs, 0))
+            do expr_provenance(cs, env, get(loop_st.exprs, 1))
+        elif loop_st.kind == "FOR_IN":
+            let ep = lookup_elem_provs(cs, expr_provenance(cs, env, get(loop_st.exprs, 0)))
+            if for_in_item_bidx >= 0 and for_in_item_bidx < count(env):
+                if union_provs_changed(get(env, for_in_item_bidx).prov, ep):
+                    chg = true
+                end
+            end
+        end
+        do set(site_ctr, 0, 0)
+        if prepropagate_loop_step(cs, env, inner_depth, loop_st.body, loop_memo, site_ctr):
+            chg = true
+        end
+        if heap_edge_count(cs) != edges_before:
+            chg = true
+        end
+        again = chg
     end
 end
 
@@ -4917,7 +5047,7 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
         if cty != "any" and cty != "bool":
             do set_chk_err(cs, cond.line, cond.col, concat("'while' condition must be bool, got '", cty, "'"))
         end
-        do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st.body)
+        do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st, -1)
         do check_block(cs, env, cur_depth + 1, loop_depth + 1, st.body)
         do pop_bindings_above(env, cur_depth)
         return
@@ -4937,7 +5067,7 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             do set_chk_err(cs, st.line, st.col, concat("'for ... until' stop must be int, got '", t2, "'"))
         end
         do add(env, Binding(vname, "int", false, cur_depth + 1, st.line, new_array(string)))
-        do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st.body)
+        do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st, -1)
         do check_block(cs, env, cur_depth + 1, loop_depth + 1, st.body)
         do pop_bindings_above(env, cur_depth)
         return
@@ -4991,7 +5121,11 @@ func check_stmt(cs, env, cur_depth, loop_depth, st):
             do add(env, Binding(kn, key_ty, false, cur_depth + 1, st.line, new_array(string)))
             do add(env, Binding(vn, item_ty, false, cur_depth + 1, st.line, copy_str_array(elem_provs)))
         end
-        do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st.body)
+        let item_bidx = -1
+        if coll_ty != "string" and coll_ty != "buffer":
+            item_bidx = count(env) - 1
+        end
+        do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st, item_bidx)
         do check_block(cs, env, cur_depth + 1, loop_depth + 1, st.body)
         do pop_bindings_above(env, cur_depth)
         return
@@ -6069,6 +6203,7 @@ func check_module(mod_name, is_entry, path, lines, ast, used_mods, loaded_mods, 
         new_map(string, array(string)),
         new_map(string, array(string)),
         new_map(string, array(string)),
+        [0],
         new_map(string, string),
         "",
         new_array(string),
@@ -7580,7 +7715,7 @@ func dummy_walk_module():
         new_map(string, FuncDef), new_map(string, string), new_map(string, FuncDef), new_map(string, string),
         new_map(string, CheckState), new_map(string, string), new_array(string),
         new_array(string), new_array(FieldLock), new_map(string, array(string)),
-        new_map(string, array(string)), new_map(string, array(string)), new_map(string, string), "", new_array(string), new_map(string, array(string)),
+        new_map(string, array(string)), new_map(string, array(string)), [0], new_map(string, string), "", new_array(string), new_map(string, array(string)),
         "", "", "any", false, false, ""
     )
     return WalkModule("", "", "", new_array(string), empty_ast, empty_chk, "", new_array(int))

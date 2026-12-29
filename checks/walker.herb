@@ -2822,12 +2822,182 @@ func run_r3_adversarial_regression_suite(sc):
         "    end",
         "end"
     ], "\n")
+    let r3_outer_lock = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func main():",
+        "    var target = Box(On, 0)",
+        "    var outer = Box(On, 1)",
+        "    for i in 0 until 2:",
+        "        var mid = Box(On, 2)",
+        "        match target.state:",
+        "            On => outer.state = Off",
+        "            Off => pass",
+        "        end",
+        "        for j in 0 until 2:",
+        "            outer = mid",
+        "            mid = target",
+        "        end",
+        "    end",
+        "end"
+    ], "\n")
     let r_ll = run_walker(sc, "run", false, r3_loop_local, "loop_local.walk", "")
     let r_nla = run_walker(sc, "check", false, r3_nested_local_alias, "nested_local_alias.walk", "")
-    if r_ll.1.code == 0 and r_ll.1.out == "1\n2\n" and r_nla.1.code != 0 and has(r_nla.1.err, "nested_local_alias.walk:10:"):
+    let r_ol = run_walker(sc, "check", false, r3_outer_lock, "outer_lock.walk", "")
+    if r_ll.1.code == 0 and r_ll.1.out == "1\n2\n" and r_nla.1.code != 0 and has(r_nla.1.err, "nested_local_alias.walk:10:") and r_ol.1.code != 0 and has(r_ol.1.err, "outer_lock.walk:9:") and has(r_ol.1.err, "locked as a 'match' subject"):
         do pass_case(sc, "r3-5-loop-local-var-reassignment-terminates-and-locks-nested-alias")
     else:
-        do fail_case(sc, "r3-5-loop-local-var-reassignment-terminates-and-locks-nested-alias", concat("ll=", r_ll.1.code, ":", text.quoted(r_ll.1.out), " nla=", r_nla.1.code, ":", linux.one_line(r_nla.1.err)))
+        do fail_case(sc, "r3-5-loop-local-var-reassignment-terminates-and-locks-nested-alias", concat("ll=", r_ll.1.code, ":", text.quoted(r_ll.1.out), " nla=", r_nla.1.code, ":", linux.one_line(r_nla.1.err), " ol=", r_ol.1.code, ":", linux.one_line(r_ol.1.err)))
+    end
+
+    -- 16. Heap edge tracking, helper provenance cache invalidation, and FOR_IN array refresh
+    let r3_nested_ctor = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "record Holder(box: Box, n: int)",
+        "func main():",
+        "    var target = Box(On, 0)",
+        "    var current = Box(On, 1)",
+        "    var h = Holder(current, 0)",
+        "    var src = current",
+        "    var next = Box(On, 2)",
+        "    for i in 0 until 4:",
+        "        match target.state:",
+        "            On => current.state = Off",
+        "            Off => pass",
+        "        end",
+        "        current = h.box",
+        "        h = Holder(src, i)",
+        "        for j in 0 until 2:",
+        "            src = next",
+        "            next = target",
+        "        end",
+        "    end",
+        "    do print(target.state == Off)",
+        "end"
+    ], "\n")
+    let r3_nested_store = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "record Holder(box: Box, n: int)",
+        "func store(h: Holder, next: Box):",
+        "    var alias = h",
+        "    alias.box = next",
+        "end",
+        "func main():",
+        "    var target = Box(On, 0)",
+        "    var current = Box(On, 1)",
+        "    var h = Holder(current, 1)",
+        "    var mid = Holder(current, 2)",
+        "    let last = Holder(current, 3)",
+        "    let src = Holder(current, 4)",
+        "    for i in 0 until 4:",
+        "        match target.state:",
+        "            On => current.state = Off",
+        "            Off => pass",
+        "        end",
+        "        current = h.box",
+        "        for j in 0 until 2:",
+        "            h = mid",
+        "            mid = last",
+        "        end",
+        "        do store(h, src.box)",
+        "        do store(src, target)",
+        "    end",
+        "    do print(target.state == Off)",
+        "end"
+    ], "\n")
+    let r3_nested_read = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "record Holder(box: Box, n: int)",
+        "func read_box(h: Holder) -> Box = h.box",
+        "func main():",
+        "    var target = Box(On, 0)",
+        "    var h = Holder(Box(On, 1), 1)",
+        "    var ptr = Holder(Box(On, 2), 2)",
+        "    for i in 0 until 2:",
+        "        for j in 0 until 2:",
+        "            var alias = read_box(ptr)",
+        "            match target.state:",
+        "                On => alias.state = Off",
+        "                Off => pass",
+        "            end",
+        "            ptr = h",
+        "        end",
+        "        h.box = target",
+        "    end",
+        "    do print(target.state == Off)",
+        "end"
+    ], "\n")
+    let r3_returned_item = join([
+        "type Switch = On | Off",
+        "record Box(state: Switch, n: int)",
+        "func second(xs: array(Box), target: Box) -> Box:",
+        "    for i, item in xs:",
+        "        if i == 1: return item end",
+        "        do set(xs, 1, target)",
+        "    end",
+        "    do stop(\"too short\")",
+        "end",
+        "func main():",
+        "    var target = Box(On, 0)",
+        "    let xs = [Box(On, 1), Box(On, 2)]",
+        "    var alias = second(xs, target)",
+        "    match target.state:",
+        "        On => alias.state = Off",
+        "        Off => pass",
+        "    end",
+        "    do print(target.state == Off)",
+        "end"
+    ], "\n")
+    let r_nc = run_walker(sc, "check", false, r3_nested_ctor, "nested_ctor.walk", "")
+    let r_ns = run_walker(sc, "check", false, r3_nested_store, "nested_store.walk", "")
+    let r_nr = run_walker(sc, "check", false, r3_nested_read, "nested_read.walk", "")
+    let r_ri = run_walker(sc, "check", false, r3_returned_item, "returned_item.walk", "")
+    let ok_nc = r_nc.1.code != 0 and has(r_nc.1.err, "nested_ctor.walk:12:") and has(r_nc.1.err, "locked as a 'match' subject")
+    let ok_ns = r_ns.1.code != 0 and has(r_ns.1.err, "nested_store.walk:17:") and has(r_ns.1.err, "locked as a 'match' subject")
+    let ok_nr = r_nr.1.code != 0 and has(r_nr.1.err, "nested_read.walk:13:") and has(r_nr.1.err, "locked as a 'match' subject")
+    let ok_ri = r_ri.1.code != 0 and has(r_ri.1.err, "returned_item.walk:15:") and has(r_ri.1.err, "locked as a 'match' subject")
+    if ok_nc and ok_ns and ok_nr and ok_ri:
+        do pass_case(sc, "r3-6-nested-loop-heap-edges-helper-cache-and-for-in-refresh-refused")
+    else:
+        do fail_case(sc, "r3-6-nested-loop-heap-edges-helper-cache-and-for-in-refresh-refused", concat("nc=", r_nc.1.code, ":", linux.one_line(r_nc.1.err), " ns=", r_ns.1.code, ":", linux.one_line(r_ns.1.err), " nr=", r_nr.1.code, ":", linux.one_line(r_nr.1.err), " ri=", r_ri.1.code, ":", linux.one_line(r_ri.1.err)))
+    end
+
+    -- 17. Ten nested single-iteration loops with local 6-var chains converge in polynomial time
+    let deep_lines = [
+        "record Box(n: int, k: int)",
+        "func main():",
+        "    let a = Box(1, 0)",
+        "    let b = Box(2, 0)"
+    ]
+    for lv in 0 until 10:
+        let pad = text.repeat("    ", lv + 1)
+        let pfx = concat("x", lv)
+        do add(deep_lines, concat(pad, "var ", pfx, "0, ", pfx, "1, ", pfx, "2, ", pfx, "3, ", pfx, "4, ", pfx, "5 = (a, a, a, a, a, a)"))
+        do add(deep_lines, concat(pad, "for i", lv, " in 0 until 1:"))
+        let ip = concat(pad, "    ")
+        do add(deep_lines, concat(ip, pfx, "0 = ", pfx, "1"))
+        do add(deep_lines, concat(ip, pfx, "1 = ", pfx, "2"))
+        do add(deep_lines, concat(ip, pfx, "2 = ", pfx, "3"))
+        do add(deep_lines, concat(ip, pfx, "3 = ", pfx, "4"))
+        do add(deep_lines, concat(ip, pfx, "4 = ", pfx, "5"))
+        do add(deep_lines, concat(ip, pfx, "5 = b"))
+    end
+    do add(deep_lines, concat(text.repeat("    ", 11), "do print(x95.n)"))
+    for lv in 0 until 10:
+        do add(deep_lines, concat(text.repeat("    ", 10 - lv), "end"))
+    end
+    do add(deep_lines, "end")
+    let clk = linux.bytes(16)
+    let t0 = linux.clock_ms(clk)
+    let r_dl = run_walker(sc, "run", false, join(deep_lines, "\n"), "deep_local.walk", "")
+    let dt = linux.clock_ms(clk) - t0
+    if r_dl.1.code == 0 and r_dl.1.out == "2\n" and dt < 5000:
+        do pass_case(sc, "r3-7-deep-nested-local-loops-converge-linearly")
+    else:
+        do fail_case(sc, "r3-7-deep-nested-local-loops-converge-linearly", concat("code=", r_dl.1.code, " dt_ms=", dt, " out=", text.quoted(r_dl.1.out), " err=", linux.one_line(r_dl.1.err)))
     end
 end
 
