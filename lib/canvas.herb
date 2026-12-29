@@ -126,93 +126,135 @@ func line(c, x0, y0, x1, y1, color):
         do paint(c, x0, y0, color)
         return
     end
-    if abs(x1 - x0) >= abs(y1 - y0):
-        do stroke(c, x0, y0, x1, y1, c.width, false, color)
-    else:
-        do stroke(c, y0, x0, y1, x1, c.height, true, color)
-    end
+    let dx = x1 - x0
+    if x1 < x0: dx = x0 - x1 end
+    let dy = y1 - y0
+    if y1 < y0: dy = y0 - y1 end
+    let top = 1 << 63
+    if (dx ^ top) >= (dy ^ top): do stroke(c, x0, y0, x1, y1, c.width, false, color) else: do stroke(c, y0, x0, y1, x1, c.height, true, color) end
 end
 
+-- Unsigned 64-bit Bresenham over the clipped span [first, last].
 func stroke(c, x, y, end_x, end_y, limit, steep, color):
-    let run = abs(end_x - x)
-    let rise = abs(end_y - y)
+    if limit <= 0: return end
+    let top = 1 << 63
+    let run = end_x - x
     let step = 1
-    let across = 1
-    if end_y < y: across = -1 end
-    let first = max(0, -x)
-    let last = min(run, limit - 1 - x)
     if end_x < x:
+        run = x - end_x
         step = -1
-        first = max(0, x - limit + 1)
-        last = min(run, x)
     end
-    if first > last: return end
+    if run == 0: return end
+    let rise = end_y - y
+    let across = 1
+    if end_y < y:
+        rise = y - end_y
+        across = -1
+    end
+    let first = 0
+    let last = run
+    if step == 1:
+        if x >= limit or end_x < 0: return end
+        if x < 0: first = 0 - x end
+        if end_x >= limit: last = (limit - 1) - x end
+    else:
+        if x < 0 or end_x >= limit: return end
+        if x >= limit: first = x - (limit - 1) end
+        if end_x < 0: last = x end
+    end
+    if (first ^ top) > (last ^ top): return end
     let q = 0
     let error = 0
-    for k in 0 until 62:
-        q = q * 2
-        error = error * 2
-        if ((first >> (61 - k)) & 1) == 1: error = error + rise end
-        while error >= run:
+    for k in 0 until 64:
+        let hi = error >> 63
+        error = error << 1
+        q = q << 1
+        if ((first >> (63 - k)) & 1) == 1:
+            let next = error + rise
+            if (next ^ top) < (error ^ top): hi = hi + 1 end
+            error = next
+        end
+        while hi > 0 or (error ^ top) >= (run ^ top):
+            if (error ^ top) < (run ^ top): hi = hi - 1 end
             error = error - run
             q = q + 1
         end
     end
-    error = error + floor(run / 2)
-    if error >= run:
-        error = error - run
+    let half_next = error + (run >> 1)
+    if (half_next ^ top) < (error ^ top) or (half_next ^ top) >= (run ^ top):
+        error = half_next - run
         q = q + 1
+    else:
+        error = half_next
     end
     y = y + across * q
     x = x + step * first
-    for i in first until last + 1:
+    let steps = last - first
+    for i in 0 until steps + 1:
         if steep: do paint(c, y, x, color) else: do paint(c, x, y, color) end
         x = x + step
-        error = error + rise
-        if error >= run:
-            error = error - run
+        let next = error + rise
+        if (next ^ top) < (error ^ top) or (next ^ top) >= (run ^ top):
+            error = next - run
             y = y + across
+        else:
+            error = next
         end
     end
 end
 
 func circle(c, cx, cy, radius, color):
-    if radius < 0 or cx < -radius or cy < -radius: return end
+    if radius < 0 or c.width <= 0 or c.height <= 0 or cx < -radius or cy < -radius: return end
     if (cx >= c.width and cx - c.width >= radius) or (cy >= c.height and cy - c.height >= radius): return end
     let top = 0
     if cy > radius: top = cy - radius end
     let bottom = c.height
-    if c.height - 1 - cy > radius: bottom = cy + radius + 1 end
+    if cy < 0 and cy + radius < c.height - 1: bottom = cy + radius + 1 end
+    if cy >= 0 and c.height - 1 - cy > radius: bottom = cy + radius + 1 end
     let left = 0
     if cx > radius: left = cx - radius end
     let right = c.width
-    if c.width - 1 - cx > radius: right = cx + radius + 1 end
+    if cx < 0 and cx + radius < c.width - 1: right = cx + radius + 1 end
+    if cx >= 0 and c.width - 1 - cx > radius: right = cx + radius + 1 end
     for y in top until bottom:
-        let dy = abs(y - cy)
+        let dy = y - cy
+        if y < cy: dy = cy - y end
         for x in left until right:
-            let dx = abs(x - cx)
+            let dx = x - cx
+            if x < cx: dx = cx - x end
             let hit = true
             if radius <= 2147483647:
                 hit = dx * dx + dy * dy <= radius * radius
             else:
                 let p = radius - dy
                 if dx > p:
+                    -- Exact 128-bit comparison of dx^2 <= p * (radius + dy) in 22-bit limbs.
                     let q = radius + dy
-                    let x1 = dx >> 30
-                    let x0 = dx & 1073741823
-                    let mx = 2 * x1 * x0
-                    let lx = x0 * x0 + ((mx & 1073741823) << 30)
-                    let hx = x1 * x1 + (mx >> 30) + (lx >> 60)
-                    lx = lx & 1152921504606846975
-                    let p1 = p >> 30
-                    let p0 = p & 1073741823
-                    let q1 = q >> 30
-                    let q0 = q & 1073741823
-                    let mw = p1 * q0 + p0 * q1
-                    let lw = p0 * q0 + ((mw & 1073741823) << 30)
-                    let hw = p1 * q1 + (mw >> 30) + (lw >> 60)
-                    lw = lw & 1152921504606846975
-                    hit = hx < hw or (hx == hw and lx <= lw)
+                    let m = 4194303
+                    let x0 = dx & m
+                    let x1 = (dx >> 22) & m
+                    let x2 = dx >> 44
+                    let xc0 = x0 * x0
+                    let xc1 = 2 * x0 * x1 + (xc0 >> 22)
+                    let xc2 = 2 * x0 * x2 + x1 * x1 + (xc1 >> 22)
+                    let xc3 = 2 * x1 * x2 + (xc2 >> 22)
+                    let hx = x2 * x2 + (xc3 >> 22)
+                    let mx = (xc2 & m) | ((xc3 & m) << 22)
+                    let lx = (xc0 & m) | ((xc1 & m) << 22)
+                    let p0 = p & m
+                    let p1 = (p >> 22) & m
+                    let p2 = p >> 44
+                    let q0 = q & m
+                    let q1 = (q >> 22) & m
+                    let q2 = q >> 44
+                    let wc0 = p0 * q0
+                    let wc1 = p0 * q1 + p1 * q0 + (wc0 >> 22)
+                    let wc2 = p0 * q2 + p1 * q1 + p2 * q0 + (wc1 >> 22)
+                    let wc3 = p1 * q2 + p2 * q1 + (wc2 >> 22)
+                    let hw = p2 * q2 + (wc3 >> 22)
+                    let mw = (wc2 & m) | ((wc3 & m) << 22)
+                    let lw = (wc0 & m) | ((wc1 & m) << 22)
+                    hit = hx < hw or (hx == hw and (mx < mw or (mx == mw and lx <= lw)))
                 end
             end
             if hit: do paint(c, x, y, color) end
@@ -244,6 +286,40 @@ func crop(c, x, y, w, h):
         do buffer_copy(piece.pixels, to, c.pixels, (row * c.width + left) * 4, (right - left) * 4)
     end
     return piece
+end
+
+func draw_text(c, s, x, y, scale, color):
+    if false: do stderr_write(s) end
+    if scale <= 0: return end
+    let pen = x
+    for ch in s:
+        if ch == '\r': continue end
+        if ch == '\n':
+            y = y + 9 * scale
+            pen = x
+            continue
+        end
+        let bits = glyph(ch)
+        for i in 0 until 35:
+            if get(bits, i) == '1':
+                do rect(c, pen + (i % 5) * scale, y + floor(i / 5) * scale, scale, scale, color)
+            end
+        end
+        pen = pen + 6 * scale
+    end
+end
+
+func text_width(s, scale):
+    if false: do stderr_write(s) end
+    if scale <= 0: return 0 end
+    let wide = 0
+    let n = 0
+    for ch in s:
+        if ch == '\r': continue end
+        if ch == '\n': n = 0 else: n = n + 1 end
+        wide = max(wide, n)
+    end
+    return max(0, wide * 6 - 1) * scale
 end
 
 func scale(c, width, height):
@@ -286,40 +362,6 @@ func from_x11(pixels, width, height):
     let c = new(width, height, 0)
     do exchange(c.pixels, pixels, size, 255)
     return c
-end
-
-func draw_text(c, s, x, y, scale, color):
-    if false: do stderr_write(s) end
-    if scale <= 0: return end
-    let pen = x
-    for ch in s:
-        if ch == '\r': continue end
-        if ch == '\n':
-            y = y + 9 * scale
-            pen = x
-            continue
-        end
-        let bits = glyph(ch)
-        for i in 0 until 35:
-            if get(bits, i) == '1':
-                do rect(c, pen + (i % 5) * scale, y + floor(i / 5) * scale, scale, scale, color)
-            end
-        end
-        pen = pen + 6 * scale
-    end
-end
-
-func text_width(s, scale):
-    if false: do stderr_write(s) end
-    if scale <= 0: return 0 end
-    let wide = 0
-    let n = 0
-    for ch in s:
-        if ch == '\r': continue end
-        if ch == '\n': n = 0 else: n = n + 1 end
-        wide = max(wide, n)
-    end
-    return max(0, wide * 6 - 1) * scale
 end
 
 -- The same five by seven dots as pixel_text, without needing X11.

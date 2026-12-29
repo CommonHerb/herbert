@@ -461,9 +461,9 @@ func unseal(t, kind, size):
     let b = t.came
     let k = t.keys
     if t.version == 13:
-        -- 8446 5.2: at least the kind and the seal; at most 2^14 + 1 and the seal
+        -- 8446 5.2: at least the kind and the seal; at most 2^14 + 256 with padding and the seal
         if size < 17: return 309 end
-        if size > most_plain() + 17: return 301 end
+        if size > most_plain() + 256: return 301 end
         do nonce(t, at_in_iv(), t.in_seq)
         if not aead.open(t.opener, k, at_nonce(), b, 0, 5, b, 5, size): return 309 end
         t.in_seq = t.in_seq + 1
@@ -474,6 +474,7 @@ func unseal(t, kind, size):
         t.kind = buffer_get(b, last)
         t.from = 5
         t.stop = last
+        if t.stop - t.from > most_plain(): return 301 end
         if t.kind < 21 or t.kind > 23: return order(t, 1000 + t.kind) end
     else:
         let from = 5
@@ -626,24 +627,7 @@ end
 
 -- Whether name can be asked of a site and checked in a certificate: letters, digits and hyphens in parts of 1 to
 -- 63 with dots between, 253 bytes at most, the last part beginning with a letter (so no address in numbers).
-func name_fits(name):
-    if count(name) < 1 or count(name) > 253: return false end
-    let part = 0
-    let first = 0
-    for c in name:
-        if c == '.':
-            if part == 0: return false end
-            part = 0
-        else:
-            let small = c >= 'a' and c <= 'z'
-            if not small and not (c >= '0' and c <= '9') and c != '-': return false end
-            if part == 63: return false end
-            if part == 0: first = c end
-            part = part + 1
-        end
-    end
-    return part > 0 and first >= 'a' and first <= 'z'
-end
+func name_fits(name): return certs.name_fits(name) end
 
 -- One setting (extension) of the hello begins: its number, and room for its length. Gives where that room is.
 func setting(b, number):
@@ -1295,6 +1279,22 @@ func start(t, w, name, until):
     do reset(t)
     t.stage = 1
     t.name = name
+    if name_fits(name):
+        let has_upper = false
+        for c in name:
+            if c >= 'A' and c <= 'Z':
+                has_upper = true
+                break
+            end
+        end
+        if has_upper:
+            let lower = new_buffer()
+            for c in name:
+                if c >= 'A' and c <= 'Z': do append(lower, c + 32) else: do append(lower, c) end
+            end
+            t.name = freeze(lower)
+        end
+    end
     let code = greeting(t, w, until)
     -- the secret numbers of the agreement have done their work, whatever came of it
     do wipe(t.keys, at_secret_x(), 64)

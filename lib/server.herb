@@ -148,6 +148,7 @@ end
 -- visit until it is answered. Only with accept_json set are JSON posts taken.
 record Server:
     port: int
+    bound: int
     fd: int
     names: array(string)
     places: array(Place)
@@ -249,7 +250,7 @@ func open(given):
     let marks = new_array(int)
     let words = Words(plain, marks, 0, room(1024), spare_most(), 0)
     let nothing = Words(new_buffer(), new_array(int), 0, new_buffer(), 0, 0)
-    let s = Server(port, fd, names, places, -1, "", new_array(Visit), 0, 0, 0, false, 0, 0, poll, linux.bytes(16), linux.bytes(16), linux.bytes(4), head, plain, marks, words, room(1024), room(1024), room(66560), Visit("", "", nothing, 0), false, get(places, 0))
+    let s = Server(port, address, fd, names, places, -1, "", new_array(Visit), 0, 0, 0, false, 0, 0, poll, linux.bytes(16), linux.bytes(16), linux.bytes(4), head, plain, marks, words, room(1024), room(1024), room(66560), Visit("", "", nothing, 0), false, get(places, 0))
     s.opened = now(s)
     s.left = s.opened
     words.since = s.opened
@@ -886,13 +887,17 @@ end
 func is_ours(s, b, from, stop):
     let colon = text.up_to(b, from, stop, ':')
     if colon == from: return false end
-    for i in colon + 1 until stop:
-        if not text.is_digit(buffer_get(b, i)): return false end
+    if colon < stop:
+        if colon + 1 == stop: return false end
+        let good, port, after = text.read_whole_at_strict(b, colon + 1, stop)
+        if not good or after != stop or port != s.port: return false end
     end
     for name in s.names:
         if is(b, from, colon, name): return true end
     end
+    if colon == stop and s.port != 80: return false end
     let at = from
+    let ip = 0
     for part in 0 until 4:
         if part > 0:
             if at >= colon or buffer_get(b, at) != '.': return false end
@@ -900,9 +905,11 @@ func is_ours(s, b, from, stop):
         end
         let good, n, after = text.read_whole_at_strict(b, at, colon)
         if not good or n > 255: return false end
+        ip = (ip << 8) | n
         at = after
     end
-    return at == colon
+    if at != colon or not home(ip): return false end
+    return s.bound == 0 or ip == s.bound
 end
 
 -- Whether the Origin is this Host's: http:// and the same letters.

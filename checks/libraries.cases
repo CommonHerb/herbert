@@ -28758,9 +28758,9 @@ func layouts():
         let c = image(head(1, 1, depth, 6, 0), concat("\x00", rgb, alpha))
         if canvas.at(a, 0, 0) != 16909056 or canvas.at(b, 0, 0) != 16843012 or canvas.at(c, 0, 0) != 16909060: do stop("channels ", depth) end
     end
-    -- The key is compared before rounding. Samples 127 and 128 straddle a step.
+    -- The key is compared before rounding. Samples 128 and 129 straddle a step.
     let raw = image(concat(head(3, 1, 16, 0, 0), chunk("tRNS", "\x00\x7f")), "\x00\x00\x7f\x00\x80\x00\x81")
-    if canvas.at(raw, 0, 0) != 0 or canvas.at(raw, 1, 0) != canvas.rgb(1, 1, 1) or canvas.at(raw, 2, 0) != canvas.rgb(1, 1, 1): do stop("rounding") end
+    if canvas.at(raw, 0, 0) != 0 or canvas.at(raw, 1, 0) != canvas.rgb(0, 0, 0) or canvas.at(raw, 2, 0) != canvas.rgb(1, 1, 1): do stop("rounding") end
 end
 
 -- Each tile of eight by eight gives the pass number at each point.
@@ -29379,35 +29379,64 @@ stdout until ----
 (0, 0)
 ----
 end
-case feeds: require exact closing tags for prefixed roots and refuse non-Atom or empty-prefix roots
+case feeds: enforce XML namespace bindings, exact closing tags and nonempty prefixes at every depth
 libs linux text files clock json net sha256 hash aead curves certs dns inflate wire tls http web feeds
 source until ----
 use feeds
+
+func atom_case(root, entry, extra):
+    let uri = "http://www.w3.org/2005/Atom"
+    let xml = concat("<", root, ":feed xmlns:", root, "='", uri, "' xmlns:b='", uri, "'>",
+        "<", root, ":title>News</", root, ":title>",
+        "<", entry, ":entry>", extra,
+        "<", entry, ":title>Story</", entry, ":title>",
+        "<", entry, ":link href='https://example.org/1'/>",
+        "</", entry, ":entry></", root, ":feed>")
+    let ok, feed, why = feeds.try(xml)
+    let title = ""
+    if count(feed.stories) > 0: title = get(feed.stories, 0).title end
+    do print((ok, feed.title, count(feed.stories), title, why))
+end
+
 func main():
+    do atom_case("a", "a", "")
+    do atom_case("a", "b", "")
+    do atom_case("a", "a", "<title xmlns='urn:example:meta'>Other</title>")
+    do atom_case("rdf", "rdf", "")
     for s in [
         "<a:rss><channel/></rss>",
         "<a:rss><channel/></a:rss>",
-        "<:feed><entry/></:feed>",
-        "<a:feed><entry/></feed>",
-        "<a:feed><a:entry></entry></a:feed>",
-        "<a:feed><a:entry><a:title>ok</a:title></a:entry></a:feed>"
+        "<:feed/>",
+        "<feed xmlns='http://www.w3.org/2005/Atom'><:entry/></feed>",
+        "<rss><channel><item><:title>News</:title></item></channel></rss>",
+        "<rss><channel><item><title:>News</title:></item></channel></rss>",
+        "<a:feed><a:entry><a:title>no-ns</a:title></a:entry></a:feed>",
+        "<a:feed xmlns:a='http://www.w3.org/2005/Atom'><a:entry/></feed>",
+        "<a:feed xmlns:a='http://www.w3.org/2005/Atom'><a:entry></entry></a:feed>",
+        "<a:html xmlns:a='http://www.w3.org/1999/xhtml'/>",
+        "<rdf:html xmlns:rdf='http://www.w3.org/1999/xhtml'/>"
     ]:
-        let ok, feed, why = feeds.try(s)
-        if ok:
-            do print("ok ", count(feed.stories), " ", get(feed.stories, 0).title)
-        else:
-            do print("no ", why)
-        end
+        let ok, _feed, why = feeds.try(s)
+        do print((ok, why))
     end
 end
 ----
 stdout until ----
-no it is of a kind that is not known here, <a:rss>
-no it is of a kind that is not known here, <a:rss>
-no it is of a kind that is not known here, <:feed>
-no </feed> closes what is not open: <a:feed> is
-no </entry> closes what is not open: <a:entry> is
-ok 1 ok
+(true, "News", 1, "Story", "")
+(true, "News", 1, "Story", "")
+(true, "News", 1, "Story", "")
+(true, "News", 1, "Story", "")
+(false, "it is of a kind that is not known here, <a:rss>")
+(false, "it is of a kind that is not known here, <a:rss>")
+(false, "the tag <:feed> has a name that XML does not allow")
+(false, "the tag <:entry> has a name that XML does not allow")
+(false, "the tag <:title> has a name that XML does not allow")
+(false, "the tag <title:> has a name that XML does not allow")
+(false, "it is of a kind that is not known here, <a:feed>")
+(false, "</feed> closes what is not open: <a:feed> is")
+(false, "</entry> closes what is not open: <a:entry> is")
+(false, "it is a web page")
+(false, "it is a web page")
 ----
 end
 case certs: refuse malformed DER lengths, bad wildcard SANs, NUL-byte SANs, empty-label wildcard, CA:FALSE signers and malformed second extensions
@@ -29505,4 +29534,160 @@ stdout until ----
 (503, 0, 518)
 ----
 end
-cases 681
+case http.words: refuse Content-Length and chunked body one byte past 4 GiB before taking any body bytes
+libs linux text net sha256 hash aead curves certs wire tls http
+source until ----
+use http, linux, wire
+func main():
+    let h1 = http.new()
+    h1.status = 404
+    do extend(h1.head, "HTTP/1.1 404 Not Found\ncontent-length: 4294967297\n")
+    h1.stop = 1
+    do buffer_set(h1.room, 0, 'x')
+    let out1 = new_buffer()
+    do http.words(h1, wire.new(), out1, linux.largest(), 1)
+    let h2 = http.new()
+    h2.status = 404
+    do extend(h2.head, "HTTP/1.1 404 Not Found\ntransfer-encoding: chunked\n")
+    let chunk = "100000001\r\nx"
+    for i, c in chunk: do buffer_set(h2.room, i, c) end
+    h2.stop = count(chunk)
+    let out2 = new_buffer()
+    do http.words(h2, wire.new(), out2, linux.largest(), 1)
+    do print((h1.from, buffer_length(out1), h1.status, buffer_length(out2), h2.status))
+end
+----
+stdout until ----
+(0, 0, 404, 0, 404)
+----
+end
+case canvas: line and circle stay exact and terminate across 64-bit integer extremes
+libs linux text canvas
+source until ----
+use canvas
+func main():
+    let imin = 1 << 63
+    let imax = imin - 1
+    let red = canvas.rgb(255, 0, 0)
+    let c1 = canvas.new(8, 8, 0)
+    do canvas.line(c1, 0, 0, imin, 0, red)
+    let c2 = canvas.new(8, 8, 0)
+    do canvas.line(c2, imin, imin, imax, imax, red)
+    let diag_ok = true
+    for i in 0 until 8:
+        if canvas.at(c2, i, i) != red: diag_ok = false end
+        if i + 1 < 8 and canvas.at(c2, i, i + 1) != 0: diag_ok = false end
+    end
+    let c3 = canvas.new(16, 16, 0)
+    let r = 3260954456333195555
+    do canvas.circle(c3, 2500000000000000000, 2500000000000000000, r, red)
+    let c4 = canvas.new(8, 8, 0)
+    do canvas.circle(c4, -imax, 0, imax, red)
+    let c5 = canvas.new(8, 8, 0)
+    do canvas.circle(c5, imax, imax, imax, red)
+    do print((canvas.at(c1, 0, 0) == red, diag_ok, canvas.at(c3, 0, 0), canvas.at(c4, 0, 0) == red, canvas.at(c4, 1, 0), canvas.at(c4, 0, 1), canvas.at(c5, 7, 7)))
+end
+----
+stdout until ----
+(true, true, 0, true, 0, 0, 0)
+----
+end
+case tls: accept RFC 8446 zero-padded 1.3 records up to 2^14+256, refuse >2^14 unpadded plaintext, and normalize mixed-case hostnames
+libs linux text net sha256 hash aead curves certs wire tls
+source until ----
+use aead, certs, tls, wire
+
+func unseal_13(plain_len, inner_type, pad_len):
+    let t = tls.new()
+    t.version = 13
+    t.cipher = 128
+    t.in_on = true
+    t.in_seq = 0
+    let key = new_buffer()
+    for i in 0 until 16: do append(key, i + 1) end
+    do aead.key(t.opener, 128, key, 0)
+    do aead.key(t.sealer, 128, key, 0)
+    for i in 0 until 12: do buffer_set(t.keys, tls.at_in_iv() + i, i + 10) end
+    let inner_len = plain_len + 1 + pad_len
+    let ct_len = inner_len + 16
+    if ct_len > tls.most_plain() + 256: return (tls.unseal(t, 23, ct_len), 0) end
+    let b = t.came
+    do buffer_set(b, 0, 23)
+    do buffer_set(b, 1, 3)
+    do buffer_set(b, 2, 3)
+    do buffer_set(b, 3, (ct_len >> 8) & 255)
+    do buffer_set(b, 4, ct_len & 255)
+    for i in 0 until plain_len: do buffer_set(b, 5 + i, 65) end
+    do buffer_set(b, 5 + plain_len, inner_type)
+    for i in 0 until pad_len: do buffer_set(b, 5 + plain_len + 1 + i, 0) end
+    do tls.nonce(t, tls.at_in_iv(), 0)
+    do aead.seal(t.sealer, t.keys, tls.at_nonce(), b, 0, 5, b, 5, inner_len)
+    return (tls.unseal(t, 23, ct_len), t.stop - t.from)
+end
+
+func main():
+    let t = tls.new()
+    let _rc = tls.start(t, wire.new(), "Example.Com", 1)
+    do print((
+        unseal_13(16383, 23, 16),
+        unseal_13(16384, 23, 239),
+        unseal_13(16384, 23, 240),
+        unseal_13(16385, 23, 0),
+        tls.name_fits("Example.Com"),
+        tls.name_fits("-a.com"),
+        t.name
+    ))
+end
+----
+stdout until ----
+((0, 16383), (0, 16384), (301, 0), (301, 16385), true, false, "example.com")
+----
+end
+case server: is_ours rejects empty, wrong or overflowing ports and non-home or unbound IPv4 Host headers
+libs linux text net server
+source until ----
+use server
+
+func check_host(s, host):
+    let b = new_buffer()
+    do extend(b, host)
+    return server.is_ours(s, b, 0, buffer_length(b))
+end
+
+func main():
+    let s1 = server.open("127.88.0.1:0")
+    let p1 = s1.port
+    let w1 = p1 + 1
+    if w1 > 65535: w1 = 1024 end
+    let bad1 = check_host(s1, "127.88.0.1:") or check_host(s1, "127.88.0.1") or check_host(s1, concat("127.88.0.1:", w1)) or check_host(s1, concat("127.88.0.2:", p1)) or check_host(s1, concat("8.8.8.8:", p1)) or check_host(s1, "8.8.8.8:999999999999999999") or check_host(s1, "localhost:") or check_host(s1, concat("localhost:", w1)) or check_host(s1, concat("localhost:0", p1))
+    let good1 = check_host(s1, concat("127.88.0.1:", p1)) and check_host(s1, concat("localhost:", p1)) and check_host(s1, concat("LOCALHOST:", p1)) and check_host(s1, "localhost")
+    do server.close(s1)
+    let s2 = server.open(0)
+    let p2 = s2.port
+    let bad2 = check_host(s2, concat("8.8.8.8:", p2)) or check_host(s2, concat("0.0.0.0:", p2)) or check_host(s2, "127.0.0.1")
+    let good2 = check_host(s2, concat("127.0.0.1:", p2)) and check_host(s2, concat("192.168.1.5:", p2))
+    do server.close(s2)
+    do print((bad1, good1, bad2, good2))
+end
+----
+stdout until ----
+(false, true, false, true)
+----
+end
+case png: 16-bit to 8-bit sample scaling matches exact rounding across all 65,536 values
+libs linux text sha256 files inflate canvas png
+source until ----
+use png
+func main():
+    let wrong = 0
+    for v in 0 until 65536:
+        if png.eight(v, 16) != floor((2 * v + 257) / 514): wrong = wrong + 1 end
+    end
+    do print((wrong, png.eight(128, 16), png.eight(129, 16), png.eight(385, 16), png.eight(386, 16), png.eight(65535, 16)))
+end
+----
+stdout until ----
+(0, 0, 1, 1, 2, 255)
+----
+end
+cases 686
