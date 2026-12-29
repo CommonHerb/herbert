@@ -69,6 +69,7 @@ terminal newsroom wire desk written in Walker.
 ./build/forge notes && ./build/notes ~/my-notes.txt
 ./build/forge rundown && ./build/rundown
 ./build/forge wireboard && ./build/wireboard
+./build/forge shotbox && ./build/shotbox list examples/shotbox/sample_pack.json
 ./build/forge maze && ./build/maze
 ./build/forge first-steps && ./build/first-steps
 ./build/forge scope && ./build/scope
@@ -83,6 +84,8 @@ terminal newsroom wire desk written in Walker.
   RSS, Atom and JSON feeds (or opens its built-in ten-story storm desk offline), filters by category or `/` search, stars
   stories for the show, copies rundown slugs to the X11 clipboard, and prints terminal `--summary` tables or `--card` PNG
   wire cards.
+- [Shotbox](examples/shotbox.md) turns a graphics rundown into numbered PNG stills, optional WAV cues and a JSON
+  manifest. Preview lower thirds, breaking banners, tickers and slates in the Walker desktop or export them headlessly.
 - [Maze](examples/maze.md) is a small game played on an editable text map.
 - [First steps](examples/first_steps.md) is the first, smallest window: one character to move.
 - [Scope](examples/scope.md) is a window to leave open: this computer's name, how busy its processor is and

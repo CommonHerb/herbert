@@ -21,6 +21,8 @@ From a Herbert checkout root:
                               # exits RED, runs all Walker checks GREEN, and runs all Wireboard
                               # CLI, 24-bit RGB PNG card, and headless Xvfb X11 checks GREEN
 ./build/forge wireboard       # builds ./build/wireboard from examples/wireboard/*.walk via ./build/walker
+./build/forge shotbox         # builds the broadcast graphics desk and CLI
+./build/forge shotbox-check   # checks Shotbox media, desk controls and the window when Xvfb is available
 ./build/forge install         # installs herbert, walker, compiler, and lib/*.herb under ~/.local
                               # (or pass PREFIX=/path; ./build/forge uninstall removes them)
 ```
@@ -43,6 +45,10 @@ walker emit  FILE.walk                  # writes lowered nominal Herbert source 
 - **Safe output publication & Stage-2 line remapping:** `walker build` refuses to overwrite plain text files, directories,
   symlinks, or non-Herbert binaries (replacing only nothing or a freestanding Herbert ELF binary), `walker run` deletes
   its private temporary folder before `execveat`, and any Stage-2 compiler diagnostic is remapped back to `<file>.walk:<line>`.
+
+[Shotbox](../examples/shotbox.md) is a four-module example. Follow a cue from JSON through the `Template`
+sum in `shot_types.walk`, the canvas and audio pipelines in `shot_render.walk`, and the `Action` match
+shared by the keyboard and mouse in `shot_desk.walk`.
 
 ---
 
