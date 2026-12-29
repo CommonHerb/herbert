@@ -409,34 +409,39 @@ func drive_xvfb(s, h, run_dir):
     return "Q exit timeout"
 end
 
+func cannot(s, why):
+    do stderr_write(concat("tae-v-check: ", why, " (evidence in ", s.work_dir, ")\n"))
+    do process_exit(2)
+end
+
 func xvfb_checks(s):
     if not files.there(s.xvfb_bin):
-        do print("  SKIP  X11 display unavailable (Xvfb missing)")
-        return
+        do cannot(s, concat("X11 display unavailable (Xvfb not found at ", s.xvfb_bin, ")"))
     end
     let h = wireboard.xh_new()
     if not wireboard.xh_start_xvfb(s, h):
         do xh_stop_pid(h, h.xvfb_pid, 15)
-        do print("  SKIP  X11 display unavailable (Xvfb could not start)")
-        return
+        do cannot(s, concat("X11 display unavailable (Xvfb could not start: ", s.xvfb_bin, ")"))
     end
     do files.make_folder(at(s, "xhome"))
     let run_dir = at(s, "xrun")
     do files.make_folder(run_dir)
     do wireboard.xh_connect(s, h)
     h.xtest_op = wireboard.xh_extension(h, "XTEST")
+    if h.xtest_op == 0:
+        do x11.close(h.c)
+        do xh_stop_pid(h, h.xvfb_pid, 15)
+        do cannot(s, "X11 display unavailable (Xvfb XTEST extension missing)")
+    end
     h.shift_code = wireboard.xh_find_key(h, 65505).0
     h.ctrl_code = wireboard.xh_find_key(h, 65507).0
 
-    let why = "XTEST unavailable"
-    if h.xtest_op != 0:
-        let args = argv([s.app, "--no-audio", at(s, "reel")])
-        let env = argv([concat("DISPLAY=:", h.display_num), concat("HOME=", at(s, "xhome"))])
-        h.app_pid = wireboard.xh_spawn_in(h, run_dir, s.app, args, env, at(s, "taev.log"), 9, -1)
-        why = "cannot launch tae-v"
-        if h.app_pid > 1: why = drive_xvfb(s, h, run_dir) end
-        if h.app_pid > 1: do xh_stop_pid(h, h.app_pid, 9) end
-    end
+    let args = argv([s.app, "--no-audio", at(s, "reel")])
+    let env = argv([concat("DISPLAY=:", h.display_num), concat("HOME=", at(s, "xhome"))])
+    h.app_pid = wireboard.xh_spawn_in(h, run_dir, s.app, args, env, at(s, "taev.log"), 9, -1)
+    let why = "cannot launch tae-v"
+    if h.app_pid > 1: why = drive_xvfb(s, h, run_dir) end
+    if h.app_pid > 1: do xh_stop_pid(h, h.app_pid, 9) end
     do x11.close(h.c)
     do xh_stop_pid(h, h.xvfb_pid, 15)
     if why != "": do linux.fail(concat("X11 failed at ", why, " (evidence in ", s.work_dir, ")")) end
@@ -450,7 +455,7 @@ func main():
         "  --tae-v BIN    path to standalone tae-v binary (default ./build/tae-v)",
         "  --xvfb BIN     Xvfb binary path (default /usr/bin/Xvfb)",
         "  --shots DIR    optional directory to save live Xvfb video & audio PNG screenshots",
-        "  --no-display   run all offscreen checks and skip live Xvfb",
+        "  --no-display   run offscreen checks only and exit status 2 (skip live Xvfb)",
         "  --help         show this page"
     ])
     if count(opts.rest) != 0: do program.usage("[--tmpdir DIR] [--tae-v BIN] [--shots DIR] [--no-display]") end
@@ -458,10 +463,15 @@ func main():
     if under == "": under = "/tmp" end
     under = program.option(opts, "--tmpdir", under)
     if under == "": do linux.fail("give a folder after --tmpdir") end
-    let error, dir, leaf, fd = folder.own(absolute(under), "herbert-tae-v")
-    if error != 0: do files.fail("make a private folder in", under, error) end
     let app = absolute(program.option(opts, "--tae-v", "./build/tae-v"))
     let server = absolute(program.option(opts, "--xvfb", "/usr/bin/Xvfb"))
+    let no_display = program.given(opts, "--no-display")
+    if not no_display and not files.there(server):
+        do stderr_write(concat("tae-v-check: X11 display unavailable (Xvfb not found at ", server, ")\n"))
+        do process_exit(2)
+    end
+    let error, dir, leaf, fd = folder.own(absolute(under), "herbert-tae-v")
+    if error != 0: do files.fail("make a private folder in", under, error) end
     let shots = program.option(opts, "--shots", "")
     if shots != "": shots = absolute(shots) end
     let s = Suite(dir, app, server, shots, child.new(), 0)
@@ -469,11 +479,18 @@ func main():
     do cli_and_media_checks(s)
     do refusal_checks(s)
     do walker_logic_checks(s)
-    if program.given(opts, "--no-display"):
+    if no_display:
+        let removed = folder.delete(fd, linux.cstring(leaf))
+        do linux.close(fd)
+        if removed != 0: do files.fail("remove test folder", dir, removed) end
         do print("  SKIP  X11 display disabled (--no-display)")
-    else:
-        do xvfb_checks(s)
+        do print("=== TAE V: ", s.passed, " passed, 0 failed (live Xvfb skipped) ===")
+        do stderr_write("tae-v-check: live Xvfb checks skipped (--no-display); incomplete verification\n")
+        do process_exit(2)
     end
+    do xvfb_checks(s)
+    do run_in(s, s.work_dir, "/proc/self/exe", ["--tmpdir", s.work_dir, "--tae-v", s.app, "--xvfb", at(s, "missing-xvfb")], 2, "Xvfb not found")
+    do expect(s, true, "missing Xvfb exits status 2 with stderr diagnostic (never false green)")
     let removed = folder.delete(fd, linux.cstring(leaf))
     do linux.close(fd)
     if removed != 0: do files.fail("remove test folder", dir, removed) end

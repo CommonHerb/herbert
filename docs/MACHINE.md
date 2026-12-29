@@ -45,11 +45,11 @@ and UTF-8 decoding) with hosted desktop programs:
 | File | Role |
 | --- | --- |
 | `lib/glyphs.herb` | Pure bitmap glyph tables (Latin, Greek, Cyrillic, symbols, box-drawing) and UTF-8 scalar decoder; zero OS dependencies |
-| `machine/boot_uefi.herb` | Locates UEFI Graphics Output Protocol (GOP), queries `GetMemoryMap` using runtime `DescriptorSize`, picks an aligned physical RAM arena for the collector, and completes `ExitBootServices` (retrying on `MapKey` change) |
+| `machine/boot_uefi.herb` | Locates UEFI Graphics Output Protocol (GOP), checks `SetMode` status, queries `GetMemoryMap` using runtime `DescriptorSize`, picks an aligned physical RAM arena for the collector, validates retry maps cleanly, and completes `ExitBootServices` |
 | `machine/cpu_idt.herb` | Installs a clean 64-bit GDT (`0x08` code, `0x10` data), 256-entry 64-bit IDT, remaps the dual 8259A PIC to vectors `32..47`, and registers a compiler-checked zero-heap interrupt handler (`on_interrupt`) |
-| `machine/drivers.herb` | Drives COM1 16550A UART (`0x3F8`), 100 Hz PIT timer (`0x40`/`0x43`, IRQ0), 8042 PS/2 Set-1 keyboard ring buffer (`0x60`/`0x64`, IRQ1), and clean QEMU ACPI `poweroff` (`0x604` / `0xB004`) |
-| `machine/console_gfx.herb` | RAM backbuffer and 64-bit MMIO GOP blit (`BGRX` and `RGBX`, honoring `PixelsPerScanLine`), Stage-3 header banner, status pills, multi-script panel, interactive shell, and zero-heap CPU exception fault banner |
-| `machine/kernel.herb` | Top-level entry (`main`) wiring UEFI handoff, physical GC init, interrupts, graphical console, and the PS/2 + serial event loop |
+| `machine/drivers.herb` | Probes COM1 16550A UART (`0x3F8`, safely no-oping when absent), drives 100 Hz PIT timer (`0x40`/`0x43`, IRQ0), 8042 PS/2 Set-1 keyboard ring buffer (`0x60`/`0x64`, IRQ1), and QEMU ACPI `poweroff` (`0x604` / `0xB004`) |
+| `machine/console_gfx.herb` | RAM backbuffer and 64-bit MMIO GOP blit (`BGRX` and `RGBX`, honoring `PixelsPerScanLine` with unsigned physical address bounds), Stage-3 header banner, status pills, multi-script panel, interactive shell, and zero-heap CPU exception & runtime panic banners |
+| `machine/kernel.herb` | Top-level entry (`main`) registering the zero-heap on-screen panic hook (`cpu_set_panic_hook`), wiring UEFI handoff, physical GC init, interrupts, graphical console, and the atomic `cpu_cli()` -> recheck -> `cpu_sti_hlt()` PS/2 + serial event loop |
 
 After `ExitBootServices` returns `0`, UEFI firmware is no longer called:
 
@@ -78,7 +78,10 @@ After `ExitBootServices` returns `0`, UEFI firmware is no longer called:
   work, and calls Herbert `main()`.
 - Reachable calls to Linux-only primitives (`linux_syscall6`, `stdin_read`, `clogger`, `fwriter`) are refused at
   compile time (`ERR 499`), so freestanding `.EFI` binaries emit no `syscall` instructions. `print`, `write`,
-  `stderr_write`, and runtime faults write directly to COM1 `0x3F8`, and `process_exit` halts with `cli; hlt`.
+  `stderr_write`, and runtime faults write to COM1 `0x3F8` when present (skipping immediately on `0xFF` floating bus
+  with a bounded THRE wait). On runtime faults (`kind = 1`) and `stop()`/non-zero `process_exit` (`kind = 2`), the
+  freestanding runtime captures the diagnostic into a static `.data` buffer and invokes any zero-heap hook registered
+  via `do cpu_set_panic_hook(fn)` (`fn(kind, line, msg_ptr, msg_len)`) before halting with `cli; hlt`.
 - Hardware and low-level builtins (`mem_read*`/`mem_write*`, `port_in*`/`port_out*`, `cpu_*`, `efi_call`,
   `heap_use_physical`/`heap_stat`/`heap_collect_now`, and checked/narrow/unsigned integer operations) are documented in
   [docs/LANGUAGE.md](LANGUAGE.md).
@@ -98,8 +101,10 @@ After `ExitBootServices` returns `0`, UEFI firmware is no longer called:
 4. Runs QMP `screendump`, parses the binary P6 PPM framebuffer in Herbert, verifies exact GOP resolution, and checks
    multi-region graphical rendering across the header banner, multi-script panel, and interactive console.
 5. Sends `poweroff` over PS/2, verifies clean QEMU exit status `0`, reaps the exact spawned QEMU PID (with QMP `quit`
-   and signal fallback on failure, never `pkill`), and runs planted-fault self-checks proving each judge rejects broken
-   serial markers, stalled ticks, blank/corrupt framebuffers, invalid PE32+ binaries, and corrupted GPT CRCs.
+   and signal fallback on failure, never `pkill`), boots `BOOTX64.EFI` a second time on `-machine q35 -serial none` to
+   verify zero absent-COM1 livelock + live GOP desktop + PS/2-triggered `panic` (`stop("planted panic")`) drawing the
+   red on-screen GOP panic banner, and runs planted-fault self-checks proving each judge rejects broken serial markers,
+   stalled ticks, blank/corrupt framebuffers, missing panic banners, invalid PE32+ binaries, and corrupted GPT CRCs.
 
 Pass `--save-ppm PATH` to `./build/machine-check` to keep a copy of the captured QEMU P6 PPM framebuffer, or
 `--firmware bios` to force unified `/usr/share/ovmf/OVMF.fd`.

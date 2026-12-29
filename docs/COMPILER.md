@@ -309,7 +309,7 @@ heap, or a collection first. Nothing moves and no value carries anything for it.
 
 The heap state (`xmm15`) stores parameterized arena bounds (`heap_base`, `marks_base`, `seen_base`, `pins_base`,
 `rows_base`, `flags`, `gc_count`, `live_granules`, `envp_ptr`, and `image_base`). On hosted Linux (`flags == 0`),
-startup reserves 1 MiB of state/metadata and an initial 16 MiB heap arena via `MAP_FIXED_NOREPLACE`, then grows the
+startup reserves 1.5 MiB of state/metadata and an initial 32 MiB heap arena via `MAP_FIXED_NOREPLACE`, then grows the
 heap in place on demand up to 3.5 GiB (or `HERBERT_HEAP_BYTES`), reallocating bitmaps and unmapping old ones so live
 pointers never move and initial `VmSize` stays small. On freestanding UEFI (`--target=uefi`, `flags == 1`), `efi_main`
 initializes a 1 MiB zero-filled `.bss` early heap inside `.data` via `heap_init_physical`, and `heap_use_physical`

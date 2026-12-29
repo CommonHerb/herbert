@@ -597,4 +597,77 @@ stdout until ----
 shortcuts delivered, navigation consumed
 ----
 end
-cases 12
+case Rundown: unconfirmed folder sync warns truthfully, keeps the spare on close, and recovers on retry
+libs linux text clock utf8 sha256 files file_io fault examples/rundown/show examples/rundown/keep
+source until ----
+use clock, fault, files, keep, linux, show
+
+func main():
+    let k = keep.new("rundown-dirsync")
+    let news = show.new("Six", clock.date("2026-12-24"), 64800, 66600)
+    let run = show.new_run()
+    let row = show.row(news, "OPEN", "VO", "", 20, "")
+    do add(news.rows, row)
+    do show.number(news, false)
+    if not keep.save(k, news, run, 100, 10): do stop(k.trouble) end
+    let path = "rundown-dirsync/2026-12-24 Six.txt"
+    let spare_file = "rundown-dirsync/.2026-12-24 Six.txt.unsaved"
+    if k.changed or k.trouble != "" or k.saved != 10 or keep.typed(k, k.name): do stop("initial save state") end
+
+    -- Fail fsync (74) ONLY on the currently open show directory descriptor so
+    -- file_io.save replaces the file on disk (returns 1) without confirming durability.
+    let bad_dirfd = k.file.state.dirfd
+    let trap = fault.new()
+    if fault.fail_equal(trap, 74, 5, 0, bad_dirfd) != 0: do stop("fault rule") end
+    if fault.start(fault.ready(trap)) != 0: do stop("fault start") end
+
+    -- Even without a prior keep.change (empty spare, k.tail == 0), an unconfirmed save
+    -- must warn, stay dirty, and record the text in the recovery spare.
+    row.slug = "DIRECT"
+    if keep.save(k, news, run, 4100, 15): do stop("claimed Saved on direct unconfirmed folder sync") end
+    if not has(files.read(path), ">>> DIRECT\n"): do stop("direct file was not replaced on disk") end
+    if not k.changed or k.trouble == "" or k.saved != 10: do stop("wrong state after direct unconfirmed save") end
+    if not k.held or not keep.typed(k, k.name) or not has(keep.spare_last(k.spare).0, ">>> DIRECT\n"): do stop("did not populate spare on direct unconfirmed save") end
+
+    row.slug = "UNCONFIRMED"
+    do keep.change(k, news, run, 4200, 20)
+    if keep.save(k, news, run, 4802, 20): do stop("claimed Saved on unconfirmed folder sync") end
+    if not has(files.read(path), ">>> UNCONFIRMED\n"): do stop("file was not replaced on disk") end
+    if not k.changed: do stop("cleared k.changed on unconfirmed save") end
+    if k.trouble == "" or not has(k.trouble, "replaced") or not has(k.trouble, "sync"): do stop("untruthful k.trouble: ", k.trouble) end
+    if k.saved != 10: do stop("updated k.saved on unconfirmed save") end
+    if not k.held or not keep.typed(k, k.name) or not has(keep.spare_last(k.spare).0, ">>> UNCONFIRMED\n"): do stop("lost spare on unconfirmed save") end
+    if keep.due(k, 7801) or not keep.due(k, 7802): do stop("wrong retry schedule after unconfirmed save") end
+
+    -- Closing while durability is unconfirmed MUST preserve the spare on disk.
+    do keep.leave(k)
+    if not files.there(spare_file): do stop("unlinked recovery spare on leave") end
+    let spare = keep.lock(k, k.name)
+    if linux.is_error(spare): do stop("cannot relock spare") end
+    let saved, newest, tail, serial = keep.spare_last(spare)
+    if not has(saved, ">>> UNCONFIRMED\n"): do stop("spare lost unconfirmed edit after leave") end
+
+    -- Reopen while k.file still holds bad_dirfd so k.next opens a fresh, unfiltered dirfd;
+    -- hold bad_dirfd with /dev/null after take closes the old dirfd so the save temp file
+    -- does not reuse the filtered fd number. A subsequent save confirms durability (0).
+    if keep.fetch(k, k.name) != 0: do stop("cannot reopen show") end
+    if k.next.state.dirfd == bad_dirfd: do stop("reused filtered dirfd") end
+    do keep.take(k, k.name, spare, newest, tail, serial)
+    let hold = linux.open(linux.cstring("/dev/null"), 0, 0)
+    if hold != bad_dirfd: do stop("expected /dev/null to hold filtered fd") end
+    row.slug = "CONFIRMED"
+    do keep.change(k, news, run, 8000, 30)
+    if not keep.save(k, news, run, 8600, 30): do stop("retry failed: ", k.trouble) end
+    if not has(files.read(path), ">>> CONFIRMED\n"): do stop("confirmed edit missing") end
+    if k.changed or k.trouble != "" or k.saved != 30 or keep.typed(k, k.name): do stop("did not clear state after confirmed save") end
+    do keep.leave(k)
+    do linux.close(hold)
+    if files.there(spare_file): do stop("did not clean up spare after confirmed save") end
+    do print("unconfirmed save warned, kept spare, and recovered")
+end
+----
+stdout until ----
+unconfirmed save warned, kept spare, and recovered
+----
+end
+cases 13

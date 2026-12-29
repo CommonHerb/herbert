@@ -97,3 +97,6 @@ unit tests, and live headless `Xvfb` desktop checks):
 ./build/forge tae-v-check
 ./build/tae-v-check --tmpdir build --no-display
 ```
+
+Missing or failing `Xvfb` (and `--no-display`) exit status 2 on standard error so an incomplete run
+is never reported as a pass.

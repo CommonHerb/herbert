@@ -1599,6 +1599,8 @@ constant op_cpu_cpuid = 109
 constant op_cpu_isr_stub_addr = 110
 constant op_cpu_set_isr_handler = 111
 constant op_efi_call = 112
+constant op_cpu_set_panic_hook = 113
+constant op_uefi_panic_note = 114
 
 -- Freestanding UEFI / image query builtins (140..143).
 constant op_efi_image_handle = 140
@@ -1651,10 +1653,10 @@ func nc_is_stage3_void_builtin(name):
     if name == "port_out8" or name == "port_out16" or name == "port_out32":
         return true
     end
-    if name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause":
+    if name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause" or name == "cpu_sti_hlt":
         return true
     end
-    if name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_reload_segments" or name == "cpu_wrmsr" or name == "cpu_set_isr_handler":
+    if name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_reload_segments" or name == "cpu_wrmsr" or name == "cpu_set_isr_handler" or name == "cpu_set_panic_hook":
         return true
     end
     return name == "cpu_write_cr0" or name == "cpu_write_cr3" or name == "cpu_write_cr4"
@@ -1701,7 +1703,8 @@ func emit_stage3_value_call(name, ir, line):
     if name == "cpu_rdmsr": return emit_instr_line(ir, op_cpu_rdmsr, 0, 0, line) end
     if name == "cpu_cpuid": return emit_instr_line(ir, op_cpu_cpuid, 0, 0, line) end
     if name == "cpu_isr_stub_addr": return emit_instr_line(ir, op_cpu_isr_stub_addr, 0, 0, line) end
-    return emit_instr_line(ir, op_efi_call, 0, 0, line)
+    if name == "efi_call": return emit_instr_line(ir, op_efi_call, 0, 0, line) end
+    do stop("compiler: unexpected stage-3 value builtin ", name)
 end
 
 func emit_stage3_void_call(name, ir, line):
@@ -1716,6 +1719,7 @@ func emit_stage3_void_call(name, ir, line):
     if name == "cpu_sti": return emit_instr_line(ir, op_cpu_void0, 1, 0, line) end
     if name == "cpu_hlt": return emit_instr_line(ir, op_cpu_void0, 2, 0, line) end
     if name == "cpu_pause": return emit_instr_line(ir, op_cpu_void0, 3, 0, line) end
+    if name == "cpu_sti_hlt": return emit_instr_line(ir, op_cpu_void0, 4, 0, line) end
     if name == "cpu_lgdt": return emit_instr_line(ir, op_cpu_void1, 0, 0, line) end
     if name == "cpu_lidt": return emit_instr_line(ir, op_cpu_void1, 1, 0, line) end
     if name == "cpu_invlpg": return emit_instr_line(ir, op_cpu_void1, 2, 0, line) end
@@ -1723,7 +1727,8 @@ func emit_stage3_void_call(name, ir, line):
     if name == "cpu_write_cr3": return emit_instr_line(ir, op_cpu_void1, 4, 0, line) end
     if name == "cpu_write_cr4": return emit_instr_line(ir, op_cpu_void1, 5, 0, line) end
     if name == "cpu_reload_segments": return emit_instr_line(ir, op_cpu_reload_segments, 0, 0, line) end
-    return emit_instr_line(ir, op_cpu_wrmsr, 0, 0, line)
+    if name == "cpu_wrmsr": return emit_instr_line(ir, op_cpu_wrmsr, 0, 0, line) end
+    do stop("compiler: unexpected stage-3 void builtin ", name)
 end
 
 func emit_instr_line(ir, op, a, b, line):
@@ -2149,6 +2154,9 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
     end
     if name == ".shift":
         return emit_instr_line(ir, op_arr_shift, 0, 0, node.3)
+    end
+    if name == ".panic_note":
+        return emit_instr_line(ir, op_uefi_panic_note, 0, 0, node.3)
     end
     if name == ".round":
         return emit_instr_line(ir, op_decimal_turn, 1, 0, node.3)
@@ -2652,11 +2660,16 @@ func emit_do_call(call_idx, stmt_line, env, ir, strings, nodes, prog_idx, type_p
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         return emit_exit(ir, stmt_line)
     end
-    if name == "cpu_set_isr_handler":
+    if name == "cpu_set_isr_handler" or name == "cpu_set_panic_hook":
+        ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         let caller = get(poly, caller_inst_idx)
         let ci = nc_note_find(caller.calls, call_idx)
-        if ci == -1: return ir end
-        return emit_instr_line(ir, op_cpu_set_isr_handler, get(caller.calls, ci).1, 0, node.3)
+        let op = op_cpu_set_isr_handler
+        if name == "cpu_set_panic_hook": op = op_cpu_set_panic_hook end
+        if ci == -1:
+            return emit_instr_line(ir, op, count(poly), 0, node.3)
+        end
+        return emit_instr_line(ir, op, get(caller.calls, ci).1, 0, node.3)
     end
     if nc_is_stage3_void_builtin(name):
         ir = emit_exprs(kids, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -4038,13 +4051,13 @@ func err_value_builtin_arity_ok(name, n):
 end
 
 func err_void_builtin_arity(name):
-    if name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause":
+    if name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause" or name == "cpu_sti_hlt":
         return 0
     end
     if name == "set":
         return 3
     end
-    if name == "process_exit" or name == "fwriter" or name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_write_cr0" or name == "cpu_write_cr3" or name == "cpu_write_cr4" or name == "cpu_set_isr_handler":
+    if name == "process_exit" or name == "fwriter" or name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_write_cr0" or name == "cpu_write_cr3" or name == "cpu_write_cr4" or name == "cpu_set_isr_handler" or name == "cpu_set_panic_hook":
         return 1
     end
     return 2
@@ -7011,7 +7024,7 @@ func nc_builtin_types(pool, name):
     if name == "heap_stat" or name == "mem_read8" or name == "mem_read16" or name == "mem_read32" or name == "mem_read64" or name == "checked_u8" or name == "checked_u16" or name == "checked_u32" or name == "checked_i8" or name == "checked_i16" or name == "checked_i32" or name == "int_u8" or name == "int_u16" or name == "int_u32" or name == "int_i8" or name == "int_i16" or name == "int_i32" or name == "port_in8" or name == "port_in16" or name == "port_in32" or name == "cpu_rdmsr" or name == "cpu_isr_stub_addr" or name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_write_cr0" or name == "cpu_write_cr3" or name == "cpu_write_cr4":
         return ("i", nc_type_int_id)
     end
-    if name == "heap_collect_now" or name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause" or name == "cpu_rdtsc" or name == "cpu_read_cr0" or name == "cpu_read_cr2" or name == "cpu_read_cr3" or name == "cpu_read_cr4" or name == "cpu_rsp" or name == "cpu_rflags" or name == "cpu_cs":
+    if name == "heap_collect_now" or name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause" or name == "cpu_sti_hlt" or name == "cpu_rdtsc" or name == "cpu_read_cr0" or name == "cpu_read_cr2" or name == "cpu_read_cr3" or name == "cpu_read_cr4" or name == "cpu_rsp" or name == "cpu_rflags" or name == "cpu_cs":
         return ("", nc_type_int_id)
     end
     if name == "decimal":
@@ -7449,16 +7462,16 @@ func nc_infer_do(cx, env, idx):
         do nc_infer_store(cx, env, at)
         return env
     end
-    if name == "cpu_set_isr_handler":
+    if name == "cpu_set_isr_handler" or name == "cpu_set_panic_hook":
         let fn_node = nc_infer_kid(cx, at, 0)
         let fn_t = nc_infer_expr(cx, env, fn_node)
         if fn_t != nc_type_unknown:
             if not nc_type_is_func(cx.pool, fn_t):
-                do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), "cpu_set_isr_handler needs a function of four ints")
+                do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), concat(name, " needs a function of four ints"))
             end
             let fn = nc_type_func_idx(cx.pool, fn_t)
             if count(say_fn_parameters(cx, fn)) != 4:
-                do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), "cpu_set_isr_handler needs a function of four ints")
+                do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), concat(name, " needs a function of four ints"))
             end
             for k in 0 until 4: do nc_infer_part(cx, k, nc_type_int_id) end
             let cur_copy = get(cx.copies, cx.at)
@@ -7468,7 +7481,11 @@ func nc_infer_do(cx, env, idx):
             cx.ended = was_ended
             cur_copy.cut = was_cut
             if ret_t != nc_type_unknown and ret_t != nc_type_nothing_id:
-                do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), "an interrupt handler must return nothing")
+                if name == "cpu_set_panic_hook":
+                    do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), "a panic hook must return nothing")
+                else:
+                    do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), "an interrupt handler must return nothing")
+                end
             end
         end
         return env
@@ -8393,7 +8410,7 @@ end
 
 -- Words of the core's own text, and .written, which the parser makes of [key: value].
 func nc_core_own_word(name):
-    return name == ".same" or name == ".before" or name == ".hash" or name == ".put" or name == ".lay" or name == ".open" or name == ".text" or name == ".like" or name == ".blank" or name == ".place" or name == ".shift" or name == ".files" or name == ".written"
+    return name == ".same" or name == ".before" or name == ".hash" or name == ".put" or name == ".lay" or name == ".open" or name == ".text" or name == ".like" or name == ".blank" or name == ".place" or name == ".shift" or name == ".files" or name == ".written" or name == ".panic_note"
 end
 
 func nc_core_is_word(name):
@@ -9061,7 +9078,7 @@ func nc_infer_word(cx, env, idx):
     if name == ".files":
         return nc_type_string_id
     end
-    if name == ".place" or name == ".shift":
+    if name == ".place" or name == ".shift" or name == ".panic_note":
         return nc_type_int_id
     end
     if name == ".insert" or name == ".reverse" or name == ".remove":
@@ -11022,13 +11039,18 @@ func nc_build_one_meta(pool, prog, sig, fn_idx):
         elif op == op_cpu_cpuid:
             let hm = nc_meta_pop_hosted_memory(stack, 3, false, false, line)
             stack = nc_stack_push(hm.1, nc_type_int_id)
-        elif op == op_cpu_set_isr_handler:
+        elif op == op_cpu_set_isr_handler or op == op_cpu_set_panic_hook:
+            let p = nc_meta_pop_expect(stack, nc_type_int_id, line)
+            stack = p.1
             if instr.1 < 0 or instr.1 >= count(funcs):
                 return nc_fail(426, line, "")
             end
             if get(funcs, instr.1).2 != 4 or nc_meta_call_arg_words(pool, funcs, sig, instr.1) != 4:
                 return nc_fail(426, line, "")
             end
+        elif op == op_uefi_panic_note:
+            let hm = nc_meta_pop_hosted_memory(stack, 2, false, false, line)
+            stack = nc_stack_push(hm.1, nc_type_int_id)
         elif op == op_efi_call:
             let hm = nc_meta_pop_hosted_memory(stack, 7, false, false, line)
             stack = nc_stack_push(hm.1, nc_type_int_id)
@@ -11765,13 +11787,15 @@ record Out:
     isr_handler_refs: array(int)  -- rel32 slots pointing to g_isr_handler
     is_uefi: bool                 -- true for freestanding UEFI PE32+ target
     uefi_write: int               -- COM1 output helper in UEFI fault block
+    uefi_stderr: int              -- COM1 + panic-buffer capture helper for stderr_write
+    uefi_panic_exit: int          -- nonzero process_exit / stop() panic dispatcher
     data_refs: array((int, int))  -- (patch_pos, offset_in_data) RIP-relative slots to .data
     img_size_refs: array(int)     -- imm32 slots patched with ELF image size on Linux
     own: int                      -- first collector function index, or 0
     cur_fn: int                   -- function index currently being emitted
 end
 
-func nc_out_new(heap): return Out(hand_new(), heap, new_array(int), 0, new_array(int), new_array((int, int)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, new_array(int), false, 0, new_array((int, int)), new_array(int), 0, 0) end
+func nc_out_new(heap): return Out(hand_new(), heap, new_array(int), 0, new_array(int), new_array((int, int)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, new_array(int), false, 0, 0, 0, new_array((int, int)), new_array(int), 0, 0) end
 
 -- A call or a jump (op 232 or 233) to function fn.
 func nc_call(out, op, fn):
@@ -14315,6 +14339,10 @@ func nc_emit_instr(out, ways, code, meta, i, line):
         do nc_emit_cpu_isr_stub_addr(out)
     elif op == op_cpu_set_isr_handler:
         do nc_emit_cpu_set_isr_handler(out, a)
+    elif op == op_cpu_set_panic_hook:
+        do nc_emit_cpu_set_panic_hook(out, a)
+    elif op == op_uefi_panic_note:
+        do nc_emit_uefi_panic_note(out)
     elif op >= op_efi_image_handle and op <= op_image_size:
         do nc_emit_uefi_builtin(out, op)
     elif op != 14 and op != 72 and op != op_place:
@@ -14513,7 +14541,8 @@ func nc_emit_cpu_void0(hand, kind):
     if kind == 0: do append(hand.buf, 250)
     elif kind == 1: do append(hand.buf, 251)
     elif kind == 2: do append(hand.buf, 244)
-    else: do append_str(hand.buf, "\xf3\x90") end
+    elif kind == 3: do append_str(hand.buf, "\xf3\x90")
+    else: do append_str(hand.buf, "\xfb\xf4") end
 end
 
 func nc_emit_cpu_void1(hand, kind):
@@ -14607,6 +14636,7 @@ end
 func nc_emit_cpu_set_isr_handler(out, fn):
     let hand = out.hand
     let buf = hand.buf
+    do hand_drop(hand, 1)
     do hand_clear(hand, 0)
     do append_str(buf, "\x48\x8d\x05")
     let start = get(out.starts, fn)
@@ -14617,6 +14647,39 @@ func nc_emit_cpu_set_isr_handler(out, fn):
         do add(out.isr_handler_refs, buffer_length(buf))
         do put_le32(buf, 0)
     end
+end
+
+func nc_emit_cpu_set_panic_hook(out, fn):
+    let hand = out.hand
+    let buf = hand.buf
+    do hand_drop(hand, 1)
+    do hand_clear(hand, 0)
+    do append_str(buf, "\x48\x8d\x05")
+    let start = get(out.starts, fn)
+    if start == 0: do add(out.calls, (buffer_length(buf), fn)) end
+    do put_far(buf, start)
+    if out.is_uefi:
+        do nc_uefi_store_data(out, 0, nc_uefi_off_panic_hook)
+    end
+end
+
+func nc_emit_uefi_panic_note(out):
+    let hand = out.hand
+    if not out.is_uefi:
+        do hand_drop(hand, 2)
+        do hand_push_number(hand, 0)
+        return
+    end
+    let buf = hand.buf
+    do hand_deal(hand, [0, 1], 2)
+    -- rax = kind (1=fault, 2=stop), rcx = encoded place; extract low 21-bit line.
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_kind)
+    do append_str(buf, "\x81\xe1\xff\xff\x1f\x00")
+    do nc_uefi_store_data(out, 1, nc_uefi_off_panic_line)
+    do append_str(buf, "\xb8\x01\x00\x00\x00")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_noted)
+    do append_str(buf, "\x31\xc0")
+    do hand_push(hand, 0)
 end
 
 func nc_emit_heap_use_physical(out):
@@ -14703,8 +14766,11 @@ func nc_emit_whole(out, meta, i, op, a, b, line):
         do nc_end_whole(hand, 2, 0)
     elif op == 54:
         if out.is_uefi:
-            do append_str(buf, "\x5f")
+            do append_str(buf, "\x5f\x48\x85\xff\x75\x04")
             buf = nc_emit_uefi_halt(buf)
+            do append_str(buf, "\x41\xbe")
+            buf = nc_append_le32(buf, line)
+            buf = nc_emit_jmp_abs(buf, out.uefi_panic_exit)
         else:
             buf = nc_emit_process_exit(buf)
         end
@@ -14712,7 +14778,7 @@ func nc_emit_whole(out, meta, i, op, a, b, line):
     elif op == 55:
         if out.is_uefi:
             do append_str(buf, "\x5a\x5e")
-            buf = nc_emit_call_abs(buf, out.uefi_write)
+            buf = nc_emit_call_abs(buf, out.uefi_stderr)
             do append_str(buf, "\x6a\x00")
         else:
             buf = nc_emit_stderr_write(buf)
@@ -14815,7 +14881,14 @@ constant nc_uefi_off_system_table = 16      -- saved rdx from efi_main
 constant nc_uefi_off_image_base = 24        -- runtime image base (via lea rip)
 constant nc_uefi_off_image_size = 32        -- SizeOfImage (patched at emit)
 constant nc_uefi_off_isr_handler = 40       -- reserved for cpu_set_isr_handler
-constant nc_uefi_off_panic_hook = 48        -- optional panic output hook (0 = COM1)
+constant nc_uefi_off_panic_hook = 48        -- panic hook registered by cpu_set_panic_hook
+constant nc_uefi_off_panic_kind = 56        -- 0=none, 1=runtime fault, 2=stop/exit
+constant nc_uefi_off_panic_line = 64        -- source line number (0 if none)
+constant nc_uefi_off_panic_len = 72         -- captured panic message byte length (0..1024)
+constant nc_uefi_off_panic_active = 80      -- re-entrancy guard (1 while panic hook runs)
+constant nc_uefi_off_panic_noted = 88       -- 1 if core_panic_note set kind+line
+constant nc_uefi_off_panic_faulting = 96    -- 1 once native fault writer started
+constant nc_uefi_off_panic_buf = 128        -- 1024-byte static panic message buffer
 constant nc_uefi_off_early_heap = 4096      -- start of 1 MiB zero-filled .bss arena
 
 func nc_append_le16(buf, v):
@@ -14886,10 +14959,33 @@ func nc_uefi_replace_func(text, header, replacement):
 end
 
 func nc_uefi_core_text(text):
+    let head_body = concat(
+        "func core_stop_head(b, line, word, what):\n",
+        "do core_panic_note(1, line)\n",
+        "do extend(b, \"herbert: line \", line, \": \", word, \": \", what)\n",
+        "end\n")
+    let infile_body = concat(
+        "func core_stop_in_file(b, line, word, what):\n",
+        "do core_panic_note(1, line)\n",
+        "let names = core_files()\n",
+        "let at = 0\n",
+        "for i in 1 until floor(line / 2097152):\n",
+        "while get(names, at) != '\\n': at = at + 1 end\n",
+        "at = at + 1\n",
+        "end\n",
+        "do extend(b, \"herbert: \")\n",
+        "while get(names, at) != '\\n':\n",
+        "do append(b, get(names, at))\n",
+        "at = at + 1\n",
+        "end\n",
+        "do extend(b, \" line \", line % 2097152, \": \", word, \": \", what)\n",
+        "end\n")
     let stop_body = concat(
-        "func core_stop_said(said):\n",
-        "do stderr_write(core_said(concat(\"stopped: \", said, \"\\n\")))\n",
-        "do process_exit(1)\n",
+        "func core_stop_said(said, line):\n",
+        "let b = new_buffer()\n",
+        "do core_stop_head(b, line, \"stop\", core_said(said))\n",
+        "do core_panic_note(2, line)\n",
+        "do core_stop_out(b)\n",
         "end\n")
     let chance_body = concat(
         "func core_chance():\n",
@@ -14901,6 +14997,8 @@ func nc_uefi_core_text(text):
             "return core_mix(cpu_rdtsc() ^ image_base())\n",
             "end\n")
     end
+    text = nc_uefi_replace_func(text, "func core_stop_head(b, line, word, what):\n", head_body)
+    text = nc_uefi_replace_func(text, "func core_stop_in_file(b, line, word, what):\n", infile_body)
     text = nc_uefi_replace_func(text, "func core_stop_said(said):\n", stop_body)
     text = nc_uefi_replace_func(text, "func core_chance():\n", chance_body)
     return text
@@ -14915,13 +15013,14 @@ func nc_heap_find_opt(prog, name, from):
 end
 
 -- Freestanding COM1 (0x3F8) output helper: rsi = ptr, rdx = len.
--- Polls LSR (0x3FD) bit 5 (THRE) with a 65536-iteration guard so absent UARTs
--- cannot hang. Preserves rbx, rbp, rdi, r8..r15. 44 bytes.
+-- Instant skip when LSR (0x3FD) == 0xFF (floating bus / absent UART).
+-- Bounded 65536-iteration THRE wait; bails out of whole string on timeout or 0xFF.
+-- Preserves rbx, rbp, rdi, r8..r15. 61 bytes.
 func nc_emit_uefi_write_com1(buf):
-    do append_str(buf, "\x48\x85\xd2\x74\x26\x48\x89\xd1")
+    do append_str(buf, "\x48\x85\xd2\x74\x35\x48\x89\xd1\x66\xba\xfd\x03\xec\x3c\xff\x74\x29")
     do append_str(buf, "\x51\xb9\x00\x00\x01\x00\x66\xba\xfd\x03")
-    do append_str(buf, "\xec\xa8\x20\x75\x04\xff\xc9\x75\xf7")
-    do append_str(buf, "\x59\x8a\x06\x66\xba\xf8\x03\xee\x48\xff\xc6\x48\xff\xc9\x75\xdd\xc3")
+    do append_str(buf, "\xec\x3c\xff\x74\x1b\xa8\x20\x75\x06\xff\xc9\x75\xf3\xeb\x11")
+    do append_str(buf, "\x59\x8a\x06\x66\xba\xf8\x03\xee\x48\xff\xc6\x48\xff\xc9\x75\xd7\xc3\x59\xc3")
     return buf
 end
 
@@ -14931,17 +15030,107 @@ func nc_emit_uefi_halt(buf):
     return buf
 end
 
+-- Captures stderr_write(rsi=ptr, rdx=len) into g_panic_buf and echoes to COM1.
+-- Preserves rbx, rbp, rdi, r8..r15.
+func nc_emit_uefi_stderr(out):
+    let buf = out.hand.buf
+    do append_str(buf, "\x57\x56\x52")
+    buf = nc_emit_call_abs(buf, out.uefi_write)
+    do append_str(buf, "\x59\x5e")
+    do append_str(buf, "\x48\x81\xf9\x00\x04\x00\x00\x76\x05\xb9\x00\x04\x00\x00")
+    do nc_uefi_store_data(out, 1, nc_uefi_off_panic_len)
+    do nc_uefi_lea_data(out, 7, nc_uefi_off_panic_buf)
+    do append_str(buf, "\xfc\xf3\xa4\x5f\xc3")
+end
+
+-- Fault-block writer: echoes (rsi=ptr, rdx=len) to COM1 AND appends into g_panic_buf
+-- (resetting the buffer on the first piece of a compiler fault).
+-- Preserves rbx, rbp, rdi, r8..r15.
+func nc_emit_uefi_fault_write(out):
+    let buf = out.hand.buf
+    do append_str(buf, "\x57\x56\x52")
+    buf = nc_emit_call_abs(buf, out.uefi_write)
+    do append_str(buf, "\x5a\x5e")
+    do nc_uefi_load_data(out, 0, nc_uefi_off_panic_faulting)
+    do append_str(buf, "\x48\x85\xc0\x0f\x85")
+    let jnz_keep = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\xb8\x01\x00\x00\x00")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_faulting)
+    do append_str(buf, "\x31\xc0")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_len)
+    do put_far_at(buf, jnz_keep, buffer_length(buf))
+    do nc_uefi_load_data(out, 0, nc_uefi_off_panic_len)
+    do append_str(buf, "\xb9\x00\x04\x00\x00\x48\x29\xc1\x0f\x8e")
+    let jle_done = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x48\x39\xca\x48\x0f\x47\xd1")
+    do nc_uefi_lea_data(out, 7, nc_uefi_off_panic_buf)
+    do append_str(buf, "\x48\x01\xc7\x48\x89\xd1\x48\x01\xd0")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_len)
+    do append_str(buf, "\xfc\xf3\xa4")
+    do put_far_at(buf, jle_done, buffer_length(buf))
+    do append_str(buf, "\x5f\xc3")
+end
+
+-- Emits out.exit (compiler fault exit), shared panic_dispatch (invoking g_panic_hook in
+-- Herbert 4-arg ABI [rdi, rsi, r8, r9] once with re-entrancy guard before cli; hlt),
+-- and out.uefi_panic_exit (core fault / stop() / nonzero process_exit exit).
+func nc_emit_uefi_panic_paths(out):
+    let buf = out.hand.buf
+    out.exit = buffer_length(buf)
+    do append_str(buf, "\xfa\xb8\x01\x00\x00\x00")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_kind)
+    do append_str(buf, "\x44\x89\xf0\x25\xff\xff\x1f\x00")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_line)
+
+    let dispatch = buffer_length(buf)
+    do nc_uefi_load_data(out, 0, nc_uefi_off_panic_active)
+    do append_str(buf, "\x48\x85\xc0\x0f\x85")
+    let jnz_halt1 = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\xb8\x01\x00\x00\x00")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_active)
+    do nc_uefi_load_data(out, 0, nc_uefi_off_panic_hook)
+    do append_str(buf, "\x48\x85\xc0\x0f\x84")
+    let jz_halt2 = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\xfc\x48\x83\xe4\xf0\x31\xed")
+    do nc_uefi_load_data(out, 7, nc_uefi_off_panic_kind)
+    do nc_uefi_load_data(out, 6, nc_uefi_off_panic_line)
+    do nc_uefi_lea_data(out, 8, nc_uefi_off_panic_buf)
+    do nc_uefi_load_data(out, 9, nc_uefi_off_panic_len)
+    do append_str(buf, "\xff\xd0")
+    let halt_off = buffer_length(buf)
+    do put_far_at(buf, jnz_halt1, halt_off)
+    do put_far_at(buf, jz_halt2, halt_off)
+    buf = nc_emit_uefi_halt(buf)
+
+    out.uefi_panic_exit = buffer_length(buf)
+    do append_str(buf, "\xfa")
+    do nc_uefi_load_data(out, 0, nc_uefi_off_panic_noted)
+    do append_str(buf, "\x48\x85\xc0\x0f\x85")
+    do put_far(buf, dispatch)
+    do append_str(buf, "\xb8\x02\x00\x00\x00")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_kind)
+    do append_str(buf, "\x44\x89\xf0\x25\xff\xff\x1f\x00")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_line)
+    buf = nc_emit_jmp_abs(buf, dispatch)
+end
+
 -- Freestanding fault block: same diagnostics as hosted Linux, routed to COM1
--- and halting cleanly without any Linux syscall or SIGSEGV signal handler.
+-- (if present) and g_panic_hook (if registered) before halting cleanly.
 func nc_emit_uefi_fault_block(out, has_files, has_decimals, has_checked, has_isr):
     let buf = out.hand.buf
-    let write = buffer_length(buf)
-    out.uefi_write = write
+    out.uefi_write = buffer_length(buf)
     buf = nc_emit_uefi_write_com1(buf)
+    out.uefi_stderr = buffer_length(buf)
+    do nc_emit_uefi_stderr(out)
+    let write = buffer_length(buf)
+    do nc_emit_uefi_fault_write(out)
     let dec = buffer_length(buf)
     buf = nc_emit_dec(buf, write)
-    out.exit = buffer_length(buf)
-    buf = nc_emit_uefi_halt(buf)
+    do nc_emit_uefi_panic_paths(out)
     if has_files:
         out.place = buffer_length(buf)
         do nc_emit_place_helper(out, write, dec)
@@ -14961,9 +15150,11 @@ func nc_emit_uefi_fault_block(out, has_files, has_decimals, has_checked, has_isr
     out.write = out.exit
     out.read = out.exit
     out.heap.oom = buffer_length(buf)
+    do append_str(buf, "\x45\x31\xf6")
     do nc_emit_fault_text(out, 10, write)
     buf = nc_emit_jmp_abs(buf, out.exit)
     out.heap.reserve = buffer_length(buf)
+    do append_str(buf, "\x45\x31\xf6")
     do nc_emit_fault_text(out, 11, write)
     buf = nc_emit_jmp_abs(buf, out.exit)
     do nc_emit_heap_full(out, write, dec)
@@ -15219,9 +15410,7 @@ func nc_write_uefi_program(prog, metas, heap, own, pool, func_lines):
         do nc_emit_function(out, ways, funcs, metas, i)
     end
     for call in out.calls: do put_far_at(buf, call.0, get(out.starts, call.1)) end
-    let code_end = buffer_length(buf)
     do buffer_fill(buf, (-buffer_length(buf)) & 7, 0)
-    buf = append_str(buf, nc_func_table(out.starts, func_lines, code_end))
     if own != 0:
         do put_far_at(buf, heap.table, buffer_length(buf))
         for word in nc_heap_table(pool, heap): buf = nc_append_le64(buf, word) end
@@ -16824,12 +17013,19 @@ func nc_heap_join(prog, metas, heap):
     return nc_heap_join_target(prog, metas, heap, false)
 end
 
--- Verifies that every function registered via cpu_set_isr_handler (and everything it
--- calls transitively) neither allocates heap nor touches heap pinning/switching state.
+-- Verifies that every function registered via cpu_set_isr_handler or cpu_set_panic_hook
+-- (and everything it calls transitively) neither allocates heap nor touches heap state.
 func nc_isr_check_safe(funcs, heap, pool):
     for fn in funcs:
         for k, instr in fn.4:
-            if instr.0 == op_cpu_set_isr_handler:
+            if instr.0 == op_cpu_set_isr_handler or instr.0 == op_cpu_set_panic_hook:
+                let is_panic = instr.0 == op_cpu_set_panic_hook
+                let alloc_msg = "an interrupt handler cannot allocate memory"
+                let touch_msg = "an interrupt handler cannot touch the heap"
+                if is_panic:
+                    alloc_msg = "a panic hook cannot allocate memory"
+                    touch_msg = "a panic hook cannot touch the heap"
+                end
                 let line = get(fn.6, k)
                 let seen = new_array(bool)
                 for f in funcs: do add(seen, false) end
@@ -16840,11 +17036,11 @@ func nc_isr_check_safe(funcs, heap, pool):
                     let cur = get(queue, next)
                     next = next + 1
                     if get(heap.may, cur):
-                        do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), "an interrupt handler cannot allocate memory")
+                        do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), alloc_msg)
                     end
                     for ins in get(funcs, cur).4:
                         if ins.0 == op_buffer_address or ins.0 == op_heap_use_physical or ins.0 == op_heap_collect_now or ins.0 == op_stdin_read or ins.0 == op_clogger:
-                            do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), "an interrupt handler cannot touch the heap")
+                            do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), touch_msg)
                         end
                         if ins.0 == op_call and not get(seen, ins.1):
                             do set(seen, ins.1, true)
@@ -19360,7 +19556,7 @@ end
 -- --------------------------------------------------------------------
 
 -- The builtins and the words of the core, as a call of each is written.
-constant say_builtins = "abs(n)|add(array, item)|append(buffer, byte)|buffer_address(buffer)|buffer_copy(to, at, from, start, n)|buffer_fill(buffer, n, byte)|buffer_get(buffer, i)|buffer_length(buffer)|buffer_set(buffer, i, byte)|checked_add(a, b)|checked_i16(x)|checked_i32(x)|checked_i8(x)|checked_mul(a, b)|checked_sub(a, b)|checked_u16(x)|checked_u32(x)|checked_u8(x)|clogger()|concat(value, ... 64 at most)|count(x)|cpu_cli()|cpu_cpuid(leaf, subleaf, reg)|cpu_cs()|cpu_hlt()|cpu_invlpg(addr)|cpu_isr_stub_addr(vector)|cpu_lgdt(desc)|cpu_lidt(desc)|cpu_pause()|cpu_rdmsr(msr)|cpu_rdtsc()|cpu_read_cr0()|cpu_read_cr2()|cpu_read_cr3()|cpu_read_cr4()|cpu_reload_segments(code_sel, data_sel)|cpu_rflags()|cpu_rsp()|cpu_set_isr_handler(fn)|cpu_sti()|cpu_write_cr0(val)|cpu_write_cr3(val)|cpu_write_cr4(val)|cpu_wrmsr(msr, val)|decimal(n)|efi_call(fn, a, b, c, d, e, f)|efi_image_handle()|efi_system_table()|extend(buffer, value, ... 64 at most)|falling(array) or falling(array, by)|find(x, y)|floor(x)|freeze(buffer)|fwriter(text)|get(x, i) or get(x, i, other)|has(x, y)|heap_collect_now()|heap_stat(which)|heap_use_physical(base, bytes)|image_base()|image_size()|insert(array, i, item)|int_i16(x)|int_i32(x)|int_i8(x)|int_sar(x, n)|int_u16(x)|int_u32(x)|int_u8(x)|join(texts, between)|keys(map)|letter(byte)|linux_syscall6(number, a, b, c, d, e, f)|max(a, b)|mem_read16(addr)|mem_read32(addr)|mem_read64(addr)|mem_read8(addr)|mem_write16(addr, val)|mem_write32(addr, val)|mem_write64(addr, val)|mem_write8(addr, val)|min(a, b)|new_array(TYPE)|new_buffer()|new_map(KEY, VALUE)|places(x, n)|port_in16(port)|port_in32(port)|port_in8(port)|port_out16(port, val)|port_out32(port, val)|port_out8(port, val)|print(value, ... 64 at most)|process_exit(status)|remove(x, i)|reverse(array)|rising(array) or rising(array, by)|round(x)|set(x, i, item)|shorten(x, n)|show(value)|slice(x, from, to)|stderr_write(text)|stdin_read()|stop(value, ... 64 at most)|u64_div(a, b)|u64_lt(a, b)|u64_mod(a, b)|values(map)|write(value, ... 64 at most)|zeros(n, width)"
+constant say_builtins = "abs(n)|add(array, item)|append(buffer, byte)|buffer_address(buffer)|buffer_copy(to, at, from, start, n)|buffer_fill(buffer, n, byte)|buffer_get(buffer, i)|buffer_length(buffer)|buffer_set(buffer, i, byte)|checked_add(a, b)|checked_i16(x)|checked_i32(x)|checked_i8(x)|checked_mul(a, b)|checked_sub(a, b)|checked_u16(x)|checked_u32(x)|checked_u8(x)|clogger()|concat(value, ... 64 at most)|count(x)|cpu_cli()|cpu_cpuid(leaf, subleaf, reg)|cpu_cs()|cpu_hlt()|cpu_invlpg(addr)|cpu_isr_stub_addr(vector)|cpu_lgdt(desc)|cpu_lidt(desc)|cpu_pause()|cpu_rdmsr(msr)|cpu_rdtsc()|cpu_read_cr0()|cpu_read_cr2()|cpu_read_cr3()|cpu_read_cr4()|cpu_reload_segments(code_sel, data_sel)|cpu_rflags()|cpu_rsp()|cpu_set_isr_handler(fn)|cpu_set_panic_hook(fn)|cpu_sti()|cpu_sti_hlt()|cpu_write_cr0(val)|cpu_write_cr3(val)|cpu_write_cr4(val)|cpu_wrmsr(msr, val)|decimal(n)|efi_call(fn, a, b, c, d, e, f)|efi_image_handle()|efi_system_table()|extend(buffer, value, ... 64 at most)|falling(array) or falling(array, by)|find(x, y)|floor(x)|freeze(buffer)|fwriter(text)|get(x, i) or get(x, i, other)|has(x, y)|heap_collect_now()|heap_stat(which)|heap_use_physical(base, bytes)|image_base()|image_size()|insert(array, i, item)|int_i16(x)|int_i32(x)|int_i8(x)|int_sar(x, n)|int_u16(x)|int_u32(x)|int_u8(x)|join(texts, between)|keys(map)|letter(byte)|linux_syscall6(number, a, b, c, d, e, f)|max(a, b)|mem_read16(addr)|mem_read32(addr)|mem_read64(addr)|mem_read8(addr)|mem_write16(addr, val)|mem_write32(addr, val)|mem_write64(addr, val)|mem_write8(addr, val)|min(a, b)|new_array(TYPE)|new_buffer()|new_map(KEY, VALUE)|places(x, n)|port_in16(port)|port_in32(port)|port_in8(port)|port_out16(port, val)|port_out32(port, val)|port_out8(port, val)|print(value, ... 64 at most)|process_exit(status)|remove(x, i)|reverse(array)|rising(array) or rising(array, by)|round(x)|set(x, i, item)|shorten(x, n)|show(value)|slice(x, from, to)|stderr_write(text)|stdin_read()|stop(value, ... 64 at most)|u64_div(a, b)|u64_lt(a, b)|u64_mod(a, b)|values(map)|write(value, ... 64 at most)|zeros(n, width)"
 
 -- The names from place from on, with between between them.
 func say_names(names, from, between):

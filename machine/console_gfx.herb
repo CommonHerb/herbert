@@ -105,7 +105,8 @@ func flush(con):
     for y in y0 until y1:
         let s_row = src_base + y * src_pitch
         let d_row = fb_base + y * dst_pitch
-        if fb_size > 0 and d_row + src_pitch > fb_limit: break end
+        let d_end = d_row + src_pitch
+        if fb_size > 0 and (u64_lt(d_end, d_row) or not u64_lt(d_end - 1, fb_limit)): break end
         let off = 0
         while off < qbytes:
             do mem_write64(d_row + off, mem_read64(s_row + off))
@@ -687,6 +688,8 @@ func dispatch(con, raw):
         do cmd_echo(con, slice(cmd, 5, count(cmd)))
     elif cmd == "clear":
         do cmd_clear(con)
+    elif cmd == "panic":
+        do stop("planted panic")
     elif cmd == "poweroff":
         do cmd_poweroff(con)
     else:
@@ -940,4 +943,93 @@ func draw_fault_banner(fb_base, width, height, stride, pixel_format, vector, err
     do fault_hex(fb_base, width, height, stride, rip, 16, r1, 82, 2, ink)
     let s1 = fault_str(fb_base, width, height, stride, "RSP    0x", 20, 112, 2, muted)
     do fault_hex(fb_base, width, height, stride, rsp, 16, s1, 112, 2, ink)
+end
+
+func fault_dec(fb_base, width, height, stride, val, x, y, scale, px):
+    let pen = x
+    let step = 6 * scale
+    if val == 0:
+        do fault_char(fb_base, width, height, stride, '0', pen, y, scale, px)
+        return pen + step
+    end
+    if val < 0:
+        do fault_char(fb_base, width, height, stride, '-', pen, y, scale, px)
+        pen = pen + step
+        val = -val
+    end
+    let p = 1
+    while floor(val / 10) >= p:
+        p = p * 10
+    end
+    while p > 0:
+        let d = floor(val / p)
+        do fault_char(fb_base, width, height, stride, '0' + d, pen, y, scale, px)
+        pen = pen + step
+        val = val - d * p
+        p = floor(p / 10)
+    end
+    return pen
+end
+
+func fault_mem_lines(fb_base, width, height, stride, ptr, len, x, y, scale, max_rows, px):
+    if ptr == 0 or len <= 0: return end
+    let step = 6 * scale
+    let row_step = 10 * scale
+    let max_x = width - 20
+    let pen = x
+    let row = 0
+    let cur_y = y
+    let limit = len
+    if limit > 1024: limit = 1024 end
+    for i in 0 until limit:
+        let ch = mem_read8(ptr + i)
+        if ch == 10 or ch == 13:
+            if i + 1 < limit:
+                row = row + 1
+                if row >= max_rows: return end
+                pen = x
+                cur_y = cur_y + row_step
+            end
+        else:
+            if ch < 32 or ch > 126: ch = 32 end
+            if pen + 5 * scale > max_x:
+                row = row + 1
+                if row >= max_rows: return end
+                pen = x
+                cur_y = cur_y + row_step
+            end
+            do fault_char(fb_base, width, height, stride, ch, pen, cur_y, scale, px)
+            pen = pen + step
+        end
+    end
+end
+
+func draw_panic_banner(fb_base, width, height, stride, pixel_format, kind, line, msg_ptr, msg_len):
+    if fb_base == 0 or width < 160 or height < 120 or stride < width: return end
+    let banner_h = 168
+    if banner_h > height: banner_h = height end
+    let bg = fault_pack(pixel_format, 128, 18, 28)
+    let bar = fault_pack(pixel_format, 248, 196, 54)
+    let ink = fault_pack(pixel_format, 255, 255, 255)
+    let muted = fault_pack(pixel_format, 255, 214, 180)
+    do fault_rect(fb_base, width, height, stride, 0, 0, width, banner_h, bg)
+    do fault_rect(fb_base, width, height, stride, 0, 0, width, 4, bar)
+    do fault_rect(fb_base, width, height, stride, 0, banner_h - 3, width, 3, bar)
+    do fault_str(fb_base, width, height, stride, "HERBERT STAGE 3 - RUNTIME PANIC HALT", 20, 16, 2, ink)
+    let x1 = fault_str(fb_base, width, height, stride, "KIND ", 20, 48, 2, muted)
+    let x2 = x1
+    if kind == 1:
+        x2 = fault_str(fb_base, width, height, stride, "FAULT", x1, 48, 2, bar)
+    elif kind == 2:
+        x2 = fault_str(fb_base, width, height, stride, "STOP", x1, 48, 2, bar)
+    else:
+        x2 = fault_dec(fb_base, width, height, stride, kind, x1, 48, 2, bar)
+    end
+    let x3 = fault_str(fb_base, width, height, stride, "   LINE ", x2, 48, 2, muted)
+    do fault_dec(fb_base, width, height, stride, line, x3, 48, 2, ink)
+    if msg_ptr != 0 and msg_len > 0:
+        do fault_mem_lines(fb_base, width, height, stride, msg_ptr, msg_len, 20, 82, 2, 3, ink)
+    else:
+        do fault_str(fb_base, width, height, stride, "(no panic message)", 20, 82, 2, muted)
+    end
 end

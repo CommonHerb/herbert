@@ -5,6 +5,7 @@
 --   run COMPILER WORK ROOT CASES...
 --   run --same OTHER COMPILER WORK ROOT CASES...
 --   run --stress COMPILER WORK ROOT CASES...
+--   run [--same OTHER] [--stress] [--timeout SECONDS] [--jobs N] COMPILER WORK ROOT CASES...
 --
 -- COMPILER is the compiler to check, ROOT the checkout the cases name files in
 -- and each CASES a file of cases. Give WORK a folder of its own: the runner
@@ -17,6 +18,12 @@
 -- With --stress, COMPILER is one whose programs collect at nearly every request
 -- (./build/forge stress): the cases marked exact are left out, and each program may run
 -- ten times as long.
+-- With --timeout SECONDS, each compile gets SECONDS instead of 60.
+-- With --jobs N (or HERBERT_JOBS in the environment; default min(CPUs, 8)), a
+-- cases file with 32 or more ordinary cases runs them across N forked worker
+-- processes, each in its own folder under WORK, while cases marked exact or
+-- memory run serially in the runner process. Diagnostics are emitted in exact
+-- case order and every worker is reaped before the runner finishes.
 -- All are absolute paths. Exit status 0 when every case gave its answer, 1
 -- when one did not, 2 when the runner could not do its own work: a cases file
 -- it cannot read or follow, a file a case names that is not there, a compiler
@@ -109,6 +116,8 @@ use linux, text
 -- --stress, and left counts the cases it left out.
 -- The nine paths are NUL-terminated names inside WORK; p_first is where
 -- COMPILER's program waits while OTHER compiles.
+-- compile_timeout is the compile alarm in seconds (default 60), and jobs is
+-- the worker count (1 for serial execution).
 record Check:
     compiler: buffer
     same: bool
@@ -117,6 +126,9 @@ record Check:
     differed: int
     stress: bool
     left: int
+    compile_timeout: int
+    jobs: int
+    total_seen: int
     root: string
     data: buffer
     size: int
@@ -147,6 +159,40 @@ record Check:
     p_pout: buffer
     p_perr: buffer
     p_first: buffer
+end
+
+-- Parsed offsets of one case inside c.data.
+record Case:
+    name_from: int
+    name_stop: int
+    has_planted: bool
+    planted_from: int
+    planted_stop: int
+    libs_from: int
+    libs_stop: int
+    is_file: bool
+    src_from: int
+    src_count: int
+    in_from: int
+    in_count: int
+    has_refused: bool
+    ref_from: int
+    ref_count: int
+    has_out: bool
+    out_from: int
+    out_count: int
+    err_from: int
+    err_count: int
+    status: int
+    has_builds: bool
+    builds_from: int
+    builds_stop: int
+    has_memory: bool
+    ceiling: int
+    seconds: int
+    is_exact: bool
+    is_timed: bool
+    is_full_heap: bool
 end
 
 func check_die(message):
@@ -519,14 +565,14 @@ func check_part_line(fd, path):
 end
 
 -- The source the compiler reads: each named unit, then the case's own source,
--- which is count bytes of c.data from from, or the file named there (file).
-func check_put_source(c, libs, file, from, count):
+-- which is cnt bytes of c.data from from, or the file named there (file).
+func check_put_source(c, libs_from, libs_stop, file, from, cnt):
     do linux_syscall6(87, buffer_address(c.p_source), 0, 0, 0, 0, 0)
     let fd = linux.open(c.p_source, 577, 384)
     if linux.is_error(fd): do check_die("WORK cannot be written in") end
-    let unit = text.field(c.data, libs.1, libs.2)
+    let unit = text.field(c.data, libs_from, libs_stop)
     let name = "case.herb"
-    if file: name = text.of(c.data, from, from + count) end
+    if file: name = text.of(c.data, from, from + cnt) end
     let parted = unit.0 < unit.1
     while unit.0 < unit.1:
         let part = text.of(c.data, unit.0, unit.1)
@@ -538,12 +584,12 @@ func check_put_source(c, libs, file, from, count):
             do check_part_line(fd, concat("lib/", part, ".herb"))
             do check_copy(c, fd, check_root_path(c, "lib/", unit.0, unit.1, ".herb"), "cases file: 'libs' names a unit that cannot be read")
         end
-        unit = text.field(c.data, unit.1, libs.2)
+        unit = text.field(c.data, unit.1, libs_stop)
     end
     if parted: do check_part_line(fd, name) end
     if file:
-        do check_copy(c, fd, check_root_path(c, "", from, from + count, ""), "cases file: 'source-file' names a file that cannot be read")
-    elif linux.write_all(fd, c.data, from, count) != 0:
+        do check_copy(c, fd, check_root_path(c, "", from, from + cnt, ""), "cases file: 'source-file' names a file that cannot be read")
+    elif linux.write_all(fd, c.data, from, cnt) != 0:
         do check_die("WORK cannot be written in")
     end
     do linux.close(fd)
@@ -555,7 +601,7 @@ end
 -- not build it, what it said on standard error is shown.
 func check_same(c):
     if linux.is_error(linux_syscall6(82, buffer_address(c.p_aout), buffer_address(c.p_first), 0, 0, 0, 0)): do check_die("a program in WORK cannot be set aside") end
-    let built = check_spawn(c, c.other, c.p_source, c.p_cout, c.p_cerr, 60)
+    let built = check_spawn(c, c.other, c.p_source, c.p_cout, c.p_cerr, c.compile_timeout)
     if built.0 == 2: do check_die("the other compiler cannot be started") end
     let why = ""
     if built.0 != 0 or built.1 != 0 or not check_named(c, c.p_aout) or (linux.u32(c.stat, 24) & 61440) != 32768 or linux.u64(c.stat, 16) != 1:
@@ -768,19 +814,19 @@ func check_refusal(c, from, count):
     return ""
 end
 
--- Run one case. "" when it gave its answer, or what the runner found wrong.
-func check_judge(c, libs, file, from, count, input, refused, out, err, status, builds, capped, ceiling, seconds):
+-- Run one parsed case. "" when it gave its answer, or what the runner found wrong.
+func check_judge(c, cs):
     do check_clear(c)
     c.show = false
-    do check_put_source(c, libs, file, from, count)
+    do check_put_source(c, cs.libs_from, cs.libs_stop, cs.is_file, cs.src_from, cs.src_count)
     do linux_syscall6(87, buffer_address(c.p_aout), 0, 0, 0, 0, 0)
     if check_named(c, c.p_aout): do check_die("an old program in WORK cannot be removed") end
-    let built = check_spawn(c, c.compiler, c.p_source, c.p_cout, c.p_cerr, 60)
+    let built = check_spawn(c, c.compiler, c.p_source, c.p_cout, c.p_cerr, c.compile_timeout)
     if built.0 == 2: do check_die("the compiler cannot be started") end
     if built.0 == 1 and built.1 == 14: return "the compiler ran past its time limit" end
     if built.0 != 0: return "the compiler was stopped by a signal" end
-    if refused.0:
-        let words = check_refusal(c, refused.1, refused.2)
+    if cs.has_refused:
+        let words = check_refusal(c, cs.ref_from, cs.ref_count)
         if count(words) != 0: return words end
         if built.1 != 1: return "the compiler did not end with status 1" end
         if not check_file_text(c, c.p_cout, ""): return "the compiler wrote to standard output while refusing" end
@@ -792,41 +838,52 @@ func check_judge(c, libs, file, from, count, input, refused, out, err, status, b
     if not check_file_text(c, c.p_cout, "0\n"): return "the compiler did not print its marker 0" end
     if not check_named(c, c.p_aout): return "the compiler wrote no program" end
     if not check_program(c, c.p_aout): return "what the compiler wrote is not a plain file holding a Linux x86-64 program" end
-    if capped and c.peak > ceiling: return "the compiler used more memory than the case allows" end
-    if builds.0:
-        if not check_files_same(c, c.p_aout, check_root_path(c, "", builds.1, builds.2, ""), "cases file: 'builds' names a file that cannot be read"): return "what the compiler wrote differs from the file named" end
+    if cs.has_memory and c.peak > cs.ceiling: return "the compiler used more memory than the case allows" end
+    if cs.has_builds:
+        if not check_files_same(c, c.p_aout, check_root_path(c, "", cs.builds_from, cs.builds_stop, ""), "cases file: 'builds' names a file that cannot be read"): return "what the compiler wrote differs from the file named" end
     end
     if c.same:
         let why = check_same(c)
         if count(why) != 0: return why end
     end
-    if not out.0: return "" end
+    if not cs.has_out: return "" end
     do linux_syscall6(90, buffer_address(c.p_aout), 448, 0, 0, 0, 0)
-    if not check_write(c.p_stdin, c.data, input.1, input.2): do check_die("WORK cannot be written in") end
-    let ran = check_spawn(c, c.p_run, c.p_stdin, c.p_pout, c.p_perr, seconds)
+    if not check_write(c.p_stdin, c.data, cs.in_from, cs.in_count): do check_die("WORK cannot be written in") end
+    let ran = check_spawn(c, c.p_run, c.p_stdin, c.p_pout, c.p_perr, cs.seconds)
     if ran.0 == 2: return "the program the compiler wrote cannot be started" end
     if ran.0 == 1 and ran.1 == 14: return "the program ran past its time limit" end
     if ran.0 != 0: return "the program was stopped by a signal" end
-    if not check_file_same(c, c.p_perr, err.1, err.2): return "the program's error output is wrong" end
-    if ran.1 != status: return "the program's exit status is wrong" end
-    if not check_file_same(c, c.p_pout, out.1, out.2): return "the program's output is wrong" end
+    if not check_file_same(c, c.p_perr, cs.err_from, cs.err_count): return "the program's error output is wrong" end
+    if ran.1 != cs.status: return "the program's exit status is wrong" end
+    if not check_file_same(c, c.p_pout, cs.out_from, cs.out_count): return "the program's output is wrong" end
     return ""
 end
 
--- Say that the case named at from..stop failed, and show what it gave when a
--- comparison of text failed (the first 400 bytes of it at most).
-func check_say_fail(c, from, stop, why, more):
+-- Format a failure line for the case named at from..stop, showing what it gave
+-- when a comparison of text failed (the first 400 bytes of it at most).
+func check_format_fail(c, from, stop, why, more):
     let line = new_buffer()
     do extend(line, "FAIL ", text.of(c.data, from, stop), ": ", why, more, "\n")
     if c.show:
         do extend(line, "  it gave: ", text.of(c.first, 0, c.count))
         if c.count == 0 or buffer_get(c.first, c.count - 1) != '\n': do append(line, '\n') end
     end
-    do write(freeze(line))
+    return freeze(line)
 end
 
--- Read and run the case whose "case NAME" line is at at: the offset after it.
-func check_case(c, at):
+-- Whether the span from..stop of b contains the string needle.
+func check_span_has(b, from, stop, needle):
+    let n = count(needle)
+    if n == 0 or stop - from < n: return false end
+    let last = stop - n + 1
+    for i in from until last:
+        if text.starts(b, i, stop, needle): return true end
+    end
+    return false
+end
+
+-- Parse the case whose "case NAME" line is at at: (Case, offset after it).
+func check_parse_case(c, at):
     let name = check_line(c, at, "case ")
     if not name.0 or name.1 == name.2: do check_die("cases file: 'case NAME' expected") end
     let planted = check_line(c, name.3, "planted ")
@@ -836,10 +893,10 @@ func check_case(c, at):
     let file = check_line(c, source.3, "source-file ")
     if (source.0 and file.0) or (not source.0 and not file.0): do check_die("cases file: a case needs source or source-file, and not both") end
     let from = source.1
-    let count = source.2
+    let cnt = source.2
     if file.0:
         from = file.1
-        count = file.2 - file.1
+        cnt = file.2 - file.1
     end
     let input = check_field(c, file.3, "stdin ")
     let refused = check_field(c, input.3, "refused ")
@@ -857,6 +914,8 @@ func check_case(c, at):
     if seconds == 0 or seconds > 86400: do check_die("cases file: a limit is 1 to 86400 seconds") end
     if c.stress: seconds = seconds * 10 end
     let exact = check_line(c, limit.3, "exact ")
+    let is_timed = exact.0 and (check_span_has(c.data, exact.1, exact.2, "time") or check_span_has(c.data, exact.1, exact.2, "long"))
+    let is_full_heap = exact.0 and check_span_has(c.data, exact.1, exact.2, "full heap")
     let ceiling = 0
     if memory.0: ceiling = check_number(c, memory) end
     let stop = text.up_to(c.data, exact.3, c.size, '\n')
@@ -865,26 +924,217 @@ func check_case(c, at):
     if refused.0 and (input.0 or out.0 or err.0 or wanted.0 or builds.0 or memory.0 or limit.0 or exact.0): do check_die("cases file: a refused case names its source and the refusal, nothing else") end
     if not refused.0 and not out.0 and not builds.0: do check_die("cases file: a case needs refused, stdout or builds") end
     if not out.0 and (input.0 or err.0 or wanted.0 or limit.0 or exact.0): do check_die("cases file: stdin, stderr, status, limit and exact need stdout") end
-    if c.stress and exact.0:
+    let cs = Case(name.1, name.2, planted.0, planted.1, planted.2, libs.1, libs.2, file.0, from, cnt,
+                  input.1, input.2, refused.0, refused.1, refused.2, out.0, out.1, out.2, err.1, err.2,
+                  status, builds.0, builds.1, builds.2, memory.0, ceiling, seconds, exact.0, is_timed, is_full_heap)
+    return (cs, stop + 1)
+end
+
+-- Run one parsed case, updating c.passed/c.failed/c.left. Returns (passed, fail_text).
+func check_run_one(c, cs):
+    if c.stress and cs.is_exact:
         c.left = c.left + 1
-        return stop + 1
+        return (true, "")
     end
-    let why = check_judge(c, libs, file.0, from, count, input, refused, out, err, status, builds, memory.0, ceiling, seconds)
-    if planted.0 and check_is(c.data, planted.1, planted.2, why):
+    let why = check_judge(c, cs)
+    if cs.has_planted and check_is(c.data, cs.planted_from, cs.planted_stop, why):
         c.passed = c.passed + 1
-    elif planted.0 and count(why) == 0:
+        return (true, "")
+    elif cs.has_planted and count(why) == 0:
         c.failed = c.failed + 1
-        do check_say_fail(c, name.1, name.2, "this failure was planted and the runner did not catch it", "")
-    elif planted.0:
+        return (false, check_format_fail(c, cs.name_from, cs.name_stop, "this failure was planted and the runner did not catch it", ""))
+    elif cs.has_planted:
         c.failed = c.failed + 1
-        do check_say_fail(c, name.1, name.2, "this failure was planted and the runner found something else: ", why)
+        return (false, check_format_fail(c, cs.name_from, cs.name_stop, "this failure was planted and the runner found something else: ", why))
     elif count(why) == 0:
         c.passed = c.passed + 1
+        return (true, "")
     else:
         c.failed = c.failed + 1
-        do check_say_fail(c, name.1, name.2, why, "")
+        return (false, check_format_fail(c, cs.name_from, cs.name_stop, why, ""))
     end
-    return stop + 1
+end
+
+-- Worker main loop: pull 1-byte chunk ids from qread and record each case's
+-- outcome into res_fd in a binary frame (8B idx, 1B ok, 1B comp, 1B diff, 4B len, msg).
+func check_worker_loop(c, all_cases, par_idx, pcount, nchunks, qread, res_fd):
+    let tok = linux.bytes(1)
+    let hdr = linux.bytes(15)
+    while true:
+        let r = linux.read(qread, tok, 0, 1)
+        if r == -4: continue end
+        if linux.is_error(r): do check_die("a worker could not read its work queue") end
+        if r == 0: break end
+        let chunk = buffer_get(tok, 0)
+        let start = floor(chunk * pcount / nchunks)
+        let stop = floor((chunk + 1) * pcount / nchunks)
+        for k in start until stop:
+            let idx = get(par_idx, k)
+            let cs = get(all_cases, idx)
+            let prev_comp = c.compared
+            let prev_diff = c.differed
+            let ok, msg = check_run_one(c, cs)
+            do linux.put64(hdr, 0, idx)
+            if ok: do buffer_set(hdr, 8, 1) else: do buffer_set(hdr, 8, 0) end
+            do buffer_set(hdr, 9, c.compared - prev_comp)
+            do buffer_set(hdr, 10, c.differed - prev_diff)
+            do linux.put32(hdr, 11, count(msg))
+            if linux.write_all(res_fd, hdr, 0, 15) != 0: do check_die("a worker could not write its result") end
+            if count(msg) > 0:
+                if linux.write_all(res_fd, linux.cstring(msg), 0, count(msg)) != 0: do check_die("a worker could not write its result") end
+            end
+        end
+    end
+end
+
+-- Run par_idx cases across up to max_workers forked workers, collecting failures into fails[idx].
+func check_run_parallel(c, all_cases, par_idx, fails, max_workers):
+    let pcount = count(par_idx)
+    let nworkers = max_workers
+    if nworkers > pcount: nworkers = pcount end
+    let nchunks = pcount
+    if nchunks > 255: nchunks = 255 end
+    do check_clear(c)
+    if linux.is_error(linux_syscall6(293, buffer_address(c.pipe), 524288, 0, 0, 0, 0)): do check_die("Linux gave no pipe") end
+    let qread = check_high(linux.u32(c.pipe, 0))
+    let qwrite = check_high(linux.u32(c.pipe, 4))
+    let qbytes = linux.bytes(nchunks)
+    for k in 0 until nchunks: do buffer_set(qbytes, k, k) end
+    if linux.write_all(qwrite, qbytes, 0, nchunks) != 0: do check_die("Linux could not fill the work queue") end
+    do linux.close(qwrite)
+    let res_fds = new_array(int)
+    let err_fds = new_array(int)
+    let dir_names = new_array(string)
+    for w in 0 until nworkers:
+        let dname = concat("w", w)
+        if linux.is_error(linux_syscall6(83, buffer_address(linux.cstring(dname)), 448, 0, 0, 0, 0)): do check_die("cannot make a worker folder in WORK") end
+        let rfd = check_high(linux.open(linux.cstring(concat("r", w)), 524866, 384))
+        let efd = check_high(linux.open(linux.cstring(concat("e", w)), 524866, 384))
+        do add(dir_names, dname)
+        do add(res_fds, rfd)
+        do add(err_fds, efd)
+    end
+    let parent_pid = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pids = new_array(int)
+    let fork_failed = false
+    for w in 0 until nworkers:
+        let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+        if linux.is_error(pid):
+            fork_failed = true
+            break
+        end
+        if pid == 0:
+            do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+            if linux_syscall6(110, 0, 0, 0, 0, 0, 0) != parent_pid: do process_exit(2) end
+            let my_rfd = get(res_fds, w)
+            let my_efd = get(err_fds, w)
+            for j in 0 until nworkers:
+                if j != w:
+                    do linux.close(get(res_fds, j))
+                    do linux.close(get(err_fds, j))
+                end
+            end
+            do linux.close(c.work_fd)
+            if linux_syscall6(33, my_efd, 2, 0, 0, 0, 0) != 2: do process_exit(2) end
+            do linux.close(my_efd)
+            let wd = linux.cstring(get(dir_names, w))
+            if linux.is_error(linux_syscall6(80, buffer_address(wd), 0, 0, 0, 0, 0)): do check_die("cannot enter a worker folder in WORK") end
+            c.work_fd = check_high(linux.open(linux.cstring("."), 720896, 0))
+            if linux.fstat(c.work_fd, c.stat) != 0 or linux.u64(c.stat, 0) != c.work_dev: do check_die("cannot check a worker folder in WORK") end
+            do check_worker_loop(c, all_cases, par_idx, pcount, nchunks, qread, my_rfd)
+            do linux.close(qread)
+            do linux.close(my_rfd)
+            do linux.close(c.work_fd)
+            do process_exit(0)
+        end
+        do add(pids, pid)
+    end
+    do linux.close(qread)
+    let first_bad = -1
+    for w in 0 until count(pids):
+        let pid = get(pids, w)
+        let r = linux_syscall6(61, pid, buffer_address(c.status), 0, 0, 0, 0)
+        while r == -4:
+            r = linux_syscall6(61, pid, buffer_address(c.status), 0, 0, 0, 0)
+        end
+        if linux.is_error(r):
+            if first_bad < 0: first_bad = w end
+        else:
+            let st = linux.u32(c.status, 0)
+            if (st & 127) != 0 or ((st >> 8) & 255) != 0:
+                if first_bad < 0: first_bad = w end
+            end
+        end
+    end
+    if fork_failed:
+        for w in 0 until nworkers:
+            do linux.close(get(res_fds, w))
+            do linux.close(get(err_fds, w))
+        end
+        do check_die("Linux started no new worker process")
+    end
+    if first_bad >= 0:
+        let efd = get(err_fds, first_bad)
+        let had_err = false
+        if linux_syscall6(8, efd, 0, 0, 0, 0, 0) == 0:
+            let more = true
+            while more:
+                let rd = check_fill(efd, c.got, c.cap)
+                if rd.0 and rd.1 > 0:
+                    had_err = true
+                    do linux.write_all(2, c.got, 0, rd.1)
+                end
+                if not rd.0 or rd.1 < c.cap: more = false end
+            end
+        end
+        for w in 0 until nworkers:
+            do linux.close(get(res_fds, w))
+            do linux.close(get(err_fds, w))
+        end
+        if not had_err: do stderr_write("check runner: a worker stopped unexpectedly\n") end
+        do process_exit(2)
+    end
+    let seen = 0
+    let file_failed = 0
+    for w in 0 until nworkers:
+        let rfd = get(res_fds, w)
+        if linux_syscall6(8, rfd, 0, 0, 0, 0, 0) != 0: do check_die("cannot rewind a worker result file") end
+        if linux.fstat(rfd, c.stat) != 0: do check_die("cannot stat a worker result file") end
+        let fsize = linux.u64(c.stat, 48)
+        let buf = linux.bytes(fsize)
+        if fsize > 0:
+            let rd = check_fill(rfd, buf, fsize)
+            if not rd.0 or rd.1 != fsize: do check_die("cannot read a worker result file") end
+        end
+        let pos = 0
+        while pos < fsize:
+            if pos + 15 > fsize: do check_die("a worker result file was cut short") end
+            let idx = linux.u64(buf, pos)
+            let ok_b = buffer_get(buf, pos + 8)
+            let comp_b = buffer_get(buf, pos + 9)
+            let diff_b = buffer_get(buf, pos + 10)
+            let mlen = linux.u32(buf, pos + 11)
+            pos = pos + 15
+            if pos + mlen > fsize or idx < 0 or idx >= count(all_cases): do check_die("a worker result record is invalid") end
+            if ok_b == 1:
+                c.passed = c.passed + 1
+            else:
+                c.failed = c.failed + 1
+                file_failed = file_failed + 1
+            end
+            c.compared = c.compared + comp_b
+            c.differed = c.differed + diff_b
+            if mlen > 0: do set(fails, idx, text.of(buf, pos, pos + mlen)) end
+            pos = pos + mlen
+            seen = seen + 1
+        end
+        do linux.close(rfd)
+        do linux.close(get(err_fds, w))
+        do linux_syscall6(87, buffer_address(linux.cstring(concat("r", w))), 0, 0, 0, 0, 0)
+        do linux_syscall6(87, buffer_address(linux.cstring(concat("e", w))), 0, 0, 0, 0, 0)
+    end
+    if seen != pcount: do check_die("a worker did not finish every case") end
+    if file_failed == 0: do check_clear(c) end
 end
 
 -- Run every case of the cases file at path.
@@ -894,20 +1144,111 @@ func check_file(c, path):
     c.data = file.1
     c.size = file.2
     let at = 0
-    let ran = 0
+    let all_cases = new_array(Case)
+    let slow_idx = new_array(int)
+    let fast_idx = new_array(int)
+    let heavy_idx = new_array(int)
+    let ser_idx = new_array(int)
+    let file_has_memory = false
     let closed = false
     while at < c.size:
         let total = check_line(c, at, "cases ")
         if total.0:
-            if check_number(c, total) != ran or total.3 < c.size: do check_die("cases file: its closing count of cases is wrong, or is not its last line") end
+            if check_number(c, total) != count(all_cases) or total.3 < c.size: do check_die("cases file: its closing count of cases is wrong, or is not its last line") end
             at = c.size
             closed = true
         else:
-            at = check_case(c, at)
-            ran = ran + 1
+            let idx = count(all_cases)
+            let cs, next = check_parse_case(c, at)
+            do add(all_cases, cs)
+            if cs.has_memory: file_has_memory = true end
+            if c.stress and cs.is_exact:
+                do add(ser_idx, idx)
+            elif cs.has_memory or cs.is_timed:
+                do add(ser_idx, idx)
+            elif cs.is_full_heap:
+                do add(heavy_idx, idx)
+            elif cs.seconds > 20:
+                do add(slow_idx, idx)
+            else:
+                do add(fast_idx, idx)
+            end
+            at = next
         end
     end
     if not closed: do check_die("cases file: its closing count of cases is missing") end
+    c.total_seen = c.total_seen + count(all_cases)
+    let par_idx = new_array(int)
+    for k in 0 until count(slow_idx): do add(par_idx, get(slow_idx, k)) end
+    for k in 0 until count(fast_idx): do add(par_idx, get(fast_idx, k)) end
+    let can_shard = c.jobs > 1 and not file_has_memory and c.total_seen >= 32
+    if not can_shard or (count(par_idx) < 2 and count(heavy_idx) < 2):
+        for i in 0 until count(all_cases):
+            let ok, msg = check_run_one(c, get(all_cases, i))
+            if not ok and count(msg) > 0: do write(msg) end
+        end
+        return
+    end
+    let fails = new_array(string)
+    for i in 0 until count(all_cases): do add(fails, "") end
+    if count(par_idx) >= 2:
+        let wmax = c.jobs
+        -- Keep peak memory bounded on small files full of long-limit heap tests (e.g. memory_long.cases).
+        if count(par_idx) <= 30 and count(slow_idx) >= 10 and wmax > 4: wmax = 4 end
+        do check_run_parallel(c, all_cases, par_idx, fails, wmax)
+    elif count(par_idx) == 1:
+        let idx = get(par_idx, 0)
+        let ok, msg = check_run_one(c, get(all_cases, idx))
+        if not ok and count(msg) > 0: do set(fails, idx, msg) end
+    end
+    if count(heavy_idx) >= 2:
+        let hmax = c.jobs
+        if hmax > 3: hmax = 3 end
+        do check_run_parallel(c, all_cases, heavy_idx, fails, hmax)
+    elif count(heavy_idx) == 1:
+        let idx = get(heavy_idx, 0)
+        let ok, msg = check_run_one(c, get(all_cases, idx))
+        if not ok and count(msg) > 0: do set(fails, idx, msg) end
+    end
+    for k in 0 until count(ser_idx):
+        let idx = get(ser_idx, k)
+        let ok, msg = check_run_one(c, get(all_cases, idx))
+        if not ok and count(msg) > 0: do set(fails, idx, msg) end
+    end
+    for i in 0 until count(all_cases):
+        let msg = get(fails, i)
+        if count(msg) > 0: do write(msg) end
+    end
+end
+
+-- CPUs in our affinity mask, clamped to 1..8 (6 if Linux will not say).
+func check_cpu_count():
+    let mask = linux.bytes(128)
+    let n = linux_syscall6(204, 0, 128, buffer_address(mask), 0, 0, 0)
+    if linux.is_error(n) or n <= 0: return 6 end
+    if n > 128: n = 128 end
+    let cpus = 0
+    for i in 0 until n:
+        let b = buffer_get(mask, i)
+        while b != 0:
+            cpus = cpus + (b & 1)
+            b = b >> 1
+        end
+    end
+    if cpus < 1: return 1 end
+    if cpus > 8: return 8 end
+    return cpus
+end
+
+-- Optional HERBERT_JOBS from /proc/self/environ; 0 when unset or unreadable.
+func check_env_jobs():
+    let incoming = linux.read_file("/proc/self/environ", 1048576)
+    if incoming.0 != 0: return 0 end
+    let val = linux.env(incoming.1, "HERBERT_JOBS")
+    if count(val) == 0: return 0 end
+    let n = text.read_whole(val)
+    if not n.0 or n.1 < 1 or n.1 > 64: do check_die("HERBERT_JOBS must be a whole number from 1 to 64") end
+    return n.1
 end
 
 -- An argument that must be an absolute path.
@@ -924,16 +1265,44 @@ func main():
     do linux.close(low)
     let args = linux.arguments()
     let given = linux.argument_count(args)
-    -- first is where COMPILER is among the arguments: 3 after --same OTHER, and one
-    -- further behind --stress.
     let first = 1
-    if linux.argument(args, 1) == "--same": first = 3 end
-    let stress = linux.argument(args, first) == "--stress"
-    if stress: first = first + 1 end
-    if given < first + 4: do check_die("usage: run [--same OTHER] [--stress] COMPILER WORK ROOT CASES... (absolute paths)") end
+    let same = false
     let other = new_buffer()
-    let same = first > 2
-    if same: other = linux.cstring(check_path(args, 2)) end
+    let stress = false
+    let compile_timeout = 60
+    let jobs = 0
+    let parsing = true
+    while parsing and first < given:
+        let arg = linux.argument(args, first)
+        if arg == "--same":
+            if first + 1 >= given: do check_die("usage: run [--same OTHER] [--stress] COMPILER WORK ROOT CASES... (absolute paths)") end
+            same = true
+            other = linux.cstring(check_path(args, first + 1))
+            first = first + 2
+        elif arg == "--stress":
+            stress = true
+            first = first + 1
+        elif arg == "--timeout":
+            if first + 1 >= given: do check_die("--timeout takes 1 to 86400 seconds") end
+            let n = text.read_whole(linux.argument(args, first + 1))
+            if not n.0 or n.1 < 1 or n.1 > 86400: do check_die("--timeout takes 1 to 86400 seconds") end
+            compile_timeout = n.1
+            first = first + 2
+        elif arg == "--jobs":
+            if first + 1 >= given: do check_die("--jobs takes 1 to 64 workers") end
+            let n = text.read_whole(linux.argument(args, first + 1))
+            if not n.0 or n.1 < 1 or n.1 > 64: do check_die("--jobs takes 1 to 64 workers") end
+            jobs = n.1
+            first = first + 2
+        else:
+            parsing = false
+        end
+    end
+    if given < first + 4: do check_die("usage: run [--same OTHER] [--stress] COMPILER WORK ROOT CASES... (absolute paths)") end
+    if jobs == 0:
+        jobs = check_env_jobs()
+        if jobs == 0: jobs = check_cpu_count() end
+    end
     let stack = linux.bytes(16)
     if linux_syscall6(97, 3, buffer_address(stack), 0, 0, 0, 0) != 0: do check_die("cannot read the stack limit") end
     let hard = linux.u64(stack, 8)
@@ -941,7 +1310,7 @@ func main():
     -- A high bit, including infinity (-1), means more than eight MiB.
     if hard >= 0 and hard < soft: soft = hard end
     do linux.put64(stack, 0, soft)
-    let c = Check(linux.cstring(check_path(args, first)), same, other, 0, 0, stress, 0, check_path(args, first + 2), new_buffer(), 0,
+    let c = Check(linux.cstring(check_path(args, first)), same, other, 0, 0, stress, 0, compile_timeout, jobs, 0, check_path(args, first + 2), new_buffer(), 0,
                   linux.bytes(65536), linux.bytes(65536), 65536, linux.bytes(400), 0, false,
                   linux.bytes(16), linux.bytes(8), linux.bytes(144), linux.bytes(16), stack, -1, 0, linux.bytes(8), linux.bytes(256), 0, 0, 0,
                   linux.cstring("in.herb"), linux.cstring("compile.out"), linux.cstring("compile.err"),

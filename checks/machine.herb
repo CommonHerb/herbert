@@ -928,6 +928,66 @@ func judge_framebuffer(ppm, expected_w, expected_h):
     return ""
 end
 
+func has_desktop_accent(ppm):
+    if not ppm.ok or ppm.width < 160 or ppm.height < 120: return false end
+    let hits = 0
+    for x in 0 until ppm.width:
+        if ppm_rgb(ppm, x, 1) == 3726030:
+            hits = hits + 1
+        end
+    end
+    return hits >= floor(ppm.width * 3 / 4)
+end
+
+func judge_panic_banner(ppm, expected_w, expected_h):
+    if not ppm.ok: return concat("panic PPM parse failed: ", ppm.err) end
+    if expected_w > 0 and ppm.width != expected_w:
+        return concat("panic framebuffer width mismatch: PPM ", ppm.width, " vs ", expected_w)
+    end
+    if expected_h > 0 and ppm.height != expected_h:
+        return concat("panic framebuffer height mismatch: PPM ", ppm.height, " vs ", expected_h)
+    end
+    if ppm.width < 160 or ppm.height < 180:
+        return concat("panic framebuffer too small: ", ppm.width, "x", ppm.height)
+    end
+    let banner_h = 156
+    let red_bg = 0
+    let gold_bar = 0
+    let text_ink = 0
+    for y in 0 until banner_h:
+        for x in 0 until ppm.width:
+            let rgb = ppm_rgb(ppm, x, y)
+            let r = (rgb >> 16) & 255
+            let g = (rgb >> 8) & 255
+            let b = rgb & 255
+            if r >= 110 and g <= 35 and b <= 45:
+                red_bg = red_bg + 1
+            end
+            if y < 4 and r >= 220 and g >= 175 and b <= 80:
+                gold_bar = gold_bar + 1
+            end
+            if y >= 14 and y < banner_h - 6 and r >= 220 and g >= 190 and b >= 150:
+                text_ink = text_ink + 1
+            end
+        end
+    end
+    if red_bg < ppm.width * 90:
+        return concat("red GOP panic banner background missing (red_bg=", red_bg, ")")
+    end
+    if gold_bar < ppm.width * 2:
+        return concat("red GOP panic banner gold bar missing (gold_bar=", gold_bar, ")")
+    end
+    if text_ink < 1500:
+        return concat("red GOP panic banner message glyphs missing (text_ink=", text_ink, ")")
+    end
+    let lower_colors = new_map(int, int)
+    let lower = analyze_ppm_band(ppm, 200, ppm.height, lower_colors)
+    if lower.2 < 500 or lower.3 < 2:
+        return concat("lower desktop region below panic banner looks blank (non_black=", lower.2, " colors=", lower.3, ")")
+    end
+    return ""
+end
+
 -- ---------------------------------------------------------------------------
 -- Pure-Herbert ESP GPT + FAT32 Structural Validator (reads via seek+read)
 -- ---------------------------------------------------------------------------
@@ -1125,6 +1185,14 @@ func run_planted_checks(st, good_serial, good_img, good_efi):
     -- 8. Non-PE32+ binary rejected by PE32+ validator
     do require_ok(st, not fat_esp.is_pe32plus_efi("\x7fELF\x02\x01\x01\0not-pe32plus"), "planted: ELF/non-PE32+ image rejected", "validator accepted ELF")
 
+    -- 8b. Panic banner judge rejects solid-red (no text/bar) and non-red dark framebuffers
+    let solid_red = parse_ppm_buf(make_solid_ppm(200, 220, 128, 18, 28))
+    let e8a = judge_panic_banner(solid_red, 200, 220)
+    do require_ok(st, has(e8a, "missing"), "planted: solid-red PPM without panic bar/glyphs rejected", concat("got=", text.quoted(e8a)))
+    let solid_dark = parse_ppm_buf(make_solid_ppm(200, 220, 17, 26, 40))
+    let e8b = judge_panic_banner(solid_dark, 200, 220)
+    do require_ok(st, has(e8b, "background missing"), "planted: non-panic dark desktop PPM rejected as panic banner", concat("got=", text.quoted(e8b)))
+
     -- 9. Corrupted GPT header CRC in ESP image rejected
     if good_img != "" and files.there(good_img):
         let bad_img = concat(st.work_dir, "/planted_bad_crc.img")
@@ -1156,6 +1224,237 @@ end
 -- ---------------------------------------------------------------------------
 -- End-to-End Stage-3 Build, ESP Packing & Headless QEMU+OVMF Verification
 -- ---------------------------------------------------------------------------
+
+func run_q35_noserial_and_panic(st, qemu_bin, fw_kind, fw_code, fw_vars, esp_img):
+    let q35_args = new_array(string)
+    for tok in ["-machine", "q35", "-display", "none", "-audio", "none", "-net", "none", "-m", "256M", "-no-reboot", "-serial", "none"]:
+        do add(q35_args, tok)
+    end
+    if fw_kind == "pflash":
+        let vars_copy = concat(st.work_dir, "/ovmf_vars_q35.fd")
+        do files.save(vars_copy, files.read(fw_vars))
+        do add(q35_args, "-drive")
+        do add(q35_args, concat("if=pflash,format=raw,readonly=on,file=", fw_code))
+        do add(q35_args, "-drive")
+        do add(q35_args, concat("if=pflash,format=raw,file=", vars_copy))
+    else:
+        do add(q35_args, "-bios")
+        do add(q35_args, fw_code)
+    end
+    do add(q35_args, "-drive")
+    do add(q35_args, concat("format=raw,file=", esp_img))
+    do add(q35_args, "-qmp")
+    do add(q35_args, "unix:qmp_q35.sock,server=on,wait=off")
+
+    let proc = qemu_spawn(
+        st, qemu_bin, q35_args,
+        concat(st.work_dir, "/qemu_q35.stdout"),
+        concat(st.work_dir, "/qemu_q35.stderr"),
+        45
+    )
+    do require_ok(
+        st,
+        proc.pid > 0 and not proc.exited,
+        concat("headless QEMU q35 -serial none (", fw_kind, ") launched"),
+        "failed to spawn qemu-system-x86_64 -machine q35 -serial none"
+    )
+    if proc.pid <= 0: return end
+
+    let q = qmp_new()
+    let cerr = qmp_connect(st, proc, q, st.work_dir, "qmp_q35.sock", 10000)
+    if cerr == "": cerr = qmp_handshake(st, proc, q, 10000) end
+    do require_ok(st, cerr == "", "q35 -serial none QMP handshake & qmp_capabilities", cerr)
+    if cerr != "":
+        do qemu_reap(st, proc, q)
+        return
+    end
+
+    -- Poll screendump until the booted Herbert GOP desktop renders (teal top accent bar + panels).
+    let desk_ppm_path = concat(st.work_dir, "/q35_desktop.ppm")
+    let desk_ok = false
+    let desk_err = "timed out waiting for q35 -serial none GOP desktop"
+    let desk_w = 0
+    let desk_h = 0
+    let started = now_ms(st)
+    do sleep_ms(st, 600)
+    while now_ms(st) - started < 15000:
+        if qemu_poll(st, proc):
+            desk_err = "QEMU q35 exited before desktop rendered"
+            break
+        end
+        let derr = qmp_screendump(st, proc, q, desk_ppm_path)
+        if derr == "" and files.there(desk_ppm_path):
+            let ppm = read_ppm_file(desk_ppm_path)
+            if has_desktop_accent(ppm):
+                let ferr = judge_framebuffer(ppm, 0, 0)
+                if ferr == "":
+                    desk_ok = true
+                    desk_err = ""
+                    desk_w = ppm.width
+                    desk_h = ppm.height
+                    break
+                end
+                desk_err = ferr
+            end
+        end
+        do sleep_ms(st, 150)
+    end
+    do require_ok(
+        st,
+        desk_ok,
+        concat("q35 -serial none boots to live GOP desktop (", desk_w, "x", desk_h, ") with no COM1 hang"),
+        desk_err
+    )
+    if not desk_ok:
+        do qemu_reap(st, proc, q)
+        return
+    end
+
+    -- Prove zero absent-COM1 livelock AND wired on-screen panic hook:
+    -- Inject PS/2 `panic` (`stop("planted panic")`) with -serial none and verify red GOP panic banner.
+    let perr = qmp_type_line(st, proc, q, "panic")
+    do require_ok(st, perr == "", "q35 -serial none QMP send-key injects PS/2 `panic` command", perr)
+    let panic_ppm_path = concat(st.work_dir, "/q35_panic.ppm")
+    let panic_ok = false
+    let panic_err = "timed out waiting for red GOP panic banner (absent-COM1 livelock or unwired panic hook)"
+    let pstart = now_ms(st)
+    do sleep_ms(st, 120)
+    while perr == "" and now_ms(st) - pstart < 4000:
+        if qemu_poll(st, proc):
+            panic_err = "QEMU q35 exited before panic banner could be captured"
+            break
+        end
+        let derr = qmp_screendump(st, proc, q, panic_ppm_path)
+        if derr == "" and files.there(panic_ppm_path):
+            let ppm = read_ppm_file(panic_ppm_path)
+            if st.opts.plant_red == "panic-banner":
+                ppm = read_ppm_file(desk_ppm_path)
+            end
+            let berr = judge_panic_banner(ppm, desk_w, desk_h)
+            if berr == "":
+                panic_ok = true
+                panic_err = ""
+                break
+            end
+            panic_err = berr
+        end
+        do sleep_ms(st, 120)
+    end
+    do require_ok(
+        st,
+        panic_ok,
+        "q35 -serial none processes PS/2 `panic` (no COM1 livelock) and draws red GOP panic banner",
+        panic_err
+    )
+    if not proc.exited:
+        do qmp_command(st, proc, q, "{\"execute\":\"quit\"}\n", 2000)
+    end
+    do qemu_reap(st, proc, q)
+end
+
+-- Run one tiny freestanding UEFI panic-hook probe via isa-debug-exit + debugcon.
+func run_panic_probe(st, qemu_bin, fw_kind, fw_code, fw_vars, tag, filename, body):
+    let hook_src = concat(
+        "\nfunc num_out(n):\n",
+        "    if n >= 10: do num_out(floor(n / 10)) end\n",
+        "    do port_out8(233, 48 + n % 10)\n",
+        "end\n",
+        "func probe_hook(kind, line, ptr, n):\n",
+        "    do num_out(kind)\n",
+        "    do port_out8(233, 32)\n",
+        "    do num_out(line)\n",
+        "    do port_out8(233, 32)\n",
+        "    for i in 0 until n: do port_out8(233, mem_read8(ptr + i)) end\n",
+        "    do port_out32(244, 5)\n",
+        "end\n"
+    )
+    let src_path = concat(st.work_dir, "/", filename)
+    let efi_path = concat(st.work_dir, "/probe_", tag, ".efi")
+    let img_path = concat(st.work_dir, "/probe_", tag, ".img")
+    let dbg_path = concat(st.work_dir, "/probe_", tag, ".dbg")
+    do files.save(src_path, concat(body, hook_src))
+    let comp = run_sync(
+        st, st.opts.root_dir, st.opts.herbert_bin,
+        ["build", "--target=uefi", src_path, "to", efi_path],
+        concat(st.work_dir, "/probe_", tag, ".c.out"),
+        concat(st.work_dir, "/probe_", tag, ".c.err"),
+        60
+    )
+    if comp.0 != 0 or not files.there(efi_path):
+        return (false, concat("compile failed status=", comp.0, " stderr=", text.quoted(comp.2)))
+    end
+    let werr = fat_esp.write_image(files.read(efi_path), img_path)
+    if werr != "": return (false, werr) end
+    let args = new_array(string)
+    for tok in ["-machine", "q35", "-display", "none", "-audio", "none", "-net", "none", "-m", "256M", "-no-reboot", "-serial", "none", "-monitor", "none"]:
+        do add(args, tok)
+    end
+    if fw_kind == "pflash":
+        let vars_copy = concat(st.work_dir, "/ovmf_vars_probe_", tag, ".fd")
+        do files.save(vars_copy, files.read(fw_vars))
+        do add(args, "-drive")
+        do add(args, concat("if=pflash,format=raw,readonly=on,file=", fw_code))
+        do add(args, "-drive")
+        do add(args, concat("if=pflash,format=raw,file=", vars_copy))
+    else:
+        do add(args, "-bios")
+        do add(args, fw_code)
+    end
+    do add(args, "-drive")
+    do add(args, concat("format=raw,snapshot=on,file=", img_path))
+    do add(args, "-debugcon")
+    do add(args, concat("file:", dbg_path))
+    do add(args, "-device")
+    do add(args, "isa-debug-exit,iobase=0xf4,iosize=0x04")
+    let res = run_sync(
+        st, st.work_dir, qemu_bin, args,
+        concat(st.work_dir, "/probe_", tag, ".q.out"),
+        concat(st.work_dir, "/probe_", tag, ".q.err"),
+        20
+    )
+    let dbg = ""
+    if files.there(dbg_path): dbg = files.read(dbg_path) end
+    if res.0 != 11:
+        return (false, concat("qemu status=", res.0, " dbg=", text.quoted(dbg)))
+    end
+    return (true, dbg)
+end
+
+-- Verify UEFI panic-hook ABI: core faults report kind=1 + exact line, misleading
+-- filenames/earlier stderr never hijack the line number.
+func run_panic_contract_checks(st, qemu_bin, fw_kind, fw_code, fw_vars):
+    if st.opts.skip_compile or not files.there(st.opts.herbert_bin): return end
+    let r1 = run_panic_probe(
+        st, qemu_bin, fw_kind, fw_code, fw_vars, "letter", "probe_letter.herb",
+        "func main():\n    do cpu_set_panic_hook(probe_hook)\n    let bad = letter(256)\n    do write(bad)\nend\n"
+    )
+    do require_ok(
+        st,
+        r1.0 and text.begins(r1.1, "1 3 herbert: ") and has(r1.1, " line 3: letter: 256 is no byte"),
+        "UEFI panic hook receives kind=1 and exact line for core runtime fault (letter)",
+        text.quoted(r1.1)
+    )
+    let r2 = run_panic_probe(
+        st, qemu_bin, fw_kind, fw_code, fw_vars, "stopline", "trigger line 999:.herb",
+        "func main():\n    do cpu_set_panic_hook(probe_hook)\n    do stop(\"here\")\nend\n"
+    )
+    do require_ok(
+        st,
+        r2.0 and text.begins(r2.1, "2 3 herbert: ") and has(r2.1, "trigger line 999:.herb line 3: stop: here"),
+        "UEFI panic hook receives kind=2 and exact line for stop() even with misleading filename",
+        text.quoted(r2.1)
+    )
+    let r3 = run_panic_probe(
+        st, qemu_bin, fw_kind, fw_code, fw_vars, "exitline", "probe_exit.herb",
+        "func main():\n    do cpu_set_panic_hook(probe_hook)\n    do stderr_write(\"warning at line 987: retrying\\n\")\n    do process_exit(1)\nend\n"
+    )
+    do require_ok(
+        st,
+        r3.0 and text.begins(r3.1, "2 4 warning at line 987: retrying"),
+        "UEFI panic hook receives kind=2 and exact process_exit line ignoring earlier stderr text",
+        text.quoted(r3.1)
+    )
+end
 
 func run_machine_checks(st):
     let opts = st.opts
@@ -1397,6 +1696,12 @@ func run_machine_checks(st):
         "PS/2 `poweroff` triggers clean guest ACPI shutdown (QEMU exit 0) and child PID reaped",
         concat("send=", perr, " marker=", pwait.0, " exited=", clean_exit, " code=", proc.exit_code, " sig=", proc.exit_sig)
     )
+
+    -- Step 7b: Boot on -machine q35 -serial none (proving zero COM1 livelock + red GOP panic banner)
+    do run_q35_noserial_and_panic(st, qemu_bin, fw_kind, fw_code, fw_vars, esp_img)
+
+    -- Step 7c: Verify UEFI panic-hook ABI contract (kind & exact source line)
+    do run_panic_contract_checks(st, qemu_bin, fw_kind, fw_code, fw_vars)
 
     -- Step 8: Planted-fault self-checks against live captured artifacts
     do run_planted_checks(st, boot_serial, esp_img, efi_bytes)

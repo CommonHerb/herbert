@@ -129,7 +129,7 @@ func parse_memory_map(baddr, map_size, desc_size, img_base, img_size, fb_base, f
                     let c3 = clip_largest(c2.0, c2.1, stk_ex_start, stk_ex_end)
                     let a_start = align_up(c3.0, 4096)
                     let a_end = align_down(c3.1, 4096)
-                    if a_start > 0 and a_end > a_start and not u64_lt(a_start, c3.0):
+                    if a_start != 0 and u64_lt(a_start, a_end) and not u64_lt(a_start, c3.0):
                         let span = a_end - a_start
                         if u64_lt(best_len, span):
                             best_start = a_start
@@ -241,9 +241,21 @@ func discover_gop(bs):
     end
     if best_mode >= 0 and best_mode != cur_mode:
         let src = efi_call(set_mode, gop, best_mode, 0, 0, 0, 0)
+        if src == 0:
+            mode_ptr = mem_read64(gop + 24)
+        else:
+            do drivers.serial_write("[HERBERT-STAGE3] gop SetMode failed rc=0x")
+            do drivers.serial_write_hex(src)
+            do drivers.serial_write(" (keeping current mode)\n")
+        end
     end
-    mode_ptr = mem_read64(gop + 24)
+    if mode_ptr == 0:
+        do halt_fatal("gop Mode is null")
+    end
     let info = mem_read64(mode_ptr + 8)
+    if info == 0:
+        do halt_fatal("gop Mode->Info is null")
+    end
     let fb_base = mem_read64(mode_ptr + 24)
     let fb_size = mem_read64(mode_ptr + 32)
     let width = mem_read32(info + 4)
@@ -425,13 +437,14 @@ func uefi_discover_and_exit():
             buffer_address(map_buf), rsize, rdsz,
             img_base, img_size, fb_base, fb_size, cur_rsp
         )
-        if r_ks != 0 and r_gcb != 0 and r_gcl != 0:
-            regions = r_reg
-            total_mib = r_mib
-            kstate_base = r_ks
-            gc_base = r_gcb
-            gc_bytes = r_gcl
+        if r_ks == 0 or r_gcb == 0 or r_gcl == 0:
+            do halt_fatal("no usable conventional memory region on ExitBootServices retry")
         end
+        regions = r_reg
+        total_mib = r_mib
+        kstate_base = r_ks
+        gc_base = r_gcb
+        gc_bytes = r_gcl
         erc = efi_call(exit_bs, img, rkey, 0, 0, 0, 0)
         retries = retries + 1
     end
@@ -452,6 +465,11 @@ end
 
 func boot_and_init_heap():
     let fb_base, fb_size, width, height, stride, pixel_format, total_mib, regions, kstate_base, gc_base, gc_bytes = uefi_discover_and_exit()
+
+    -- Bind kstate and GOP geometry immediately so runtime panic hooks can draw
+    -- on-screen even if physical GC setup or verification faults.
+    do drivers.kstate_init(kstate_base)
+    do drivers.kstate_set_fb(fb_base, width, height, stride, pixel_format)
 
     -- Hand discovered physical RAM arena to Herbert's garbage collector.
     let usable = heap_use_physical(gc_base, gc_bytes)

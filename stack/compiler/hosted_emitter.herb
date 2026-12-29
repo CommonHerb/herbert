@@ -85,13 +85,15 @@ record Out:
     isr_handler_refs: array(int)  -- rel32 slots pointing to g_isr_handler
     is_uefi: bool                 -- true for freestanding UEFI PE32+ target
     uefi_write: int               -- COM1 output helper in UEFI fault block
+    uefi_stderr: int              -- COM1 + panic-buffer capture helper for stderr_write
+    uefi_panic_exit: int          -- nonzero process_exit / stop() panic dispatcher
     data_refs: array((int, int))  -- (patch_pos, offset_in_data) RIP-relative slots to .data
     img_size_refs: array(int)     -- imm32 slots patched with ELF image size on Linux
     own: int                      -- first collector function index, or 0
     cur_fn: int                   -- function index currently being emitted
 end
 
-func nc_out_new(heap): return Out(hand_new(), heap, new_array(int), 0, new_array(int), new_array((int, int)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, new_array(int), false, 0, new_array((int, int)), new_array(int), 0, 0) end
+func nc_out_new(heap): return Out(hand_new(), heap, new_array(int), 0, new_array(int), new_array((int, int)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, new_array(int), false, 0, 0, 0, new_array((int, int)), new_array(int), 0, 0) end
 
 -- A call or a jump (op 232 or 233) to function fn.
 func nc_call(out, op, fn):
@@ -2635,6 +2637,10 @@ func nc_emit_instr(out, ways, code, meta, i, line):
         do nc_emit_cpu_isr_stub_addr(out)
     elif op == op_cpu_set_isr_handler:
         do nc_emit_cpu_set_isr_handler(out, a)
+    elif op == op_cpu_set_panic_hook:
+        do nc_emit_cpu_set_panic_hook(out, a)
+    elif op == op_uefi_panic_note:
+        do nc_emit_uefi_panic_note(out)
     elif op >= op_efi_image_handle and op <= op_image_size:
         do nc_emit_uefi_builtin(out, op)
     elif op != 14 and op != 72 and op != op_place:
@@ -2833,7 +2839,8 @@ func nc_emit_cpu_void0(hand, kind):
     if kind == 0: do append(hand.buf, 250)
     elif kind == 1: do append(hand.buf, 251)
     elif kind == 2: do append(hand.buf, 244)
-    else: do append_str(hand.buf, "\xf3\x90") end
+    elif kind == 3: do append_str(hand.buf, "\xf3\x90")
+    else: do append_str(hand.buf, "\xfb\xf4") end
 end
 
 func nc_emit_cpu_void1(hand, kind):
@@ -2927,6 +2934,7 @@ end
 func nc_emit_cpu_set_isr_handler(out, fn):
     let hand = out.hand
     let buf = hand.buf
+    do hand_drop(hand, 1)
     do hand_clear(hand, 0)
     do append_str(buf, "\x48\x8d\x05")
     let start = get(out.starts, fn)
@@ -2937,6 +2945,39 @@ func nc_emit_cpu_set_isr_handler(out, fn):
         do add(out.isr_handler_refs, buffer_length(buf))
         do put_le32(buf, 0)
     end
+end
+
+func nc_emit_cpu_set_panic_hook(out, fn):
+    let hand = out.hand
+    let buf = hand.buf
+    do hand_drop(hand, 1)
+    do hand_clear(hand, 0)
+    do append_str(buf, "\x48\x8d\x05")
+    let start = get(out.starts, fn)
+    if start == 0: do add(out.calls, (buffer_length(buf), fn)) end
+    do put_far(buf, start)
+    if out.is_uefi:
+        do nc_uefi_store_data(out, 0, nc_uefi_off_panic_hook)
+    end
+end
+
+func nc_emit_uefi_panic_note(out):
+    let hand = out.hand
+    if not out.is_uefi:
+        do hand_drop(hand, 2)
+        do hand_push_number(hand, 0)
+        return
+    end
+    let buf = hand.buf
+    do hand_deal(hand, [0, 1], 2)
+    -- rax = kind (1=fault, 2=stop), rcx = encoded place; extract low 21-bit line.
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_kind)
+    do append_str(buf, "\x81\xe1\xff\xff\x1f\x00")
+    do nc_uefi_store_data(out, 1, nc_uefi_off_panic_line)
+    do append_str(buf, "\xb8\x01\x00\x00\x00")
+    do nc_uefi_store_data(out, 0, nc_uefi_off_panic_noted)
+    do append_str(buf, "\x31\xc0")
+    do hand_push(hand, 0)
 end
 
 func nc_emit_heap_use_physical(out):
@@ -3023,8 +3064,11 @@ func nc_emit_whole(out, meta, i, op, a, b, line):
         do nc_end_whole(hand, 2, 0)
     elif op == 54:
         if out.is_uefi:
-            do append_str(buf, "\x5f")
+            do append_str(buf, "\x5f\x48\x85\xff\x75\x04")
             buf = nc_emit_uefi_halt(buf)
+            do append_str(buf, "\x41\xbe")
+            buf = nc_append_le32(buf, line)
+            buf = nc_emit_jmp_abs(buf, out.uefi_panic_exit)
         else:
             buf = nc_emit_process_exit(buf)
         end
@@ -3032,7 +3076,7 @@ func nc_emit_whole(out, meta, i, op, a, b, line):
     elif op == 55:
         if out.is_uefi:
             do append_str(buf, "\x5a\x5e")
-            buf = nc_emit_call_abs(buf, out.uefi_write)
+            buf = nc_emit_call_abs(buf, out.uefi_stderr)
             do append_str(buf, "\x6a\x00")
         else:
             buf = nc_emit_stderr_write(buf)

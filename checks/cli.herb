@@ -111,7 +111,7 @@
 --   unstartable  writes itself with no program headers, which Linux will not
 --              start
 --   crash      is stopped by a signal after it wrote its program and marker
---   sleep      waits 70 seconds, past the runner's 60 for a compile
+--   sleep      waits 5 seconds, past the runner's --timeout 2 for a compile
 --   dangling   refuses the source in its own words, and leaves a link named
 --              a.out that leads nowhere
 --   unshown    refuses the source in its own words, without the line under them
@@ -126,7 +126,7 @@
 -- The check writes a file of planted cases, at least one for each word, and has RUNNER
 -- run them with the stand-in as the compiler: each case names the finding
 -- the runner must report, and the runner must pass every one. The "sleep"
--- case takes a minute, so that run starts first and is judged last.
+-- case takes 2 seconds with --timeout 2, so that run starts first and is judged last.
 --
 -- Eight more words act only when the stand-in is started by a name that ends
 -- "/other" (the runner gives a compiler its own path as its name), as the
@@ -1390,9 +1390,9 @@ func cli_stand_in(input, name):
     if other and cli_asks(source, "short"): size = size - 1 end
     if cli_asks(source, "sleep"):
         let wait = linux.bytes(16)
-        do linux.put64(wait, 0, 70)
+        do linux.put64(wait, 0, 5)
         while linux.sleep(wait) == -4:
-            do linux.put64(wait, 0, 70)
+            do linux.put64(wait, 0, 5)
         end
         do process_exit(0)
     end
@@ -1646,8 +1646,8 @@ func main():
     let k = Cli(compiler, runner, root, own.1, 0, 0, 0, linux.bytes(16), linux.bytes(8), linux.bytes(144), linux.bytes(16), linux.bytes(32), linux.bytes(144), linux.bytes(32768), linux.bytes(65536), 0)
     do linux.put64(k.argv, 0, buffer_address(k.compiler))
 
-    -- The runner and the stand-in, started first: its "sleep" case takes a
-    -- minute, and is judged last.
+    -- The runner and the stand-in, started first: its "sleep" case waits 5s
+    -- against --timeout 2, and is judged last.
     let stand = concat(k.work, "/stand-in")
     do cli_put(k, stand, me.1, 448)
     let planted = cli_planted_cases()
@@ -1659,12 +1659,16 @@ func main():
     let r_work = cli_path(concat(k.work, "/runner/work"))
     let r_root = cli_path(root)
     let r_cases = cli_path(cases_path)
-    let r_argv = linux.bytes(48)
+    let r_tflag = cli_path("--timeout")
+    let r_tsecs = cli_path("2")
+    let r_argv = linux.bytes(64)
     do linux.put64(r_argv, 0, buffer_address(k.runner))
-    do linux.put64(r_argv, 8, buffer_address(r_stand))
-    do linux.put64(r_argv, 16, buffer_address(r_work))
-    do linux.put64(r_argv, 24, buffer_address(r_root))
-    do linux.put64(r_argv, 32, buffer_address(r_cases))
+    do linux.put64(r_argv, 8, buffer_address(r_tflag))
+    do linux.put64(r_argv, 16, buffer_address(r_tsecs))
+    do linux.put64(r_argv, 24, buffer_address(r_stand))
+    do linux.put64(r_argv, 32, buffer_address(r_work))
+    do linux.put64(r_argv, 40, buffer_address(r_root))
+    do linux.put64(r_argv, 48, buffer_address(r_cases))
     let runner_pid = cli_start(k, concat(k.work, "/runner"), k.runner, r_argv, cli_reading(k, "/dev/null"), cli_writing(k, concat(k.work, "/runner/out")), cli_writing(k, concat(k.work, "/runner/err")), 18, 0, 0, 0, 300)
 
     -- Memory, first, while this check holds little: what a compile's peak
@@ -1974,6 +1978,36 @@ func main():
     do cli_tally(k, "planted: the same program, given the first of its lines alone", cli_built(k, forge, concat(k.work, "/input"), program, "everyday", text.line_at(freeze(input), 0).0, wanted), "the program does not print what it should")
 
     do cli_tally(k, "the runner starts each case afresh with input closed, an extra file open and a larger stack at entry", cli_isolation(k), "")
+
+    -- Parallel sharding in the check runner: 40 cases (>= 32 threshold) with
+    -- two intentional failures (at #5 and #35) and --same must produce byte-
+    -- identical ordered diagnostics and counts under --jobs 4 and --jobs 1.
+    do cli_folder(k, concat(k.work, "/parallel"))
+    do cli_folder(k, concat(k.work, "/parallel/w1"))
+    do cli_folder(k, concat(k.work, "/parallel/w4"))
+    let par_buf = new_buffer()
+    for idx in 0 until 40:
+        if idx == 5:
+            do extend(par_buf, "case shard fail early\nsource until ----\n-- stand-in unbuilt\n----\nstdout until ----\n----\nend\n")
+        elif idx == 35:
+            do extend(par_buf, "case shard fail late\nsource until ----\n-- stand-in differs\n----\nstdout until ----\n0\n----\nend\n")
+        else:
+            do extend(par_buf, "case shard ok ", idx, "\nsource until ----\n-- no word ", idx, "\n----\nstdout until ----\n0\n----\nend\n")
+        end
+    end
+    do extend(par_buf, "cases 40\n")
+    let par_cases = concat(k.work, "/parallel/par.cases")
+    do cli_put(k, par_cases, freeze(par_buf), 420)
+    let p_argv1 = cli_words([text.of(k.runner, 0, buffer_length(k.runner) - 1), "--same", other, "--jobs", "1", stand, concat(k.work, "/parallel/w1"), root, par_cases])
+    let p_argv4 = cli_words([text.of(k.runner, 0, buffer_length(k.runner) - 1), "--same", other, "--jobs", "4", stand, concat(k.work, "/parallel/w4"), root, par_cases])
+    let p1 = cli_wait(k, cli_start(k, concat(k.work, "/parallel"), k.runner, p_argv1, cli_reading(k, "/dev/null"), cli_writing(k, concat(k.work, "/parallel/out1")), cli_writing(k, concat(k.work, "/parallel/err1")), 18, 0, 0, 0, 120))
+    let p4 = cli_wait(k, cli_start(k, concat(k.work, "/parallel"), k.runner, p_argv4, cli_reading(k, "/dev/null"), cli_writing(k, concat(k.work, "/parallel/out4")), cli_writing(k, concat(k.work, "/parallel/err4")), 18, 0, 0, 0, 120))
+    why = ""
+    let par_want = "FAIL shard fail early: the other compiler did not build it\n  it gave: line 1: refused by the stand-in (ERR 1)\n    -- stand-in unbuilt\n    ^\nFAIL shard fail late: the two compilers wrote different programs\n40 cases, 38 gave their answers, 2 did not\n39 programs compared with the other compiler's, 1 differed\n"
+    if p1.0 != 0 or p1.1 != 1 or p4.0 != 0 or p4.1 != 1: why = "the runner did not end with status 1" end
+    if count(why) == 0 and (not cli_holds(concat(k.work, "/parallel/err1"), "") or not cli_holds(concat(k.work, "/parallel/err4"), "")): why = "the runner wrote to standard error" end
+    if count(why) == 0 and (not cli_holds(concat(k.work, "/parallel/out1"), par_want) or not cli_holds(concat(k.work, "/parallel/out4"), par_want)): why = "parallel sharding did not preserve exact failure order and summary counts" end
+    do cli_tally(k, "the check runner shards 40 cases across --jobs 4 workers with byte-identical ordered diagnostics and --same counts as --jobs 1", why, "")
 
     -- The runner's planted cases, run with the stand-in.
     let r = cli_wait(k, runner_pid)

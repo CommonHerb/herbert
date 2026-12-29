@@ -76,12 +76,19 @@ func nc_heap_join(prog, metas, heap):
     return nc_heap_join_target(prog, metas, heap, false)
 end
 
--- Verifies that every function registered via cpu_set_isr_handler (and everything it
--- calls transitively) neither allocates heap nor touches heap pinning/switching state.
+-- Verifies that every function registered via cpu_set_isr_handler or cpu_set_panic_hook
+-- (and everything it calls transitively) neither allocates heap nor touches heap state.
 func nc_isr_check_safe(funcs, heap, pool):
     for fn in funcs:
         for k, instr in fn.4:
-            if instr.0 == op_cpu_set_isr_handler:
+            if instr.0 == op_cpu_set_isr_handler or instr.0 == op_cpu_set_panic_hook:
+                let is_panic = instr.0 == op_cpu_set_panic_hook
+                let alloc_msg = "an interrupt handler cannot allocate memory"
+                let touch_msg = "an interrupt handler cannot touch the heap"
+                if is_panic:
+                    alloc_msg = "a panic hook cannot allocate memory"
+                    touch_msg = "a panic hook cannot touch the heap"
+                end
                 let line = get(fn.6, k)
                 let seen = new_array(bool)
                 for f in funcs: do add(seen, false) end
@@ -92,11 +99,11 @@ func nc_isr_check_safe(funcs, heap, pool):
                     let cur = get(queue, next)
                     next = next + 1
                     if get(heap.may, cur):
-                        do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), "an interrupt handler cannot allocate memory")
+                        do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), alloc_msg)
                     end
                     for ins in get(funcs, cur).4:
                         if ins.0 == op_buffer_address or ins.0 == op_heap_use_physical or ins.0 == op_heap_collect_now or ins.0 == op_stdin_read or ins.0 == op_clogger:
-                            do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), "an interrupt handler cannot touch the heap")
+                            do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), touch_msg)
                         end
                         if ins.0 == op_call and not get(seen, ins.1):
                             do set(seen, ins.1, true)

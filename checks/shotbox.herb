@@ -1,7 +1,7 @@
 -- Run the standalone Walker program without a display. Inspect its actual
 -- table, refusals, PNG pixels, PCM samples, manifest and offscreen desk.
 -- Exercise the same desk handlers from Walker, then drive the real window
--- through Wireboard's private Xvfb/XTEST harness when a server can start.
+-- through Wireboard's private Xvfb/XTEST harness (exiting status 2 if Xvfb cannot run).
 use canvas, child, files, folder, json, linux, png, program, sound, text, wav, wireboard, x11
 use count_exact_rgba, xh_now, xh_press, xh_sleep, xh_check_pid, xh_stop_pid from wireboard
 
@@ -300,29 +300,34 @@ func drive(s, h):
     return "Q timeout"
 end
 
+func cannot(s, why):
+    do stderr_write(concat("shotbox-check: ", why, " (evidence in ", s.work_dir, ")\n"))
+    do process_exit(2)
+end
+
 func window(s):
     if not files.there(s.xvfb_bin):
-        do print("  SKIP  X11 display unavailable (Xvfb missing)")
-        return
+        do cannot(s, concat("X11 display unavailable (Xvfb not found at ", s.xvfb_bin, ")"))
     end
     let h = wireboard.xh_new()
     if not wireboard.xh_start_xvfb(s, h):
         do xh_stop_pid(h, h.xvfb_pid, 15)
-        do print("  SKIP  X11 display unavailable (Xvfb could not start or bind a socket)")
-        return
+        do cannot(s, concat("X11 display unavailable (Xvfb could not start or bind a socket: ", s.xvfb_bin, ")"))
     end
     do files.make_folder(at(s, "xhome"))
     do wireboard.xh_connect(s, h)
     h.xtest_op = wireboard.xh_extension(h, "XTEST")
-    let why = "XTEST unavailable"
-    if h.xtest_op != 0:
-        let args = argv([s.app, "preview", "pack.json"])
-        let env = argv([concat("DISPLAY=:", h.display_num), concat("HOME=", at(s, "xhome"))])
-        h.app_pid = wireboard.xh_spawn_in(h, s.work_dir, s.app, args, env, at(s, "preview.log"), 9, -1)
-        why = "cannot launch preview"
-        if h.app_pid > 1: why = drive(s, h) end
-        if h.app_pid > 1: do xh_stop_pid(h, h.app_pid, 9) end
+    if h.xtest_op == 0:
+        do x11.close(h.c)
+        do xh_stop_pid(h, h.xvfb_pid, 15)
+        do cannot(s, "X11 display unavailable (Xvfb XTEST extension missing)")
     end
+    let args = argv([s.app, "preview", "pack.json"])
+    let env = argv([concat("DISPLAY=:", h.display_num), concat("HOME=", at(s, "xhome"))])
+    h.app_pid = wireboard.xh_spawn_in(h, s.work_dir, s.app, args, env, at(s, "preview.log"), 9, -1)
+    let why = "cannot launch preview"
+    if h.app_pid > 1: why = drive(s, h) end
+    if h.app_pid > 1: do xh_stop_pid(h, h.app_pid, 9) end
     do x11.close(h.c)
     do xh_stop_pid(h, h.xvfb_pid, 15)
     if why != "": do linux.fail(concat("X11 failed at ", why, " (evidence in ", s.work_dir, ")")) end
@@ -335,7 +340,7 @@ func main():
         "  --tmpdir DIR   place a private workspace under DIR",
         "  --shotbox BIN  path to the standalone program (default ./build/shotbox)",
         "  --xvfb BIN     Xvfb path (default /usr/bin/Xvfb)",
-        "  --no-display   run all offscreen checks and skip Xvfb",
+        "  --no-display   run offscreen checks only and exit status 2 (skip Xvfb)",
         "  --help         show this page"
     ])
     if count(opts.rest) != 0: do program.usage("[--tmpdir DIR] [--no-display]") end
@@ -343,10 +348,15 @@ func main():
     if under == "": under = "/tmp" end
     under = program.option(opts, "--tmpdir", under)
     if under == "": do linux.fail("give a folder after --tmpdir") end
-    let error, dir, leaf, fd = folder.own(absolute(under), "herbert-shotbox")
-    if error != 0: do files.fail("make a private folder in", under, error) end
     let app = absolute(program.option(opts, "--shotbox", "./build/shotbox"))
     let server = absolute(program.option(opts, "--xvfb", "/usr/bin/Xvfb"))
+    let no_display = program.given(opts, "--no-display")
+    if not no_display and not files.there(server):
+        do stderr_write(concat("shotbox-check: X11 display unavailable (Xvfb not found at ", server, ")\n"))
+        do process_exit(2)
+    end
+    let error, dir, leaf, fd = folder.own(absolute(under), "herbert-shotbox")
+    if error != 0: do files.fail("make a private folder in", under, error) end
     let s = Suite(dir, app, server, child.new(), 0)
     do print("=== Shotbox verification ===")
     do files.save(at(s, "pack.json"), files.read("examples/shotbox/sample_pack.json"))
@@ -354,11 +364,18 @@ func main():
     do batch(s)
     do malformed(s)
     do desk_proofs(s)
-    if program.given(opts, "--no-display"):
+    if no_display:
+        let removed = folder.delete(fd, linux.cstring(leaf))
+        do linux.close(fd)
+        if removed != 0: do files.fail("remove test folder", dir, removed) end
         do print("  SKIP  X11 display disabled (--no-display)")
-    else:
-        do window(s)
+        do print("=== Shotbox: ", s.passed, " passed, 0 failed (live Xvfb skipped) ===")
+        do stderr_write("shotbox-check: live Xvfb checks skipped (--no-display); incomplete verification\n")
+        do process_exit(2)
     end
+    do window(s)
+    do run(s, "/proc/self/exe", ["--tmpdir", s.work_dir, "--shotbox", s.app, "--xvfb", at(s, "missing-xvfb")], 2, "Xvfb not found")
+    do expect(s, true, "missing Xvfb exits status 2 with stderr diagnostic (never false green)")
     let removed = folder.delete(fd, linux.cstring(leaf))
     do linux.close(fd)
     if removed != 0: do files.fail("remove test folder", dir, removed) end

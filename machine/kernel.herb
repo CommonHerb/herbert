@@ -5,7 +5,25 @@
 
 use boot_uefi, console_gfx, cpu_idt, drivers
 
+-- 100% zero-heap runtime panic hook registered via cpu_set_panic_hook.
+-- Renders a red GOP fault banner even when COM1 is absent (-serial none).
+func on_runtime_panic(kind, line, msg_ptr, msg_len):
+    let ks = drivers.kstate_addr()
+    if ks == 0: return end
+    let fb_base = mem_read64(ks + drivers.off_fb_base)
+    if fb_base == 0: return end
+    let fb_w = mem_read64(ks + drivers.off_fb_width)
+    let fb_h = mem_read64(ks + drivers.off_fb_height)
+    let fb_stride = mem_read64(ks + drivers.off_fb_stride)
+    let fb_fmt = mem_read64(ks + drivers.off_fb_format)
+    do console_gfx.draw_panic_banner(
+        fb_base, fb_w, fb_h, fb_stride, fb_fmt,
+        kind, line, msg_ptr, msg_len
+    )
+end
+
 func main():
+    do cpu_set_panic_hook(on_runtime_panic)
     do drivers.serial_init()
     do drivers.serial_write("[HERBERT-STAGE3] uefi-entry\n")
     let boot, kstate_base = boot_uefi.boot_and_init_heap()
@@ -34,7 +52,12 @@ func main():
             do console_gfx.poll_tick(con, now_ticks)
         end
         if not had_work:
-            do cpu_hlt()
+            do cpu_cli()
+            if not drivers.kbd_has_char() and not drivers.serial_has_data() and drivers.ticks() == last_ticks:
+                do cpu_sti_hlt()
+            else:
+                do cpu_sti()
+            end
         end
     end
 end

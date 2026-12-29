@@ -1599,6 +1599,8 @@ constant op_cpu_cpuid = 109
 constant op_cpu_isr_stub_addr = 110
 constant op_cpu_set_isr_handler = 111
 constant op_efi_call = 112
+constant op_cpu_set_panic_hook = 113
+constant op_uefi_panic_note = 114
 
 -- Freestanding UEFI / image query builtins (140..143).
 constant op_efi_image_handle = 140
@@ -1651,10 +1653,10 @@ func nc_is_stage3_void_builtin(name):
     if name == "port_out8" or name == "port_out16" or name == "port_out32":
         return true
     end
-    if name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause":
+    if name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause" or name == "cpu_sti_hlt":
         return true
     end
-    if name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_reload_segments" or name == "cpu_wrmsr" or name == "cpu_set_isr_handler":
+    if name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_reload_segments" or name == "cpu_wrmsr" or name == "cpu_set_isr_handler" or name == "cpu_set_panic_hook":
         return true
     end
     return name == "cpu_write_cr0" or name == "cpu_write_cr3" or name == "cpu_write_cr4"
@@ -1701,7 +1703,8 @@ func emit_stage3_value_call(name, ir, line):
     if name == "cpu_rdmsr": return emit_instr_line(ir, op_cpu_rdmsr, 0, 0, line) end
     if name == "cpu_cpuid": return emit_instr_line(ir, op_cpu_cpuid, 0, 0, line) end
     if name == "cpu_isr_stub_addr": return emit_instr_line(ir, op_cpu_isr_stub_addr, 0, 0, line) end
-    return emit_instr_line(ir, op_efi_call, 0, 0, line)
+    if name == "efi_call": return emit_instr_line(ir, op_efi_call, 0, 0, line) end
+    do stop("compiler: unexpected stage-3 value builtin ", name)
 end
 
 func emit_stage3_void_call(name, ir, line):
@@ -1716,6 +1719,7 @@ func emit_stage3_void_call(name, ir, line):
     if name == "cpu_sti": return emit_instr_line(ir, op_cpu_void0, 1, 0, line) end
     if name == "cpu_hlt": return emit_instr_line(ir, op_cpu_void0, 2, 0, line) end
     if name == "cpu_pause": return emit_instr_line(ir, op_cpu_void0, 3, 0, line) end
+    if name == "cpu_sti_hlt": return emit_instr_line(ir, op_cpu_void0, 4, 0, line) end
     if name == "cpu_lgdt": return emit_instr_line(ir, op_cpu_void1, 0, 0, line) end
     if name == "cpu_lidt": return emit_instr_line(ir, op_cpu_void1, 1, 0, line) end
     if name == "cpu_invlpg": return emit_instr_line(ir, op_cpu_void1, 2, 0, line) end
@@ -1723,7 +1727,8 @@ func emit_stage3_void_call(name, ir, line):
     if name == "cpu_write_cr3": return emit_instr_line(ir, op_cpu_void1, 4, 0, line) end
     if name == "cpu_write_cr4": return emit_instr_line(ir, op_cpu_void1, 5, 0, line) end
     if name == "cpu_reload_segments": return emit_instr_line(ir, op_cpu_reload_segments, 0, 0, line) end
-    return emit_instr_line(ir, op_cpu_wrmsr, 0, 0, line)
+    if name == "cpu_wrmsr": return emit_instr_line(ir, op_cpu_wrmsr, 0, 0, line) end
+    do stop("compiler: unexpected stage-3 void builtin ", name)
 end
 
 func emit_instr_line(ir, op, a, b, line):
@@ -2149,6 +2154,9 @@ func emit_word(name, idx, env, ir, strings, nodes, prog_idx, type_pool, caller_i
     end
     if name == ".shift":
         return emit_instr_line(ir, op_arr_shift, 0, 0, node.3)
+    end
+    if name == ".panic_note":
+        return emit_instr_line(ir, op_uefi_panic_note, 0, 0, node.3)
     end
     if name == ".round":
         return emit_instr_line(ir, op_decimal_turn, 1, 0, node.3)
@@ -2652,11 +2660,16 @@ func emit_do_call(call_idx, stmt_line, env, ir, strings, nodes, prog_idx, type_p
         ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         return emit_exit(ir, stmt_line)
     end
-    if name == "cpu_set_isr_handler":
+    if name == "cpu_set_isr_handler" or name == "cpu_set_panic_hook":
+        ir = emit_expr(get(kids, 0), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
         let caller = get(poly, caller_inst_idx)
         let ci = nc_note_find(caller.calls, call_idx)
-        if ci == -1: return ir end
-        return emit_instr_line(ir, op_cpu_set_isr_handler, get(caller.calls, ci).1, 0, node.3)
+        let op = op_cpu_set_isr_handler
+        if name == "cpu_set_panic_hook": op = op_cpu_set_panic_hook end
+        if ci == -1:
+            return emit_instr_line(ir, op, count(poly), 0, node.3)
+        end
+        return emit_instr_line(ir, op, get(caller.calls, ci).1, 0, node.3)
     end
     if nc_is_stage3_void_builtin(name):
         ir = emit_exprs(kids, count(kids), env, ir, strings, nodes, prog_idx, type_pool, caller_inst_idx, poly)
@@ -4038,13 +4051,13 @@ func err_value_builtin_arity_ok(name, n):
 end
 
 func err_void_builtin_arity(name):
-    if name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause":
+    if name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause" or name == "cpu_sti_hlt":
         return 0
     end
     if name == "set":
         return 3
     end
-    if name == "process_exit" or name == "fwriter" or name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_write_cr0" or name == "cpu_write_cr3" or name == "cpu_write_cr4" or name == "cpu_set_isr_handler":
+    if name == "process_exit" or name == "fwriter" or name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_write_cr0" or name == "cpu_write_cr3" or name == "cpu_write_cr4" or name == "cpu_set_isr_handler" or name == "cpu_set_panic_hook":
         return 1
     end
     return 2

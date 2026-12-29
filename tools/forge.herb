@@ -21,7 +21,7 @@ end
 func options():
     let settings = new_map(string, string)
     let env = linux.environment()
-    let keys = text.words("PREFIX SOURCE SUPPORT OUTPUT COMPILER SAME TMPDIR TARGET")
+    let keys = text.words("PREFIX SOURCE SUPPORT OUTPUT COMPILER SAME TMPDIR TARGET HERBERT_JOBS")
     for key in keys: do set(settings, key, linux.env(env, key)) end
     do set(settings, "BUILD", "build")
     let goals = new_array(string)
@@ -50,6 +50,32 @@ func options():
     let build = get(settings, "BUILD")
     if build == "": do fail("forge: give a build folder") end
     return (Project(current(), absolute(build), absolute(under), settings, new_map(string, string), "", ""), goals)
+end
+
+func cpu_count():
+    let mask = linux.bytes(128)
+    let n = linux_syscall6(204, 0, 128, buffer_address(mask), 0, 0, 0)
+    if linux.is_error(n) or n <= 0: return 6 end
+    if n > 128: n = 128 end
+    let cpus = 0
+    for i in 0 until n:
+        let b = buffer_get(mask, i)
+        while b != 0:
+            cpus = cpus + (b & 1)
+            b = b >> 1
+        end
+    end
+    if cpus < 1: return 1 end
+    if cpus > 8: return 8 end
+    return cpus
+end
+
+func jobs(p):
+    let raw = get(p.settings, "HERBERT_JOBS")
+    if raw == "": return cpu_count() end
+    let n = text.read_whole(raw)
+    if not n.0 or n.1 < 1 or n.1 > 64: do fail("forge: HERBERT_JOBS must be a whole number from 1 to 64") end
+    return n.1
 end
 
 func seed(p):
@@ -355,7 +381,7 @@ func answers(p):
     let first = concat(dir, "/seed")
     do executable(first, seed(p))
     let runner = compile(dir, "./seed", source(recipe("run")), false)
-    let words = [runner]
+    let words = [runner, "--jobs", concat(jobs(p))]
     let same = get(p.settings, "SAME")
     if same != "":
         let second = concat(dir, "/same")
@@ -403,13 +429,13 @@ func stress(p, goal):
         if pace == "heap_tight": names = "memory memory_long functions words types nothing loops" end
         if goal == "stress-part": names = "memory functions" end
         let scratch = workspace(dir, "work.")
-        let words = [runner, "--stress", second, scratch.0, p.root]
+        let words = [runner, "--stress", "--jobs", concat(jobs(p)), second, scratch.0, p.root]
         do add_cases(words, names)
         do print(goal, " with checks/", pace, ".herb")
         if run("", words, "", "", "", 0) != 0:
             do fail(concat(goal, ": FAILED with checks/", pace, ".herb; what it left is in ", scratch.0))
         end
-        do linux.close(scratch.2)
+        do done(scratch)
     end
 end
 
@@ -424,11 +450,13 @@ func reseed(p):
 end
 
 func toolchain(p):
+    if has(p.built, ".toolchain"): return end
     do directory(p.out)
     do executable(concat(p.out, "/compiler"), seed(p))
     let lib = concat(p.root, "/lib")
     if p.out == concat(p.root, "/build") and not forge_install.link(concat(p.out, "/lib"), lib): lib = "../lib" end
     do forge_install.point(concat(p.out, "/lib"), lib)
+    do set(p.built, ".toolchain", "1")
 end
 
 func walker_app(p, name):
@@ -444,9 +472,10 @@ func walker_app(p, name):
 end
 
 func machine_image(p):
-    do target(p, "herbert")
     let efi = concat(p.out, "/BOOTX64.EFI")
     let img = concat(p.out, "/machine.img")
+    if has(p.built, ".machine-image"): return (efi, img) end
+    do target(p, "herbert")
     let herbert = concat(p.out, "/herbert")
     let work = workspace(p.out, "machine-esp")
     let staged_efi = concat(work.0, "/BOOTX64.EFI")
@@ -468,7 +497,133 @@ func machine_image(p):
     do publish(staged_efi, efi)
     do publish(staged_img, img)
     do done(work)
+    do set(p.built, ".machine-image", "1")
     return (efi, img)
+end
+
+-- Run verify-local: serially when HERBERT_JOBS=1, otherwise check -> pre-build
+-- shared binaries -> hands alongside answers -> remaining suites concurrently
+-- (up to min(jobs, 4) at once, heaviest first) with logs replayed in canonical
+-- suite order.
+func verify_local(p):
+    let j = jobs(p)
+    if j <= 1:
+        for name in text.words(suites): do target(p, name) end
+        return
+    end
+    do target(p, "check")
+    do forge_binary(p)
+    do build(p, "run")
+    do target(p, "herbert")
+    do build(p, "walker")
+    do target(p, "hosted-apps")
+    do machine_image(p)
+    let canonical = text.words("answers stress-part cli command walker shotbox-check tae-v-check learn hands seeds helper syscalls unicode player audio machine")
+    let order = text.words("hands answers stress-part player learn helper command walker tae-v-check machine shotbox-check cli seeds audio syscalls unicode")
+    let max_par = j
+    if max_par > 4: max_par = 4 end
+    let logs = workspace(p.under, "herbert-verify.")
+    let active_pids = new_array(int)
+    let active_idx = new_array(int)
+    for s in 0 until max_par:
+        do add(active_pids, 0)
+        do add(active_idx, -1)
+    end
+    let statuses = new_array(int)
+    for i in 0 until count(order): do add(statuses, 0) end
+    let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let stbuf = linux.bytes(8)
+    let next = 0
+    let running = 0
+    let answers_done = false
+    while next < count(order) or running > 0:
+        while running < max_par and next < count(order) and (next < 2 or answers_done):
+            let slot = -1
+            for s in 0 until max_par:
+                if get(active_pids, s) == 0:
+                    slot = s
+                    break
+                end
+            end
+            let name = get(order, next)
+            let log_path = concat(logs.0, "/", name, ".log")
+            let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+            if linux.is_error(pid):
+                while running > 0:
+                    let w = linux_syscall6(61, -1, buffer_address(stbuf), 0, 0, 0, 0)
+                    if w == -4: continue end
+                    if linux.is_error(w): break end
+                    running = running - 1
+                end
+                do done(logs)
+                do fail("forge: verify-local: Linux started no new suite process")
+            end
+            if pid == 0:
+                do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+                if linux_syscall6(110, 0, 0, 0, 0, 0, 0) != me: do process_exit(2) end
+                do linux.close(logs.2)
+                let fd = linux.open(linux.cstring(log_path), 577, 384)
+                if linux.is_error(fd): do process_exit(2) end
+                if fd != 1: do linux_syscall6(33, fd, 1, 0, 0, 0, 0) end
+                if fd != 2: do linux_syscall6(33, fd, 2, 0, 0, 0, 0) end
+                if fd != 1 and fd != 2: do linux.close(fd) end
+                if name == "stress-part" and j > 2:
+                    do set(p.settings, "HERBERT_JOBS", concat(floor(j / 2)))
+                end
+                do target(p, name)
+                do process_exit(0)
+            end
+            do set(active_pids, slot, pid)
+            do set(active_idx, slot, next)
+            next = next + 1
+            running = running + 1
+        end
+        if running > 0:
+            let w = linux_syscall6(61, -1, buffer_address(stbuf), 0, 0, 0, 0)
+            while w == -4:
+                w = linux_syscall6(61, -1, buffer_address(stbuf), 0, 0, 0, 0)
+            end
+            if linux.is_error(w):
+                do done(logs)
+                do fail("forge: verify-local: Linux lost a suite process")
+            end
+            let st = linux.u32(stbuf, 0)
+            let code = ((st >> 8) & 255)
+            if (st & 127) != 0: code = 128 + (st & 127) end
+            for s in 0 until max_par:
+                if get(active_pids, s) == w:
+                    let finished_idx = get(active_idx, s)
+                    do set(statuses, finished_idx, code)
+                    if get(order, finished_idx) == "answers": answers_done = true end
+                    do set(active_pids, s, 0)
+                    do set(active_idx, s, -1)
+                    running = running - 1
+                    break
+                end
+            end
+        end
+    end
+    let first_failed = ""
+    let first_status = 0
+    for name in canonical:
+        let log_path = concat(logs.0, "/", name, ".log")
+        if files.kind(log_path) == "file":
+            do write(files.read(log_path))
+        end
+        for i in 0 until count(order):
+            if get(order, i) == name:
+                let code = get(statuses, i)
+                if code != 0 and first_failed == "":
+                    first_failed = name
+                    first_status = code
+                end
+            end
+        end
+    end
+    do done(logs)
+    if first_failed != "":
+        do fail(concat("forge: verify-local: ", first_failed, " failed with status ", first_status))
+    end
 end
 
 func target(p, goal):
@@ -541,8 +696,7 @@ func target(p, goal):
     elif goal == "machine":
         let efi, img = machine_image(p)
         do require([build(p, "machine-check"), "--herbert", concat(p.out, "/herbert"), "--root", p.root, "--efi", efi, "--img", img, "--tmpdir", p.under])
-    elif goal == "verify-local":
-        for name in text.words(suites): do target(p, name) end
+    elif goal == "verify-local": do verify_local(p)
     elif goal == "program": do forge_program.build(p.root, p.settings)
     elif goal == "hosted-apps":
         for app in text.words(apps): do build(p, app) end
@@ -564,7 +718,7 @@ func target(p, goal):
             "all herbert walker install uninstall program hosted-apps machine-image clean\n", apps, " wireboard shotbox tae-v\n",
             "compiler-source-membership compiler-source-check compiler-source reseed\n",
             "verify-local stress ", suites, " notes-events\n",
-            "SOURCE=path SUPPORT=everyday TARGET=linux|uefi OUTPUT=build/program PREFIX=path COMPILER=path SAME=path TMPDIR=path")
+            "SOURCE=path SUPPORT=everyday TARGET=linux|uefi OUTPUT=build/program PREFIX=path COMPILER=path SAME=path TMPDIR=path HERBERT_JOBS=N")
     else: do fail(concat("forge: unknown target ", goal, ". Try ./forge help")) end
 end
 

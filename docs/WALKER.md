@@ -22,7 +22,7 @@ From a Herbert checkout root:
                               # CLI, 24-bit RGB PNG card, and headless Xvfb X11 checks GREEN
 ./build/forge wireboard       # builds ./build/wireboard from examples/wireboard/*.walk via ./build/walker
 ./build/forge shotbox         # builds the broadcast graphics desk and CLI
-./build/forge shotbox-check   # checks Shotbox media, desk controls and the window when Xvfb is available
+./build/forge shotbox-check   # checks Shotbox media, desk controls, and the live headless Xvfb window
 ./build/forge tae-v           # builds TAE V, the sovereign audio/video media player
 ./build/forge tae-v-check     # checks TAE V CLI, codecs, Walker controls, and live headless Xvfb playback
 ./build/forge install         # installs herbert, walker, compiler, and lib/*.herb under ~/.local

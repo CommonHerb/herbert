@@ -120,5 +120,6 @@ and [shotbox.walk](shotbox/shotbox.walk) runs the commands and writes the manife
 Run the check from the checkout root. `--tmpdir` accepts a relative or absolute existing directory.
 The [Herbert suite](../checks/shotbox.herb) reads back PNGs and WAVs, compares batch outputs,
 exercises refusals and builds a [Walker control test](../checks/shotbox_controls.walk) beside private
-copies of the desk modules. It also drives a window on a private Xvfb server when available.
-`--no-display` skips only that last part. A live display skip is printed separately from the pass count.
+copies of the desk modules. It also drives a window on a private Xvfb server, exiting status 2 on
+standard error if Xvfb is missing or cannot start. `--no-display` skips that live part and exits
+status 2 so an incomplete run is never reported as a pass.
