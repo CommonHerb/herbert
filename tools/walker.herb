@@ -2672,7 +2672,7 @@ func collect_stmt_ret_provs(cs, env, cur_depth, stmts, ret_out):
             do pop_bindings_above(env, cur_depth)
         elif st.kind == "FOR_UNTIL":
             do add(env, Binding(get(st.names, 0), "int", false, cur_depth + 1, st.line, new_array(string)))
-            do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st.body)
+            do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st.body)
             do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
             do pop_bindings_above(env, cur_depth)
         elif st.kind == "FOR_IN":
@@ -2683,7 +2683,7 @@ func collect_stmt_ret_provs(cs, env, cur_depth, stmts, ret_out):
                 do add(env, Binding(get(st.names, 0), "any", false, cur_depth + 1, st.line, new_array(string)))
                 do add(env, Binding(get(st.names, 1), "any", false, cur_depth + 1, st.line, ep))
             end
-            do prepropagate_loop_fixpoint(cs, env, cur_depth + 1, st.body)
+            do prepropagate_loop_fixpoint(cs, env, cur_depth + 2, st.body)
             do collect_stmt_ret_provs(cs, env, cur_depth + 1, st.body, ret_out)
             do pop_bindings_above(env, cur_depth)
         end
@@ -4347,7 +4347,10 @@ func record_func_return_ty(cs, line_no, col_no, rty):
 end
 
 func prepropagate_loop_step(cs, env, inner_depth, stmts):
-    let chg = false
+    -- Return the shallowest binding depth whose provenance grew (-1 if heap
+    -- edges grew, 999999 if nothing changed). Only changes at depth < loop_depth
+    -- survive across iterations; loop-local vars are popped after each pass.
+    let min_chg = 999999
     for st in stmts:
         if st.kind == "LET":
             let vname = get(st.names, 0)
@@ -4375,19 +4378,25 @@ func prepropagate_loop_step(cs, env, inner_depth, stmts):
         elif st.kind == "ASSIGN":
             let bidx = find_binding(env, get(st.names, 0))
             if bidx >= 0:
-                if union_provs_changed(get(env, bidx).prov, expr_provenance(cs, env, get(st.exprs, 0))):
-                    chg = true
+                let b = get(env, bidx)
+                if union_provs_changed(b.prov, expr_provenance(cs, env, get(st.exprs, 0))):
+                    if b.depth < min_chg:
+                        min_chg = b.depth
+                    end
                 end
             end
         elif st.kind == "ASSIGN_MATCH":
             let bidx = find_binding(env, get(st.names, 0))
             if bidx >= 0:
+                let b = get(env, bidx)
                 let sp = expr_provenance(cs, env, get(st.exprs, 0))
                 for arm in st.arms:
                     do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
                     if count(arm.expr_val) == 1:
-                        if union_provs_changed(get(env, bidx).prov, expr_provenance(cs, env, get(arm.expr_val, 0))):
-                            chg = true
+                        if union_provs_changed(b.prov, expr_provenance(cs, env, get(arm.expr_val, 0))):
+                            if b.depth < min_chg:
+                                min_chg = b.depth
+                            end
                         end
                     end
                     do pop_bindings_above(env, inner_depth)
@@ -4406,7 +4415,7 @@ func prepropagate_loop_step(cs, env, inner_depth, stmts):
                 let rhs_p = expr_provenance(cs, env, get(st.exprs, 0))
                 for co in cur_p:
                     if note_heap_field(cs, co, last_f, rhs_p):
-                        chg = true
+                        min_chg = -1
                     end
                 end
             end
@@ -4417,47 +4426,50 @@ func prepropagate_loop_step(cs, env, inner_depth, stmts):
                 let v_p = expr_provenance(cs, env, get(ce.kids, count(ce.kids) - 1))
                 for co in c_p:
                     if note_heap_child(cs, co, v_p):
-                        chg = true
+                        min_chg = -1
                     end
                 end
             else:
                 do expr_provenance(cs, env, ce)
             end
         elif st.kind == "CHECK":
-            if prepropagate_loop_step(cs, env, inner_depth + 1, st.body):
-                chg = true
-            end
+            let sub = prepropagate_loop_step(cs, env, inner_depth + 1, st.body)
+            if sub < min_chg: min_chg = sub end
         elif st.kind == "IF":
-            if prepropagate_loop_step(cs, env, inner_depth + 1, st.body):
-                chg = true
-            end
+            let sub_if = prepropagate_loop_step(cs, env, inner_depth + 1, st.body)
+            if sub_if < min_chg: min_chg = sub_if end
             for ea in st.elifs:
-                if prepropagate_loop_step(cs, env, inner_depth + 1, ea.body):
-                    chg = true
-                end
+                let sub_ei = prepropagate_loop_step(cs, env, inner_depth + 1, ea.body)
+                if sub_ei < min_chg: min_chg = sub_ei end
             end
             if count(st.else_body) > 0:
-                if prepropagate_loop_step(cs, env, inner_depth + 1, st.else_body):
-                    chg = true
-                end
+                let sub_el = prepropagate_loop_step(cs, env, inner_depth + 1, st.else_body)
+                if sub_el < min_chg: min_chg = sub_el end
             end
         elif st.kind == "MATCH":
             let sp = expr_provenance(cs, env, get(st.exprs, 0))
             for arm in st.arms:
                 do bind_match_arm_provs(cs, env, inner_depth, sp, arm)
-                if prepropagate_loop_step(cs, env, inner_depth + 1, arm.body):
-                    chg = true
-                end
+                let sub_m = prepropagate_loop_step(cs, env, inner_depth + 2, arm.body)
+                if sub_m < min_chg: min_chg = sub_m end
                 do pop_bindings_above(env, inner_depth)
             end
         elif st.kind == "WHILE":
-            if prepropagate_loop_step(cs, env, inner_depth + 1, st.body):
-                chg = true
+            let sub_depth = inner_depth + 1
+            let sub_again = true
+            while sub_again:
+                let sub_w = prepropagate_loop_step(cs, env, sub_depth, st.body)
+                if sub_w < min_chg: min_chg = sub_w end
+                sub_again = sub_w < sub_depth
             end
         elif st.kind == "FOR_UNTIL":
             do add(env, Binding(get(st.names, 0), "int", false, inner_depth + 1, st.line, new_array(string)))
-            if prepropagate_loop_step(cs, env, inner_depth + 2, st.body):
-                chg = true
+            let sub_depth = inner_depth + 2
+            let sub_again = true
+            while sub_again:
+                let sub_fu = prepropagate_loop_step(cs, env, sub_depth, st.body)
+                if sub_fu < min_chg: min_chg = sub_fu end
+                sub_again = sub_fu < sub_depth
             end
             do pop_bindings_above(env, inner_depth)
         elif st.kind == "FOR_IN":
@@ -4468,20 +4480,24 @@ func prepropagate_loop_step(cs, env, inner_depth, stmts):
                 do add(env, Binding(get(st.names, 0), "any", false, inner_depth + 1, st.line, new_array(string)))
                 do add(env, Binding(get(st.names, 1), "any", false, inner_depth + 1, st.line, ep))
             end
-            if prepropagate_loop_step(cs, env, inner_depth + 2, st.body):
-                chg = true
+            let sub_depth = inner_depth + 2
+            let sub_again = true
+            while sub_again:
+                let sub_fi = prepropagate_loop_step(cs, env, sub_depth, st.body)
+                if sub_fi < min_chg: min_chg = sub_fi end
+                sub_again = sub_fi < sub_depth
             end
             do pop_bindings_above(env, inner_depth)
         end
     end
     do pop_bindings_above(env, inner_depth - 1)
-    return chg
+    return min_chg
 end
 
 func prepropagate_loop_fixpoint(cs, env, inner_depth, stmts):
     let again = true
     while again:
-        again = prepropagate_loop_step(cs, env, inner_depth, stmts)
+        again = prepropagate_loop_step(cs, env, inner_depth, stmts) < inner_depth
     end
 end
 
