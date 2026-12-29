@@ -57,6 +57,10 @@ chance, in calls that stop by themselves and say why.
 - [`wav.herb`](#wavherb) reads and saves WAVE files using `files`, `linux`, `sound` and `text`.
   See [chime](../examples/chime.md) for a cue made from note names.
   `./build/forge program SOURCE=examples/chime.herb SUPPORT=sound` includes the everyday and sound libraries.
+- [`audio.herb`](#audioherb) plays signed 16-bit PCM directly to a local Linux PulseAudio or PipeWire
+  (`pipewire-pulse`) `AF_UNIX` server over PulseAudio native protocol v35, with non-blocking streaming,
+  pause/resume, flush, volume/mute and hardware-synced playback position. Uses `files`, `linux`, `sound`
+  and `text`. Included in `SUPPORT=sound`.
 - [`web.herb`](#webherb) fetches pages and JSON over HTTPS or HTTP. Use `web.page` and `web.page_json`
   for a single request, or keep a `web.new()` client to reuse its buffers. See [weather](../examples/weather.md)
   and [feedsheet](../examples/feedsheet.md).
@@ -1728,6 +1732,53 @@ after each odd-sized chunk that is followed by another chunk. It skips other chu
 refuses bytes past the declared end. The writer saves the samples and their
 format only. Allow memory for the clip, the file and, when saving, a text
 copy of the file. See [chime](../examples/chime.md) for a complete program.
+
+### audio.herb
+
+Play signed 16-bit little-endian PCM directly to a local Linux desktop sound
+server (PulseAudio or PipeWire's `pipewire-pulse`) over a local `AF_UNIX`
+stream socket speaking PulseAudio native protocol version 35. No libc, no
+`libpulse`, and no helper binary are used.
+
+The socket path is taken from `PULSE_SERVER` (stripping an optional `unix:`
+prefix; non-UNIX TCP addresses are refused cleanly), or else
+`$XDG_RUNTIME_DIR/pulse/native`, or else `/run/user/<uid>/pulse/native`. The
+256-byte authentication cookie is read from `PULSE_COOKIE`, then
+`$HOME/.config/pulse/cookie`, then `$HOME/.pulse-cookie`, falling back to 256
+zero bytes. Sample rates from 8000 to 192000 Hz and 1 (mono) or 2 (stereo)
+channels are accepted. Failure to connect or a server error never exits the
+program: `audio.open` returns a `Stream` with `open = false` and a one-line
+reason in `why`, and every socket write uses `MSG_NOSIGNAL` so a server
+disconnect never raises `SIGPIPE`.
+
+```herbert
+use audio, sound
+
+func main():
+    let clip = sound.fade(sound.sine(44100, 22050, sound.hz("A4"), 14000), 5, 40)
+    let ok, why = audio.play(clip, "chime")
+    if not ok: do print("audio unavailable: ", why) end
+end
+```
+
+For interactive apps and 60 fps UI loops, open a `Stream` once and call
+`audio.pump(s, pcm_bytes, byte_offset)` each frame, where `pcm_bytes` is a
+`string` of S16LE bytes (such as `freeze(clip.pcm)`). An `audio.Stream` exposes
+`open`, `corked`, `muted`, `rate`, `channels`, `volume_pct` and `why`.
+
+| Function | Gives |
+| --- | --- |
+| `audio.open(app_name, media_name, rate, channels)` | an `audio.Stream`. Validates `rate` in `8000..192000` and `channels` in `1..2`. On failure, `open` is `false`, `fd` is `-1`, and `why` explains why |
+| `audio.pump(s, pcm_bytes, byte_offset)` | the updated `byte_offset` (`>= byte_offset`). Non-blocking: drains incoming `REQUEST` and latency replies via `poll(0)`, sends frame-aligned chunks up to `min(credit, 16384)` while uncorked, and issues periodic async `GET_PLAYBACK_LATENCY` queries every ~40 ms |
+| `audio.set_paused(s, paused)` | `true` after corking or uncorking the stream (`CORK_PLAYBACK_STREAM`), updating `s.corked` and freezing or restarting clock interpolation |
+| `audio.flush(s)` | `true` after discarding server-buffered samples (`FLUSH_PLAYBACK_STREAM`) and resetting `played_frames(s)` and `position_ms(s)` to `0` |
+| `audio.set_volume(s, percent)` | `true` after clamping `percent` to `0..150`, storing `s.volume_pct`, and sending `SET_SINK_INPUT_VOLUME` (`0` while muted, else `floor(65536 * percent / 100)`) |
+| `audio.set_muted(s, muted)` | `true` after updating `s.muted` and sending `SET_SINK_INPUT_VOLUME` |
+| `audio.played_frames(s)` | hardware-synced played frames since open or last `flush`, interpolated smoothly with `linux.clock_ms` while uncorked |
+| `audio.position_ms(s)` | current playback position in milliseconds, `floor(played_frames(s) * 1000 / max(1, s.rate))` |
+| `audio.drain(s, timeout_ms)` | `true` once the server confirms all buffered samples have finished playing (`DRAIN_PLAYBACK_STREAM`), or `false` on timeout or error |
+| `audio.close(s)` | nothing. Idempotent: sends `DELETE_PLAYBACK_STREAM` if open, closes the socket descriptor once, and marks `s.open = false` |
+| `audio.play(clip, app_name)` | `(true, "")` after opening a stream, pumping `freeze(clip.pcm)` to completion, draining, and closing; or `(false, why)` on failure |
 
 ### web.herb
 

@@ -1,0 +1,1158 @@
+-- Pure-Herbert live Linux desktop audio playback via the PulseAudio native
+-- protocol (version 35) over a local AF_UNIX stream socket (PulseAudio and
+-- PipeWire pipewire-pulse). No libc, no libpulse, no helper binary.
+--
+-- Public API:
+--   audio.open(app_name, media_name, rate, channels) -> Stream
+--   audio.pump(s, pcm_bytes, byte_offset) -> int
+--   audio.set_paused(s, paused) -> bool
+--   audio.flush(s) -> bool
+--   audio.set_volume(s, percent) -> bool
+--   audio.set_muted(s, muted) -> bool
+--   audio.played_frames(s) -> int
+--   audio.position_ms(s) -> int
+--   audio.drain(s, timeout_ms) -> bool
+--   audio.close(s)
+--   audio.play(clip, app_name) -> (bool, string)
+
+use files, linux, sound, text
+
+constant pa_protocol_version = 35
+constant pa_invalid_index = 4294967295
+constant pa_channel_command = 4294967295
+constant pa_sample_s16le = 3
+constant pa_volume_norm = 65536
+constant pa_max_control_len = 1048576
+constant pa_max_chunk_bytes = 16384
+constant pa_latency_poll_ms = 40
+constant pa_rpc_timeout_ms = 5000
+
+constant cmd_error = 0
+constant cmd_reply = 2
+constant cmd_create_playback_stream = 3
+constant cmd_delete_playback_stream = 4
+constant cmd_auth = 8
+constant cmd_set_client_name = 9
+constant cmd_drain_playback_stream = 12
+constant cmd_get_playback_latency = 14
+constant cmd_set_sink_input_volume = 37
+constant cmd_cork_playback_stream = 41
+constant cmd_flush_playback_stream = 42
+constant cmd_request = 59
+constant cmd_underflow = 61
+
+constant t_string = 116
+constant t_string_null = 78
+constant t_u32 = 76
+constant t_u8 = 66
+constant t_u64 = 82
+constant t_s64 = 114
+constant t_sample_spec = 97
+constant t_arbitrary = 120
+constant t_bool_true = 49
+constant t_bool_false = 48
+constant t_timeval = 84
+constant t_usec = 85
+constant t_channel_map = 109
+constant t_cvolume = 118
+constant t_proplist = 80
+
+record Stream:
+    open: bool
+    corked: bool
+    muted: bool
+    rate: int
+    channels: int
+    volume_pct: int
+    why: string
+    fd: int
+    seq: int
+    stream_id: int
+    sink_input: int
+    credit: int
+    written_bytes: int
+    played_bytes: int
+    last_latency_ms: int
+    pending_latency_seq: int
+    pending_latency_written: int
+    last_query_ms: int
+    has_flushed: bool
+    need_base: bool
+    index_base: int
+    rx_buf: buffer
+    rx_pos: int
+    tx_out: buffer
+    tx_off: int
+    poll_buf: buffer
+    clock_buf: buffer
+end
+
+func closed_stream(rate, channels, why):
+    if false: do stderr_write(why) end
+    return Stream(
+        false, false, false, rate, channels, 100, why,
+        -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0,
+        linux.bytes(4096), 0, new_buffer(), 0, linux.bytes(8), linux.bytes(16)
+    )
+end
+
+func now_ms(s):
+    let t = linux.clock_ms(s.clock_buf)
+    if linux.is_error(t): return 0 end
+    return t
+end
+
+func now_us(s):
+    let t = linux.clock_us(s.clock_buf)
+    if linux.is_error(t): return 0 end
+    return t
+end
+
+-- Big-endian integer encoding and decoding.
+
+func put_be32(b, v):
+    do append(b, ((v >> 24) & 255))
+    do append(b, ((v >> 16) & 255))
+    do append(b, ((v >> 8) & 255))
+    do append(b, (v & 255))
+end
+
+func put_descriptor(b, length, channel):
+    do put_be32(b, length)
+    do put_be32(b, channel)
+    do put_be32(b, 0)
+    do put_be32(b, 0)
+    do put_be32(b, 0)
+end
+
+func be32(b, o):
+    let b0 = buffer_get(b, o)
+    let b1 = buffer_get(b, o + 1)
+    let b2 = buffer_get(b, o + 2)
+    let b3 = buffer_get(b, o + 3)
+    return ((b0 << 24) | (b1 << 16)) | ((b2 << 8) | b3)
+end
+
+func be64(b, o):
+    let hi = be32(b, o)
+    let lo = be32(b, o + 4)
+    return (hi << 32) | lo
+end
+
+-- Tagstruct writers.
+
+func tag_u32(b, v):
+    do append(b, t_u32)
+    do put_be32(b, v)
+end
+
+func tag_u8(b, v):
+    do append(b, t_u8)
+    do append(b, (v & 255))
+end
+
+func tag_bool(b, v):
+    if v: do append(b, t_bool_true)
+    else: do append(b, t_bool_false) end
+end
+
+func tag_string(b, s):
+    if false: do stderr_write(s) end
+    do append(b, t_string)
+    do extend(b, s)
+    do append(b, 0)
+end
+
+func tag_string_null(b):
+    do append(b, t_string_null)
+end
+
+func tag_arbitrary_buf(b, data, at, n):
+    do append(b, t_arbitrary)
+    do put_be32(b, n)
+    let dst = buffer_length(b)
+    do buffer_fill(b, n, 0)
+    do linux.copy(b, dst, data, at, n)
+end
+
+func tag_proplist_entry(b, key, val):
+    if false: do stderr_write(key) end
+    if false: do stderr_write(val) end
+    do tag_string(b, key)
+    do tag_u32(b, count(val) + 1)
+    do append(b, t_arbitrary)
+    do put_be32(b, count(val) + 1)
+    do extend(b, val)
+    do append(b, 0)
+end
+
+func tag_proplist_begin(b):
+    do append(b, t_proplist)
+end
+
+func tag_proplist_end(b):
+    do tag_string_null(b)
+end
+
+func tag_sample_spec(b, format, channels, rate):
+    do append(b, t_sample_spec)
+    do append(b, (format & 255))
+    do append(b, (channels & 255))
+    do put_be32(b, rate)
+end
+
+func tag_channel_map(b, channels):
+    do append(b, t_channel_map)
+    do append(b, (channels & 255))
+    if channels == 1:
+        do append(b, 0)
+    else:
+        do append(b, 1)
+        do append(b, 2)
+    end
+end
+
+func tag_cvolume(b, channels, vol):
+    do append(b, t_cvolume)
+    do append(b, (channels & 255))
+    for i in 0 until channels:
+        do put_be32(b, vol)
+    end
+end
+
+func tag_timeval(b, sec, usec):
+    do append(b, t_timeval)
+    do put_be32(b, (sec & 4294967295))
+    do put_be32(b, (usec & 4294967295))
+end
+
+-- Tagstruct readers (bounds-checked against stop).
+
+func read_u32(b, pos, stop):
+    if pos + 5 > stop or buffer_get(b, pos) != t_u32:
+        return (false, 0, pos)
+    end
+    return (true, be32(b, pos + 1), pos + 5)
+end
+
+func read_s64(b, pos, stop):
+    if pos + 9 > stop or buffer_get(b, pos) != t_s64:
+        return (false, 0, pos)
+    end
+    return (true, be64(b, pos + 1), pos + 9)
+end
+
+func read_usec(b, pos, stop):
+    if pos + 9 > stop or buffer_get(b, pos) != t_usec:
+        return (false, 0, pos)
+    end
+    return (true, be64(b, pos + 1), pos + 9)
+end
+
+func read_bool(b, pos, stop):
+    if pos + 1 > stop: return (false, false, pos) end
+    let t = buffer_get(b, pos)
+    if t == t_bool_true: return (true, true, pos + 1) end
+    if t == t_bool_false: return (true, false, pos + 1) end
+    return (false, false, pos)
+end
+
+func read_timeval(b, pos, stop):
+    if pos + 9 > stop or buffer_get(b, pos) != t_timeval:
+        return (false, 0, 0, pos)
+    end
+    return (true, be32(b, pos + 1), be32(b, pos + 5), pos + 9)
+end
+
+func pa_error_text(code):
+    if code == 1: return "audio server: access denied" end
+    if code == 2: return "audio server: unknown command" end
+    if code == 3: return "audio server: invalid argument" end
+    if code == 4: return "audio server: entity already exists" end
+    if code == 5: return "audio server: no such entity" end
+    if code == 6: return "audio server: connection refused" end
+    if code == 7: return "audio server: protocol error" end
+    if code == 8: return "audio server: timeout" end
+    if code == 9: return "audio server: missing authentication cookie" end
+    if code == 10: return "audio server: internal error" end
+    if code == 11: return "audio server: connection terminated" end
+    if code == 12: return "audio server: stream killed" end
+    if code == 13: return "audio server: invalid server" end
+    if code == 15: return "audio server: bad state" end
+    if code == 19: return "audio server: not supported" end
+    if code == 25: return "audio server: busy" end
+    return concat("audio server error ", code)
+end
+
+func next_seq(s):
+    let id = s.seq
+    s.seq = s.seq + 1
+    if s.seq >= 2147483647: s.seq = 1 end
+    return id
+end
+
+-- Socket and cookie discovery.
+
+func discover_socket(env):
+    let srv = linux.env(env, "PULSE_SERVER")
+    let path = ""
+    if count(srv) > 0:
+        if text.begins(srv, "unix:"):
+            path = slice(srv, 5, count(srv))
+        elif text.begins(srv, "/"):
+            path = srv
+        else:
+            return ("", "only local unix: PulseAudio sockets are supported")
+        end
+        if count(path) == 0:
+            return ("", "PULSE_SERVER socket path is empty")
+        end
+    else:
+        let xdg = linux.env(env, "XDG_RUNTIME_DIR")
+        if count(xdg) > 0:
+            if text.ends(xdg, "/"): path = concat(xdg, "pulse/native")
+            else: path = concat(xdg, "/pulse/native") end
+        else:
+            let uid = linux_syscall6(102, 0, 0, 0, 0, 0, 0)
+            path = concat("/run/user/", uid, "/pulse/native")
+        end
+    end
+    if text.how_many(path, 0) > 0:
+        return ("", "audio socket path cannot contain a NUL byte")
+    end
+    if count(path) > 107:
+        return ("", "audio socket path is too long (max 107 bytes)")
+    end
+    return (path, "")
+end
+
+func try_read_cookie(path):
+    if count(path) == 0: return (false, new_buffer()) end
+    let r = linux.read_file(path, 256)
+    if r.0 == 0 and r.2 == 256:
+        return (true, r.1)
+    end
+    return (false, new_buffer())
+end
+
+func load_cookie(env):
+    let explicit = linux.env(env, "PULSE_COOKIE")
+    if count(explicit) > 0:
+        let got = try_read_cookie(explicit)
+        if got.0: return got.1 end
+        return linux.bytes(256)
+    end
+    let home = linux.env(env, "HOME")
+    if count(home) > 0:
+        let p1 = concat(home, "/.config/pulse/cookie")
+        let got1 = try_read_cookie(p1)
+        if got1.0: return got1.1 end
+        let p2 = concat(home, "/.pulse-cookie")
+        let got2 = try_read_cookie(p2)
+        if got2.0: return got2.1 end
+    end
+    return linux.bytes(256)
+end
+
+func connect_unix(path, pollbuf):
+    if false: do stderr_write(path) end
+    -- AF_UNIX (1), SOCK_STREAM | SOCK_CLOEXEC (524289), protocol 0.
+    let fd = linux.socket(1, 524289, 0)
+    if linux.is_error(fd):
+        return (fd, concat("cannot create audio socket: ", files.reason(fd)))
+    end
+    let addr = linux.bytes(110)
+    do linux.put16(addr, 0, 1)
+    do linux.put_text(addr, 2, path)
+    let res = linux.connect(fd, addr, 2 + count(path) + 1)
+    while res == -4:
+        res = linux.connect(fd, addr, 2 + count(path) + 1)
+    end
+    if res == -115 or res == -11:
+        let ready = linux.poll(fd, pollbuf, 4, pa_rpc_timeout_ms)
+        if linux.is_error(ready) or ready == 0:
+            do linux.close(fd)
+            return (-110, concat("timed out connecting to audio socket ", linux.one_line(path)))
+        end
+        let opt = linux.bytes(8)
+        let gr = linux.get_option(fd, linux.sol_socket(), linux.so_error(), opt)
+        if linux.is_error(gr) or linux.u32(opt, 0) != 0:
+            let err = -111
+            if not linux.is_error(gr): err = -linux.u32(opt, 0) end
+            do linux.close(fd)
+            return (err, concat("cannot connect to audio socket ", linux.one_line(path), ": ", files.reason(err)))
+        end
+    elif linux.is_error(res):
+        do linux.close(fd)
+        let why = files.reason(res)
+        if res == -111: why = "connection refused" end
+        return (res, concat("cannot connect to audio socket ", linux.one_line(path), ": ", why))
+    end
+    return (fd, "")
+end
+
+-- Stream failure & socket transport helpers.
+
+func fail_stream(s, why):
+    if false: do stderr_write(why) end
+    if s.fd >= 0:
+        do linux.close(s.fd)
+        s.fd = -1
+    end
+    s.open = false
+    s.pending_latency_seq = 0
+    do shorten(s.tx_out, 0)
+    s.tx_off = 0
+    s.why = why
+end
+
+func send_reason(err):
+    if err == -32: return "audio server disconnected (broken pipe)" end
+    if err == -104: return "audio server reset the connection" end
+    if err == -110: return "timed out sending to audio server" end
+    return concat("audio socket send failed: ", files.reason(err))
+end
+
+-- Flush s.tx_out[s.tx_off ..) without blocking.
+-- Returns: 0 = fully flushed, 1 = EAGAIN (partial or none), -1 = socket failed.
+func flush_tx_nonblocking(s):
+    let total = buffer_length(s.tx_out)
+    while s.tx_off < total:
+        let left = total - s.tx_off
+        let r = linux.send(s.fd, s.tx_out, s.tx_off, left, linux.msg_nosignal() | linux.msg_dontwait())
+        if r == -4: continue end
+        if r == -11: return 1 end
+        if linux.is_error(r) or r == 0:
+            let err = r
+            if err == 0: err = -104 end
+            do fail_stream(s, send_reason(err))
+            return -1
+        end
+        s.tx_off = s.tx_off + r
+    end
+    do shorten(s.tx_out, 0)
+    s.tx_off = 0
+    return 0
+end
+
+-- Flush s.tx_out[s.tx_off ..) up to deadline_ms. Returns true on full send.
+func flush_tx_deadline(s, deadline_ms):
+    while s.tx_off < buffer_length(s.tx_out):
+        let st = flush_tx_nonblocking(s)
+        if st == 0: return true end
+        if st < 0: return false end
+        let now = now_ms(s)
+        if now >= deadline_ms:
+            do fail_stream(s, "timed out sending to audio server")
+            return false
+        end
+        let ready = linux.poll(s.fd, s.poll_buf, 4, deadline_ms - now)
+        if ready == -4: continue end
+        if linux.is_error(ready):
+            do fail_stream(s, concat("audio socket poll failed: ", files.reason(ready)))
+            return false
+        end
+        if ready == 0:
+            do fail_stream(s, "timed out sending to audio server")
+            return false
+        end
+        if (ready & 32) != 0:
+            do fail_stream(s, "audio socket is closed")
+            return false
+        end
+    end
+    return true
+end
+
+func send_control_blocking(s, payload, timeout_ms):
+    if s.fd < 0: return false end
+    let deadline = now_ms(s) + timeout_ms
+    if not flush_tx_deadline(s, deadline): return false end
+    let n = buffer_length(payload)
+    do shorten(s.tx_out, 0)
+    do put_descriptor(s.tx_out, n, pa_channel_command)
+    let dst = buffer_length(s.tx_out)
+    do buffer_fill(s.tx_out, n, 0)
+    do linux.copy(s.tx_out, dst, payload, 0, n)
+    s.tx_off = 0
+    return flush_tx_deadline(s, deadline)
+end
+
+-- Non-blocking receive into s.rx_buf at s.rx_pos.
+-- Returns bytes read (>0), 0 on EOF, -11 on EAGAIN, or other -errno.
+func recv_into_rx(s):
+    if buffer_length(s.rx_buf) - s.rx_pos < 4096:
+        do buffer_fill(s.rx_buf, 4096, 0)
+    end
+    let want = buffer_length(s.rx_buf) - s.rx_pos
+    let r = linux.receive(s.fd, s.rx_buf, s.rx_pos, want, linux.msg_dontwait())
+    while r == -4:
+        r = linux.receive(s.fd, s.rx_buf, s.rx_pos, want, linux.msg_dontwait())
+    end
+    if r > 0: s.rx_pos = s.rx_pos + r end
+    return r
+end
+
+func compact_rx(s, consumed):
+    if consumed <= 0: return end
+    let rem = s.rx_pos - consumed
+    if rem > 0:
+        do buffer_copy(s.rx_buf, 0, s.rx_buf, consumed, rem)
+    end
+    s.rx_pos = rem
+    if s.rx_pos == 0 and buffer_length(s.rx_buf) > 65536:
+        do shorten(s.rx_buf, 4096)
+    end
+end
+
+-- Latency tracking and clock interpolation.
+
+func apply_latency_reply(s, b, pos, stop):
+    let ok1, sink_usec, p1 = read_usec(b, pos, stop)
+    if not ok1: return end
+    let ok2, source_usec, p2 = read_usec(b, p1, stop)
+    if not ok2: return end
+    let ok3, playing, p3 = read_bool(b, p2, stop)
+    if not ok3: return end
+    let ok4, lsec, lusec, p4 = read_timeval(b, p3, stop)
+    if not ok4: return end
+    let ok5, rsec, rusec, p5 = read_timeval(b, p4, stop)
+    if not ok5: return end
+    let ok6, write_index, p6 = read_s64(b, p5, stop)
+    if not ok6: return end
+    let ok7, read_index, p7 = read_s64(b, p6, stop)
+    if not ok7: return end
+
+    if s.need_base:
+        if write_index >= s.pending_latency_written:
+            s.index_base = write_index - s.pending_latency_written
+        else:
+            s.index_base = 0
+        end
+        s.need_base = false
+    end
+
+    let frame_bytes = max(2, s.channels * 2)
+    let byte_rate = max(1, s.rate * frame_bytes)
+    let su = sink_usec
+    if su < 0: su = 0 end
+    if su > 10000000000: su = 10000000000 end
+    let lat_bytes = floor(su * byte_rate / 1000000)
+
+    let rel_read = read_index
+    if s.has_flushed: rel_read = read_index - s.index_base end
+    let hw = max(0, rel_read - lat_bytes)
+    if hw > s.written_bytes: hw = s.written_bytes end
+    if hw > s.played_bytes: s.played_bytes = hw end
+    s.last_latency_ms = now_ms(s)
+end
+
+func handle_async_packet(s, cmd, rseq, b, pos, stop):
+    if cmd == cmd_request:
+        let ok1, sid, p1 = read_u32(b, pos, stop)
+        let ok2, add_bytes, p2 = read_u32(b, p1, stop)
+        if ok1 and ok2 and sid == s.stream_id:
+            let next_credit = s.credit + add_bytes
+            if next_credit < 0 or next_credit > 2147483647:
+                next_credit = 2147483647
+            end
+            s.credit = next_credit
+        end
+        return
+    end
+    if s.pending_latency_seq != 0 and rseq == s.pending_latency_seq:
+        if cmd == cmd_reply:
+            do apply_latency_reply(s, b, pos, stop)
+        end
+        s.pending_latency_seq = 0
+        return
+    end
+    -- Cleanly ignore other async server events (cmd >= 58 such as UNDERFLOW,
+    -- PLAYBACK_STREAM_MOVED, etc.) and stale replies.
+end
+
+-- Drain all complete packets currently in s.rx_buf without waiting for any seq.
+func dispatch_buffered_async(s):
+    let at = 0
+    while s.rx_pos - at >= 20:
+        let pkt_len = be32(s.rx_buf, at)
+        let pkt_chan = be32(s.rx_buf, at + 4)
+        if pkt_len > pa_max_control_len:
+            do compact_rx(s, at)
+            do fail_stream(s, "audio server sent an oversized packet")
+            return
+        end
+        if s.rx_pos - at < 20 + pkt_len: break end
+        let pstart = at + 20
+        let pend = pstart + pkt_len
+        if pkt_chan == pa_channel_command:
+            let ok_c, cmd, p1 = read_u32(s.rx_buf, pstart, pend)
+            let ok_s, rseq, p2 = read_u32(s.rx_buf, p1, pend)
+            if not ok_c or not ok_s:
+                do compact_rx(s, pend)
+                do fail_stream(s, "audio server sent a malformed control packet")
+                return
+            end
+            do handle_async_packet(s, cmd, rseq, s.rx_buf, p2, pend)
+        end
+        at = pend
+    end
+    do compact_rx(s, at)
+end
+
+-- Non-blocking poll(0) + receive + dispatch loop.
+func drain_incoming(s):
+    if s.fd < 0: return end
+    do dispatch_buffered_async(s)
+    if s.fd < 0: return end
+    for step in 0 until 64:
+        let ready = linux.poll(s.fd, s.poll_buf, 1, 0)
+        if ready == -4: continue end
+        if linux.is_error(ready):
+            do fail_stream(s, concat("audio socket poll failed: ", files.reason(ready)))
+            return
+        end
+        if ready == 0: return end
+        if (ready & 32) != 0:
+            do fail_stream(s, "audio socket is invalid")
+            return
+        end
+        let r = recv_into_rx(s)
+        if r > 0:
+            do dispatch_buffered_async(s)
+            if s.fd < 0: return end
+        elif r == 0:
+            do dispatch_buffered_async(s)
+            if s.fd >= 0: do fail_stream(s, "audio server closed the connection") end
+            return
+        elif r == -11:
+            if (ready & 24) != 0:
+                do fail_stream(s, "audio server disconnected")
+            end
+            return
+        else:
+            do fail_stream(s, concat("audio socket read failed: ", files.reason(r)))
+            return
+        end
+    end
+end
+
+-- Wait for REPLY or ERROR with rseq == wanted_seq, up to timeout_ms.
+-- Returns (status, payload_after_cmd_and_seq):
+--   0 = REPLY, 1 = ERROR (s.why set), 2 = timeout (socket open, s.why set), 3 = fatal (closed)
+func wait_reply(s, wanted_seq, timeout_ms):
+    let deadline = now_ms(s) + timeout_ms
+    while true:
+        let at = 0
+        while s.rx_pos - at >= 20:
+            let pkt_len = be32(s.rx_buf, at)
+            let pkt_chan = be32(s.rx_buf, at + 4)
+            if pkt_len > pa_max_control_len:
+                do compact_rx(s, at)
+                do fail_stream(s, "audio server sent an oversized control packet")
+                return (3, new_buffer())
+            end
+            if s.rx_pos - at < 20 + pkt_len: break end
+            let pstart = at + 20
+            let pend = pstart + pkt_len
+            if pkt_chan == pa_channel_command:
+                let ok_c, cmd, p1 = read_u32(s.rx_buf, pstart, pend)
+                let ok_s, rseq, p2 = read_u32(s.rx_buf, p1, pend)
+                if not ok_c or not ok_s:
+                    do compact_rx(s, pend)
+                    do fail_stream(s, "audio server sent a malformed control packet")
+                    return (3, new_buffer())
+                end
+                if rseq == wanted_seq and (cmd == cmd_reply or cmd == cmd_error):
+                    let body_len = pend - p2
+                    let out = linux.bytes(body_len)
+                    if body_len > 0: do linux.copy(out, 0, s.rx_buf, p2, body_len) end
+                    do compact_rx(s, pend)
+                    if cmd == cmd_reply: return (0, out) end
+                    let ok_e, code, pe = read_u32(out, 0, body_len)
+                    if ok_e: s.why = pa_error_text(code)
+                    else: s.why = "audio server returned an error" end
+                    return (1, out)
+                end
+                do handle_async_packet(s, cmd, rseq, s.rx_buf, p2, pend)
+            end
+            at = pend
+        end
+        do compact_rx(s, at)
+
+        let now = now_ms(s)
+        let rem = deadline - now
+        if rem <= 0:
+            s.why = "timed out waiting for audio server reply"
+            return (2, new_buffer())
+        end
+        let ready = linux.poll(s.fd, s.poll_buf, 1, rem)
+        if ready == -4: continue end
+        if linux.is_error(ready):
+            do fail_stream(s, concat("audio socket poll failed: ", files.reason(ready)))
+            return (3, new_buffer())
+        end
+        if ready == 0:
+            s.why = "timed out waiting for audio server reply"
+            return (2, new_buffer())
+        end
+        if (ready & 32) != 0:
+            do fail_stream(s, "audio socket is closed")
+            return (3, new_buffer())
+        end
+        let r = recv_into_rx(s)
+        if r == 0:
+            do fail_stream(s, "audio server closed the connection")
+            return (3, new_buffer())
+        elif r == -11:
+            if (ready & 24) != 0:
+                do fail_stream(s, "audio server disconnected")
+                return (3, new_buffer())
+            end
+        elif linux.is_error(r):
+            do fail_stream(s, concat("audio socket read failed: ", files.reason(r)))
+            return (3, new_buffer())
+        end
+    end
+end
+
+func rpc_call(s, seq, payload, timeout_ms):
+    if not send_control_blocking(s, payload, timeout_ms):
+        return (3, new_buffer())
+    end
+    return wait_reply(s, seq, timeout_ms)
+end
+
+-- Packet builders for PulseAudio Native Protocol v35.
+
+func build_auth(seq, cookie):
+    let p = new_buffer()
+    do tag_u32(p, cmd_auth)
+    do tag_u32(p, seq)
+    do tag_u32(p, pa_protocol_version)
+    do tag_arbitrary_buf(p, cookie, 0, 256)
+    return p
+end
+
+func build_set_client_name(seq, app_name):
+    if false: do stderr_write(app_name) end
+    let p = new_buffer()
+    do tag_u32(p, cmd_set_client_name)
+    do tag_u32(p, seq)
+    do tag_proplist_begin(p)
+    do tag_proplist_entry(p, "application.name", app_name)
+    do tag_proplist_end(p)
+    return p
+end
+
+func build_create_playback(seq, app_name, media_name, rate, channels, start_corked):
+    if false: do stderr_write(app_name) end
+    if false: do stderr_write(media_name) end
+    let frame_bytes = channels * 2
+    let tlength = max(frame_bytes, floor(floor(rate * frame_bytes / 10) / frame_bytes) * frame_bytes)
+    let minreq = max(frame_bytes, floor(floor(rate * frame_bytes / 40) / frame_bytes) * frame_bytes)
+    let maxlength = tlength * 4
+    let prebuf = 0
+
+    let p = new_buffer()
+    do tag_u32(p, cmd_create_playback_stream)
+    do tag_u32(p, seq)
+    do tag_sample_spec(p, pa_sample_s16le, channels, rate)
+    do tag_channel_map(p, channels)
+    do tag_u32(p, pa_invalid_index)
+    do tag_string_null(p)
+    do tag_u32(p, maxlength)
+    do tag_bool(p, start_corked)
+    do tag_u32(p, tlength)
+    do tag_u32(p, prebuf)
+    do tag_u32(p, minreq)
+    do tag_u32(p, pa_invalid_index)
+    do tag_cvolume(p, channels, pa_volume_norm)
+    for i in 0 until 7: do tag_bool(p, false) end
+    do tag_bool(p, false)
+    do tag_bool(p, true)
+    do tag_proplist_begin(p)
+    do tag_proplist_entry(p, "media.name", media_name)
+    do tag_proplist_entry(p, "application.name", app_name)
+    do tag_proplist_end(p)
+    do tag_bool(p, true)
+    do tag_bool(p, false)
+    for i in 0 until 5: do tag_bool(p, false) end
+    do tag_u8(p, 0)
+    return p
+end
+
+func build_volume_packet(seq, sink_input, channels, muted, volume_pct):
+    let vol = 0
+    if not muted:
+        vol = floor(pa_volume_norm * volume_pct / 100)
+    end
+    let p = new_buffer()
+    do tag_u32(p, cmd_set_sink_input_volume)
+    do tag_u32(p, seq)
+    do tag_u32(p, sink_input)
+    do tag_cvolume(p, channels, vol)
+    return p
+end
+
+func estimated_played_bytes(s):
+    if s.written_bytes <= 0: return 0 end
+    let base = s.played_bytes
+    if not s.open or s.corked: return min(s.written_bytes, base) end
+    let dt = now_ms(s) - s.last_latency_ms
+    if dt <= 0: return min(s.written_bytes, base) end
+    if dt > 1000000000: dt = 1000000000 end
+    let frame_bytes = max(2, s.channels * 2)
+    let extra = floor(dt * s.rate * frame_bytes / 1000)
+    let est = base + extra
+    if est > s.written_bytes: est = s.written_bytes end
+    return est
+end
+
+-- Queue a non-blocking GET_PLAYBACK_LATENCY request if s.tx_out is free.
+func trigger_latency_query(s):
+    if not s.open or s.fd < 0 or s.pending_latency_seq != 0: return end
+    if s.tx_off < buffer_length(s.tx_out): return end
+    let now = now_ms(s)
+    if now - s.last_query_ms < pa_latency_poll_ms: return end
+    if s.written_bytes <= 0 and not s.need_base: return end
+
+    let seq = next_seq(s)
+    let us = now_us(s)
+    let sec = floor(us / 1000000)
+    let usec = us % 1000000
+
+    let p = new_buffer()
+    do tag_u32(p, cmd_get_playback_latency)
+    do tag_u32(p, seq)
+    do tag_u32(p, s.stream_id)
+    do tag_timeval(p, sec, usec)
+
+    let n = buffer_length(p)
+    do shorten(s.tx_out, 0)
+    do put_descriptor(s.tx_out, n, pa_channel_command)
+    let dst = buffer_length(s.tx_out)
+    do buffer_fill(s.tx_out, n, 0)
+    do linux.copy(s.tx_out, dst, p, 0, n)
+    s.tx_off = 0
+
+    let st = flush_tx_nonblocking(s)
+    if st < 0: return end
+    if st == 1 and s.tx_off == 0:
+        do shorten(s.tx_out, 0)
+        return
+    end
+    s.pending_latency_seq = seq
+    s.pending_latency_written = s.written_bytes
+    s.last_query_ms = now
+end
+
+-- Internal opener supporting initial corked state (used by open() with false).
+func open_stream(app_name, media_name, rate, channels, start_corked):
+    if false: do stderr_write(app_name) end
+    if false: do stderr_write(media_name) end
+    if rate < 8000 or rate > 192000:
+        return closed_stream(rate, channels, "sample rate must be between 8000 and 192000 Hz")
+    end
+    if channels != 1 and channels != 2:
+        return closed_stream(rate, channels, "channels must be 1 (mono) or 2 (stereo)")
+    end
+    if text.how_many(app_name, 0) > 0 or text.how_many(media_name, 0) > 0:
+        return closed_stream(rate, channels, "audio stream names cannot contain NUL bytes")
+    end
+    let app = app_name
+    if count(app) == 0: app = "herbert" end
+    let media = media_name
+    if count(media) == 0: media = "playback" end
+
+    let env_res = linux.read_file("/proc/self/environ", 1048576)
+    let env = new_buffer()
+    if env_res.0 == 0: env = env_res.1 end
+
+    let sock_path, sock_why = discover_socket(env)
+    if sock_why != "":
+        return closed_stream(rate, channels, sock_why)
+    end
+
+    let s = closed_stream(rate, channels, "")
+    let fd, conn_why = connect_unix(sock_path, s.poll_buf)
+    if conn_why != "":
+        s.why = conn_why
+        return s
+    end
+    s.fd = fd
+
+    -- 1. AUTH (8)
+    let cookie = load_cookie(env)
+    let seq1 = next_seq(s)
+    let r1 = rpc_call(s, seq1, build_auth(seq1, cookie), pa_rpc_timeout_ms)
+    if r1.0 != 0:
+        let why = s.why
+        do fail_stream(s, concat("audio auth failed: ", why))
+        return s
+    end
+    let ok_v, server_ver, pv = read_u32(r1.1, 0, buffer_length(r1.1))
+    if not ok_v:
+        do fail_stream(s, "audio server sent malformed AUTH reply")
+        return s
+    end
+    if (server_ver & 65535) < 21:
+        do fail_stream(s, concat("audio server protocol version ", (server_ver & 65535), " is too old (need >= 21)"))
+        return s
+    end
+
+    -- 2. SET_CLIENT_NAME (9)
+    let seq2 = next_seq(s)
+    let r2 = rpc_call(s, seq2, build_set_client_name(seq2, app), pa_rpc_timeout_ms)
+    if r2.0 != 0:
+        let why = s.why
+        do fail_stream(s, concat("audio set client name failed: ", why))
+        return s
+    end
+
+    -- 3. CREATE_PLAYBACK_STREAM (3)
+    let seq3 = next_seq(s)
+    let r3 = rpc_call(s, seq3, build_create_playback(seq3, app, media, rate, channels, start_corked), pa_rpc_timeout_ms)
+    if r3.0 != 0:
+        let why = s.why
+        do fail_stream(s, concat("audio create playback stream failed: ", why))
+        return s
+    end
+    let stop3 = buffer_length(r3.1)
+    let ok_sid, sid, p1 = read_u32(r3.1, 0, stop3)
+    let ok_si, si, p2 = read_u32(r3.1, p1, stop3)
+    let ok_req, req_bytes, p3 = read_u32(r3.1, p2, stop3)
+    if not ok_sid or not ok_si or not ok_req:
+        do fail_stream(s, "audio server sent malformed CREATE_PLAYBACK_STREAM reply")
+        return s
+    end
+
+    let now = now_ms(s)
+    s.open = true
+    s.corked = start_corked
+    s.muted = false
+    s.volume_pct = 100
+    s.why = ""
+    s.stream_id = sid
+    s.sink_input = si
+    s.credit = req_bytes
+    s.written_bytes = 0
+    s.played_bytes = 0
+    s.last_latency_ms = now
+    s.last_query_ms = now - pa_latency_poll_ms
+    s.pending_latency_seq = 0
+    s.pending_latency_written = 0
+    s.has_flushed = false
+    s.need_base = false
+    s.index_base = 0
+    return s
+end
+
+-- Public API.
+
+func open(app_name, media_name, rate, channels):
+    if false: do stderr_write(app_name) end
+    if false: do stderr_write(media_name) end
+    return open_stream(app_name, media_name, rate, channels, false)
+end
+
+func pump(s, pcm_bytes, byte_offset):
+    if false: do stderr_write(pcm_bytes) end
+    if not s.open or s.fd < 0: return byte_offset end
+
+    do drain_incoming(s)
+    if not s.open or s.fd < 0: return byte_offset end
+
+    if s.tx_off < buffer_length(s.tx_out):
+        let st = flush_tx_nonblocking(s)
+        if st != 0: return byte_offset end
+    end
+
+    let total = count(pcm_bytes)
+    let frame_bytes = max(2, s.channels * 2)
+    let sent_chunks = 0
+    while s.open and not s.corked and byte_offset >= 0 and byte_offset < total and sent_chunks < 16:
+        let avail = total - byte_offset
+        let want = min(avail, min(s.credit, pa_max_chunk_bytes))
+        want = floor(want / frame_bytes) * frame_bytes
+        if want <= 0: break end
+
+        do shorten(s.tx_out, 0)
+        do put_descriptor(s.tx_out, want, s.stream_id)
+        do extend(s.tx_out, slice(pcm_bytes, byte_offset, byte_offset + want))
+        s.tx_off = 0
+
+        let st = flush_tx_nonblocking(s)
+        if st < 0: return byte_offset end
+        if st == 1 and s.tx_off == 0:
+            do shorten(s.tx_out, 0)
+            break
+        end
+
+        if s.written_bytes == 0:
+            s.last_latency_ms = now_ms(s)
+        end
+        byte_offset = byte_offset + want
+        s.credit = s.credit - want
+        s.written_bytes = s.written_bytes + want
+        sent_chunks = sent_chunks + 1
+        if st == 1: break end
+    end
+
+    do trigger_latency_query(s)
+    return byte_offset
+end
+
+func set_paused(s, paused):
+    if not s.open or s.fd < 0: return false end
+    if paused and not s.corked:
+        s.played_bytes = estimated_played_bytes(s)
+    end
+    let seq = next_seq(s)
+    let p = new_buffer()
+    do tag_u32(p, cmd_cork_playback_stream)
+    do tag_u32(p, seq)
+    do tag_u32(p, s.stream_id)
+    do tag_bool(p, paused)
+    let r = rpc_call(s, seq, p, pa_rpc_timeout_ms)
+    if r.0 != 0: return false end
+    s.corked = paused
+    s.last_latency_ms = now_ms(s)
+    return true
+end
+
+func flush(s):
+    if not s.open or s.fd < 0: return false end
+    let seq = next_seq(s)
+    let p = new_buffer()
+    do tag_u32(p, cmd_flush_playback_stream)
+    do tag_u32(p, seq)
+    do tag_u32(p, s.stream_id)
+    let r = rpc_call(s, seq, p, pa_rpc_timeout_ms)
+    if r.0 != 0: return false end
+    let now = now_ms(s)
+    s.written_bytes = 0
+    s.played_bytes = 0
+    s.pending_latency_seq = 0
+    s.pending_latency_written = 0
+    s.has_flushed = true
+    s.need_base = true
+    s.last_latency_ms = now
+    s.last_query_ms = now - pa_latency_poll_ms
+    return true
+end
+
+func set_volume(s, percent):
+    let clamped = max(0, min(150, percent))
+    s.volume_pct = clamped
+    if not s.open or s.fd < 0: return false end
+    let seq = next_seq(s)
+    let p = build_volume_packet(seq, s.sink_input, s.channels, s.muted, s.volume_pct)
+    let r = rpc_call(s, seq, p, pa_rpc_timeout_ms)
+    return r.0 == 0
+end
+
+func set_muted(s, muted):
+    s.muted = muted
+    if not s.open or s.fd < 0: return false end
+    let seq = next_seq(s)
+    let p = build_volume_packet(seq, s.sink_input, s.channels, s.muted, s.volume_pct)
+    let r = rpc_call(s, seq, p, pa_rpc_timeout_ms)
+    return r.0 == 0
+end
+
+func played_frames(s):
+    if s.channels < 1: return 0 end
+    return floor(estimated_played_bytes(s) / (s.channels * 2))
+end
+
+func position_ms(s):
+    return floor(played_frames(s) * 1000 / max(1, s.rate))
+end
+
+func drain(s, timeout_ms):
+    if not s.open or s.fd < 0: return false end
+    let limit = max(0, timeout_ms)
+    let seq = next_seq(s)
+    let p = new_buffer()
+    do tag_u32(p, cmd_drain_playback_stream)
+    do tag_u32(p, seq)
+    do tag_u32(p, s.stream_id)
+    let r = rpc_call(s, seq, p, limit)
+    if r.0 != 0: return false end
+    s.played_bytes = s.written_bytes
+    s.last_latency_ms = now_ms(s)
+    return true
+end
+
+func close(s):
+    if s.open and s.fd >= 0:
+        let seq = next_seq(s)
+        let p = new_buffer()
+        do tag_u32(p, cmd_delete_playback_stream)
+        do tag_u32(p, seq)
+        do tag_u32(p, s.stream_id)
+        if send_control_blocking(s, p, 200):
+            do wait_reply(s, seq, 200)
+        end
+    end
+    if s.fd >= 0:
+        do linux.close(s.fd)
+        s.fd = -1
+    end
+    s.open = false
+    s.pending_latency_seq = 0
+    do shorten(s.tx_out, 0)
+    s.tx_off = 0
+end
+
+func play(clip, app_name):
+    if false: do stderr_write(app_name) end
+    let pcm = freeze(clip.pcm)
+    let s = open(app_name, "clip", sound.rate(clip), sound.channels(clip))
+    if not s.open:
+        return (false, s.why)
+    end
+    let total = count(pcm)
+    if total == 0:
+        do close(s)
+        return (true, "")
+    end
+
+    let offset = 0
+    let stall_start = now_ms(s)
+    let max_stall = max(10000, sound.duration_ms(clip) + 5000)
+    while s.open and offset < total:
+        let next_off = pump(s, pcm, offset)
+        if not s.open: break end
+        if next_off > offset:
+            offset = next_off
+            stall_start = now_ms(s)
+        else:
+            if now_ms(s) - stall_start > max_stall:
+                s.why = "timed out waiting for audio server credit"
+                break
+            end
+            let events = 1
+            if s.tx_off < buffer_length(s.tx_out): events = 5 end
+            do linux.poll(s.fd, s.poll_buf, events, 20)
+        end
+    end
+
+    if not s.open or offset < total:
+        let why = s.why
+        if why == "": why = "audio playback interrupted" end
+        do close(s)
+        return (false, why)
+    end
+
+    let drain_ms = max(5000, sound.duration_ms(clip) + 5000)
+    let ok = drain(s, drain_ms)
+    let why = s.why
+    do close(s)
+    if not ok:
+        if why == "": why = "audio drain failed" end
+        return (false, why)
+    end
+    return (true, "")
+end

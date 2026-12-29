@@ -1,0 +1,1170 @@
+-- Pure-Herbert test suite for lib/audio.herb.
+-- Spawns a pure-Herbert stand-in PulseAudio v35 AF_UNIX server on a private
+-- socket inside TMPDIR (never touches the desktop audio server or speakers)
+-- and runs isolated client test cases with explicit execve environments.
+--
+-- Usage:
+--   audio [UNDER]
+-- If UNDER is omitted, uses TMPDIR or /tmp.
+
+use audio, files, folder, linux, sound, text
+
+constant pa_channel_cmd = 4294967295
+constant pa_invalid = 4294967295
+
+-- ============================================================================
+-- Big-endian & tagstruct helpers for the stand-in PulseAudio v35 server
+-- ============================================================================
+
+func s_put_be32(b, v):
+    do append(b, ((v >> 24) & 255))
+    do append(b, ((v >> 16) & 255))
+    do append(b, ((v >> 8) & 255))
+    do append(b, (v & 255))
+end
+
+func s_put_be64(b, v):
+    do s_put_be32(b, ((v >> 32) & 4294967295))
+    do s_put_be32(b, (v & 4294967295))
+end
+
+func s_be32(b, o):
+    let b0 = buffer_get(b, o)
+    let b1 = buffer_get(b, o + 1)
+    let b2 = buffer_get(b, o + 2)
+    let b3 = buffer_get(b, o + 3)
+    return ((b0 << 24) | (b1 << 16)) | ((b2 << 8) | b3)
+end
+
+func s_tag_u32(b, v):
+    do append(b, 76)
+    do s_put_be32(b, v)
+end
+
+func s_tag_u64(b, v):
+    do append(b, 82)
+    do s_put_be64(b, v)
+end
+
+func s_tag_s64(b, v):
+    do append(b, 114)
+    do s_put_be64(b, v)
+end
+
+func s_tag_usec(b, v):
+    do append(b, 85)
+    do s_put_be64(b, v)
+end
+
+func s_tag_bool(b, v):
+    if v: do append(b, 49) else: do append(b, 48) end
+end
+
+func s_tag_timeval(b, sec, usec):
+    do append(b, 84)
+    do s_put_be32(b, (sec & 4294967295))
+    do s_put_be32(b, (usec & 4294967295))
+end
+
+func s_read_u32(b, pos, stop):
+    if pos + 5 > stop or buffer_get(b, pos) != 76: return (false, 0, pos) end
+    return (true, s_be32(b, pos + 1), pos + 5)
+end
+
+func s_read_u8(b, pos, stop):
+    if pos + 2 > stop or buffer_get(b, pos) != 66: return (false, 0, pos) end
+    return (true, buffer_get(b, pos + 1), pos + 2)
+end
+
+func s_read_bool(b, pos, stop):
+    if pos + 1 > stop: return (false, false, pos) end
+    let c = buffer_get(b, pos)
+    if c == 49: return (true, true, pos + 1) end
+    if c == 48: return (true, false, pos + 1) end
+    return (false, false, pos)
+end
+
+func s_read_string(b, pos, stop):
+    if pos + 1 > stop or buffer_get(b, pos) != 116: return (false, "", pos) end
+    let nul = linux.nul_end(b, pos + 1, stop)
+    if nul >= stop: return (false, "", pos) end
+    return (true, text.of(b, pos + 1, nul), nul + 1)
+end
+
+func s_read_string_null(b, pos, stop):
+    if pos + 1 > stop or buffer_get(b, pos) != 78: return (false, pos) end
+    return (true, pos + 1)
+end
+
+func s_read_arbitrary(b, pos, stop):
+    if pos + 5 > stop or buffer_get(b, pos) != 120: return (false, "", pos) end
+    let n = s_be32(b, pos + 1)
+    if pos + 5 + n > stop: return (false, "", pos) end
+    return (true, text.of(b, pos + 5, pos + 5 + n), pos + 5 + n)
+end
+
+func s_read_sample_spec(b, pos, stop):
+    if pos + 7 > stop or buffer_get(b, pos) != 97: return (false, 0, 0, 0, pos) end
+    return (true, buffer_get(b, pos + 1), buffer_get(b, pos + 2), s_be32(b, pos + 3), pos + 7)
+end
+
+func s_read_channel_map(b, pos, stop):
+    if pos + 2 > stop or buffer_get(b, pos) != 109: return (false, "", pos) end
+    let ch = buffer_get(b, pos + 1)
+    if pos + 2 + ch > stop: return (false, "", pos) end
+    let out = new_buffer()
+    for i in 0 until ch:
+        if i > 0: do extend(out, ",") end
+        do extend(out, buffer_get(b, pos + 2 + i))
+    end
+    return (true, freeze(out), pos + 2 + ch)
+end
+
+func s_read_cvolume(b, pos, stop):
+    if pos + 2 > stop or buffer_get(b, pos) != 118: return (false, 0, 0, 0, pos) end
+    let ch = buffer_get(b, pos + 1)
+    if ch < 1 or ch > 2 or pos + 2 + ch * 4 > stop: return (false, 0, 0, 0, pos) end
+    let v0 = s_be32(b, pos + 2)
+    let v1 = v0
+    if ch == 2: v1 = s_be32(b, pos + 6) end
+    return (true, ch, v0, v1, pos + 2 + ch * 4)
+end
+
+func s_read_timeval(b, pos, stop):
+    if pos + 9 > stop or buffer_get(b, pos) != 84: return (false, 0, 0, pos) end
+    return (true, s_be32(b, pos + 1), s_be32(b, pos + 5), pos + 9)
+end
+
+func s_read_proplist(b, pos, stop):
+    let props = new_map(string, string)
+    if pos + 1 > stop or buffer_get(b, pos) != 80: return (false, props, pos) end
+    pos = pos + 1
+    while pos < stop:
+        if buffer_get(b, pos) == 78:
+            return (true, props, pos + 1)
+        end
+        let ok_k, key, p1 = s_read_string(b, pos, stop)
+        if not ok_k: return (false, props, pos) end
+        let ok_l, vlen, p2 = s_read_u32(b, p1, stop)
+        if not ok_l: return (false, props, pos) end
+        let ok_v, raw, p3 = s_read_arbitrary(b, p2, stop)
+        if not ok_v or count(raw) != vlen: return (false, props, pos) end
+        if count(raw) == 0 or get(raw, count(raw) - 1) != 0: return (false, props, pos) end
+        do set(props, key, slice(raw, 0, count(raw) - 1))
+        pos = p3
+    end
+    return (false, props, pos)
+end
+
+func s_send_packet(fd, channel, payload, pollbuf, clockbuf):
+    let pkt = new_buffer()
+    let n = buffer_length(payload)
+    do s_put_be32(pkt, n)
+    do s_put_be32(pkt, channel)
+    do s_put_be32(pkt, 0)
+    do s_put_be32(pkt, 0)
+    do s_put_be32(pkt, 0)
+    let dst = buffer_length(pkt)
+    do buffer_fill(pkt, n, 0)
+    do linux.copy(pkt, dst, payload, 0, n)
+    return linux.send_all(fd, pkt, 0, buffer_length(pkt), pollbuf, clockbuf) == 0
+end
+
+func s_send_error(fd, seq, code, pollbuf, clockbuf):
+    let p = new_buffer()
+    do s_tag_u32(p, 0)
+    do s_tag_u32(p, seq)
+    do s_tag_u32(p, code)
+    return s_send_packet(fd, pa_channel_cmd, p, pollbuf, clockbuf)
+end
+
+func s_send_request(fd, sid, add_bytes, pollbuf, clockbuf):
+    let p = new_buffer()
+    do s_tag_u32(p, 59)
+    do s_tag_u32(p, pa_invalid)
+    do s_tag_u32(p, sid)
+    do s_tag_u32(p, add_bytes)
+    return s_send_packet(fd, pa_channel_cmd, p, pollbuf, clockbuf)
+end
+
+func s_send_async_event(fd, cmd, sid, pollbuf, clockbuf):
+    let p = new_buffer()
+    do s_tag_u32(p, cmd)
+    do s_tag_u32(p, pa_invalid)
+    do s_tag_u32(p, sid)
+    return s_send_packet(fd, pa_channel_cmd, p, pollbuf, clockbuf)
+end
+
+func s_save_bytes(path, b):
+    let fd = linux.open(linux.cstring(path), 524865, 384)
+    if linux.is_error(fd): return end
+    do linux.write_all(fd, b, 0, buffer_length(b))
+    do linux.close(fd)
+end
+
+func run_server(mode, sock_path, cookie_path, log_path, pcm_path):
+    let log = new_buffer()
+    let pcm = new_buffer()
+    let pollbuf = linux.bytes(8)
+    let clockbuf = linux.bytes(16)
+
+    let exp_cookie = linux.bytes(256)
+    let cr = linux.read_file(cookie_path, 256)
+    if cr.0 == 0 and cr.2 == 256: exp_cookie = cr.1 end
+    let exp_cookie_str = freeze(exp_cookie)
+
+    do linux_syscall6(87, buffer_address(linux.cstring(sock_path)), 0, 0, 0, 0, 0)
+    let lfd = linux.socket(1, 524289, 0)
+    if linux.is_error(lfd): do process_exit(10) end
+    let addr = linux.bytes(110)
+    do linux.put16(addr, 0, 1)
+    do linux.put_text(addr, 2, sock_path)
+    if linux.bind(lfd, addr, 2 + count(sock_path) + 1) != 0: do process_exit(11) end
+    if linux.listen(lfd, 8) != 0: do process_exit(12) end
+
+    -- Signal readiness atomically after listen().
+    let ready_tmp = concat(sock_path, ".ready.tmp")
+    let ready_file = concat(sock_path, ".ready")
+    do files.save(ready_tmp, "ready\n")
+    do linux_syscall6(82, buffer_address(linux.cstring(ready_tmp)), buffer_address(linux.cstring(ready_file)), 0, 0, 0, 0)
+
+    let ready = linux.poll(lfd, pollbuf, 1, 15000)
+    if ready <= 0:
+        do linux.close(lfd)
+        do s_save_bytes(log_path, log)
+        do process_exit(13)
+    end
+    let peer = linux.bytes(110)
+    let peer_len = linux.bytes(4)
+    do linux.put32(peer_len, 0, 110)
+    let cfd = linux.accept(lfd, peer, peer_len, linux.sock_cloexec())
+    do linux.close(lfd)
+    if linux.is_error(cfd): do process_exit(14) end
+
+    let hdr = linux.bytes(20)
+    let stream_id = 5
+    let sink_input = 42
+    if mode == "mono-play":
+        stream_id = 0
+        sink_input = 0
+    end
+    let credit_out = 0
+    let write_index = 0
+    let base_index = 0
+    let post_flush_written = 0
+    let flush_count = 0
+    let corked = false
+    let req_waves = 0
+    let total_pcm = 0
+
+    while true:
+        let pr = linux.poll(cfd, pollbuf, 1, 10000)
+        if pr <= 0: break end
+        if linux.read_exact(cfd, hdr, 0, 20, pollbuf, clockbuf) != 0: break end
+        let plen = s_be32(hdr, 0)
+        let pchan = s_be32(hdr, 4)
+        let off_hi = s_be32(hdr, 8)
+        let off_lo = s_be32(hdr, 12)
+        let pflags = s_be32(hdr, 16)
+        if off_hi != 0 or off_lo != 0 or pflags != 0:
+            do extend(log, "BAD_DESCRIPTOR\n")
+            break
+        end
+        if plen > 1048576:
+            do extend(log, "OVERSIZED_PKT\n")
+            break
+        end
+        let body = linux.bytes(plen)
+        if plen > 0 and linux.read_exact(cfd, body, 0, plen, pollbuf, clockbuf) != 0: break end
+
+        if pchan == pa_channel_cmd:
+            let ok_c, cmd, p1 = s_read_u32(body, 0, plen)
+            let ok_s, seq, p2 = s_read_u32(body, p1, plen)
+            if not ok_c or not ok_s:
+                do extend(log, "BAD_CMD_HDR\n")
+                break
+            end
+
+            if cmd == 8:
+                -- AUTH
+                let ok_v, ver, p3 = s_read_u32(body, p2, plen)
+                let ok_ck, ck, p4 = s_read_arbitrary(body, p3, plen)
+                let match_ck = ok_v and ok_ck and p4 == plen and ver == 35 and ck == exp_cookie_str
+                let ok_flag = 0
+                if match_ck: ok_flag = 1 end
+                do extend(log, "AUTH ok=", ok_flag, " ver=", ver, " cklen=", count(ck), "\n")
+                if mode == "reject-auth" or not match_ck:
+                    do s_send_error(cfd, seq, 1, pollbuf, clockbuf)
+                    break
+                end
+                let rep = new_buffer()
+                do s_tag_u32(rep, 2)
+                do s_tag_u32(rep, seq)
+                do s_tag_u32(rep, 35)
+                do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
+
+            elif cmd == 9:
+                -- SET_CLIENT_NAME
+                let ok_p, props, p3 = s_read_proplist(body, p2, plen)
+                let app = get(props, "application.name", "")
+                if not ok_p or p3 != plen:
+                    do extend(log, "BAD_SET_CLIENT_NAME\n")
+                    do s_send_error(cfd, seq, 7, pollbuf, clockbuf)
+                    break
+                end
+                do extend(log, "SET_CLIENT_NAME app=", app, "\n")
+                let rep = new_buffer()
+                do s_tag_u32(rep, 2)
+                do s_tag_u32(rep, seq)
+                do s_tag_u32(rep, 77)
+                do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
+
+            elif cmd == 3:
+                -- CREATE_PLAYBACK_STREAM (strict v35 layout check)
+                let ok_ss, fmt, ch, rate, q1 = s_read_sample_spec(body, p2, plen)
+                let ok_cm, cm, q2 = s_read_channel_map(body, q1, plen)
+                let ok_si, sink_idx, q3 = s_read_u32(body, q2, plen)
+                let ok_sn, q4 = s_read_string_null(body, q3, plen)
+                let ok_ml, maxlen, q5 = s_read_u32(body, q4, plen)
+                let ok_ck, start_cork, q6 = s_read_bool(body, q5, plen)
+                let ok_tl, tlen, q7 = s_read_u32(body, q6, plen)
+                let ok_pb, prebuf, q8 = s_read_u32(body, q7, plen)
+                let ok_mr, minreq, q9 = s_read_u32(body, q8, plen)
+                let ok_sy, sync_id, q10 = s_read_u32(body, q9, plen)
+                let ok_cv, vch, v0, v1, q11 = s_read_cvolume(body, q10, plen)
+                let ok_b7 = true
+                let qb = q11
+                for bi in 0 until 7:
+                    let ob, bv, qn = s_read_bool(body, qb, plen)
+                    if not ob or bv: ok_b7 = false end
+                    qb = qn
+                end
+                let ok_m, b_muted, q12 = s_read_bool(body, qb, plen)
+                let ok_al, b_adj, q13 = s_read_bool(body, q12, plen)
+                let ok_pl, props, q14 = s_read_proplist(body, q13, plen)
+                let ok_vs, b_vset, q15 = s_read_bool(body, q14, plen)
+                let ok_er, b_early, q16 = s_read_bool(body, q15, plen)
+                let ok_b5 = true
+                let qb2 = q16
+                for bi2 in 0 until 5:
+                    let ob2, bv2, qn2 = s_read_bool(body, qb2, plen)
+                    if not ob2 or bv2: ok_b5 = false end
+                    qb2 = qn2
+                end
+                let ok_nf, nfmt, q17 = s_read_u8(body, qb2, plen)
+                let valid = ok_ss and ok_cm and ok_si and ok_sn and ok_ml and ok_ck and ok_tl and ok_pb and ok_mr and ok_sy and ok_cv and ok_b7 and ok_m and ok_al and ok_pl and ok_vs and ok_er and ok_b5 and ok_nf and q17 == plen and fmt == 3 and sink_idx == pa_invalid and sync_id == pa_invalid and not b_muted and b_adj and b_vset and not b_early and nfmt == 0 and vch == ch and v0 == 65536 and v1 == 65536
+                if not valid:
+                    do extend(log, "BAD_CREATE q17=", q17, " plen=", plen, "\n")
+                    do s_send_error(cfd, seq, 7, pollbuf, clockbuf)
+                    break
+                end
+                let cork_i = 0
+                if start_cork: cork_i = 1 end
+                do extend(log, "CREATE fmt=", fmt, " ch=", ch, " rate=", rate, " cm=", cm, " max=", maxlen, " cork=", cork_i, " tlen=", tlen, " prebuf=", prebuf, " minreq=", minreq, " app=", get(props, "application.name", ""), " media=", get(props, "media.name", ""), "\n")
+                if mode == "reject-create":
+                    do s_send_error(cfd, seq, 15, pollbuf, clockbuf)
+                    break
+                end
+                corked = start_cork
+                credit_out = 4096
+                let rep = new_buffer()
+                do s_tag_u32(rep, 2)
+                do s_tag_u32(rep, seq)
+                do s_tag_u32(rep, stream_id)
+                do s_tag_u32(rep, sink_input)
+                do s_tag_u32(rep, credit_out)
+                -- Trailing buffer attrs (like real PulseAudio/PipeWire v35)
+                do s_tag_u32(rep, maxlen)
+                do s_tag_u32(rep, tlen)
+                do s_tag_u32(rep, prebuf)
+                do s_tag_u32(rep, minreq)
+                do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
+                -- Send an unsolicited async event (PLAYBACK_STREAM_MOVED=73) to verify client ignores it.
+                do s_send_async_event(cfd, 73, stream_id, pollbuf, clockbuf)
+
+            elif cmd == 41:
+                -- CORK_PLAYBACK_STREAM
+                let ok_id, sid, q1 = s_read_u32(body, p2, plen)
+                let ok_ck, ck_val, q2 = s_read_bool(body, q1, plen)
+                if not ok_id or not ok_ck or q2 != plen or sid != stream_id:
+                    do extend(log, "BAD_CORK\n")
+                    do s_send_error(cfd, seq, 7, pollbuf, clockbuf)
+                    break
+                end
+                corked = ck_val
+                let ci = 0
+                if corked: ci = 1 end
+                do extend(log, "CORK sid=", sid, " paused=", ci, "\n")
+                let rep = new_buffer()
+                do s_tag_u32(rep, 2)
+                do s_tag_u32(rep, seq)
+                do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
+
+            elif cmd == 42:
+                -- FLUSH_PLAYBACK_STREAM (PipeWire-faithful cumulative read_index/write_index)
+                let ok_id, sid, q1 = s_read_u32(body, p2, plen)
+                if not ok_id or q1 != plen or sid != stream_id:
+                    do extend(log, "BAD_FLUSH\n")
+                    do s_send_error(cfd, seq, 7, pollbuf, clockbuf)
+                    break
+                end
+                let cur_read = base_index
+                if flush_count == 0 and post_flush_written >= 44100:
+                    cur_read = 44100
+                elif post_flush_written >= 26460:
+                    cur_read = base_index + 26460
+                end
+                base_index = cur_read
+                write_index = cur_read
+                post_flush_written = 0
+                flush_count = flush_count + 1
+                do extend(log, "FLUSH sid=", sid, " base=", base_index, "\n")
+                let rep = new_buffer()
+                do s_tag_u32(rep, 2)
+                do s_tag_u32(rep, seq)
+                do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
+                if credit_out < 4096:
+                    let add_c = 4096 - credit_out
+                    credit_out = credit_out + add_c
+                    do s_send_request(cfd, stream_id, add_c, pollbuf, clockbuf)
+                end
+
+            elif cmd == 37:
+                -- SET_SINK_INPUT_VOLUME
+                let ok_si, si, q1 = s_read_u32(body, p2, plen)
+                let ok_cv, vch, v0, v1, q2 = s_read_cvolume(body, q1, plen)
+                if not ok_si or not ok_cv or q2 != plen or si != sink_input:
+                    do extend(log, "BAD_VOLUME\n")
+                    do s_send_error(cfd, seq, 7, pollbuf, clockbuf)
+                    break
+                end
+                do extend(log, "VOLUME si=", si, " ch=", vch, " v0=", v0, " v1=", v1, "\n")
+                let rep = new_buffer()
+                do s_tag_u32(rep, 2)
+                do s_tag_u32(rep, seq)
+                do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
+
+            elif cmd == 14:
+                -- GET_PLAYBACK_LATENCY
+                let ok_id, sid, q1 = s_read_u32(body, p2, plen)
+                let ok_tv, tsec, tusec, q2 = s_read_timeval(body, q1, plen)
+                if not ok_id or not ok_tv or q2 != plen or sid != stream_id:
+                    do extend(log, "BAD_LATENCY\n")
+                    do s_send_error(cfd, seq, 7, pollbuf, clockbuf)
+                    break
+                end
+                let ri = base_index
+                let su = 0
+                if flush_count == 0 and post_flush_written >= 44100:
+                    ri = 44100
+                    su = 50000
+                elif flush_count >= 1 and post_flush_written >= 26460:
+                    ri = base_index + 26460
+                    su = 50000
+                end
+                do extend(log, "LATENCY sid=", sid, " wi=", write_index, " ri=", ri, " su=", su, "\n")
+                let rep = new_buffer()
+                do s_tag_u32(rep, 2)
+                do s_tag_u32(rep, seq)
+                do s_tag_usec(rep, su)
+                do s_tag_usec(rep, 0)
+                do s_tag_bool(rep, not corked)
+                do s_tag_timeval(rep, tsec, tusec)
+                do s_tag_timeval(rep, tsec, tusec)
+                do s_tag_s64(rep, write_index)
+                do s_tag_s64(rep, ri)
+                do s_tag_u64(rep, 0)
+                do s_tag_u64(rep, 100000)
+                do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
+
+            elif cmd == 12:
+                -- DRAIN_PLAYBACK_STREAM
+                let ok_id, sid, q1 = s_read_u32(body, p2, plen)
+                if not ok_id or q1 != plen or sid != stream_id:
+                    do extend(log, "BAD_DRAIN\n")
+                    do s_send_error(cfd, seq, 7, pollbuf, clockbuf)
+                    break
+                end
+                do extend(log, "DRAIN sid=", sid, " total_pcm=", total_pcm, "\n")
+                if mode == "stall-drain":
+                    -- Deliberately do not reply to DRAIN so client timeout path is tested;
+                    -- keep connection open so client can still close cleanly.
+                    continue
+                end
+                let rep = new_buffer()
+                do s_tag_u32(rep, 2)
+                do s_tag_u32(rep, seq)
+                do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
+
+            elif cmd == 4:
+                -- DELETE_PLAYBACK_STREAM
+                let ok_id, sid, q1 = s_read_u32(body, p2, plen)
+                if not ok_id or q1 != plen or sid != stream_id:
+                    do extend(log, "BAD_DELETE\n")
+                    do s_send_error(cfd, seq, 7, pollbuf, clockbuf)
+                    break
+                end
+                do extend(log, "DELETE sid=", sid, "\n")
+                let rep = new_buffer()
+                do s_tag_u32(rep, 2)
+                do s_tag_u32(rep, seq)
+                do s_send_packet(cfd, pa_channel_cmd, rep, pollbuf, clockbuf)
+                break
+
+            else:
+                do extend(log, "UNKNOWN_CMD ", cmd, "\n")
+                do s_send_error(cfd, seq, 2, pollbuf, clockbuf)
+            end
+
+        elif pchan == stream_id:
+            if plen > credit_out:
+                do extend(log, "CREDIT_VIOLATION sent=", plen, " credit=", credit_out, "\n")
+            end
+            credit_out = credit_out - plen
+            write_index = write_index + plen
+            post_flush_written = post_flush_written + plen
+            total_pcm = total_pcm + plen
+            if flush_count == 0:
+                let dst = buffer_length(pcm)
+                do buffer_fill(pcm, plen, 0)
+                do linux.copy(pcm, dst, body, 0, plen)
+            end
+            if mode == "drop-midstream":
+                do extend(log, "DROP_MIDSTREAM bytes=", plen, "\n")
+                break
+            end
+            if credit_out <= 0:
+                req_waves = req_waves + 1
+                if (req_waves % 2) == 0:
+                    do s_send_async_event(cfd, 61, stream_id, pollbuf, clockbuf)
+                end
+                credit_out = credit_out + 4096
+                do s_send_request(cfd, stream_id, 4096, pollbuf, clockbuf)
+            end
+        else:
+            do extend(log, "BAD_CHANNEL ", pchan, "\n")
+            break
+        end
+    end
+
+    do linux.close(cfd)
+    do s_save_bytes(log_path, log)
+    do s_save_bytes(pcm_path, pcm)
+    do process_exit(0)
+end
+
+-- ============================================================================
+-- Deterministic PCM generator & client test cases (run with controlled envp)
+-- ============================================================================
+
+func sleep_ms(ms):
+    let ts = linux.bytes(16)
+    do linux.put64(ts, 0, floor(ms / 1000))
+    do linux.put64(ts, 8, (ms % 1000) * 1000000)
+    do linux.sleep(ts)
+end
+
+func fail_case(msg):
+    do stderr_write(concat("CASE_FAIL: ", msg, "\n"))
+    do process_exit(1)
+end
+
+func make_pattern_pcm(n_bytes):
+    let b = linux.bytes(n_bytes)
+    for i in 0 until n_bytes:
+        do buffer_set(b, i, ((i * 73 + 19) ^ (i >> 3)) & 255)
+    end
+    return freeze(b)
+end
+
+func pump_all(s, pcm, start_off):
+    let total = count(pcm)
+    let off = start_off
+    let clk = linux.bytes(16)
+    let start = linux.clock_ms(clk)
+    let pbuf = linux.bytes(8)
+    while s.open and off < total:
+        let next_off = audio.pump(s, pcm, off)
+        if not s.open: return off end
+        if next_off > off:
+            off = next_off
+        else:
+            if linux.clock_ms(clk) - start > 5000: return off end
+            do linux.poll(s.fd, pbuf, 1, 10)
+        end
+    end
+    return off
+end
+
+func wait_latency_update(s, pcm, off, min_frames):
+    let clk = linux.bytes(16)
+    let start = linux.clock_ms(clk)
+    let pbuf = linux.bytes(8)
+    while s.open and linux.clock_ms(clk) - start < 2000:
+        do audio.pump(s, pcm, off)
+        if s.pending_latency_seq == 0 and audio.played_frames(s) >= min_frames:
+            return true
+        end
+        do linux.poll(s.fd, pbuf, 1, 15)
+    end
+    return false
+end
+
+func case_validation():
+    for bad_rate in [0, -44100, 7999, 192001]:
+        let s = audio.open("app", "media", bad_rate, 2)
+        if s.open or s.fd != -1 or s.why == "": do fail_case(concat("bad rate accepted: ", bad_rate)) end
+        do audio.close(s)
+    end
+    for bad_ch in [-1, 0, 3, 8]:
+        let s = audio.open("app", "media", 44100, bad_ch)
+        if s.open or s.fd != -1 or s.why == "": do fail_case(concat("bad channels accepted: ", bad_ch)) end
+        do audio.close(s)
+    end
+    let sn = audio.open("bad\x00name", "media", 44100, 2)
+    if sn.open or sn.why == "": do fail_case("NUL in app_name accepted") end
+    let bad_clip = sound.silence(4000, 1, 100)
+    let ok_p, why_p = audio.play(bad_clip, "app")
+    if ok_p or why_p == "": do fail_case("play accepted out-of-range rate 4000") end
+    do process_exit(0)
+end
+
+func case_expect_open_fail(needle):
+    let s = audio.open("herbert-test", "clip", 44100, 2)
+    if s.open or s.fd != -1 or s.why == "": do fail_case("expected open failure") end
+    if needle != "" and not has(s.why, needle):
+        do fail_case(concat("unexpected why: ", s.why))
+    end
+    -- Operations on closed stream must return false / unchanged safely.
+    if audio.pump(s, "abcd", 0) != 0: do fail_case("pump advanced on closed stream") end
+    if audio.set_paused(s, true): do fail_case("set_paused true on closed stream") end
+    if audio.flush(s): do fail_case("flush true on closed stream") end
+    if audio.set_volume(s, 50): do fail_case("set_volume true on closed stream") end
+    if s.volume_pct != 50: do fail_case("set_volume did not store clamped pct") end
+    if audio.set_muted(s, true): do fail_case("set_muted true on closed stream") end
+    if audio.drain(s, 100): do fail_case("drain true on closed stream") end
+    if audio.played_frames(s) != 0 or audio.position_ms(s) != 0: do fail_case("non-zero pos on closed stream") end
+    do audio.close(s)
+    do audio.close(s)
+    do process_exit(0)
+end
+
+func case_connect_close():
+    let s = audio.open("herbert-discover", "probe", 44100, 2)
+    if not s.open: do fail_case(concat("open failed: ", s.why)) end
+    do audio.close(s)
+    do audio.close(s)
+    if s.open or s.fd != -1: do fail_case("close did not mark closed") end
+    do process_exit(0)
+end
+
+func case_full_stereo(expected_pcm_path):
+    let s = audio.open("herbert-audio-check", "studio-cue", 44100, 2)
+    if not s.open: do fail_case(concat("open failed: ", s.why)) end
+    if s.rate != 44100 or s.channels != 2 or s.corked or s.muted or s.volume_pct != 100:
+        do fail_case("unexpected initial stream fields")
+    end
+    if s.credit != 4096: do fail_case(concat("expected initial credit 4096 got ", s.credit)) end
+
+    -- 1. First pump sends at most initial credit (4096 bytes) and returns immediately.
+    let pcm = make_pattern_pcm(65536)
+    do files.save(expected_pcm_path, pcm)
+    let off1 = audio.pump(s, pcm, 0)
+    if off1 != 4096: do fail_case(concat("expected first pump 4096 got ", off1)) end
+
+    -- Non-blocking check when credit == 0.
+    let clk = linux.bytes(16)
+    let t0 = linux.clock_ms(clk)
+    let off_nb = audio.pump(s, pcm, off1)
+    let dt_nb = linux.clock_ms(clk) - t0
+    if dt_nb > 50: do fail_case(concat("pump blocked for ", dt_nb, " ms")) end
+
+    -- 2. Pump remaining chunks across async REQUEST (59) pacing.
+    let off_done = pump_all(s, pcm, off_nb)
+    if off_done != 65536 or not s.open:
+        do fail_case(concat("pump_all incomplete: ", off_done, " why=", s.why))
+    end
+
+    -- 3. Wait for periodic async GET_PLAYBACK_LATENCY (> 40 ms after first query) and check accuracy.
+    do sleep_ms(50)
+    if not wait_latency_update(s, pcm, off_done, 8820):
+        do fail_case(concat("latency update missed; frames=", audio.played_frames(s)))
+    end
+    let f1 = audio.played_frames(s)
+    let ms1 = audio.position_ms(s)
+    -- Server reports read_index=44100, sink_usec=50000 -> hw = 35280 B = 8820 frames = 200 ms.
+    if f1 < 8820 or f1 > 11025: do fail_case(concat("unexpected played_frames: ", f1)) end
+    if ms1 < 200 or ms1 > 260: do fail_case(concat("unexpected position_ms: ", ms1)) end
+
+    -- 4. Pause (CORK=true): position freezes across sleep, pump sends 0 bytes.
+    if not audio.set_paused(s, true) or not s.corked: do fail_case("set_paused(true) failed") end
+    let f_paused = audio.played_frames(s)
+    let ms_paused = audio.position_ms(s)
+    do sleep_ms(60)
+    if audio.played_frames(s) != f_paused or audio.position_ms(s) != ms_paused:
+        do fail_case("position drifted while paused")
+    end
+    let dummy_pcm = make_pattern_pcm(4096)
+    if audio.pump(s, dummy_pcm, 0) != 0: do fail_case("pump wrote bytes while paused") end
+
+    -- 5. Resume (CORK=false): interpolation clock restarts cleanly (no jump by 60 ms sleep).
+    if not audio.set_paused(s, false) or s.corked: do fail_case("set_paused(false) failed") end
+    let ms_resumed = audio.position_ms(s)
+    if ms_resumed > ms_paused + 25: do fail_case(concat("position jumped across pause: ", ms_paused, " -> ", ms_resumed)) end
+
+    -- 6. Volume and mute controls (clamping 0..150, muted overrides wire volume to 0).
+    if not audio.set_volume(s, 75) or s.volume_pct != 75: do fail_case("set_volume(75) failed") end
+    if not audio.set_muted(s, true) or not s.muted: do fail_case("set_muted(true) failed") end
+    if not audio.set_volume(s, 200) or s.volume_pct != 150: do fail_case("set_volume(200) clamp failed") end
+    if not audio.set_volume(s, -25) or s.volume_pct != 0: do fail_case("set_volume(-25) clamp failed") end
+    if not audio.set_volume(s, 75) or s.volume_pct != 75: do fail_case("set_volume(75) while muted failed") end
+    if not audio.set_muted(s, false) or s.muted: do fail_case("set_muted(false) failed") end
+
+    -- 7. Flush (FLUSH): resets played_frames & position_ms to 0, then tracks post-flush audio cleanly
+    --    even though the stand-in server maintains PipeWire-style cumulative read_index/write_index.
+    if not audio.flush(s): do fail_case("flush failed") end
+    if audio.played_frames(s) != 0 or audio.position_ms(s) != 0:
+        do fail_case(concat("flush did not reset position: frames=", audio.played_frames(s)))
+    end
+    let pcm2 = make_pattern_pcm(32768)
+    let off2 = pump_all(s, pcm2, 0)
+    if off2 != 32768: do fail_case(concat("post-flush pump_all failed: ", off2)) end
+    do sleep_ms(50)
+    if not wait_latency_update(s, pcm2, off2, 4410):
+        do fail_case(concat("post-flush latency update missed; frames=", audio.played_frames(s)))
+    end
+    let f2 = audio.played_frames(s)
+    let ms2 = audio.position_ms(s)
+    -- Server reports post-flush rel_read=26460, sink_usec=50000 -> hw = 17640 B = 4410 frames = 100 ms.
+    if f2 < 4410 or f2 > 6615: do fail_case(concat("unexpected post-flush frames: ", f2)) end
+    if ms2 < 100 or ms2 > 160: do fail_case(concat("unexpected post-flush ms: ", ms2)) end
+
+    -- 8. Drain & idempotent close.
+    if not audio.drain(s, 5000): do fail_case(concat("drain failed: ", s.why)) end
+    if audio.played_frames(s) != 8192: do fail_case(concat("post-drain frames expected 8192 got ", audio.played_frames(s))) end
+    do audio.close(s)
+    do audio.close(s)
+    if s.open or s.fd != -1: do fail_case("close did not clear open/fd") end
+    do process_exit(0)
+end
+
+func case_play_clip(expected_pcm_path):
+    let clip = sound.sine(48000, 12000, 440, 16000)
+    do files.save(expected_pcm_path, freeze(clip.pcm))
+    let ok, why = audio.play(clip, "herbert-play-test")
+    if not ok or why != "":
+        do fail_case(concat("audio.play failed: ", why))
+    end
+    do process_exit(0)
+end
+
+func case_drop_midstream():
+    let s = audio.open("herbert-drop", "cut", 44100, 2)
+    if not s.open: do fail_case(concat("open failed: ", s.why)) end
+    let pcm = make_pattern_pcm(16384)
+    let off = audio.pump(s, pcm, 0)
+    if off != 4096: do fail_case(concat("expected initial chunk 4096 got ", off)) end
+    -- Server drops immediately after first chunk; give kernel a moment to deliver EOF/EPIPE.
+    do sleep_ms(50)
+    -- Subsequent calls must NOT trigger SIGPIPE and must close cleanly.
+    do audio.pump(s, pcm, off)
+    let v_ok = audio.set_volume(s, 50)
+    let c_ok = audio.set_paused(s, true)
+    let d_ok = audio.drain(s, 200)
+    if s.open or v_ok or c_ok or d_ok:
+        do fail_case("expected failure after server disconnect")
+    end
+    if s.why == "": do fail_case("missing disconnect reason") end
+    do audio.close(s)
+    do process_exit(0)
+end
+
+func case_edge_behaviors():
+    -- Empty app/media names default to "herbert"/"playback", unaligned tail bytes stay unsent,
+    -- and drain timeout returns false without tearing down an otherwise healthy stream.
+    let s = audio.open("", "", 44100, 2)
+    if not s.open: do fail_case(concat("open with default names failed: ", s.why)) end
+    -- 10 bytes on stereo (4 bytes/frame) must only send 8 bytes (2 whole frames).
+    let unaligned = make_pattern_pcm(10)
+    let off = audio.pump(s, unaligned, 0)
+    if off != 8: do fail_case(concat("expected frame-aligned send 8 got ", off)) end
+    -- Calling pump again at offset 8 (2 bytes left < 4) must leave offset at 8.
+    if audio.pump(s, unaligned, 8) != 8: do fail_case("pump sent partial frame") end
+    -- Negative offset must be ignored safely.
+    if audio.pump(s, unaligned, -4) != -4: do fail_case("pump altered negative offset") end
+    -- Drain timeout on stall-drain server returns false, keeps s.open == true, then close succeeds.
+    if audio.drain(s, 60): do fail_case("expected drain timeout to return false") end
+    if not s.open or s.why == "": do fail_case("drain timeout closed stream or left empty why") end
+    do audio.close(s)
+    if s.open or s.fd != -1: do fail_case("close failed after drain timeout") end
+    do process_exit(0)
+end
+
+func case_play_empty():
+    let empty = sound.silence(44100, 2, 0)
+    let ok, why = audio.play(empty, "herbert-empty")
+    if not ok or why != "": do fail_case(concat("empty clip play failed: ", why)) end
+    do process_exit(0)
+end
+
+-- ============================================================================
+-- Orchestrator (spawns self as server + isolated client cases with custom envp)
+-- ============================================================================
+
+record Runner:
+    exe: string
+    work: string
+    passed: int
+    failed: int
+end
+
+func make_cstr_table(items):
+    let bufs = new_array(buffer)
+    for item in items: do add(bufs, linux.cstring(item)) end
+    let tbl = linux.bytes(count(items) * 8 + 8)
+    for i, b in bufs: do linux.put64(tbl, i * 8, buffer_address(b)) end
+    return (tbl, bufs)
+end
+
+func spawn_proc(exe, args_list, env_list, err_path):
+    let argv = make_cstr_table(args_list)
+    let envp = make_cstr_table(env_list)
+    let exe_c = linux.cstring(exe)
+    let err_c = linux.cstring(err_path)
+    let null_c = linux.cstring("/dev/null")
+    let core = linux.bytes(16)
+    do linux.put64(core, 0, 1)
+    do linux.put64(core, 8, 1)
+    let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux.is_error(pid): return -1 end
+    if pid == 0:
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+        if linux_syscall6(110, 0, 0, 0, 0, 0, 0) != me: do process_exit(127) end
+        do linux_syscall6(160, 4, buffer_address(core), 0, 0, 0, 0)
+        let fi = linux.open(null_c, 0, 0)
+        if not linux.is_error(fi):
+            do linux_syscall6(33, fi, 0, 0, 0, 0, 0)
+            do linux.close(fi)
+        end
+        if err_path != "":
+            let fe = linux.open(err_c, 577, 384)
+            if not linux.is_error(fe):
+                do linux_syscall6(33, fe, 2, 0, 0, 0, 0)
+                do linux.close(fe)
+            end
+        end
+        do linux_syscall6(59, buffer_address(exe_c), buffer_address(argv.0), buffer_address(envp.0), 0, 0, 0)
+        do process_exit(127)
+    end
+    return pid
+end
+
+func wait_pid(pid):
+    let st = linux.bytes(8)
+    let w = linux_syscall6(61, pid, buffer_address(st), 0, 0, 0, 0)
+    while w == -4:
+        w = linux_syscall6(61, pid, buffer_address(st), 0, 0, 0, 0)
+    end
+    if linux.is_error(w): return (2, 0) end
+    let raw = linux.u32(st, 0)
+    if (raw & 127) != 0: return (1, (raw & 127)) end
+    return (0, ((raw >> 8) & 255))
+end
+
+func wait_ready(ready_path):
+    let clk = linux.bytes(16)
+    let start = linux.clock_ms(clk)
+    while linux.clock_ms(clk) - start < 5000:
+        if files.kind(ready_path) == "file": return true end
+        do sleep_ms(5)
+    end
+    return false
+end
+
+func tally(r, name, ok, detail):
+    if ok:
+        r.passed = r.passed + 1
+        do print("PASS  ", name)
+    else:
+        r.failed = r.failed + 1
+        do print("FAIL  ", name, ": ", detail)
+    end
+end
+
+func make_cookie(path, seed):
+    let b = linux.bytes(256)
+    for i in 0 until 256:
+        do buffer_set(b, i, ((i * 37 + seed * 13 + 7) & 255))
+    end
+    do files.save(path, freeze(b))
+end
+
+func run_case(r, label, case_args, env_list):
+    let err_path = concat(r.work, "/case.err")
+    let args = [r.exe]
+    for a in case_args: do add(args, a) end
+    let pid = spawn_proc(r.exe, args, env_list, err_path)
+    if pid < 0:
+        do tally(r, label, false, "fork failed")
+        return false
+    end
+    let res = wait_pid(pid)
+    let err = ""
+    if files.kind(err_path) == "file": err = files.read(err_path) end
+    let ok = res == (0, 0)
+    let detail = concat("exit=", res, " err=", linux.one_line(err))
+    do tally(r, label, ok, detail)
+    return ok
+end
+
+func start_server(r, tag, mode, sock_path, cookie_path):
+    let log_path = concat(r.work, "/", tag, ".log")
+    let pcm_path = concat(r.work, "/", tag, ".pcm")
+    let err_path = concat(r.work, "/", tag, ".srv.err")
+    let args = [r.exe, "--server", mode, sock_path, cookie_path, log_path, pcm_path]
+    let pid = spawn_proc(r.exe, args, new_array(string), err_path)
+    if pid < 0 or not wait_ready(concat(sock_path, ".ready")):
+        return (-1, log_path, pcm_path)
+    end
+    return (pid, log_path, pcm_path)
+end
+
+func resolve_self():
+    let b = linux.bytes(4096)
+    let n = linux_syscall6(89, buffer_address(linux.cstring("/proc/self/exe")), buffer_address(b), 4096, 0, 0, 0)
+    if n <= 0 or n >= 4096: do linux.fail("cannot resolve /proc/self/exe") end
+    do shorten(b, n)
+    return freeze(b)
+end
+
+func run_suite(under):
+    let err, work, leaf, dir_fd = folder.own(under, "herbert-audio-")
+    if err != 0: do files.fail("make a work folder in", under, err) end
+    let r = Runner(resolve_self(), work, 0, 0)
+
+    -- 1. Argument validation refusals.
+    do run_case(r, "validation rejects bad rate, bad channels, and NUL stream names",
+        ["--case", "validation"], new_array(string))
+
+    -- 2. Socket discovery refusals (non-UNIX TCP, bare host, empty unix:, missing socket).
+    do run_case(r, "refuses non-UNIX tcp: PULSE_SERVER cleanly",
+        ["--case", "open-fail", "unix:"], ["PULSE_SERVER=tcp:127.0.0.1:4713"])
+    do run_case(r, "refuses bare hostname PULSE_SERVER cleanly",
+        ["--case", "open-fail", "unix:"], ["PULSE_SERVER=127.0.0.1"])
+    do run_case(r, "refuses empty unix: PULSE_SERVER cleanly",
+        ["--case", "open-fail", "empty"], ["PULSE_SERVER=unix:"])
+    do run_case(r, "refuses missing AF_UNIX socket cleanly without crashing",
+        ["--case", "open-fail", "cannot connect"], [concat("PULSE_SERVER=unix:", work, "/missing.sock")])
+
+    -- 3. Full stereo PulseAudio v35 lifecycle + byte-for-byte PCM integrity.
+    let ck1 = concat(work, "/cookie1")
+    do make_cookie(ck1, 1)
+    let sock1 = concat(work, "/pa1.sock")
+    let srv1 = start_server(r, "full", "normal", sock1, ck1)
+    let exp_pcm1 = concat(work, "/expected1.pcm")
+    let ok1 = srv1.0 > 0 and run_case(r, "full stereo lifecycle: AUTH, SET_CLIENT_NAME, CREATE, REQUEST pacing, CORK, VOLUME/MUTE, FLUSH, LATENCY, DRAIN, CLOSE",
+        ["--case", "full-stereo", exp_pcm1],
+        [concat("PULSE_SERVER=unix:", sock1), concat("PULSE_COOKIE=", ck1)])
+    let sres1 = (2, 0)
+    if srv1.0 > 0: sres1 = wait_pid(srv1.0) end
+    let log1 = ""
+    if files.kind(srv1.1) == "file": log1 = files.read(srv1.1) end
+    let got_pcm1 = ""
+    if files.kind(srv1.2) == "file": got_pcm1 = files.read(srv1.2) end
+    let want_pcm1 = ""
+    if files.kind(exp_pcm1) == "file": want_pcm1 = files.read(exp_pcm1) end
+
+    do tally(r, "server audited exact v35 AUTH cookie, SET_CLIENT_NAME, and CREATE_PLAYBACK_STREAM attrs",
+        sres1 == (0, 0)
+        and has(log1, "AUTH ok=1 ver=35 cklen=256\n")
+        and has(log1, "SET_CLIENT_NAME app=herbert-audio-check\n")
+        and has(log1, "CREATE fmt=3 ch=2 rate=44100 cm=1,2 max=70560 cork=0 tlen=17640 prebuf=0 minreq=4408 app=herbert-audio-check media=studio-cue\n")
+        and not has(log1, "BAD_") and not has(log1, "CREDIT_VIOLATION"),
+        linux.one_line(log1))
+
+    do tally(r, "server audited CORK, SET_SINK_INPUT_VOLUME (75%, mute, unmute), FLUSH, LATENCY, DRAIN, and DELETE",
+        has(log1, "CORK sid=5 paused=1\n")
+        and has(log1, "CORK sid=5 paused=0\n")
+        and has(log1, "VOLUME si=42 ch=2 v0=49152 v1=49152\n")
+        and has(log1, "VOLUME si=42 ch=2 v0=0 v1=0\n")
+        and has(log1, "FLUSH sid=5 base=44100\n")
+        and has(log1, "LATENCY sid=5 wi=65536 ri=44100 su=50000\n")
+        and has(log1, "LATENCY sid=5 wi=76868 ri=70560 su=50000\n")
+        and has(log1, "DRAIN sid=5 total_pcm=98304\n")
+        and has(log1, "DELETE sid=5\n"),
+        linux.one_line(log1))
+
+    do tally(r, "byte-for-byte PCM integrity across 16 credit-paced chunks (65536 bytes)",
+        ok1 and count(want_pcm1) == 65536 and got_pcm1 == want_pcm1,
+        concat("want=", count(want_pcm1), " got=", count(got_pcm1)))
+
+    -- 4. End-to-end audio.play(clip, app_name) on mono 48 kHz sound.Clip.
+    let ck2 = concat(work, "/cookie2")
+    do make_cookie(ck2, 2)
+    let sock2 = concat(work, "/pa2.sock")
+    let srv2 = start_server(r, "play", "mono-play", sock2, ck2)
+    let exp_pcm2 = concat(work, "/expected2.pcm")
+    let ok2 = srv2.0 > 0 and run_case(r, "audio.play(clip, app_name) end-to-end on 48 kHz mono sound.Clip",
+        ["--case", "play-clip", exp_pcm2],
+        [concat("PULSE_SERVER=", sock2), concat("PULSE_COOKIE=", ck2)])
+    let sres2 = (2, 0)
+    if srv2.0 > 0: sres2 = wait_pid(srv2.0) end
+    let log2 = ""
+    if files.kind(srv2.1) == "file": log2 = files.read(srv2.1) end
+    let got_pcm2 = ""
+    if files.kind(srv2.2) == "file": got_pcm2 = files.read(srv2.2) end
+    let want_pcm2 = ""
+    if files.kind(exp_pcm2) == "file": want_pcm2 = files.read(exp_pcm2) end
+    do tally(r, "audio.play byte-for-byte PCM integrity (24000 bytes mono 48 kHz, stream_id=0) and plain-path PULSE_SERVER",
+        ok2 and sres2 == (0, 0)
+        and has(log2, "CREATE fmt=3 ch=1 rate=48000 cm=0 max=38400 cork=0 tlen=9600 prebuf=0 minreq=2400 app=herbert-play-test media=clip\n")
+        and has(log2, "DRAIN sid=0 total_pcm=24000\n")
+        and has(log2, "DELETE sid=0\n")
+        and count(want_pcm2) == 24000 and got_pcm2 == want_pcm2,
+        concat("want=", count(want_pcm2), " got=", count(got_pcm2), " log=", linux.one_line(log2)))
+
+    -- 5. XDG_RUNTIME_DIR/pulse/native + HOME/.config/pulse/cookie discovery.
+    let xdg = concat(work, "/xdg")
+    let home1 = concat(work, "/home1")
+    do files.make_folder(concat(xdg, "/pulse"))
+    do files.make_folder(concat(home1, "/.config/pulse"))
+    let ck3 = concat(home1, "/.config/pulse/cookie")
+    do make_cookie(ck3, 3)
+    let sock3 = concat(xdg, "/pulse/native")
+    let srv3 = start_server(r, "xdg", "normal", sock3, ck3)
+    let ok3 = srv3.0 > 0 and run_case(r, "discovers $XDG_RUNTIME_DIR/pulse/native and $HOME/.config/pulse/cookie",
+        ["--case", "connect-close"],
+        [concat("XDG_RUNTIME_DIR=", xdg), concat("HOME=", home1)])
+    if srv3.0 > 0: do wait_pid(srv3.0) end
+    let log3 = ""
+    if files.kind(srv3.1) == "file": log3 = files.read(srv3.1) end
+    do tally(r, "XDG/HOME cookie authenticated byte-for-byte",
+        ok3 and has(log3, "AUTH ok=1 ver=35 cklen=256\n"), linux.one_line(log3))
+
+    -- 6. HOME/.pulse-cookie fallback & 256 zero-byte cookie fallback.
+    let home2 = concat(work, "/home2")
+    do files.make_folder(home2)
+    let ck4 = concat(home2, "/.pulse-cookie")
+    do make_cookie(ck4, 4)
+    let sock4 = concat(work, "/pa4.sock")
+    let srv4 = start_server(r, "legacyck", "normal", sock4, ck4)
+    let ok4 = srv4.0 > 0 and run_case(r, "discovers fallback $HOME/.pulse-cookie",
+        ["--case", "connect-close"],
+        [concat("PULSE_SERVER=unix:", sock4), concat("HOME=", home2)])
+    if srv4.0 > 0: do wait_pid(srv4.0) end
+    let log4 = ""
+    if files.kind(srv4.1) == "file": log4 = files.read(srv4.1) end
+    do tally(r, "fallback $HOME/.pulse-cookie authenticated byte-for-byte",
+        ok4 and has(log4, "AUTH ok=1 ver=35 cklen=256\n"), linux.one_line(log4))
+
+    let ck5 = concat(work, "/zero_cookie")
+    do files.save(ck5, freeze(linux.bytes(256)))
+    let sock5 = concat(work, "/pa5.sock")
+    let srv5 = start_server(r, "zerock", "normal", sock5, ck5)
+    let ok5 = srv5.0 > 0 and run_case(r, "falls back to 256 zero cookie bytes when no cookie file exists",
+        ["--case", "connect-close"],
+        [concat("PULSE_SERVER=unix:", sock5), concat("HOME=", work, "/empty_home")])
+    if srv5.0 > 0: do wait_pid(srv5.0) end
+    let log5 = ""
+    if files.kind(srv5.1) == "file": log5 = files.read(srv5.1) end
+    do tally(r, "256 zero-byte cookie accepted by stand-in server",
+        ok5 and has(log5, "AUTH ok=1 ver=35 cklen=256\n"), linux.one_line(log5))
+
+    -- 7. Server error replies (AUTH error and CREATE_PLAYBACK_STREAM error).
+    let sock6 = concat(work, "/pa6.sock")
+    let srv6 = start_server(r, "rejauth", "reject-auth", sock6, ck1)
+    let ok6 = srv6.0 > 0 and run_case(r, "graceful refusal on server AUTH ERROR (PA_ERR_ACCESS)",
+        ["--case", "open-fail", "access denied"],
+        [concat("PULSE_SERVER=unix:", sock6), concat("PULSE_COOKIE=", ck1)])
+    if srv6.0 > 0: do wait_pid(srv6.0) end
+
+    let sock7 = concat(work, "/pa7.sock")
+    let srv7 = start_server(r, "rejcreate", "reject-create", sock7, ck1)
+    let ok7 = srv7.0 > 0 and run_case(r, "graceful refusal on server CREATE_PLAYBACK_STREAM ERROR (PA_ERR_BADSTATE)",
+        ["--case", "open-fail", "bad state"],
+        [concat("PULSE_SERVER=unix:", sock7), concat("PULSE_COOKIE=", ck1)])
+    if srv7.0 > 0: do wait_pid(srv7.0) end
+
+    -- 8. Abrupt server disconnect mid-stream (must NOT die on SIGPIPE).
+    let sock8 = concat(work, "/pa8.sock")
+    let srv8 = start_server(r, "drop", "drop-midstream", sock8, ck1)
+    let ok8 = srv8.0 > 0 and run_case(r, "abrupt server disconnect mid-stream handled cleanly with zero SIGPIPE crash",
+        ["--case", "drop-midstream"],
+        [concat("PULSE_SERVER=unix:", sock8), concat("PULSE_COOKIE=", ck1)])
+    if srv8.0 > 0: do wait_pid(srv8.0) end
+
+    -- 9. Default app/media names, frame-alignment guard on unaligned PCM, and drain timeout keeping stream open.
+    let sock9 = concat(work, "/pa9.sock")
+    let srv9 = start_server(r, "edge", "stall-drain", sock9, ck1)
+    let ok9 = srv9.0 > 0 and run_case(r, "default names, frame-aligned PCM slicing, and non-fatal drain timeout",
+        ["--case", "edge-behaviors"],
+        [concat("PULSE_SERVER=unix:", sock9), concat("PULSE_COOKIE=", ck1)])
+    if srv9.0 > 0: do wait_pid(srv9.0) end
+    let log9 = ""
+    if files.kind(srv9.1) == "file": log9 = files.read(srv9.1) end
+    do tally(r, "server audited default names, 8-byte frame-aligned PCM, and clean DELETE after drain timeout",
+        ok9
+        and has(log9, "SET_CLIENT_NAME app=herbert\n")
+        and has(log9, "app=herbert media=playback\n")
+        and has(log9, "DRAIN sid=5 total_pcm=8\n")
+        and has(log9, "DELETE sid=5\n"),
+        linux.one_line(log9))
+
+    -- 10. Empty (0-frame) sound.Clip playback via audio.play.
+    let sock10 = concat(work, "/pa10.sock")
+    let srv10 = start_server(r, "empty", "normal", sock10, ck1)
+    let ok10 = srv10.0 > 0 and run_case(r, "audio.play succeeds cleanly on an empty 0-frame sound.Clip",
+        ["--case", "play-empty"],
+        [concat("PULSE_SERVER=unix:", sock10), concat("PULSE_COOKIE=", ck1)])
+    if srv10.0 > 0: do wait_pid(srv10.0) end
+
+    if r.failed == 0:
+        do folder.delete(dir_fd, linux.cstring(leaf))
+        do linux.close(dir_fd)
+        do print("audio checks: ", r.passed, " passed, 0 failed")
+        do process_exit(0)
+    end
+    do linux.close(dir_fd)
+    do stderr_write(concat("audio checks: ", r.passed, " passed, ", r.failed, " failed (evidence in ", work, ")\n"))
+    do process_exit(1)
+end
+
+func main():
+    let args = linux.arguments()
+    let argc = linux.argument_count(args)
+    if argc >= 2 and linux.argument(args, 1) == "--server":
+        if argc != 7: do process_exit(2) end
+        do run_server(
+            linux.argument(args, 2),
+            linux.argument(args, 3),
+            linux.argument(args, 4),
+            linux.argument(args, 5),
+            linux.argument(args, 6)
+        )
+        return
+    end
+    if argc >= 3 and linux.argument(args, 1) == "--case":
+        let name = linux.argument(args, 2)
+        if name == "validation": do case_validation()
+        elif name == "open-fail":
+            let needle = ""
+            if argc >= 4: needle = linux.argument(args, 3) end
+            do case_expect_open_fail(needle)
+        elif name == "connect-close": do case_connect_close()
+        elif name == "full-stereo": do case_full_stereo(linux.argument(args, 3))
+        elif name == "play-clip": do case_play_clip(linux.argument(args, 3))
+        elif name == "drop-midstream": do case_drop_midstream()
+        elif name == "edge-behaviors": do case_edge_behaviors()
+        elif name == "play-empty": do case_play_empty()
+        else: do process_exit(2) end
+        return
+    end
+    let under = ""
+    if argc >= 2: under = linux.argument(args, 1) end
+    if under == "":
+        under = linux.env(linux.environment(), "TMPDIR")
+    end
+    if under == "": under = "/tmp" end
+    do run_suite(under)
+end
