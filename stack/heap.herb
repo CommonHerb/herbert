@@ -6,43 +6,324 @@
 --
 -- mem is all of memory as an array of ints: the entry code makes a header that says so,
 -- so get(mem, a / 8) is the word at address a. s is the place in it of the first word of
--- the reservation. No function here takes heap itself.
+-- the state block (xmm15 >> 3). No function here takes heap itself.
 --
--- The heap is 3.5 GiB in granules of 16 bytes, counted from its start. The reservation, by
--- the words from s on:
---          0  the state, below
---    524,288  marks: a bit for each granule in which something can still be reached
---  4,194,304  seen: one for each in which a header starts that has been marked
---  8,388,608  pins: one for each that is never handed out again (heap_pin)
--- 12,582,912  the heap
+-- The heap is counted in granules of 16 bytes from state[60] (heap_base) up to
+-- state[6] (cap_granules), growing dynamically on Linux up to state[7] (max_granules,
+-- 3.5 GiB by default or HERBERT_HEAP_BYTES), or running in a fixed physical arena
+-- (state[65] == 1, zero syscalls) on bare metal.
 --
--- The state: 0 to 2 are mem's header. 3 is where the next small block goes and 4 where the
--- room for them ends, two addresses that the program holds in r14 and r15. 5 is the top,
--- above which nothing was ever handed out; 8 the top as it was at the last collection: the
--- holes are below it. 9 is how many granules were handed out since, 10 how many may be before
--- the next. 11 is the address of the table, 12 the first header still to be looked through, 13
--- how many collections in a row were for want of room and did not pay (heap_need). 14 and 15 are
--- the long stretch that was marked last, its first granule and the one behind its last
--- (heap_reach_bytes). 16 to 31 hold a 16-entry cache of pinned buffer addresses
--- (nc_emit_pinned_address). From 32 on stands where the search for a hole goes on: for blocks of one
--- granule, of two or three, of four to seven and so on, so that a large block does not lose the
--- small holes it passes.
---
--- The rows (heap_fill): the marks are row 0, and the state has four more, from 65,536, 8,192,
--- 1,024 and 128 on. A bit of one stands for a word of the row before, and is set only when all
--- of that word is.
+-- The state words from s on:
+--   0..2   mem's header (len = 0x1fff_ffff_ffff_ffff, cap = 0, ptr = 0)
+--   3      bump_cur (r14)
+--   4      bump_end (r15)
+--   5      top: granules above which nothing was ever handed out
+--   6      cap_granules: currently mapped/usable capacity in 16-byte granules
+--   7      max_granules: hard limit in 16-byte granules
+--   8      last_top: top at the last collection (holes lie below it)
+--   9      handed: granules handed out since last collection
+--  10      pace: granules that may be handed out before the next collection
+--  11      table_addr: address of the collector root/line table
+--  12      worklist: 1-based word offset from heap_base of first queued header, or 0
+--  13      few: consecutive collections for want of room that did not pay
+--  14..15  last_from, last_to: last long stretch marked in heap_reach_bytes
+--  16..31  16-entry direct-mapped cache of pinned buffer addresses
+--  32..59  28 hole-search cursors by size class
+--  60      heap_base: byte address of granule 0
+--  61      marks_base: byte address of marks bitmap (row 0)
+--  62      seen_base: byte address of seen bitmap
+--  63      pins_base: byte address of pins bitmap
+--  64      rows_base: byte address of hierarchy rows 1..4
+--  65      flags: 0 = Linux dynamically growable, 1 = fixed physical / zero syscalls
+--  66      meta_mmap_addr: dynamic marks+seen+pins mmap address, or 0 for inline initial
+--  67      meta_mmap_bytes: byte size of meta_mmap_addr
+--  68      gc_count: total collections run
+--  69      live_granules: live granules at last collection
+--  70      envp_ptr: Linux startup envp pointer (cleared after first check), or 0
+--  71      image_base: 0 on Linux ELF, runtime PE load base on UEFI
+--  72..87  up to 4 saved prior arenas across heap_use_physical:
+--          (old_heap_base, old_top_g, old_seen_base, old_head) per 4-word slot
 --
 -- The table (nc_heap_table) says what the program's names and unfinished work refer to at
 -- each place where a collection can begin. Word 0 is how many places; then a word for each,
--- in order: the address a call there comes back to, times 2^32, plus its first root. Then the
--- line of each, two to a word, for heap_line. A root is two words: how many words below the
--- frame it stands, times 2^32, plus its kind; and the next root, or 0. Kind 1 is a text, 2 a
--- buffer; any other is the place in the table where an array's items are described: the words
--- of one, plus 2^32 for each that refers to the heap, and then for each of these its place in
--- the item, times 2^32, plus its kind.
+-- in order: the address (or RVA on UEFI) a call there comes back to, times 2^32, plus its
+-- first root. Then the line of each, two to a word, for heap_line. A root is two words: how
+-- many words below the frame it stands, times 2^32, plus its kind; and the next root, or 0.
+-- Kind 1 is a text, 2 a buffer; any other is the place in the table where an array's items
+-- are described: the words of one, plus 2^32 for each that refers to the heap, and then for
+-- each of these its place in the item, times 2^32, plus its kind.
 --
 -- A word that refers to nothing is 0: the place in a map that a key was taken out of holds
 -- such a key and such a value (core_blank), and they are passed over.
+
+-- Byte at arbitrary address a, read from the enclosing aligned 64-bit word.
+func heap_byte(mem, a):
+    return (get(mem, a >> 3) >> ((a & 7) * 8)) & 255
+end
+
+-- Number of 64-bit words in hierarchy row r (1..4) for a max_g-granule arena.
+func heap_row_words(max_g, row):
+    let r1 = (max_g + 4095) >> 12
+    if row == 1: return r1 end
+    let r2 = (r1 + 63) >> 6
+    if row == 2: return r2 end
+    let r3 = (r2 + 63) >> 6
+    if row == 3: return r3 end
+    return 1
+end
+
+-- Word index in mem where hierarchy row r (0..4) begins.
+func heap_row_base(mem, s, row):
+    if row == 0: return get(mem, s + 61) >> 3 end
+    let base = get(mem, s + 64) >> 3
+    if row == 1: return base end
+    let max_g = get(mem, s + 7)
+    let r1 = (max_g + 4095) >> 12
+    if row == 2: return base + r1 end
+    let r2 = (r1 + 63) >> 6
+    if row == 3: return base + r1 + r2 end
+    let r3 = (r2 + 63) >> 6
+    return base + r1 + r2 + r3
+end
+
+-- Reads optional HERBERT_HEAP_BYTES from the Linux startup envp once (zero syscalls when
+-- unset, or munmap tail when below the 32 MiB initial reservation).
+func heap_check_env(mem, s):
+    let envp = get(mem, s + 70)
+    do set(mem, s + 70, 0)
+    if envp == 0 or get(mem, s + 65) != 0: return end
+    let key = "HERBERT_HEAP_BYTES="
+    let i = 0
+    while true:
+        let p = get(mem, (envp >> 3) + i)
+        if p == 0: return end
+        let matched = true
+        for k in 0 until 19:
+            if heap_byte(mem, p + k) != get(key, k):
+                matched = false
+                break
+            end
+        end
+        if matched:
+            let at = p + 19
+            let c = heap_byte(mem, at)
+            if c < '0' or c > '9': return end
+            let val = 0
+            while c >= '0' and c <= '9':
+                if val < 3758096384:
+                    val = val * 10 + (c - '0')
+                    if val > 3758096384: val = 3758096384 end
+                end
+                at = at + 1
+                c = heap_byte(mem, at)
+            end
+            if c == 'K' or c == 'k':
+                if val > 4194304: val = 3758096384 else: val = val * 1024 end
+                at = at + 1
+                c = heap_byte(mem, at)
+            elif c == 'M' or c == 'm':
+                if val > 4096: val = 3758096384 else: val = val * 1048576 end
+                at = at + 1
+                c = heap_byte(mem, at)
+            elif c == 'G' or c == 'g':
+                if val > 4: val = 3758096384 else: val = val * 1073741824 end
+                at = at + 1
+                c = heap_byte(mem, at)
+            end
+            if c != 0: return end
+            if val < 1048576: val = 1048576 end
+            if val > 3758096384: val = 3758096384 end
+            val = (val + 4095) & -4096
+            if val > 3758096384: val = 3758096384 end
+            let max_g = val >> 4
+            do set(mem, s + 7, max_g)
+            let cap_g = get(mem, s + 6)
+            if max_g < cap_g:
+                do heap_os_unmap(get(mem, s + 60) + max_g * 16, (cap_g - max_g) * 16)
+                do set(mem, s + 6, max_g)
+            end
+            return
+        end
+        i = i + 1
+    end
+end
+
+-- Grows the Linux heap reservation in place (so no pointers ever move) to hold at least
+-- need_g granules, reallocating dynamic bitmaps and unmapping previous ones.
+func heap_grow(mem, s, need_g):
+    if get(mem, s + 65) != 0: return false end
+    let cap_g = get(mem, s + 6)
+    let max_g = get(mem, s + 7)
+    if need_g > max_g or cap_g >= max_g: return false end
+    let new_cap = cap_g * 2
+    if new_cap < need_g: new_cap = need_g end
+    new_cap = (new_cap + 262143) & -262144
+    if new_cap > max_g: new_cap = max_g end
+    if new_cap <= cap_g: return false end
+    let heap_base = get(mem, s + 60)
+    let add_addr = heap_base + cap_g * 16
+    let add_bytes = (new_cap - cap_g) * 16
+    let got = heap_os_map(add_addr, add_bytes, 1048610)
+    if got != add_addr:
+        if got > 0: do heap_os_unmap(got, add_bytes) end
+        return false
+    end
+    let bm_words = (new_cap + 63) >> 6
+    let bm_bytes = (bm_words * 8 + 4095) & -4096
+    let total_bm = bm_bytes * 3
+    let new_bm = heap_os_map(0, total_bm, 34)
+    if new_bm <= 0:
+        do heap_os_unmap(add_addr, add_bytes)
+        return false
+    end
+    let old_marks_w = get(mem, s + 61) >> 3
+    let old_pins_w = get(mem, s + 63) >> 3
+    let new_marks_w = new_bm >> 3
+    let new_pins_w = (new_bm + bm_bytes * 2) >> 3
+    let copy_w = (get(mem, s + 5) + 63) >> 6
+    for i in 0 until copy_w:
+        do set(mem, new_marks_w + i, get(mem, old_marks_w + i))
+        do set(mem, new_pins_w + i, get(mem, old_pins_w + i))
+    end
+    let prev_bm = get(mem, s + 66)
+    if prev_bm != 0:
+        do heap_os_unmap(prev_bm, get(mem, s + 67))
+    end
+    do set(mem, s + 61, new_bm)
+    do set(mem, s + 62, new_bm + bm_bytes)
+    do set(mem, s + 63, new_bm + bm_bytes * 2)
+    do set(mem, s + 66, new_bm)
+    do set(mem, s + 67, total_bm)
+    do set(mem, s + 6, new_cap)
+    return true
+end
+
+-- Initializes a fixed, zero-syscall physical memory arena inside [s*8, s*8 + byte_count).
+-- Caller aligns the base up to 16 bytes and writes mem's 3-word header at s+0..s+2 first.
+-- Returns usable heap bytes (> 0), or 0 if byte_count is too small.
+func heap_init_physical(mem, s, byte_count, table_addr, image_base):
+    if byte_count < 65536: return 0 end
+    let total = byte_count & -16
+    let avail = total - 1024
+    let g = floor(avail / 1052) * 64
+    if g > 234881024: g = 234881024 end
+    let rows_bytes = 0
+    let bm_bytes = 0
+    let meta = 0
+    while g >= 64:
+        let r1 = (g + 4095) >> 12
+        let r2 = (r1 + 63) >> 6
+        let r3 = (r2 + 63) >> 6
+        rows_bytes = ((r1 + r2 + r3 + 1) * 8 + 15) & -16
+        bm_bytes = (((g + 63) >> 6) * 8 + 15) & -16
+        meta = rows_bytes + bm_bytes * 3
+        if meta + g * 16 <= avail: break end
+        g = g - 64
+    end
+    if g < 64: return 0 end
+    let zero_words = (1024 + meta) >> 3
+    for i in 3 until zero_words:
+        do set(mem, s + i, 0)
+    end
+    let base = s * 8
+    do set(mem, s + 6, g)
+    do set(mem, s + 7, g)
+    do set(mem, s + 11, table_addr)
+    do set(mem, s + 60, base + 1024 + meta)
+    do set(mem, s + 61, base + 1024 + rows_bytes)
+    do set(mem, s + 62, base + 1024 + rows_bytes + bm_bytes)
+    do set(mem, s + 63, base + 1024 + rows_bytes + bm_bytes * 2)
+    do set(mem, s + 64, base + 1024)
+    do set(mem, s + 65, 1)
+    do set(mem, s + 71, image_base)
+    return g * 16
+end
+
+func heap_overlap(a0, a1, b0, b1):
+    return a0 < b1 and b0 < a1
+end
+
+-- Switches from active arena prev_s to a fixed physical arena at s*8 of byte_count bytes.
+-- Saves up to 4 prior arenas whose seen bitmaps do not overlap [s*8, s*8 + total) in
+-- state[72..87] so pre-switch containers that later reference objects or grown backings in
+-- the new arena keep them alive across collections.
+func heap_switch_physical(mem, s, byte_count, prev_s, old_r14):
+    if byte_count < 65536: return 0 end
+    let total = byte_count & -16
+    let new_start = s * 8
+    let new_end = new_start + total
+    if new_end <= new_start: return 0 end
+    do heap_after_input(mem, prev_s, old_r14)
+    let table_addr = get(mem, prev_s + 11)
+    let image_base = get(mem, prev_s + 71)
+    let b0 = get(mem, prev_s + 60)
+    let t0 = get(mem, prev_s + 5)
+    let s0 = get(mem, prev_s + 62)
+    let b1 = get(mem, prev_s + 72)
+    let t1 = get(mem, prev_s + 73)
+    let s1 = get(mem, prev_s + 74)
+    let b2 = get(mem, prev_s + 76)
+    let t2 = get(mem, prev_s + 77)
+    let s2 = get(mem, prev_s + 78)
+    let b3 = get(mem, prev_s + 80)
+    let t3 = get(mem, prev_s + 81)
+    let s3 = get(mem, prev_s + 82)
+    let b4 = get(mem, prev_s + 84)
+    let t4 = get(mem, prev_s + 85)
+    let s4 = get(mem, prev_s + 86)
+    let usable = heap_init_physical(mem, s, byte_count, table_addr, image_base)
+    if usable <= 0: return 0 end
+    let dst = s + 72
+    if b0 != 0 and t0 > 0 and s0 != 0 and not heap_overlap(s0, s0 + ((t0 + 63) >> 6) * 8, new_start, new_end):
+        do set(mem, dst, b0)
+        do set(mem, dst + 1, t0)
+        do set(mem, dst + 2, s0)
+        do set(mem, dst + 3, 0)
+        dst = dst + 4
+    end
+    if dst < s + 88 and b1 != 0 and t1 > 0 and s1 != 0 and not heap_overlap(s1, s1 + ((t1 + 63) >> 6) * 8, new_start, new_end):
+        do set(mem, dst, b1)
+        do set(mem, dst + 1, t1)
+        do set(mem, dst + 2, s1)
+        do set(mem, dst + 3, 0)
+        dst = dst + 4
+    end
+    if dst < s + 88 and b2 != 0 and t2 > 0 and s2 != 0 and not heap_overlap(s2, s2 + ((t2 + 63) >> 6) * 8, new_start, new_end):
+        do set(mem, dst, b2)
+        do set(mem, dst + 1, t2)
+        do set(mem, dst + 2, s2)
+        do set(mem, dst + 3, 0)
+        dst = dst + 4
+    end
+    if dst < s + 88 and b3 != 0 and t3 > 0 and s3 != 0 and not heap_overlap(s3, s3 + ((t3 + 63) >> 6) * 8, new_start, new_end):
+        do set(mem, dst, b3)
+        do set(mem, dst + 1, t3)
+        do set(mem, dst + 2, s3)
+        do set(mem, dst + 3, 0)
+        dst = dst + 4
+    end
+    if dst < s + 88 and b4 != 0 and t4 > 0 and s4 != 0 and not heap_overlap(s4, s4 + ((t4 + 63) >> 6) * 8, new_start, new_end):
+        do set(mem, dst, b4)
+        do set(mem, dst + 1, t4)
+        do set(mem, dst + 2, s4)
+        do set(mem, dst + 3, 0)
+    end
+    return usable
+end
+
+-- Returns collector telemetry for heap_stat(which).
+func heap_stat_get(mem, s, which):
+    if get(mem, s + 70) != 0 and get(mem, s + 65) == 0:
+        do heap_check_env(mem, s)
+    end
+    if which == 0: return get(mem, s + 6) * 16 end
+    if which == 1: return get(mem, s + 5) * 16 end
+    if which == 2: return get(mem, s + 69) * 16 end
+    if which == 3: return get(mem, s + 68) end
+    if which == 4: return get(mem, s + 60) end
+    if which == 5: return get(mem, s + 7) * 16 end
+    return 0
+end
 
 -- Sets the bits of granules from up to, not including, to.
 func heap_mark(mem, bits, from, to):
@@ -57,18 +338,31 @@ func heap_mark(mem, bits, from, to):
     if (to & 63) != 0: do set(mem, last, (get(mem, last) | ~(-1 << (to & 63)))) end
 end
 
--- A text, or the bytes of anything else: size of them from the address first on. Any number of
--- values can hold one long text, or parts of it. They mostly stand together, so what lies in the
--- long stretch that was marked last is done with at once; and any other of 16 KiB or more goes
--- by way of the rows, where what is marked already is passed over.
+-- Clears the bits of granules from up to, not including, to.
+func heap_unmark(mem, bits, from, to):
+    if from >= to: return end
+    let w = bits + (from >> 6)
+    let last = bits + (to >> 6)
+    if w == last:
+        do set(mem, w, (get(mem, w) & ~(((1 << (to - from)) - 1) << (from & 63))))
+        return
+    end
+    do set(mem, w, (get(mem, w) & ~(-1 << (from & 63))))
+    for i in w + 1 until last: do set(mem, i, 0) end
+    if (to & 63) != 0: do set(mem, last, (get(mem, last) & (-1 << (to & 63)))) end
+end
+
+-- A text, or the bytes of anything else: size of them from the address first on.
 func heap_reach_bytes(mem, s, first, size):
-    let at = first - s * 8 - 100663296
-    if size <= 0 or at < 0 or at >= 3758096384: return end
+    let at = first - get(mem, s + 60)
+    let cap_g = get(mem, s + 6)
+    if size <= 0 or at < 0 or at >= cap_g * 16: return end
     let from = at >> 4
     let to = ((at + size + 15) >> 4)
+    if to > cap_g: to = cap_g end
     if from >= get(mem, s + 14) and to <= get(mem, s + 15): return end
     if to - from < 1024:
-        do heap_mark(mem, s + 524288, from, to)
+        do heap_mark(mem, get(mem, s + 61) >> 3, from, to)
     else:
         do heap_fill(mem, s, from, to)
         do set(mem, s + 14, from)
@@ -76,9 +370,7 @@ func heap_reach_bytes(mem, s, first, size):
     end
 end
 
--- Marks the granules from up to, not including, to. Of each row only the words at the two ends
--- are looked at, and those between them are left to the next row, where each is one bit: so what
--- is marked already takes a few steps, however long it is.
+-- Marks the granules from up to, not including, to.
 func heap_fill(mem, s, from, to):
     let row = 0
     while from < to:
@@ -97,16 +389,15 @@ func heap_fill(mem, s, from, to):
 end
 
 -- Sets these bits of word w of a row, and for each that was not set yet all of the word that it
--- stands for in the row before: a word of the marks at once, for a long text has one in every
--- 1,024 bytes, and a word of another row in this same way.
+-- stands for in the row before.
 func heap_fill_word(mem, s, row, w, bits):
-    let at = s + (524288 >> (row * 3)) + w
+    let at = heap_row_base(mem, s, row) + w
     let had = get(mem, at)
     let new = (bits & ~had)
     if new == 0: return end
     do set(mem, at, (had | bits))
     if row == 1:
-        let mark = s + 524288 + w * 64
+        let mark = (get(mem, s + 61) >> 3) + w * 64
         while new != 0:
             if (new & 1) != 0: do set(mem, mark, -1) end
             new = (new >> 1)
@@ -119,14 +410,48 @@ func heap_fill_word(mem, s, row, w, bits):
     end
 end
 
--- Marks the header at the address first and its bytes, which stand right behind it until
--- they have to grow. When its items refer to the heap it joins those still to be looked
--- through. Lengths and capacities are below 2^32, so the upper halves of its first two words
--- are free for that: the next header, by its words from the heap's start plus 1, and the kind.
+-- Marks the header at the address first and its bytes. For headers in saved prior arenas
+-- (allocated before heap_use_physical), traces their items and detached backings into the
+-- active arena without marking or sweeping the prior arena itself.
 func heap_reach(mem, s, first, kind):
     if first == 0: return end
-    let at = first - s * 8 - 100663296
-    let bits = s + 4194304 + (at >> 10)
+    let heap_base = get(mem, s + 60)
+    let cap_g = get(mem, s + 6)
+    let at = first - heap_base
+    if at < 0 or at >= cap_g * 16:
+        if first >= s * 8 and first < heap_base: return end
+        for k in 0 until 4:
+            let slot = s + 72 + k * 4
+            let ob = get(mem, slot)
+            if ob == 0: return end
+            let oat = first - ob
+            if oat >= 0 and oat < get(mem, slot + 1) * 16:
+                let bits = (get(mem, slot + 2) >> 3) + (oat >> 10)
+                let bit = (1 << ((oat >> 4) & 63))
+                let seen = get(mem, bits)
+                if (seen & bit) != 0: return end
+                do set(mem, bits, (seen | bit))
+                let h = first >> 3
+                let size = get(mem, h + 1)
+                if kind != 2:
+                    let items = get(mem, (get(mem, s + 11) >> 3) + kind)
+                    let long = get(mem, h)
+                    if (items >> 32) != 0 and long != 0:
+                        do set(mem, h, (long | (get(mem, slot + 3) << 32)))
+                        do set(mem, h + 1, (size | (kind << 32)))
+                        do set(mem, slot + 3, h - (ob >> 3) + 1)
+                    end
+                    size = size * (items & 4294967295) * 8
+                end
+                if get(mem, h + 2) != first + 24:
+                    do heap_reach_bytes(mem, s, get(mem, h + 2), size)
+                end
+                return
+            end
+        end
+        return
+    end
+    let bits = (get(mem, s + 62) >> 3) + (at >> 10)
     let bit = (1 << ((at >> 4) & 63))
     let seen = get(mem, bits)
     if (seen & bit) != 0: return end
@@ -139,44 +464,68 @@ func heap_reach(mem, s, first, kind):
         if (items >> 32) != 0 and long != 0:
             do set(mem, h, (long | (get(mem, s + 12) << 32)))
             do set(mem, h + 1, (size | (kind << 32)))
-            do set(mem, s + 12, h - s - 12582911)
+            do set(mem, s + 12, h - (heap_base >> 3) + 1)
         end
         size = size * (items & 4294967295) * 8
     end
+    let marks_w = get(mem, s + 61) >> 3
     if get(mem, h + 2) == first + 24:
-        do heap_mark(mem, s + 524288, (at >> 4), ((at + size + 39) >> 4))
+        let to = ((at + size + 39) >> 4)
+        if to > cap_g: to = cap_g end
+        do heap_mark(mem, marks_w, (at >> 4), to)
     else:
-        do heap_mark(mem, s + 524288, (at >> 4), ((at + 39) >> 4))
+        let to = ((at + 39) >> 4)
+        if to > cap_g: to = cap_g end
+        do heap_mark(mem, marks_w, (at >> 4), to)
         do heap_reach_bytes(mem, s, get(mem, h + 2), size)
+    end
+end
+
+-- Pops one queued header from head_slot (1-based word offset from base_w) and traces its items.
+func heap_reach_one(mem, s, table, base_w, head_slot):
+    let h = base_w + get(mem, head_slot) - 1
+    let long = get(mem, h)
+    do set(mem, head_slot, (long >> 32))
+    do set(mem, h, (long & 4294967295))
+    let room = get(mem, h + 1)
+    do set(mem, h + 1, (room & 4294967295))
+    let shape = table + (room >> 32)
+    let wide = (get(mem, shape) & 4294967295)
+    let last = shape + (get(mem, shape) >> 32)
+    let item = get(mem, h + 2) >> 3
+    for i in 0 until (long & 4294967295):
+        for k in shape + 1 until last + 1:
+            let part = get(mem, k)
+            let w = item + (part >> 32)
+            let kind = (part & 4294967295)
+            if kind == 1:
+                do heap_reach_bytes(mem, s, get(mem, w), get(mem, w + 1))
+            else:
+                do heap_reach(mem, s, get(mem, w), kind)
+            end
+        end
+        item = item + wide
     end
 end
 
 -- Goes through the items of every header that is waiting, and of those that they reach.
 func heap_reach_all(mem, s):
     let table = get(mem, s + 11) >> 3
-    while get(mem, s + 12) != 0:
-        let h = s + 12582911 + get(mem, s + 12)
-        let long = get(mem, h)
-        do set(mem, s + 12, (long >> 32))
-        do set(mem, h, (long & 4294967295))
-        let room = get(mem, h + 1)
-        do set(mem, h + 1, (room & 4294967295))
-        let shape = table + (room >> 32)
-        let wide = (get(mem, shape) & 4294967295)
-        let last = shape + (get(mem, shape) >> 32)
-        let item = get(mem, h + 2) >> 3
-        for i in 0 until (long & 4294967295):
-            for k in shape + 1 until last + 1:
-                let part = get(mem, k)
-                let w = item + (part >> 32)
-                let kind = (part & 4294967295)
-                if kind == 1:
-                    do heap_reach_bytes(mem, s, get(mem, w), get(mem, w + 1))
-                else:
-                    do heap_reach(mem, s, get(mem, w), kind)
-                end
+    let heap_w = get(mem, s + 60) >> 3
+    let more = true
+    while more:
+        more = false
+        while get(mem, s + 12) != 0:
+            do heap_reach_one(mem, s, table, heap_w, s + 12)
+        end
+        for k in 0 until 4:
+            let slot = s + 72 + k * 4
+            let ob = get(mem, slot)
+            if ob == 0: break end
+            while get(mem, slot + 3) != 0:
+                more = true
+                do heap_reach_one(mem, s, table, ob >> 3, slot + 3)
             end
-            item = item + wide
         end
     end
 end
@@ -201,10 +550,11 @@ end
 -- frame. The language's own text has none that is shown (0): there it is the line that led to it.
 func heap_line(mem, s, site, frame):
     let table = get(mem, s + 11) >> 3
+    let img_base = get(mem, s + 71)
     let lines = table + get(mem, table) + 1
     let line = 0
     while line == 0 and frame != 0:
-        let place = heap_place(mem, table, site) - 1
+        let place = heap_place(mem, table, site - img_base) - 1
         line = ((get(mem, lines + floor(place / 2)) >> ((place & 1) * 32)) & 4294967295)
         site = get(mem, (frame >> 3) + 1)
         frame = get(mem, frame >> 3)
@@ -225,29 +575,45 @@ end
 -- many granules are not.
 func heap_collect(mem, s, site, frame):
     let top = get(mem, s + 5)
-    for w in s until s + ((top + 63) >> 6):
-        do set(mem, w + 524288, get(mem, w + 8388608))
-        do set(mem, w + 4194304, 0)
+    let marks_w = get(mem, s + 61) >> 3
+    let seen_w = get(mem, s + 62) >> 3
+    let pins_w = get(mem, s + 63) >> 3
+    let max_g = get(mem, s + 7)
+    let words = (top + 63) >> 6
+    for i in 0 until words:
+        do set(mem, marks_w + i, get(mem, pins_w + i))
+        do set(mem, seen_w + i, 0)
+    end
+    for k in 0 until 4:
+        let slot = s + 72 + k * 4
+        if get(mem, slot) == 0: break end
+        let owords = (get(mem, slot + 1) + 63) >> 6
+        let oseen_w = get(mem, slot + 2) >> 3
+        for i in 0 until owords: do set(mem, oseen_w + i, 0) end
+        do set(mem, slot + 3, 0)
     end
     for row in 1 until 5:
-        let start = s + (524288 >> (row * 3))
-        for w in start until start + (top >> (row * 6 + 6)) + 1: do set(mem, w, 0) end
+        let start = heap_row_base(mem, s, row)
+        let cap_w = heap_row_words(max_g, row)
+        let shift = row * 6 + 6
+        let clear_w = (top + (1 << shift) - 1) >> shift
+        if clear_w > cap_w: clear_w = cap_w end
+        for w in start until start + clear_w: do set(mem, w, 0) end
     end
     do set(mem, s + 14, 0)
     do set(mem, s + 15, 0)
     let table = get(mem, s + 11) >> 3
+    let img_base = get(mem, s + 71)
     let known = 0
     let first = 0
     while frame != 0:
-        -- A function that calls itself comes back to one place many times over.
-        if site != known: first = (get(mem, table + heap_place(mem, table, site)) & 4294967295) end
+        if site != known: first = (get(mem, table + heap_place(mem, table, site - img_base)) & 4294967295) end
         known = site
         let root = first
         while root != 0:
             let w = (frame >> 3) + 268435456 - (get(mem, table + root) >> 32)
             let kind = (get(mem, table + root) & 4294967295)
             if kind == 1:
-                -- The stack grows down: the length lies below the address.
                 do heap_reach_bytes(mem, s, get(mem, w), get(mem, w - 1))
             else:
                 do heap_reach(mem, s, get(mem, w), kind)
@@ -259,14 +625,16 @@ func heap_collect(mem, s, site, frame):
     end
     do heap_reach_all(mem, s)
     let live = 0
-    for w in s + 524288 until s + 524288 + ((top + 63) >> 6):
-        let bits = get(mem, w)
+    for i in 0 until words:
+        let bits = get(mem, marks_w + i)
         if bits == -1: live = live + 64 elif bits != 0: live = live + heap_ones(bits) end
     end
     for w in s + 32 until s + 60: do set(mem, w, 0) end
     do set(mem, s + 8, top)
     do set(mem, s + 9, 0)
     do set(mem, s + 10, heap_pace(live, top))
+    do set(mem, s + 68, get(mem, s + 68) + 1)
+    do set(mem, s + 69, live)
     do heap_swept(mem, s, top)
     return live
 end
@@ -277,10 +645,7 @@ func heap_zeros(x): return heap_ones((x & -x) - 1) end
 -- The first run of at least want free granules from granule g on, below limit, and no more than
 -- most of it: its first and the one behind its last, or two zeros.
 func heap_hole(mem, s, g, limit, want, most):
-    let marks = s + 524288
-    -- In a word where a run of 15 or more begins a whole byte is 0, or the run goes on to the
-    -- word's end; for one of 7 or more it is half a byte. Whether there is one, these two
-    -- numbers find in one step.
+    let marks = get(mem, s + 61) >> 3
     let ones = 72340172838076673
     let tops = -9187201950435737472
     if want < 15:
@@ -288,12 +653,10 @@ func heap_hole(mem, s, g, limit, want, most):
         tops = -8608480567731124088
     end
     while g < limit:
-        -- The word of marks that g is in, as if all before g were marked.
         let word = (g & -64)
         let bits = (get(mem, marks + (g >> 6)) | ((1 << (g & 63)) - 1))
         let from = word + 64
         if want > 6 and ((bits - ones) & ~bits & tops) == 0:
-            -- None: so only the run at the word's end, if its last bits are 0.
             while ((bits >> (from - word - 1)) & 1) == 0: from = from - 1 end
         elif bits != -1:
             from = word + heap_zeros(~bits)
@@ -327,30 +690,42 @@ func heap_used_room(mem, s, want, most):
     end
     let from, to = heap_hole(mem, s, get(mem, search), get(mem, s + 8), want, most)
     if to == 0:
-        -- None: nobody looks here again before the next collection.
         do set(mem, search, get(mem, s + 8))
         return (0, 0)
     end
-    do heap_mark(mem, s + 524288, from, to)
+    do heap_mark(mem, get(mem, s + 61) >> 3, from, to)
     do set(mem, search, to)
     return (from, to)
 end
 
--- The same above the top.
+-- The same above the top, within current mapped capacity.
 func heap_new_room(mem, s, want, most):
     let top = get(mem, s + 5)
-    if want > 234881024 - top: return (0, 0) end
-    if most > 234881024 - top: most = 234881024 - top end
+    let cap_g = get(mem, s + 6)
+    if want > cap_g - top: return (0, 0) end
+    if most > cap_g - top: most = cap_g - top end
     do set(mem, s + 5, top + most)
     return (top, top + most)
 end
 
 -- What was read of the input lies above the top, and old is behind it: it counts as handed out.
 func heap_after_input(mem, s, old):
-    let more = ((old - s * 8 - 100663296 + 15) >> 4) - get(mem, s + 5)
+    let more = ((old - get(mem, s + 60) + 15) >> 4) - get(mem, s + 5)
     if old == 0 or more <= 0: return end
     do set(mem, s + 5, get(mem, s + 5) + more)
     do set(mem, s + 9, get(mem, s + 9) + more)
+end
+
+-- Forces an immediate collection (heap_collect_now builtin) and returns live bytes.
+func heap_force(mem, s, old, site, frame):
+    if get(mem, s + 70) != 0 and get(mem, s + 65) == 0:
+        do heap_check_env(mem, s)
+    end
+    do heap_after_input(mem, s, old)
+    let live = heap_collect(mem, s, site, frame)
+    do set(mem, s + 3, 0)
+    do set(mem, s + 4, 0)
+    return live * 16
 end
 
 -- A block of size bytes, for the code that a call comes back to at site, in the function
@@ -358,12 +733,14 @@ end
 -- below zero. old and stop are what is left of the room for small blocks. Where the next one goes
 -- is left in the state.
 func heap_need(mem, s, size, old, stop, site, frame):
-    let heap = s * 8 + 100663296
-    if size < 0 or size > 3758096384: return -heap_line(mem, s, site, frame) end
+    if get(mem, s + 70) != 0 and get(mem, s + 65) == 0:
+        do heap_check_env(mem, s)
+    end
+    let heap = get(mem, s + 60)
+    let max_g = get(mem, s + 7)
+    if size < 0 or size > max_g * 16: return -heap_line(mem, s, site, frame) end
     if get(mem, s + 10) == 0: do set(mem, s + 10, heap_pace(0, 0)) end
     do heap_after_input(mem, s, old)
-    -- A block takes room for those that come after it too: one of more than 32 KiB does not, nor
-    -- does one of more than 512 bytes above the top, for small ones may go on in the holes.
     let want = ((size + 15) >> 4)
     let most = want
     let new = want
@@ -376,17 +753,28 @@ func heap_need(mem, s, size, old, stop, site, frame):
     if short and room.1 == 0: room = heap_new_room(mem, s, want, new) end
     if room.1 == 0:
         let live = heap_collect(mem, s, site, frame)
+        let cap_g = get(mem, s + 6)
+        let grew = false
+        let want_cap = live * 2
+        if want_cap > max_g: want_cap = max_g end
+        if get(mem, s + 65) == 0 and cap_g < max_g and want_cap > cap_g:
+            grew = heap_grow(mem, s, want_cap)
+        end
         let few = 0
-        if short and handed < floor(live / 64): few = get(mem, s + 13) + 1 end
+        if not grew and short and handed < floor(live / 64): few = get(mem, s + 13) + 1 end
         do set(mem, s + 13, few)
-        -- For want of room, and all but a 64th of the heap is live; or for the 17th time in a row
-        -- after less than a 64th of what is live was handed out. A program must not spend its
-        -- life collecting.
-        if (short and live > 231211008) or few > 16: return -heap_line(mem, s, site, frame) end
+        if (short and live > max_g - floor(max_g / 64)) or few > 16: return -heap_line(mem, s, site, frame) end
         old = 0
         stop = 0
         room = heap_used_room(mem, s, want, most)
         if room.1 == 0: room = heap_new_room(mem, s, want, new) end
+        if room.1 == 0 and get(mem, s + 65) == 0:
+            let need_g = get(mem, s + 5) + want
+            if heap_grow(mem, s, need_g):
+                do set(mem, s + 13, 0)
+                room = heap_new_room(mem, s, want, new)
+            end
+        end
         if room.1 == 0: return -heap_line(mem, s, site, frame) end
     end
     do set(mem, s + 9, get(mem, s + 9) + room.1 - room.0)
@@ -400,20 +788,55 @@ func heap_need(mem, s, size, old, stop, site, frame):
     return block
 end
 
--- Before an input operation: the room for the next block is all that was never handed out.
+-- Before an input operation: return any unused tail of a recycled small-block room to marks,
+-- then point the next room at what was never handed out up to current mapped capacity.
 func heap_rest(mem, s, old):
+    if get(mem, s + 70) != 0 and get(mem, s + 65) == 0:
+        do heap_check_env(mem, s)
+    end
     do heap_after_input(mem, s, old)
-    do set(mem, s + 3, s * 8 + 100663296 + get(mem, s + 5) * 16)
-    do set(mem, s + 4, s * 8 + 3858759680)
+    let heap = get(mem, s + 60)
+    let stop = get(mem, s + 4)
+    let last_top = get(mem, s + 8)
+    if old != 0 and stop > old and old >= heap:
+        let from = (old - heap + 15) >> 4
+        let to = (stop - heap) >> 4
+        if to > last_top: to = last_top end
+        if from < to:
+            do heap_unmark(mem, get(mem, s + 61) >> 3, from, to)
+            for w in s + 32 until s + 60:
+                if get(mem, w) > from: do set(mem, w, from) end
+            end
+        end
+    end
+    do set(mem, s + 3, heap + get(mem, s + 5) * 16)
+    do set(mem, s + 4, heap + get(mem, s + 6) * 16)
+end
+
+-- Called by stdin_read / clogger when input reaches r15: extends the Linux heap in place
+-- without collecting or advancing top (an ENOMEM read leaves top unchanged), and returns
+-- the new r15, or 0 if capped or fixed.
+func heap_grow_input(mem, s, cur):
+    let cap_g = get(mem, s + 6)
+    let max_g = get(mem, s + 7)
+    if get(mem, s + 65) != 0 or cap_g >= max_g: return 0 end
+    let need_g = cap_g + 262144
+    if need_g > max_g: need_g = max_g end
+    if not heap_grow(mem, s, need_g): return 0 end
+    return get(mem, s + 60) + get(mem, s + 6) * 16
 end
 
 -- An address that the program keeps: the room bytes at data are never handed out again. It
 -- gives data back. A granule can be shared with a neighbour, but not the second of three.
 func heap_pin(mem, s, data, room):
-    let at = data - s * 8 - 100663296
+    let at = data - get(mem, s + 60)
+    let cap_g = get(mem, s + 6)
+    if at < 0 or at >= cap_g * 16: return data end
     let from = at >> 4
     let to = (at + room + 15) >> 4
-    let pins = s + 8388608
+    if to > cap_g: to = cap_g end
+    if to <= from: return data end
+    let pins = get(mem, s + 63) >> 3
     if to - from < 3 or ((get(mem, pins + ((from + 1) >> 6)) >> ((from + 1) & 63)) & 1) == 0: do heap_mark(mem, pins, from, to) end
     return data
 end

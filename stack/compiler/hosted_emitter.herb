@@ -79,9 +79,19 @@ record Out:
     same: int                     -- compares the bytes of two texts (nc_emit_same)
     grow: int                     -- gives an array or a buffer twice its room (nc_emit_grow)
     pin_call: int                 -- trampoline calling heap_pin preserving all scratch regs
+    overflow: int                 -- "integer overflow" fault (D2 checked arithmetic)
+    narrow: int                   -- "value out of narrow range" fault (D3 checked narrowing)
+    isr_stubs: int                -- 256 x 16-byte hardware interrupt/exception stub table
+    isr_handler_refs: array(int)  -- rel32 slots pointing to g_isr_handler
+    is_uefi: bool                 -- true for freestanding UEFI PE32+ target
+    uefi_write: int               -- COM1 output helper in UEFI fault block
+    data_refs: array((int, int))  -- (patch_pos, offset_in_data) RIP-relative slots to .data
+    img_size_refs: array(int)     -- imm32 slots patched with ELF image size on Linux
+    own: int                      -- first collector function index, or 0
+    cur_fn: int                   -- function index currently being emitted
 end
 
-func nc_out_new(heap): return Out(hand_new(), heap, new_array(int), 0, new_array(int), new_array((int, int)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) end
+func nc_out_new(heap): return Out(hand_new(), heap, new_array(int), 0, new_array(int), new_array((int, int)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, new_array(int), false, 0, new_array((int, int)), new_array(int), 0, 0) end
 
 -- A call or a jump (op 232 or 233) to function fn.
 func nc_call(out, op, fn):
@@ -174,6 +184,13 @@ record HeapMaps:
     need: int
     rest: int
     pin: int
+    grow_input: int
+    init_phys: int
+    switch_phys: int
+    stat_get: int
+    force: int
+    force_tramp: int
+    has_heap: bool
     table: int
     may: array(bool)
     asks: array(int)
@@ -185,12 +202,13 @@ record HeapMaps:
     pushed: int
     known: array(int)
     next: int
+    base: int
 end
 
 func nc_heap_maps_new(pool):
     let index = new_array(int)
     while count(index) < 4096: do add(index, 0) end
-    return HeapMaps(pool, 0, 0, 0, 0, 0, 0, 0, 0, new_array(bool), new_array(int), new_array((int, int, int)), [(0, 0, 0)], index, 0, 0, 0, new_array(int), 0)
+    return HeapMaps(pool, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, new_array(bool), new_array(int), new_array((int, int, int)), [(0, 0, 0)], index, 0, 0, 0, new_array(int), 0, 4194304)
 end
 
 -- Which functions take heap or call one that may: the calls are followed back from those
@@ -363,7 +381,7 @@ end
 -- Instruction i has just been written. Each call in it that can lead to a collection gets its
 -- place in the table: the address it comes back to, the last root there, and its run_line.
 func nc_heap_places(heap, meta, i):
-    for back in heap.asks: do add(heap.places, (4194304 + back, nc_heap_place(heap, meta, i), heap.line)) end
+    for back in heap.asks: do add(heap.places, (heap.base + back, nc_heap_place(heap, meta, i), heap.line)) end
     do shorten(heap.asks, 0)
 end
 
@@ -397,7 +415,7 @@ end
 -- Writes the len bytes at virtual address addr through the write helper.
 func nc_emit_fault_span(out, addr, len, write):
     let buf = out.hand.buf
-    do put_number(buf, 6, addr)
+    if out.is_uefi: do nc_uefi_lea_rip(buf, 6, addr) else: do put_number(buf, 6, addr) end
     do put_number(buf, 2, len)
     buf = nc_emit_call_abs(buf, write)
 end
@@ -441,7 +459,7 @@ func nc_emit_place_helper(out, write, dec):
     let head = get(out.texts, out.faults)
     do nc_emit_fault_span(out, head, 9, write)
     do append_str(buf, "\x4c\x89\xf1\x48\xc1\xe9\x15")
-    do put_number(buf, 6, get(out.texts, 0))
+    if out.is_uefi: do nc_uefi_lea_rip(buf, 6, get(out.texts, 0)) else: do put_number(buf, 6, get(out.texts, 0)) end
     do append_str(buf, "\x31\xd2\x80\x3c\x16\x0a\x74\x05\x48\xff\xc2\xeb\xf5\x48\xff\xc9\x74\x09\x48\x8d\x74\x16\x01\x31\xd2\xeb\xe7")
     buf = nc_emit_call_abs(buf, write)
     do nc_emit_fault_span(out, head + 8, 6, write)
@@ -521,6 +539,15 @@ func nc_emit_diag_decimal_range(out, write, dec):
     do append_str(buf, "\x4d\x89\xd6")
     do nc_emit_fault_place(out, write, dec)
     do nc_emit_fault_text(out, 19, write)
+    buf = nc_emit_jmp_abs(buf, out.exit)
+end
+
+-- Simple located fault with text k, r10 = the line (overflow, narrow range).
+func nc_emit_diag_simple(out, text_k, write, dec):
+    let buf = out.hand.buf
+    do append_str(buf, "\x4d\x89\xd6")
+    do nc_emit_fault_place(out, write, dec)
+    do nc_emit_fault_text(out, text_k, write)
     buf = nc_emit_jmp_abs(buf, out.exit)
 end
 
@@ -852,14 +879,39 @@ end
 
 func nc_emit_clogger(out):
     let buf = nc_emit_heap_rest(out)
-    do append_str(buf, "\x4d\x89\xf4\x4d\x31\xed\x4c\x89\xfa\x4c\x29\xe2\x4c\x29\xea\x48")
-    do append_str(buf, "\x85\xd2\x74\x18\x31\xc0\x31\xff\x4c\x89\xe6\x4c\x01\xee\x0f\x05")
-    do append_str(buf, "\x48\x85\xc0\x78\x2e\x74\x31\x49\x01\xc5\xeb\xda\x48\x83\xec\x08")
-    do append_str(buf, "\x31\xc0\x31\xff\x48\x89\xe6\xba\x01\x00\x00\x00\x0f\x05\x48\x83")
-    do append_str(buf, "\xc4\x08\x48\x85\xc0\x74\x11")
+    do append_str(buf, "\x4d\x89\xf4\x4d\x31\xed")
+    let loop_top = buffer_length(buf)
+    do append_str(buf, "\x4c\x89\xfa\x4c\x29\xe2\x4c\x29\xea\x48\x85\xd2\x0f\x84")
+    let jz_grow = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x31\xc0\x31\xff\x4c\x89\xe6\x4c\x01\xee\x0f\x05\x48\x85\xc0\x0f\x88")
+    let js_err = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x0f\x84")
+    let jz_eof = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x49\x01\xc5\xe9")
+    do put_far(buf, loop_top)
+    -- Reached current mapped end: extend Linux heap in place before probing EOF.
+    do put_far_at(buf, jz_grow, buffer_length(buf))
+    do append_str(buf, "\x41\x54\x41\x55\x66\x4c\x0f\x7e\xff\x48\x89\xfe\x48\xc1\xee\x03\x4d\x89\xe0\x4d\x01\xe8")
+    do nc_call(out, 232, out.heap.grow_input)
+    do append_str(buf, "\x41\x5d\x41\x5c\x48\x85\xc0\x0f\x84")
+    let jz_probe = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x49\x89\xc7\xe9")
+    do put_far(buf, loop_top)
+    do put_far_at(buf, jz_probe, buffer_length(buf))
+    do append_str(buf, "\x48\x83\xec\x08\x31\xc0\x31\xff\x48\x89\xe6\xba\x01\x00\x00\x00\x0f\x05\x48\x83\xc4\x08\x48\x85\xc0\x0f\x84")
+    let jz_eof2 = buffer_length(buf)
+    do put_le32(buf, 0)
     buf = nc_emit_heap_trap_line(buf, out.heap)
     buf = nc_emit_jg_abs(buf, out.heap.full + 6)
+    do put_far_at(buf, js_err, buffer_length(buf))
     buf = nc_emit_jmp_abs(buf, out.read)
+    let eof_off = buffer_length(buf)
+    do put_far_at(buf, jz_eof, eof_off)
+    do put_far_at(buf, jz_eof2, eof_off)
     do append_str(buf, "\x4d\x89\xe6\x4d\x01\xee\x41\x54\x41\x55")
     return nc_emit_heap_rest_taken(buf)
 end
@@ -873,17 +925,56 @@ end
 func nc_emit_stdin_read(out):
     let buf = nc_emit_heap_rest(out)
     do append_str(buf, "\x4d\x89\xf0\x45\x31\xc9")
-    do append_str(buf, "\x4c\x89\xfa\x4c\x29\xc2\x4c\x29\xca\x74\x1c")
-    do append_str(buf, "\x31\xc0\x31\xff\x4b\x8d\x34\x08\x0f\x05")
-    do append_str(buf, "\x48\x83\xf8\xfc\x74\xe5\x48\x85\xc0\x78\x31\x74\x37")
-    do append_str(buf, "\x49\x01\xc1\xeb\xd9")
+    let loop_top = buffer_length(buf)
+    do append_str(buf, "\x4c\x89\xfa\x4c\x29\xc2\x4c\x29\xca\x0f\x84")
+    let jz_grow = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x31\xc0\x31\xff\x4b\x8d\x34\x08\x0f\x05\x48\x83\xf8\xfc\x0f\x84")
+    do put_far(buf, loop_top)
+    do append_str(buf, "\x48\x85\xc0\x0f\x88")
+    let js_err = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x0f\x84")
+    let jz_eof = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x49\x01\xc1\xe9")
+    do put_far(buf, loop_top)
+    -- Reached current mapped end: extend Linux heap in place before probing EOF.
+    do put_far_at(buf, jz_grow, buffer_length(buf))
+    do append_str(buf, "\x41\x50\x41\x51\x66\x4c\x0f\x7e\xff\x48\x89\xfe\x48\xc1\xee\x03\x4d\x01\xc8")
+    do nc_call(out, 232, out.heap.grow_input)
+    do append_str(buf, "\x41\x59\x41\x58\x48\x85\xc0\x0f\x84")
+    let jz_probe = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x49\x89\xc7\xe9")
+    do put_far(buf, loop_top)
+    do put_far_at(buf, jz_probe, buffer_length(buf))
     do append_str(buf, "\x48\x83\xec\x08")
-    do append_str(buf, "\x31\xc0\x31\xff\x48\x89\xe6\xba\x01\x00\x00\x00\x0f\x05\x48\x83")
-    do append_str(buf, "\xf8\xfc\x74\xec")
-    do append_str(buf, "\x48\x83\xc4\x08\x48\x85\xc0\x78\x09\x74\x0f")
-    do append_str(buf, "\xb8\x0c\x00\x00\x00\xeb\x03")
-    do append_str(buf, "\x48\xf7\xd8\x45\x31\xc9\xeb\x06")
+    let probe_top = buffer_length(buf)
+    do append_str(buf, "\x31\xc0\x31\xff\x48\x89\xe6\xba\x01\x00\x00\x00\x0f\x05\x48\x83\xf8\xfc\x0f\x84")
+    do put_far(buf, probe_top)
+    do append_str(buf, "\x48\x83\xc4\x08\x48\x85\xc0\x0f\x88")
+    let js_err2 = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x0f\x84")
+    let jz_eof2 = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\xb8\x0c\x00\x00\x00\x45\x31\xc9\xe9")
+    let jmp_push1 = buffer_length(buf)
+    do put_le32(buf, 0)
+    let err_off = buffer_length(buf)
+    do put_far_at(buf, js_err, err_off)
+    do put_far_at(buf, js_err2, err_off)
+    do append_str(buf, "\x48\xf7\xd8\x45\x31\xc9\xe9")
+    let jmp_push2 = buffer_length(buf)
+    do put_le32(buf, 0)
+    let eof_off = buffer_length(buf)
+    do put_far_at(buf, jz_eof, eof_off)
+    do put_far_at(buf, jz_eof2, eof_off)
     do append_str(buf, "\x4f\x8d\x34\x08\x31\xc0")
+    let push_off = buffer_length(buf)
+    do put_far_at(buf, jmp_push1, push_off)
+    do put_far_at(buf, jmp_push2, push_off)
     do append_str(buf, "\x50\x41\x50\x41\x51")
     return nc_emit_heap_rest_taken(buf)
 end
@@ -1089,18 +1180,70 @@ func nc_emit_arr_shift(buf, width):
     return buf
 end
 
--- mmap(NULL, 3.5 GiB and 96 MiB, RW, PRIVATE|ANON); on failure jmp to heap.reserve,
--- else xmm15 = the reservation for good.
+-- Dynamic Linux heap startup: maps 1 MiB state+rows+initial bitmaps and 16 MiB initial
+-- heap via MAP_FIXED_NOREPLACE starting at 0x20_0000_0000 (+4 GiB step, 16 tries, fallback
+-- NULL). Records envp_ptr from [rsp + 16384] for zero-syscall HERBERT_HEAP_BYTES support.
 func nc_emit_heap_stub(buf, heap):
-    do append_str(buf, "\x48\xc7\xc0\x09\x00\x00\x00\x48\x31\xff\xbe\x00\x00\x00\xe6\x48")
-    do append_str(buf, "\xc7\xc2\x03\x00\x00\x00\x49\xc7\xc2\x22\x00\x00\x00\x49\xc7\xc0")
-    do append_str(buf, "\xff\xff\xff\xff\x4d\x31\xc9\x0f\x05\x48\x85\xc0\x79\x0c")
+    -- r13 = envp_ptr = orig_rsp + (argc + 2) * 8, where orig_rsp = rsp + nc_signal_stack_len (16384).
+    do append_str(buf, "\x48\x8b\x84\x24\x00\x40\x00\x00\x4c\x8d\xac\xc4\x10\x40\x00\x00")
+    -- mmap(NULL, 1.5 MiB, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0) -> state_meta in rbx.
+    -- Layout: 0..1024 state, 1024..524288 rows 1..4, 524288..786432 marks (256 KiB),
+    -- 786432..1048576 seen (256 KiB), 1048576..1310720 pins (256 KiB).
+    do append_str(buf, "\xb8\x09\x00\x00\x00\x31\xff\xbe\x00\x00\x18\x00\xba\x03\x00\x00\x00")
+    do append_str(buf, "\x41\xba\x22\x00\x00\x00\x49\xc7\xc0\xff\xff\xff\xff\x45\x31\xc9\x0f\x05")
+    do append_str(buf, "\x48\x85\xc0\x79\x0c")
     buf = nc_emit_fault_jmp12(buf, heap.reserve)
-    do append_str(buf, "\x48\x89\xc3\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x1f\x48\x89\x03\x48\x8d\x05")
+    do append_str(buf, "\x48\x89\xc3")
+    -- Map 32 MiB initial heap via MAP_FIXED_NOREPLACE starting at 0x20_0000_0000 (ebp = retries, preserved across syscall).
+    do append_str(buf, "\x49\xbc\x00\x00\x00\x00\x20\x00\x00\x00\xbd\x10\x00\x00\x00")
+    let try_hint = buffer_length(buf)
+    do append_str(buf, "\xb8\x09\x00\x00\x00\x4c\x89\xe7\xbe\x00\x00\x00\x02\xba\x03\x00\x00\x00")
+    do append_str(buf, "\x41\xba\x22\x00\x10\x00\x49\xc7\xc0\xff\xff\xff\xff\x45\x31\xc9\x0f\x05")
+    do append_str(buf, "\x48\x85\xc0\x0f\x89")
+    let jns_got1 = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x48\xba\x00\x00\x00\x00\x01\x00\x00\x00\x49\x01\xd4\xff\xcd\x0f\x85")
+    do put_far(buf, try_hint)
+    -- Fallback: mmap(NULL, 32 MiB, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0).
+    do append_str(buf, "\xb8\x09\x00\x00\x00\x31\xff\xbe\x00\x00\x00\x02\xba\x03\x00\x00\x00")
+    do append_str(buf, "\x41\xba\x22\x00\x00\x00\x49\xc7\xc0\xff\xff\xff\xff\x45\x31\xc9\x0f\x05")
+    do append_str(buf, "\x48\x85\xc0\x79\x0c")
+    buf = nc_emit_fault_jmp12(buf, heap.reserve)
+    do put_far_at(buf, jns_got1, buffer_length(buf))
+    -- Populate state[0..71] in rbx; rax holds heap_base, r13 holds envp_ptr.
+    do put_rm(buf, 72, 137, 0, 3, 480)
+    do append_str(buf, "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x1f\x48\x89\x03")
+    do put_rm(buf, 72, 199, 0, 3, 48)
+    do put_le32(buf, 2097152)
+    do put_rm(buf, 72, 199, 0, 3, 56)
+    do put_le32(buf, 234881024)
+    do append_str(buf, "\x48\x8d\x15")
     heap.table = buffer_length(buf)
     do put_le32(buf, 0)
-    do append_str(buf, "\x48\x89\x43\x58\x45\x31\xf6\x45\x31\xff\x31\xed\x66\x4c\x0f\x6e\xfb")
+    do put_rm(buf, 72, 137, 2, 3, 88)
+    do put_rm(buf, 72, 141, 2, 3, 524288)
+    do put_rm(buf, 72, 137, 2, 3, 488)
+    do put_rm(buf, 72, 141, 2, 3, 786432)
+    do put_rm(buf, 72, 137, 2, 3, 496)
+    do put_rm(buf, 72, 141, 2, 3, 1048576)
+    do put_rm(buf, 72, 137, 2, 3, 504)
+    do put_rm(buf, 72, 141, 2, 3, 1024)
+    do put_rm(buf, 72, 137, 2, 3, 512)
+    do put_rm(buf, 72, 137, 13, 3, 560)
+    do append_str(buf, "\x45\x31\xf6\x45\x31\xff\x31\xed\x66\x4c\x0f\x6e\xfb")
     return buf
+end
+
+-- Trampoline for heap_collect_now(): preserves caller rbp frame for stack walking,
+-- calls heap_force(mem, s, r14, site, frame), reloads r14/r15, returns live bytes in rax.
+func nc_emit_heap_force_tramp(out):
+    let buf = out.hand.buf
+    out.heap.force_tramp = buffer_length(buf)
+    do append_str(buf, "\x55\x48\x89\xe5\x66\x4c\x0f\x7e\xff\x48\x89\xfe\x48\xc1\xee\x03")
+    do append_str(buf, "\x4d\x89\xf0\x4c\x8b\x4d\x08\x4c\x8b\x55\x00")
+    do nc_call(out, 232, out.heap.force)
+    buf = nc_emit_heap_reload(buf)
+    do append_str(buf, "\x5d\xc3")
 end
 
 -- The doorway, which nc_emit_heap_alloc and nc_emit_room call when room is used up.
@@ -1166,6 +1309,8 @@ func nc_add_fault_texts(strings):
     do add(strings, ": the stack is full: too many calls inside calls\n")
     do add(strings, ": set: position ")
     do add(strings, ": number too large\n")
+    do add(strings, ": integer overflow\n")
+    do add(strings, ": value out of narrow range\n")
 end
 
 -- --------------------------------------------------------------------
@@ -1208,26 +1353,62 @@ func nc_emit_grow(out):
 end
 
 -- Trampoline for cold buffer_address pinning: caller pushes data then room; this preserves
--- every scratch register, checks the two-bit pin bitmap, calls heap_pin only when unpinned,
--- and records data in the 16-entry direct-mapped pin cache at [xmm15 + 128..255].
+-- every scratch register, calls heap_pin (which bounds-checks against current arena and
+-- skips already-pinned ranges), and updates the 16-entry cache at [xmm15 + 128..255].
 func nc_emit_pin_call(out):
     let buf = out.hand.buf
     out.pin_call = buffer_length(buf)
     do append_str(buf, "\x55\x48\x89\xe5\x50\x51\x52\x56\x57\x41\x50\x41\x51\x41\x52\x41\x53")
-    do append_str(buf, "\x66\x4d\x0f\x7e\xfb\x48\x8b\x45\x18\x4c\x8b\x45\x10\x48\x89\xc2\x4c\x29\xda")
-    do append_str(buf, "\x48\x89\xd1\x4c\x01\xc1\x48\x83\xc1\x0f\x48\xc1\xe9\x04\x48\xc1\xea\x04")
-    do append_str(buf, "\x48\x8d\xb1\xff\xff\x9f\xff\x49\x0f\xa3\xb3\x00\x00\x00\x04\x73\x1c")
-    do append_str(buf, "\x48\x29\xd1\x48\x83\xf9\x03\x48\x83\xda\xff\x48\x8d\x92\x00\x00\xa0\xff")
-    do append_str(buf, "\x49\x0f\xa3\x93\x00\x00\x00\x04\x72\x1a")
-    do append_str(buf, "\x4c\x89\xdf\x4c\x89\xde\x48\xc1\xee\x03\x4d\x89\xc1\x49\x89\xc0")
+    do append_str(buf, "\x66\x4c\x0f\x7e\xff\x48\x89\xfe\x48\xc1\xee\x03\x4c\x8b\x45\x18\x4c\x8b\x4d\x10")
     do nc_call(out, 232, out.heap.pin)
-    do append_str(buf, "\x66\x4d\x0f\x7e\xfb")
-    do append_str(buf, "\x48\x89\xc1\x48\xc1\xe9\x03\x83\xe1\x0f\x49\x89\x84\xcb\x80\x00\x00\x00")
+    do append_str(buf, "\x66\x4d\x0f\x7e\xfb\x48\x89\xc1\x48\xc1\xe9\x03\x83\xe1\x0f\x49\x89\x84\xcb\x80\x00\x00\x00")
     do append_str(buf, "\x41\x5b\x41\x5a\x41\x59\x41\x58\x5f\x5e\x5a\x59\x58\x5d\xc3")
 end
 
--- The ways to end with a fault, the stack handler, optional decimals block, and nc_emit_same.
-func nc_emit_fault_block(out, has_files, has_decimals):
+-- Pure-Herbert 256-vector x86-64 ISR stub table and common trampoline (zero .s files).
+-- Saves all 15 GPRs + xmm0..xmm3, clears DF, aligns rsp to 16 bytes, invokes the registered
+-- zero-heap Herbert handler in Herbert ABI (rdi=vec, rsi=err, r8=rip, r9=old_rsp), restores,
+-- and returns via iretq.
+func nc_emit_isr_block(out):
+    let buf = out.hand.buf
+    let common_off = buffer_length(buf)
+    -- cld; save all 15 GPRs (120 bytes): rax,rbx,rcx,rdx,rsi,rdi,rbp,r8..r15
+    do append_str(buf, "\xfc\x50\x53\x51\x52\x56\x57\x55\x41\x50\x41\x51\x41\x52\x41\x53\x41\x54\x41\x55\x41\x56\x41\x57")
+    -- mov rbx, rsp; and rsp, -16; sub rsp, 64; save xmm0..xmm3
+    do append_str(buf, "\x48\x89\xe3\x48\x83\xe4\xf0\x48\x83\xec\x40")
+    do append_str(buf, "\x66\x0f\x7f\x04\x24\x66\x0f\x7f\x4c\x24\x10\x66\x0f\x7f\x54\x24\x20\x66\x0f\x7f\x5c\x24\x30")
+    -- mov rax, [rip + g_isr_handler]; test rax, rax; jz .skip
+    do append_str(buf, "\x48\x8b\x05")
+    do add(out.isr_handler_refs, buffer_length(buf))
+    do put_le32(buf, 0)
+    do append_str(buf, "\x48\x85\xc0\x74\x1d")
+    -- xor ebp, ebp; load (vec, err, rip, old_rsp) into Herbert ABI [rdi, rsi, r8, r9]; call rax
+    do append_str(buf, "\x31\xed\x48\x8b\x7b\x78\x48\x8b\xb3\x80\x00\x00\x00\x4c\x8b\x83\x88\x00\x00\x00\x4c\x8b\x8b\xa0\x00\x00\x00\xff\xd0")
+    -- .skip: restore xmm0..xmm3, rsp = rbx, pop 15 GPRs, drop vec+err (16B), iretq
+    do append_str(buf, "\x66\x0f\x6f\x04\x24\x66\x0f\x6f\x4c\x24\x10\x66\x0f\x6f\x54\x24\x20\x66\x0f\x6f\x5c\x24\x30")
+    do append_str(buf, "\x48\x89\xdc\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x41\x5b\x41\x5a\x41\x59\x41\x58\x5d\x5f\x5e\x5a\x59\x5b\x58")
+    do append_str(buf, "\x48\x83\xc4\x10\x48\xcf")
+    out.isr_stubs = buffer_length(buf)
+    for v in 0 until 256:
+        let has_err = v == 8 or (v >= 10 and v <= 14) or v == 17 or v == 21 or v == 29 or v == 30
+        if has_err:
+            do append(buf, 104)
+            do put_le32(buf, v)
+            do append(buf, 233)
+            do put_far(buf, common_off)
+            do append_str(buf, "\x90\x90\x90\x90\x90\x90")
+        else:
+            do append_str(buf, "\x6a\x00\x68")
+            do put_le32(buf, v)
+            do append(buf, 233)
+            do put_far(buf, common_off)
+            do append_str(buf, "\x90\x90\x90\x90")
+        end
+    end
+end
+
+-- The ways to end with a fault, the stack handler, optional decimals/checked/ISR blocks, and nc_emit_same.
+func nc_emit_fault_block(out, has_files, has_decimals, has_checked, has_isr):
     let buf = out.hand.buf
     let write = buffer_length(buf)
     buf = nc_emit_write_fd2(buf)
@@ -1271,6 +1452,15 @@ func nc_emit_fault_block(out, has_files, has_decimals):
         do nc_emit_diag_decimal_range(out, write, dec)
         out.decimals = buffer_length(buf)
         buf = nc_emit_decimal_block(buf, out.div, out.decimal_range)
+    end
+    if has_checked:
+        out.overflow = buffer_length(buf)
+        do nc_emit_diag_simple(out, 20, write, dec)
+        out.narrow = buffer_length(buf)
+        do nc_emit_diag_simple(out, 21, write, dec)
+    end
+    if has_isr:
+        do nc_emit_isr_block(out)
     end
     out.same = buffer_length(buf)
     do nc_emit_same(buf)
@@ -2301,7 +2491,13 @@ func nc_emit_instr(out, ways, code, meta, i, line):
     elif op < 2 or op == op_decimal:
         do hand_push_number(hand, a)
     elif op == 2:
-        do hand_push_number(hand, get(out.texts, a))
+        if out.is_uefi:
+            let r = hand_register(hand)
+            do nc_uefi_lea_rip(hand.buf, r, get(out.texts, a))
+            do hand_push(hand, r)
+        else:
+            do hand_push_number(hand, get(out.texts, a))
+        end
         do hand_push_number(hand, get(out.texts, a + 1) - get(out.texts, a))
     elif op == 5:
         do nc_emit_add(hand)
@@ -2401,10 +2597,401 @@ func nc_emit_instr(out, ways, code, meta, i, line):
         do nc_emit_buffer_address(hand, slot, b)
     elif op == op_blank:
         for k in 0 until b: do hand_push_number(hand, 0) end
+    elif op == op_mem_read:
+        do nc_emit_mem_read(hand, a)
+    elif op == op_mem_write:
+        do nc_emit_mem_write(hand, a)
+    elif op == op_checked_arith:
+        do nc_emit_checked_arith(out, a, line)
+    elif op == op_checked_narrow:
+        do nc_emit_checked_narrow(out, a, line)
+    elif op == op_int_narrow:
+        do nc_emit_int_narrow(hand, a)
+    elif op == op_int_sar:
+        do nc_emit_shift(hand, 7)
+    elif op == op_u64_lt:
+        do nc_emit_u64_lt(hand)
+    elif op == op_u64_divmod:
+        do nc_emit_u64_divmod(hand, a != 0, line, out.div)
+    elif op == op_port_in:
+        do nc_emit_port_in(hand, a)
+    elif op == op_port_out:
+        do nc_emit_port_out(hand, a)
+    elif op == op_cpu_void0:
+        do nc_emit_cpu_void0(hand, a)
+    elif op == op_cpu_void1:
+        do nc_emit_cpu_void1(hand, a)
+    elif op == op_cpu_reload_segments:
+        do nc_emit_cpu_reload_segments(hand)
+    elif op == op_cpu_wrmsr:
+        do nc_emit_cpu_wrmsr(hand)
+    elif op == op_cpu_read0:
+        do nc_emit_cpu_read0(hand, a)
+    elif op == op_cpu_rdmsr:
+        do nc_emit_cpu_rdmsr(hand)
+    elif op == op_cpu_cpuid:
+        do nc_emit_cpu_cpuid(hand)
+    elif op == op_cpu_isr_stub_addr:
+        do nc_emit_cpu_isr_stub_addr(out)
+    elif op == op_cpu_set_isr_handler:
+        do nc_emit_cpu_set_isr_handler(out, a)
+    elif op >= op_efi_image_handle and op <= op_image_size:
+        do nc_emit_uefi_builtin(out, op)
     elif op != 14 and op != 72 and op != op_place:
         do nc_emit_whole(out, meta, i, op, a, b, line)
         if op != 54: do nc_heap_places(heap, meta, i) end
     end
+end
+
+-- --------------------------------------------------------------------
+-- Stage-3 low-level hardware, D2/D3, ISR and UEFI ABI emitters
+-- --------------------------------------------------------------------
+
+func nc_emit_mem_read(hand, width):
+    let addr = hand_in(hand, hand_take(hand))
+    let r = hand_register(hand)
+    if width == 0:
+        do put_rm(hand.buf, 72, 4022, r, addr, 0)
+    elif width == 1:
+        do put_rm(hand.buf, 72, 4023, r, addr, 0)
+    elif width == 2:
+        do put_rm(hand.buf, 0, 139, r, addr, 0)
+    else:
+        do put_rm(hand.buf, 72, 139, r, addr, 0)
+    end
+    do hand_push(hand, r)
+end
+
+func nc_emit_mem_write(hand, width):
+    let v = hand_in(hand, hand_take(hand))
+    let addr = hand_in(hand, hand_take(hand))
+    if width == 0:
+        -- REX 0x40 mandatory so sil/dil/bpl/spl never alias ah/ch/dh/bh.
+        do put_rm(hand.buf, 64, 136, v, addr, 0)
+    elif width == 1:
+        -- 0x66 operand-size prefix MUST precede REX.
+        do append(hand.buf, 102)
+        do put_rm(hand.buf, 0, 137, v, addr, 0)
+    elif width == 2:
+        do put_rm(hand.buf, 0, 137, v, addr, 0)
+    else:
+        do put_rm(hand.buf, 72, 137, v, addr, 0)
+    end
+end
+
+func nc_emit_checked_arith(out, kind, line):
+    let hand = out.hand
+    let y = hand_take(hand)
+    let x = hand_take(hand)
+    let r = hand_own(hand, x)
+    if kind == 0:
+        do hand_op(hand, 0, r, y)
+    elif kind == 1:
+        do hand_op(hand, 5, r, y)
+    else:
+        do put_rr(hand.buf, 4015, hand_in(hand, y), r)
+    end
+    do hand_exit_if(hand, 0)
+    do hand_aside(hand)
+    do put_number(hand.buf, 10, line)
+    do hand_link(hand, 233, out.overflow, -1, 0)
+    do hand_aside(hand)
+    do hand_push(hand, r)
+end
+
+func nc_emit_checked_narrow(out, kind, line):
+    let hand = out.hand
+    let buf = hand.buf
+    let r = hand_own(hand, hand_take(hand))
+    if kind == 0:
+        do put_rn(buf, 7, r, 255)
+        do hand_exit_if(hand, 7)
+    elif kind == 1:
+        do put_rn(buf, 7, r, 65535)
+        do hand_exit_if(hand, 7)
+    elif kind == 2:
+        let t = hand_register(hand)
+        do put_move(buf, t, r)
+        do put_shift(buf, 5, t, 32)
+        do hand_exit_if(hand, 5)
+    else:
+        let t = hand_register(hand)
+        if kind == 3:
+            do put_op(buf, 72, 4030, t, r)
+            do append(buf, 192 + ((t & 7) << 3) + (r & 7))
+        elif kind == 4:
+            do put_op(buf, 72, 4031, t, r)
+            do append(buf, 192 + ((t & 7) << 3) + (r & 7))
+        else:
+            do put_op(buf, 72, 99, t, r)
+            do append(buf, 192 + ((t & 7) << 3) + (r & 7))
+        end
+        do put_rr(buf, 57, r, t)
+        do hand_exit_if(hand, 5)
+    end
+    do hand_aside(hand)
+    do put_number(hand.buf, 10, line)
+    do hand_link(hand, 233, out.narrow, -1, 0)
+    do hand_aside(hand)
+    do hand_push(hand, r)
+end
+
+func nc_emit_int_narrow(hand, kind):
+    let buf = hand.buf
+    let x = hand_in(hand, hand_take(hand))
+    let r = hand_register(hand)
+    if kind == 0:
+        do put_op(buf, 72, 4022, r, x)
+        do append(buf, 192 + ((r & 7) << 3) + (x & 7))
+    elif kind == 1:
+        do put_op(buf, 72, 4023, r, x)
+        do append(buf, 192 + ((r & 7) << 3) + (x & 7))
+    elif kind == 2:
+        do put_op(buf, 0, 137, x, r)
+        do append(buf, 192 + ((x & 7) << 3) + (r & 7))
+    elif kind == 3:
+        do put_op(buf, 72, 4030, r, x)
+        do append(buf, 192 + ((r & 7) << 3) + (x & 7))
+    elif kind == 4:
+        do put_op(buf, 72, 4031, r, x)
+        do append(buf, 192 + ((r & 7) << 3) + (x & 7))
+    else:
+        do put_op(buf, 72, 99, r, x)
+        do append(buf, 192 + ((r & 7) << 3) + (x & 7))
+    end
+    do hand_push(hand, r)
+end
+
+func nc_emit_u64_lt(hand):
+    let y = hand_take(hand)
+    let x = hand_take(hand)
+    let c = 2
+    if x.0 == 2:
+        let z = x
+        x = y
+        y = z
+        c = 7
+    end
+    let a = hand_in(hand, x)
+    do hand_op(hand, 7, a, y)
+    do add(hand.stack, (4, c))
+end
+
+func nc_emit_u64_divmod(hand, rest, line, words):
+    let y = hand_take(hand)
+    let x = hand_take(hand)
+    let buf = hand.buf
+    hand.used = (hand.used | 5)
+    let by = hand_in(hand, y)
+    if by == 0 or by == 2:
+        let other = hand_register(hand)
+        do put_move(buf, other, by)
+        by = other
+    end
+    do hand_clear(hand, 0)
+    do hand_clear(hand, 2)
+    do hand_fetch(hand, 0, x)
+    do put_rr(buf, 133, by, by)
+    do hand_exit_if(hand, 4)
+    do hand_aside(hand)
+    do put_number(hand.buf, 10, line)
+    do hand_link(hand, 233, words, -1, 0)
+    do hand_aside(hand)
+    do append_str(buf, "\x31\xd2")
+    do put_op(buf, 72, 247, 0, by)
+    do append(buf, 240 + (by & 7))
+    if rest: do hand_push(hand, 2) else: do hand_push(hand, 0) end
+end
+
+func nc_emit_port_in(hand, width):
+    let port = hand_take(hand)
+    do hand_clear(hand, 0)
+    do hand_clear(hand, 2)
+    do hand_fetch(hand, 2, port)
+    if width == 0:
+        do append_str(hand.buf, "\x31\xc0\xec")
+    elif width == 1:
+        do append_str(hand.buf, "\x31\xc0\x66\xed")
+    else:
+        do append(hand.buf, 237)
+    end
+    do hand_push(hand, 0)
+end
+
+func nc_emit_port_out(hand, width):
+    do hand_deal(hand, [2, 0], 2)
+    if width == 0:
+        do append(hand.buf, 238)
+    elif width == 1:
+        do append_str(hand.buf, "\x66\xef")
+    else:
+        do append(hand.buf, 239)
+    end
+end
+
+func nc_emit_cpu_void0(hand, kind):
+    if kind == 0: do append(hand.buf, 250)
+    elif kind == 1: do append(hand.buf, 251)
+    elif kind == 2: do append(hand.buf, 244)
+    else: do append_str(hand.buf, "\xf3\x90") end
+end
+
+func nc_emit_cpu_void1(hand, kind):
+    let r = hand_in(hand, hand_take(hand))
+    if kind == 0:
+        do put_rm(hand.buf, 0, 3841, 2, r, 0)
+    elif kind == 1:
+        do put_rm(hand.buf, 0, 3841, 3, r, 0)
+    elif kind == 2:
+        do put_rm(hand.buf, 0, 3841, 7, r, 0)
+    else:
+        let cr = 0
+        if kind == 4: cr = 3 elif kind == 5: cr = 4 end
+        do put_op(hand.buf, 0, 3874, cr, r)
+        do append(hand.buf, 192 + (cr << 3) + (r & 7))
+    end
+end
+
+func nc_emit_cpu_reload_segments(hand):
+    do hand_deal(hand, [0, 1], 2)
+    do hand_clear(hand, 2)
+    -- mov ds/es/fs/gs/ss, cx; push rax; lea rdx, [rip+3]; push rdx; retfq
+    do append_str(hand.buf, "\x8e\xd9\x8e\xc1\x8e\xe1\x8e\xe9\x8e\xd1\x50\x48\x8d\x15\x03\x00\x00\x00\x52\x48\xcb")
+end
+
+func nc_emit_cpu_wrmsr(hand):
+    do hand_deal(hand, [1, 0], 2)
+    do hand_clear(hand, 2)
+    do append_str(hand.buf, "\x48\x89\xc2\x48\xc1\xea\x20\x0f\x30")
+end
+
+func nc_emit_cpu_read0(hand, kind):
+    let buf = hand.buf
+    if kind == 0:
+        do hand_clear(hand, 0)
+        do hand_clear(hand, 2)
+        do append_str(buf, "\x0f\x31\x48\xc1\xe2\x20\x48\x09\xd0")
+        do hand_push(hand, 0)
+        return
+    end
+    let r = hand_register(hand)
+    if kind >= 1 and kind <= 4:
+        let cr = 0
+        if kind == 2: cr = 2 elif kind == 3: cr = 3 elif kind == 4: cr = 4 end
+        do put_op(buf, 0, 3872, cr, r)
+        do append(buf, 192 + (cr << 3) + (r & 7))
+    elif kind == 5:
+        do put_move(buf, r, 4)
+    elif kind == 6:
+        do append(buf, 156)
+        do put_pop(buf, r)
+    else:
+        do put_op(buf, 0, 49, r, r)
+        do append(buf, 192 + ((r & 7) << 3) + (r & 7))
+        do put_op(buf, 0, 140, 1, r)
+        do append(buf, 192 + (1 << 3) + (r & 7))
+    end
+    do hand_push(hand, r)
+end
+
+func nc_emit_cpu_rdmsr(hand):
+    do hand_deal(hand, [1], 1)
+    do hand_clear(hand, 0)
+    do hand_clear(hand, 2)
+    do append_str(hand.buf, "\x0f\x32\x48\xc1\xe2\x20\x48\x09\xd0")
+    do hand_push(hand, 0)
+end
+
+func nc_emit_cpu_cpuid(hand):
+    do hand_deal(hand, [0, 1, 6], 3)
+    do hand_clear(hand, 2)
+    -- Preserves rbx (hand_home(2)) across cpuid; returns zero-extended eax/ebx/ecx/edx.
+    do append_str(hand.buf, "\x53\x0f\xa2\x83\xfe\x01\x74\x0c\x83\xfe\x02\x74\x0b\x83\xfe\x03\x74\x0a\xeb\x0a\x89\xd8\xeb\x06\x89\xc8\xeb\x02\x89\xd0\x5b")
+    do hand_push(hand, 0)
+end
+
+func nc_emit_cpu_isr_stub_addr(out):
+    let hand = out.hand
+    let buf = hand.buf
+    let v = hand_own(hand, hand_take(hand))
+    do put_rn(buf, 4, v, 255)
+    do put_shift(buf, 4, v, 4)
+    let base = hand_register(hand)
+    do put_op(buf, 72, 141, base, 0)
+    do append(buf, ((base & 7) << 3) + 5)
+    do put_far(buf, out.isr_stubs)
+    do put_rr(buf, 1, base, v)
+    do hand_push(hand, base)
+end
+
+func nc_emit_cpu_set_isr_handler(out, fn):
+    let hand = out.hand
+    let buf = hand.buf
+    do hand_clear(hand, 0)
+    do append_str(buf, "\x48\x8d\x05")
+    let start = get(out.starts, fn)
+    if start == 0: do add(out.calls, (buffer_length(buf), fn)) end
+    do put_far(buf, start)
+    if out.is_uefi:
+        do append_str(buf, "\x48\x89\x05")
+        do add(out.isr_handler_refs, buffer_length(buf))
+        do put_le32(buf, 0)
+    end
+end
+
+func nc_emit_heap_use_physical(out):
+    let buf = out.hand.buf
+    do append_str(buf, "\x41\x58\x5f\x48\x85\xff\x0f\x8e")
+    let jle_fail1 = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x49\x81\xf8\x00\x00\x01\x00\x0f\x8c")
+    let jl_fail2 = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x48\x8d\x47\x0f\x48\x83\xe0\xf0\x48\x85\xc0\x0f\x8e")
+    let jle_fail3 = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x48\x89\xc1\x48\x29\xf9\x49\x29\xc8\x48\x89\xc7")
+    do append_str(buf, "\x49\x81\xf8\x00\x00\x01\x00\x0f\x8c")
+    let jl_fail4 = buffer_length(buf)
+    do put_le32(buf, 0)
+    do append_str(buf, "\x66\x4d\x0f\x7e\xf9\x49\xc1\xe9\x03\x4d\x89\xf2")
+    do append_str(buf, "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x1f\x48\x89\x07\x48\xc7\x47\x08\x00\x00\x00\x00\x48\xc7\x47\x10\x00\x00\x00\x00")
+    do append_str(buf, "\x57\x48\x89\xfe\x48\xc1\xee\x03")
+    do nc_call(out, 232, out.heap.switch_phys)
+    do append(buf, 95)
+    do append_str(buf, "\x48\x85\xc0\x7e\x0d\x66\x4c\x0f\x6e\xff\x45\x31\xf6\x45\x31\xff\xeb\x02")
+    let fail_off = buffer_length(buf)
+    do put_far_at(buf, jle_fail1, fail_off)
+    do put_far_at(buf, jl_fail2, fail_off)
+    do put_far_at(buf, jle_fail3, fail_off)
+    do put_far_at(buf, jl_fail4, fail_off)
+    do append_str(buf, "\x31\xc0\x50")
+    return buf
+end
+
+func nc_emit_heap_stat(out):
+    let buf = out.hand.buf
+    if not out.heap.has_heap:
+        do append_str(buf, "\x41\x58\x6a\x00")
+        return buf
+    end
+    do append_str(buf, "\x41\x58\x66\x4c\x0f\x7e\xff\x48\x89\xfe\x48\xc1\xee\x03")
+    do nc_call(out, 232, out.heap.stat_get)
+    do append(buf, 80)
+    return buf
+end
+
+-- Microsoft x64 ABI call bridge: efi_call(fn_ptr, a0, a1, a2, a3, a4, a5) -> rax.
+-- Preserves rbx, rbp, r12..r15 and xmm15; aligns rsp to 16 bytes; allocates 32-byte shadow
+-- space + stack args 5/6 at [rsp+32] and [rsp+40]; enforces DF=0 before and after call.
+func nc_emit_efi_call(buf):
+    do append_str(buf, "\x4c\x8b\x54\x24\x30\x48\x8b\x4c\x24\x28\x48\x8b\x54\x24\x20")
+    do append_str(buf, "\x4c\x8b\x44\x24\x18\x4c\x8b\x4c\x24\x10\x48\x8b\x44\x24\x08\x4c\x8b\x1c\x24")
+    do append_str(buf, "\x53\x55\x41\x54\x41\x55\x41\x56\x41\x57\x66\x4c\x0f\x7e\xff\x57")
+    do append_str(buf, "\x48\x89\xe3\x48\x83\xe4\xf0\x48\x83\xec\x30\x48\x89\x44\x24\x20\x4c\x89\x5c\x24\x28")
+    do append_str(buf, "\xfc\x41\xff\xd2\xfc\x48\x89\xdc")
+    do append_str(buf, "\x5f\x66\x4c\x0f\x6e\xff\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5d\x5b\x48\x83\xc4\x38\x50")
+    return buf
 end
 
 func nc_emit_whole(out, meta, i, op, a, b, line):
@@ -2416,28 +3003,55 @@ func nc_emit_whole(out, meta, i, op, a, b, line):
         buf = nc_emit_freeze(buf, heap)
         do nc_end_whole(hand, 1, 2)
     elif op == 33:
+        if out.is_uefi: do nc_fail(499, line, "clogger") end
         buf = nc_emit_clogger(out)
         for r in 12 until 14:
             if ((hand.homes >> r) & 1) == 1: do put_rm(buf, 72, 139, r, 5, hand_word(hand, get(hand.holds, r))) end
         end
         do nc_end_whole(hand, 0, 2)
     elif op == 34:
-        buf = nc_emit_flogger(buf, out.write)
+        if out.is_uefi:
+            do append_str(buf, "\x5a\x5e")
+            buf = nc_emit_call_abs(buf, out.uefi_write)
+        else:
+            buf = nc_emit_flogger(buf, out.write)
+        end
         do nc_end_whole(hand, 2, 0)
     elif op == 35:
+        if out.is_uefi: do nc_fail(499, line, "fwriter") end
         buf = nc_emit_fwriter(buf)
         do nc_end_whole(hand, 2, 0)
     elif op == 54:
-        buf = nc_emit_process_exit(buf)
+        if out.is_uefi:
+            do append_str(buf, "\x5f")
+            buf = nc_emit_uefi_halt(buf)
+        else:
+            buf = nc_emit_process_exit(buf)
+        end
         do nc_end_whole(hand, 1, 0)
     elif op == 55:
-        buf = nc_emit_stderr_write(buf)
+        if out.is_uefi:
+            do append_str(buf, "\x5a\x5e")
+            buf = nc_emit_call_abs(buf, out.uefi_write)
+            do append_str(buf, "\x6a\x00")
+        else:
+            buf = nc_emit_stderr_write(buf)
+        end
         do nc_end_whole(hand, 2, 1)
     elif op == 56:
+        if out.is_uefi: do nc_fail(499, line, "stdin_read") end
         buf = nc_emit_stdin_read(out)
         do nc_end_whole(hand, 0, 3)
     elif op == 58:
-        buf = nc_emit_linux_syscall6(buf)
+        if out.is_uefi:
+            if out.own != 0 and out.cur_fn >= out.own:
+                do append_str(buf, "\x48\x83\xc4\x38\x6a\xda")
+            else:
+                do nc_fail(499, line, "linux_syscall6")
+            end
+        else:
+            buf = nc_emit_linux_syscall6(buf)
+        end
         do nc_end_whole(hand, 7, 1)
     elif op == 66:
         buf = nc_emit_buffer_copy(buf, line, out.get)
@@ -2457,6 +3071,24 @@ func nc_emit_whole(out, meta, i, op, a, b, line):
     elif op == op_arr_shift:
         buf = nc_emit_arr_shift(buf, get(meta.heap_meta, i).1)
         do nc_end_whole(hand, 4, 1)
+    elif op == op_heap_use_physical:
+        buf = nc_emit_heap_use_physical(out)
+        do nc_end_whole(hand, 2, 1)
+    elif op == op_heap_stat:
+        buf = nc_emit_heap_stat(out)
+        do nc_end_whole(hand, 1, 1)
+    elif op == op_heap_collect_now:
+        if not out.heap.has_heap:
+            do append_str(buf, "\x6a\x00")
+        else:
+            buf = nc_emit_call_abs(buf, out.heap.force_tramp)
+            do add(heap.asks, buffer_length(buf))
+            do append(buf, 80)
+        end
+        do nc_end_whole(hand, 0, 1)
+    elif op == op_efi_call:
+        buf = nc_emit_efi_call(buf)
+        do nc_end_whole(hand, 7, 1)
     elif op == op_decimal_sum:
         buf = nc_emit_decimal_sum(buf, a, b, line, out.decimals)
         do nc_end_whole(hand, 2, 1)

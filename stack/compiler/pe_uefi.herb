@@ -1,0 +1,481 @@
+-- ====================================================================
+-- FREESTANDING x86-64 UEFI PE32+ TARGET (--target=uefi)
+-- ====================================================================
+--
+-- Emits a self-contained, relocatable x86-64 PE32+ EFI_APPLICATION (.EFI)
+-- directly from Herbert bytecode with zero external assembler/linker and
+-- zero Linux syscall (0F 05) instructions.
+--
+-- Layout (SectionAlignment = FileAlignment = 0x1000 -> FileOffset == RVA
+-- across headers, .text, and the initialized 4 KiB page of .data):
+--   [0x0000 .. 0x1000)                 PE32+ headers (e_lfanew = 0x80)
+--   [0x1000 .. data_rva)               .text  (RX: texts, COM1 fault/serial block,
+--                                              optional decimals, heap doorways,
+--                                              efi_main, functions, tables)
+--   [data_rva .. data_rva + 0x1000)    .data  (RW raw page: runtime globals)
+--   [data_rva + 0x1000 .. + 0x101000)  .bss   (RW zero-filled 1 MiB early heap)
+--   [reloc_rva .. reloc_rva + 0x1000)  .reloc (R/DISCARDABLE base relocations)
+
+constant nc_pe_image_base = 5368709120      -- 0x0000000140000000
+constant nc_pe_header_size = 4096           -- 0x1000
+constant nc_pe_data_raw_size = 4096         -- 0x1000 (globals page)
+constant nc_pe_bss_size = 1048576           -- 0x100000 (1 MiB early boot heap)
+constant nc_pe_data_vsize = 1052672         -- 0x101000 (globals + .bss)
+constant nc_pe_reloc_vsize = 12             -- 1 block: PageRVA + Size(12) + DIR64 + ABSOLUTE
+constant nc_pe_reloc_raw_size = 4096        -- 0x1000
+
+-- Offsets inside the .data globals page (data_rva + offset):
+constant nc_uefi_off_reloc_base = 0         -- relocated by .reloc DIR64
+constant nc_uefi_off_image_handle = 8       -- saved rcx from efi_main
+constant nc_uefi_off_system_table = 16      -- saved rdx from efi_main
+constant nc_uefi_off_image_base = 24        -- runtime image base (via lea rip)
+constant nc_uefi_off_image_size = 32        -- SizeOfImage (patched at emit)
+constant nc_uefi_off_isr_handler = 40       -- reserved for cpu_set_isr_handler
+constant nc_uefi_off_panic_hook = 48        -- optional panic output hook (0 = COM1)
+constant nc_uefi_off_early_heap = 4096      -- start of 1 MiB zero-filled .bss arena
+
+func nc_append_le16(buf, v):
+    do append(buf, (v & 255))
+    do append(buf, ((v >> 8) & 255))
+    return buf
+end
+
+-- lea r64, [rip + (target_off - next_ip)]: 7 bytes, works for r = 0..15.
+func nc_uefi_lea_rip(buf, r, target_off):
+    do append(buf, 72 + ((r >> 3) << 2))
+    do append(buf, 141)
+    do append(buf, ((r & 7) << 3) + 5)
+    do put_far(buf, target_off)
+end
+
+-- mov r64, [rip + (data_rva + data_off - next_ip)]: 7 bytes, patched once data_rva is known.
+func nc_uefi_load_data(out, r, data_off):
+    let buf = out.hand.buf
+    do append(buf, 72 + ((r >> 3) << 2))
+    do append(buf, 139)
+    do append(buf, ((r & 7) << 3) + 5)
+    do add(out.data_refs, (buffer_length(buf), data_off))
+    do put_le32(buf, 0)
+end
+
+-- mov [rip + (data_rva + data_off - next_ip)], r64: 7 bytes, patched once data_rva is known.
+func nc_uefi_store_data(out, r, data_off):
+    let buf = out.hand.buf
+    do append(buf, 72 + ((r >> 3) << 2))
+    do append(buf, 137)
+    do append(buf, ((r & 7) << 3) + 5)
+    do add(out.data_refs, (buffer_length(buf), data_off))
+    do put_le32(buf, 0)
+end
+
+-- lea r64, [rip + (data_rva + data_off - next_ip)]: 7 bytes, patched once data_rva is known.
+func nc_uefi_lea_data(out, r, data_off):
+    let buf = out.hand.buf
+    do append(buf, 72 + ((r >> 3) << 2))
+    do append(buf, 141)
+    do append(buf, ((r & 7) << 3) + 5)
+    do add(out.data_refs, (buffer_length(buf), data_off))
+    do put_le32(buf, 0)
+end
+
+-- Replaces Linux-only core_stop_said and core_chance in core_text when compiling
+-- for --target=uefi, so maps and stop(...) never emit Linux syscalls on bare metal.
+func nc_uefi_replace_func(text, header, replacement):
+    let n = count(text)
+    let hlen = count(header)
+    let at = 0
+    while at + hlen <= n:
+        if slice(text, at, at + hlen) == header and (at == 0 or get(text, at - 1) == '\n'):
+            let stop = at + hlen
+            while stop < n:
+                if slice(text, stop, say_least(stop + 5, n)) == "\nfunc":
+                    stop = stop + 1
+                    break
+                end
+                stop = stop + 1
+            end
+            return concat(slice(text, 0, at), replacement, slice(text, stop, n))
+        end
+        at = at + 1
+    end
+    return text
+end
+
+func nc_uefi_core_text(text):
+    let stop_body = concat(
+        "func core_stop_said(said):\n",
+        "do stderr_write(core_said(concat(\"stopped: \", said, \"\\n\")))\n",
+        "do process_exit(1)\n",
+        "end\n")
+    let chance_body = concat(
+        "func core_chance():\n",
+        "return core_mix(image_base() ^ efi_system_table() ^ efi_image_handle())\n",
+        "end\n")
+    if err_is_builtin_name("cpu_rdtsc"):
+        chance_body = concat(
+            "func core_chance():\n",
+            "return core_mix(cpu_rdtsc() ^ image_base())\n",
+            "end\n")
+    end
+    text = nc_uefi_replace_func(text, "func core_stop_said(said):\n", stop_body)
+    text = nc_uefi_replace_func(text, "func core_chance():\n", chance_body)
+    return text
+end
+
+-- Optional lookup of a collector function by name (returns 0 if absent).
+func nc_heap_find_opt(prog, name, from):
+    for i in from until count(prog.0):
+        if get(prog.0, i).0 == name: return i end
+    end
+    return 0
+end
+
+-- Freestanding COM1 (0x3F8) output helper: rsi = ptr, rdx = len.
+-- Polls LSR (0x3FD) bit 5 (THRE) with a 65536-iteration guard so absent UARTs
+-- cannot hang. Preserves rbx, rbp, rdi, r8..r15. 44 bytes.
+func nc_emit_uefi_write_com1(buf):
+    do append_str(buf, "\x48\x85\xd2\x74\x26\x48\x89\xd1")
+    do append_str(buf, "\x51\xb9\x00\x00\x01\x00\x66\xba\xfd\x03")
+    do append_str(buf, "\xec\xa8\x20\x75\x04\xff\xc9\x75\xf7")
+    do append_str(buf, "\x59\x8a\x06\x66\xba\xf8\x03\xee\x48\xff\xc6\x48\xff\xc9\x75\xdd\xc3")
+    return buf
+end
+
+-- Freestanding halt: cli; .h: hlt; jmp .h (4 bytes).
+func nc_emit_uefi_halt(buf):
+    do append_str(buf, "\xfa\xf4\xeb\xfc")
+    return buf
+end
+
+-- Freestanding fault block: same diagnostics as hosted Linux, routed to COM1
+-- and halting cleanly without any Linux syscall or SIGSEGV signal handler.
+func nc_emit_uefi_fault_block(out, has_files, has_decimals, has_checked, has_isr):
+    let buf = out.hand.buf
+    let write = buffer_length(buf)
+    out.uefi_write = write
+    buf = nc_emit_uefi_write_com1(buf)
+    let dec = buffer_length(buf)
+    buf = nc_emit_dec(buf, write)
+    out.exit = buffer_length(buf)
+    buf = nc_emit_uefi_halt(buf)
+    if has_files:
+        out.place = buffer_length(buf)
+        do nc_emit_place_helper(out, write, dec)
+    end
+    out.index = buffer_length(buf)
+    do nc_emit_diag_index(out, write, dec)
+    out.slice = buffer_length(buf)
+    do nc_emit_diag_slice(out, write, dec)
+    out.get = buffer_length(buf)
+    do nc_emit_diag_position_count(out, 2, write, dec)
+    out.set = buffer_length(buf)
+    do nc_emit_diag_position_count(out, 18, write, dec)
+    out.append = buffer_length(buf)
+    do nc_emit_diag_append(out, write, dec)
+    out.div = buffer_length(buf)
+    do nc_emit_diag_div(out, write, dec)
+    out.write = out.exit
+    out.read = out.exit
+    out.heap.oom = buffer_length(buf)
+    do nc_emit_fault_text(out, 10, write)
+    buf = nc_emit_jmp_abs(buf, out.exit)
+    out.heap.reserve = buffer_length(buf)
+    do nc_emit_fault_text(out, 11, write)
+    buf = nc_emit_jmp_abs(buf, out.exit)
+    do nc_emit_heap_full(out, write, dec)
+    if has_decimals:
+        out.decimal_range = buffer_length(buf)
+        do nc_emit_diag_decimal_range(out, write, dec)
+        out.decimals = buffer_length(buf)
+        buf = nc_emit_decimal_block(buf, out.div, out.decimal_range)
+    end
+    if has_checked:
+        out.overflow = buffer_length(buf)
+        do nc_emit_diag_simple(out, 20, write, dec)
+        out.narrow = buffer_length(buf)
+        do nc_emit_diag_simple(out, 21, write, dec)
+    end
+    if has_isr:
+        do nc_emit_isr_block(out)
+    end
+    out.same = buffer_length(buf)
+    do nc_emit_same(buf)
+end
+
+-- Initializes the 1 MiB zero-filled early bootstrap heap in .data + 0x1000.
+-- Uses heap_init_physical when present in stack/heap.herb (single source of truth
+-- with heap_use_physical), or sets up direct bump allocation over the .bss page
+-- range if compiled against the pre-dynamic-heap collector.
+func nc_emit_uefi_heap_stub(out):
+    let buf = out.hand.buf
+    do nc_uefi_lea_data(out, 3, nc_uefi_off_early_heap)
+    -- [rbx + 0] = 0x1fff_ffff_ffff_ffff, [rbx + 8] = 0, [rbx + 16] = 0 (mem header)
+    do append_str(buf, "\x48\xb8\xff\xff\xff\xff\xff\xff\xff\x1f\x48\x89\x03")
+    do append_str(buf, "\x31\xc0\x48\x89\x43\x08\x48\x89\x43\x10")
+    if out.heap.init_phys != 0:
+        -- Herbert register ABI: rdi=mem(rbx), rsi=s(rbx>>3), r8=1048576, r9=table, r10=image_base
+        do append_str(buf, "\x48\x89\xdf\x48\x89\xde\x48\xc1\xee\x03")
+        do append_str(buf, "\x41\xb8\x00\x00\x10\x00")
+        do append_str(buf, "\x4c\x8d\x0d")
+        out.heap.table = buffer_length(buf)
+        do put_le32(buf, 0)
+        do nc_uefi_lea_rip(buf, 10, 0)
+        do append_str(buf, "\x31\xed\x53")
+        do nc_call(out, 232, out.heap.init_phys)
+        do append_str(buf, "\x5b\x66\x4c\x0f\x6e\xfb\x45\x31\xf6\x45\x31\xff")
+    else:
+        -- Fallback bump arena over [rbx + 0x8000 .. rbx + 0x100000) with state[11/65/71] set.
+        do append_str(buf, "\x48\x8d\x05")
+        out.heap.table = buffer_length(buf)
+        do put_le32(buf, 0)
+        do append_str(buf, "\x48\x89\x43\x58")
+        do append_str(buf, "\x48\xc7\x83\x08\x02\x00\x00\x01\x00\x00\x00")
+        do nc_uefi_lea_rip(buf, 0, 0)
+        do append_str(buf, "\x48\x89\x83\x38\x02\x00\x00")
+        do append_str(buf, "\x66\x4c\x0f\x6e\xfb")
+        do append_str(buf, "\x4c\x8d\xb3\x00\x80\x00\x00")
+        do append_str(buf, "\x4c\x8d\xbb\x00\x00\x10\x00")
+    end
+end
+
+-- Freestanding efi_main(rcx=ImageHandle, rdx=SystemTable) -> rax (EFI_STATUS).
+-- Preserves all MS x64 ABI callee-saved GPRs + xmm15, aligns rsp to 16 bytes,
+-- saves handles + runtime image base into .data, initializes optional early .bss
+-- heap, calls Herbert main(), and returns EFI_STATUS cleanly to UEFI firmware.
+func nc_emit_uefi_entry(out, main, main_ret, rplan, has_heap):
+    let buf = out.hand.buf
+    do buffer_fill(buf, (-buffer_length(buf)) & 15, 0)
+    let entry_rva = buffer_length(buf)
+    -- On entry (rsp & 15) == 8; 8 pushes (64B) + sub rsp, 24 -> (rsp & 15) == 0.
+    do append_str(buf, "\x53\x55\x57\x56\x41\x54\x41\x55\x41\x56\x41\x57")
+    do append_str(buf, "\x48\x83\xec\x18\xf3\x44\x0f\x7f\x3c\x24\xfc")
+    do nc_uefi_store_data(out, 1, nc_uefi_off_image_handle)
+    do nc_uefi_store_data(out, 2, nc_uefi_off_system_table)
+    do nc_uefi_lea_rip(buf, 0, 0)
+    do nc_uefi_store_data(out, 0, nc_uefi_off_image_base)
+    if has_heap: do nc_emit_uefi_heap_stub(out) end
+    do append_str(buf, "\x31\xed")
+    if count(rplan) == 0:
+        do nc_call(out, 232, main)
+    else:
+        let words = nc_rplan_words(rplan)
+        let room = nc_tuple_sret_size(words)
+        do put_rn(buf, 5, 4, room)
+        do append_str(buf, "\x48\x8d\x04\x24")
+        do nc_call(out, 232, main)
+        do put_rn(buf, 0, 4, room)
+        do append_str(buf, "\x31\xc0")
+    end
+    do append_str(buf, "\xf3\x44\x0f\x6f\x3c\x24\x48\x83\xc4\x18")
+    do append_str(buf, "\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5e\x5f\x5d\x5b\xc3")
+    return entry_rva
+end
+
+-- Builtins 140..143: efi_image_handle, efi_system_table, image_base, image_size.
+func nc_emit_uefi_builtin(out, op):
+    let hand = out.hand
+    if not out.is_uefi:
+        if op == 140 or op == 141:
+            do hand_push_number(hand, 0)
+        elif op == 142:
+            do hand_push_number(hand, 4194304)
+        else:
+            let r = hand_register(hand)
+            do put_op(hand.buf, 0, 184 + (r & 7), 0, r)
+            do add(out.img_size_refs, buffer_length(hand.buf))
+            do put_le32(hand.buf, 0)
+            do hand_push(hand, r)
+        end
+        return
+    end
+    let r = hand_register(hand)
+    if op == 140:
+        do nc_uefi_load_data(out, r, nc_uefi_off_image_handle)
+    elif op == 141:
+        do nc_uefi_load_data(out, r, nc_uefi_off_system_table)
+    elif op == 142:
+        do nc_uefi_lea_rip(hand.buf, r, 0)
+    else:
+        do nc_uefi_load_data(out, r, nc_uefi_off_image_size)
+    end
+    do hand_push(hand, r)
+end
+
+-- Writes one 40-byte PE section header into hdr.
+func nc_pe_section(hdr, name, vsize, rva, raw_size, raw_ptr, chars):
+    let start = buffer_length(hdr)
+    hdr = append_str(hdr, name)
+    do buffer_fill(hdr, 8 - (buffer_length(hdr) - start), 0)
+    hdr = nc_append_le32(hdr, vsize)
+    hdr = nc_append_le32(hdr, rva)
+    hdr = nc_append_le32(hdr, raw_size)
+    hdr = nc_append_le32(hdr, raw_ptr)
+    hdr = nc_append_le32(hdr, 0)
+    hdr = nc_append_le32(hdr, 0)
+    hdr = nc_append_le16(hdr, 0)
+    hdr = nc_append_le16(hdr, 0)
+    hdr = nc_append_le32(hdr, chars)
+    return hdr
+end
+
+-- Builds the 0x1000-byte PE32+ header block (DOS + PE\0\0 + COFF + Optional + 3 sections).
+func nc_pe_build_headers(entry_rva, text_vsize, text_raw_size, data_rva, reloc_rva, reloc_raw_ptr, size_of_image):
+    let hdr = new_buffer()
+    -- DOS header (64 bytes) + 64 bytes stub padding -> PE signature at 0x80.
+    hdr = append_str(hdr, "MZ")
+    do buffer_fill(hdr, 58, 0)
+    hdr = nc_append_le32(hdr, 128)
+    do buffer_fill(hdr, 64, 0)
+    -- PE\0\0 signature at 0x80 (4 bytes).
+    hdr = append_str(hdr, "PE\x00\x00")
+    -- COFF File Header at 0x84 (20 bytes): AMD64, 3 sections, opt=240, EXEC|LAA (NO RELOCS_STRIPPED).
+    hdr = nc_append_le16(hdr, 34404)
+    hdr = nc_append_le16(hdr, 3)
+    hdr = nc_append_le32(hdr, 0)
+    hdr = nc_append_le32(hdr, 0)
+    hdr = nc_append_le32(hdr, 0)
+    hdr = nc_append_le16(hdr, 240)
+    hdr = nc_append_le16(hdr, 34)
+    -- Optional Header PE32+ at 0x98 (240 bytes):
+    -- Standard fields (24 bytes):
+    hdr = nc_append_le16(hdr, 523)                                  -- Magic 0x020B
+    do append(hdr, 0)                                               -- MajorLinkerVersion
+    do append(hdr, 0)                                               -- MinorLinkerVersion
+    hdr = nc_append_le32(hdr, text_raw_size)                        -- SizeOfCode
+    hdr = nc_append_le32(hdr, nc_pe_data_raw_size + nc_pe_reloc_raw_size)
+    hdr = nc_append_le32(hdr, 0)                                    -- SizeOfUninitializedData
+    hdr = nc_append_le32(hdr, entry_rva)                            -- AddressOfEntryPoint
+    hdr = nc_append_le32(hdr, nc_pe_header_size)                    -- BaseOfCode (0x1000)
+    -- Windows / UEFI specific fields (88 bytes):
+    hdr = nc_append_le64(hdr, nc_pe_image_base)                     -- ImageBase (0x140000000)
+    hdr = nc_append_le32(hdr, 4096)                                 -- SectionAlignment
+    hdr = nc_append_le32(hdr, 4096)                                 -- FileAlignment
+    hdr = nc_append_le16(hdr, 0)                                    -- MajorOperatingSystemVersion
+    hdr = nc_append_le16(hdr, 0)                                    -- MinorOperatingSystemVersion
+    hdr = nc_append_le16(hdr, 0)                                    -- MajorImageVersion
+    hdr = nc_append_le16(hdr, 0)                                    -- MinorImageVersion
+    hdr = nc_append_le16(hdr, 0)                                    -- MajorSubsystemVersion
+    hdr = nc_append_le16(hdr, 0)                                    -- MinorSubsystemVersion
+    hdr = nc_append_le32(hdr, 0)                                    -- Win32VersionValue
+    hdr = nc_append_le32(hdr, size_of_image)                        -- SizeOfImage
+    hdr = nc_append_le32(hdr, nc_pe_header_size)                    -- SizeOfHeaders (0x1000)
+    hdr = nc_append_le32(hdr, 0)                                    -- CheckSum
+    hdr = nc_append_le16(hdr, 10)                                   -- Subsystem = EFI_APPLICATION
+    hdr = nc_append_le16(hdr, 320)                                  -- DllCharacteristics = DYNAMIC_BASE | NX_COMPAT
+    hdr = nc_append_le64(hdr, 0)                                    -- SizeOfStackReserve
+    hdr = nc_append_le64(hdr, 0)                                    -- SizeOfStackCommit
+    hdr = nc_append_le64(hdr, 0)                                    -- SizeOfHeapReserve
+    hdr = nc_append_le64(hdr, 0)                                    -- SizeOfHeapCommit
+    hdr = nc_append_le32(hdr, 0)                                    -- LoaderFlags
+    hdr = nc_append_le32(hdr, 16)                                   -- NumberOfRvaAndSizes
+    -- Data directories (16 * 8 = 128 bytes); Entry 5 = BASERELOC at offset 40..47.
+    do buffer_fill(hdr, 40, 0)
+    hdr = nc_append_le32(hdr, reloc_rva)
+    hdr = nc_append_le32(hdr, nc_pe_reloc_vsize)
+    do buffer_fill(hdr, 80, 0)
+    -- Section table (3 * 40 = 120 bytes):
+    -- .text:  CNT_CODE | MEM_EXECUTE | MEM_READ = 0x60000020 (1610612768)
+    -- .data:  CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE = 0xC0000040 (-1073741760)
+    -- .reloc: CNT_INITIALIZED_DATA | MEM_DISCARDABLE | MEM_READ = 0x42000040 (1107296320)
+    hdr = nc_pe_section(hdr, ".text", text_vsize, nc_pe_header_size, text_raw_size, nc_pe_header_size, 1610612768)
+    hdr = nc_pe_section(hdr, ".data", nc_pe_data_vsize, data_rva, nc_pe_data_raw_size, data_rva, -1073741760)
+    hdr = nc_pe_section(hdr, ".reloc", nc_pe_reloc_vsize, reloc_rva, nc_pe_reloc_raw_size, reloc_raw_ptr, 1107296320)
+    do buffer_fill(hdr, nc_pe_header_size - buffer_length(hdr), 0)
+    return hdr
+end
+
+-- Emits the complete PE32+ .EFI image and publishes it via fwriter.
+func nc_write_uefi_program(prog, metas, heap, own, pool, func_lines):
+    let funcs = prog.0
+    do nc_isr_check_safe(funcs, heap, pool)
+    let out = nc_out_new(heap)
+    out.is_uefi = true
+    out.hand.base = 0
+    heap.base = 0
+    out.own = own
+    let buf = out.hand.buf
+    out.faults = count(prog.1)
+    do nc_add_fault_texts(prog.1)
+    if own != 0:
+        heap.has_heap = true
+        heap.need = nc_heap_find(prog, "heap_need", own)
+        heap.rest = nc_heap_find(prog, "heap_rest", own)
+        heap.pin = nc_heap_find(prog, "heap_pin", own)
+        heap.grow_input = nc_heap_find(prog, "heap_grow_input", own)
+        heap.init_phys = nc_heap_find(prog, "heap_init_physical", own)
+        heap.switch_phys = nc_heap_find(prog, "heap_switch_physical", own)
+        heap.stat_get = nc_heap_find(prog, "heap_stat_get", own)
+        heap.force = nc_heap_find(prog, "heap_force", own)
+    end
+    for fn in funcs: do add(out.starts, 0) end
+    -- Reserve 0x1000 header bytes so .text starts at FileOffset == RVA == 0x1000.
+    do buffer_fill(buf, nc_pe_header_size, 0)
+    for text in prog.1:
+        do add(out.texts, buffer_length(buf))
+        buf = append_str(buf, text)
+    end
+    do add(out.texts, buffer_length(buf))
+    do buffer_fill(buf, (-buffer_length(buf)) & 15, 0)
+    let main_ret = get(metas, prog.2).ret
+    let main_rplan = nc_build_render_plan(pool, main_ret)
+    let has_decimals = nc_prog_has_decimals(funcs, main_ret, main_rplan)
+    let has_checked = nc_funcs_have_op(funcs, op_checked_arith) or nc_funcs_have_op(funcs, op_checked_narrow)
+    let has_isr = nc_funcs_have_op(funcs, op_cpu_isr_stub_addr) or nc_funcs_have_op(funcs, op_cpu_set_isr_handler)
+    do nc_emit_uefi_fault_block(out, names_has_files(pool), has_decimals, has_checked, has_isr)
+    if own != 0:
+        do nc_emit_heap_doorway(out)
+        do nc_emit_grow(out)
+        do nc_emit_pin_call(out)
+        do nc_emit_heap_force_tramp(out)
+    end
+    let entry_rva = nc_emit_uefi_entry(out, prog.2, main_ret, main_rplan, own != 0)
+    let ways = nc_ways_new()
+    for i, fn in funcs:
+        out.cur_fn = i
+        do nc_emit_function(out, ways, funcs, metas, i)
+    end
+    for call in out.calls: do put_far_at(buf, call.0, get(out.starts, call.1)) end
+    let code_end = buffer_length(buf)
+    do buffer_fill(buf, (-buffer_length(buf)) & 7, 0)
+    buf = append_str(buf, nc_func_table(out.starts, func_lines, code_end))
+    if own != 0:
+        do put_far_at(buf, heap.table, buffer_length(buf))
+        for word in nc_heap_table(pool, heap): buf = nc_append_le64(buf, word) end
+    end
+    let text_end = buffer_length(buf)
+    let text_vsize = text_end - nc_pe_header_size
+    let text_raw_size = nc_roundup_page(text_vsize)
+    let data_rva = nc_pe_header_size + text_raw_size
+    do buffer_fill(buf, data_rva - text_end, 0)
+    for ref in out.data_refs: do put_far_at(buf, ref.0, data_rva + ref.1) end
+    for ref in out.isr_handler_refs: do put_far_at(buf, ref, data_rva + nc_uefi_off_isr_handler) end
+    let reloc_rva = data_rva + nc_pe_data_vsize
+    let reloc_raw_ptr = data_rva + nc_pe_data_raw_size
+    let size_of_image = reloc_rva + nc_pe_reloc_raw_size
+    if size_of_image > 2143289344: do nc_fail(427, 0, "") end
+    -- .data raw page (0x1000 bytes):
+    -- +0  g_reloc_base  (preferred ImageBase, fixed up by .reloc DIR64)
+    -- +8  g_efi_image_handle
+    -- +16 g_efi_system_table
+    -- +24 g_image_base
+    -- +32 g_image_size
+    -- +40 g_isr_handler
+    -- +48 g_panic_hook
+    buf = nc_append_le64(buf, nc_pe_image_base)
+    buf = nc_append_le64(buf, 0)
+    buf = nc_append_le64(buf, 0)
+    buf = nc_append_le64(buf, 0)
+    buf = nc_append_le64(buf, size_of_image)
+    buf = nc_append_le64(buf, 0)
+    buf = nc_append_le64(buf, 0)
+    do buffer_fill(buf, nc_pe_data_raw_size - 56, 0)
+    -- .reloc raw page (0x1000 bytes): 12-byte valid block (DIR64 on data_rva+0 + ABSOLUTE pad).
+    buf = nc_append_le32(buf, data_rva)
+    buf = nc_append_le32(buf, nc_pe_reloc_vsize)
+    buf = nc_append_le16(buf, 40960)
+    buf = nc_append_le16(buf, 0)
+    do buffer_fill(buf, nc_pe_reloc_raw_size - nc_pe_reloc_vsize, 0)
+    let hdr = nc_pe_build_headers(entry_rva, text_vsize, text_raw_size, data_rva, reloc_rva, reloc_raw_ptr, size_of_image)
+    do buffer_copy(buf, 0, hdr, 0, nc_pe_header_size)
+    do fwriter(freeze(buf))
+end

@@ -1,0 +1,412 @@
+-- Bare-metal x86-64 hardware drivers for Herbert Stage 3:
+--   * Fixed physical kernel state (kstate) anchored in IA32_KERNEL_GS_BASE
+--   * COM1 16550A UART (0x3F8, 115200 8N1, FIFO enabled, TX + non-blocking RX)
+--   * 8254 PIT Channel 0 timer at 100 Hz (divisor 11932, IRQ0 / vector 32)
+--   * 8042 PS/2 keyboard Set-1 scancode decoder + lockless 256-entry ring buffer (IRQ1 / vector 33)
+--   * QEMU ACPI poweroff (q35 0x604 + i440fx 0xB004 + VirtualBox 0x4004 + cli/hlt fallback)
+--
+-- All functions invoked from hardware interrupt context (kstate_addr, serial_*,
+-- pit_on_irq, kbd_on_irq, kbd_decode_scancode, kbd_ring_push) allocate ZERO heap.
+
+-- Special non-ASCII key codes returned by kbd_poll_char().
+constant key_delete = 127
+constant key_up = 128
+constant key_down = 129
+constant key_left = 130
+constant key_right = 131
+
+-- IA32_KERNEL_GS_BASE (0xC0000102): holds the 64-bit physical address of kstate.
+constant msr_kernel_gs_base = 3221225730
+constant kstate_magic = 5207658988943192832
+constant kstate_size = 65536
+
+-- Byte offsets inside the 64 KiB physical kstate block.
+constant off_magic = 0
+constant off_ticks = 8
+constant off_kbd_head = 16
+constant off_kbd_tail = 24
+constant off_kbd_shift = 32
+constant off_kbd_caps = 40
+constant off_kbd_e0 = 48
+constant off_kbd_ctrl = 56
+constant off_fb_base = 64
+constant off_fb_width = 72
+constant off_fb_height = 80
+constant off_fb_stride = 88
+constant off_fb_format = 96
+constant off_irq_kbd = 104
+constant off_irq_spurious = 112
+constant off_kbd_ring = 256
+constant off_gdt = 1280
+constant off_gdtr = 1344
+constant off_idtr = 1376
+constant off_idt = 4096
+
+-- Hardware I/O port addresses.
+constant com1_base = 1016
+constant pit_ch0 = 64
+constant pit_cmd = 67
+constant ps2_data = 96
+constant ps2_status = 100
+constant ps2_cmd = 100
+
+-- Set-1 scancode lookup tables (indices 0..57, length 58). Static literals -> zero heap.
+constant sc_normal = "\x00\x1b1234567890-=\x08\x09qwertyuiop[]\x0a\x00asdfghjkl;'`\x00\\zxcvbnm,./\x00*\x00 "
+constant sc_shift  = "\x00\x1b!@#$%^&*()_+\x08\x09QWERTYUIOP{}\x0a\x00ASDFGHJKL:\"~\x00|ZXCVBNM<>?\x00*\x00 "
+
+-- --------------------------------------------------------------------
+-- Physical kernel state (kstate)
+-- --------------------------------------------------------------------
+
+func kstate_init(addr):
+    let off = 0
+    while off < 8192:
+        do mem_write64(addr + off, 0)
+        off = off + 8
+    end
+    do mem_write64(addr + off_magic, kstate_magic)
+    do cpu_wrmsr(msr_kernel_gs_base, addr)
+end
+
+func kstate_bind(addr):
+    do cpu_wrmsr(msr_kernel_gs_base, addr)
+end
+
+func kstate_addr():
+    return cpu_rdmsr(msr_kernel_gs_base)
+end
+
+func kstate_set_fb(fb_base, width, height, stride, pixel_format):
+    let ks = kstate_addr()
+    if ks == 0: return end
+    do mem_write64(ks + off_fb_base, fb_base)
+    do mem_write64(ks + off_fb_width, width)
+    do mem_write64(ks + off_fb_height, height)
+    do mem_write64(ks + off_fb_stride, stride)
+    do mem_write64(ks + off_fb_format, pixel_format)
+end
+
+-- --------------------------------------------------------------------
+-- COM1 16550A UART (0x3F8, 115200 8N1, FIFO enabled) — zero heap
+-- --------------------------------------------------------------------
+
+func serial_init():
+    do port_out8(com1_base + 1, 0)
+    do port_out8(com1_base + 3, 128)
+    do port_out8(com1_base + 0, 1)
+    do port_out8(com1_base + 1, 0)
+    do port_out8(com1_base + 3, 3)
+    do port_out8(com1_base + 2, 199)
+    do port_out8(com1_base + 4, 11)
+    let drain = 0
+    while drain < 16 and ((port_in8(com1_base + 5) & 1) != 0):
+        let junk = port_in8(com1_base)
+        drain = drain + 1
+    end
+end
+
+func serial_put_byte(b):
+    let spins = 0
+    while spins < 1000000 and ((port_in8(com1_base + 5) & 32) == 0):
+        do cpu_pause()
+        spins = spins + 1
+    end
+    do port_out8(com1_base, (b & 255))
+end
+
+func serial_write(s):
+    for i in 0 until count(s):
+        do serial_put_byte(get(s, i))
+    end
+end
+
+func serial_write_int(n):
+    if n == 0:
+        do serial_put_byte(48)
+        return
+    end
+    if n == -9223372036854775808:
+        do serial_write("-9223372036854775808")
+        return
+    end
+    if n < 0:
+        do serial_put_byte(45)
+        n = -n
+    end
+    let p = 1
+    while floor(n / 10) >= p:
+        p = p * 10
+    end
+    while p > 0:
+        let d = floor(n / p)
+        do serial_put_byte(48 + d)
+        n = n - d * p
+        p = floor(p / 10)
+    end
+end
+
+func serial_write_hex(n):
+    if n == 0:
+        do serial_put_byte(48)
+        return
+    end
+    let shift = 60
+    while shift > 0 and (((n >> shift) & 15) == 0):
+        shift = shift - 4
+    end
+    while shift >= 0:
+        let d = ((n >> shift) & 15)
+        if d < 10:
+            do serial_put_byte(48 + d)
+        else:
+            do serial_put_byte(87 + d)
+        end
+        shift = shift - 4
+    end
+end
+
+func serial_try_read():
+    if (port_in8(com1_base + 5) & 1) == 0: return -1 end
+    let b = (port_in8(com1_base) & 255)
+    if b == 13: return 10 end
+    if b == 127: return 8 end
+    return b
+end
+
+-- --------------------------------------------------------------------
+-- 8254 PIT Channel 0 (100 Hz, divisor 11932) — zero heap
+-- --------------------------------------------------------------------
+
+func pit_init():
+    let ks = kstate_addr()
+    if ks != 0:
+        do mem_write64(ks + off_ticks, 0)
+    end
+    do port_out8(pit_cmd, 54)
+    do port_out8(pit_ch0, 156)
+    do port_out8(pit_ch0, 46)
+end
+
+func pit_on_irq():
+    let ks = kstate_addr()
+    if ks == 0: return end
+    do mem_write64(ks + off_ticks, mem_read64(ks + off_ticks) + 1)
+end
+
+func ticks():
+    let ks = kstate_addr()
+    if ks == 0: return 0 end
+    return mem_read64(ks + off_ticks)
+end
+
+-- --------------------------------------------------------------------
+-- 8042 PS/2 Keyboard Set-1 Decoder & Lockless Ring Buffer — zero heap
+-- --------------------------------------------------------------------
+
+func ps2_wait_write():
+    let i = 0
+    while i < 100000 and ((port_in8(ps2_status) & 2) != 0):
+        do cpu_pause()
+        i = i + 1
+    end
+end
+
+func ps2_wait_read():
+    let i = 0
+    while i < 100000:
+        if (port_in8(ps2_status) & 1) != 0: return true end
+        do cpu_pause()
+        i = i + 1
+    end
+    return false
+end
+
+func ps2_drain():
+    let i = 0
+    while i < 64 and ((port_in8(ps2_status) & 1) != 0):
+        let junk = port_in8(ps2_data)
+        i = i + 1
+    end
+end
+
+func kbd_init():
+    let ks = kstate_addr()
+    if ks != 0:
+        do mem_write64(ks + off_kbd_head, 0)
+        do mem_write64(ks + off_kbd_tail, 0)
+        do mem_write64(ks + off_kbd_shift, 0)
+        do mem_write64(ks + off_kbd_caps, 0)
+        do mem_write64(ks + off_kbd_e0, 0)
+        do mem_write64(ks + off_kbd_ctrl, 0)
+        do mem_write64(ks + off_irq_kbd, 0)
+    end
+    do ps2_drain()
+    -- Enable first PS/2 port (0xAE).
+    do ps2_wait_write()
+    do port_out8(ps2_cmd, 174)
+    -- Read controller configuration byte (0x20), enable Port 1 IRQ + Set-1 translation,
+    -- clear Port 1 clock disable and Port 2 IRQ, write back (0x60).
+    do ps2_wait_write()
+    do port_out8(ps2_cmd, 32)
+    if ps2_wait_read():
+        let cfg = port_in8(ps2_data)
+        cfg = ((cfg | 65) & (~18))
+        do ps2_wait_write()
+        do port_out8(ps2_cmd, 96)
+        do ps2_wait_write()
+        do port_out8(ps2_data, cfg)
+    end
+    -- Enable keyboard scanning (0xF4) and drain ACK (0xFA).
+    do ps2_wait_write()
+    do port_out8(ps2_data, 244)
+    if ps2_wait_read():
+        let ack = port_in8(ps2_data)
+    end
+    do ps2_drain()
+end
+
+func kbd_ring_push(ks, ch):
+    let head = mem_read64(ks + off_kbd_head)
+    let tail = mem_read64(ks + off_kbd_tail)
+    let next_head = ((head + 1) & 255)
+    if next_head == tail: return end
+    do mem_write32(ks + off_kbd_ring + head * 4, ch)
+    do mem_write64(ks + off_kbd_head, next_head)
+end
+
+func kbd_ring_pop(ks):
+    let head = mem_read64(ks + off_kbd_head)
+    let tail = mem_read64(ks + off_kbd_tail)
+    if head == tail: return -1 end
+    let ch = mem_read32(ks + off_kbd_ring + tail * 4)
+    do mem_write64(ks + off_kbd_tail, ((tail + 1) & 255))
+    return ch
+end
+
+func kbd_decode_scancode(ks, sc):
+    sc = (sc & 255)
+    if sc == 0 or sc == 250 or sc == 254 or sc == 255: return end
+    if sc == 224:
+        do mem_write64(ks + off_kbd_e0, 1)
+        return
+    end
+    if sc == 225:
+        return
+    end
+    let e0 = mem_read64(ks + off_kbd_e0)
+    if e0 != 0:
+        do mem_write64(ks + off_kbd_e0, 0)
+        if sc == 29:
+            do mem_write64(ks + off_kbd_ctrl, (mem_read64(ks + off_kbd_ctrl) | 2))
+            return
+        end
+        if sc == 157:
+            do mem_write64(ks + off_kbd_ctrl, (mem_read64(ks + off_kbd_ctrl) & (~2)))
+            return
+        end
+        if (sc & 128) != 0: return end
+        if sc == 72: do kbd_ring_push(ks, key_up) return end
+        if sc == 80: do kbd_ring_push(ks, key_down) return end
+        if sc == 75: do kbd_ring_push(ks, key_left) return end
+        if sc == 77: do kbd_ring_push(ks, key_right) return end
+        if sc == 83: do kbd_ring_push(ks, key_delete) return end
+        if sc == 28: do kbd_ring_push(ks, 10) return end
+        if sc == 53: do kbd_ring_push(ks, 47) return end
+        return
+    end
+    -- Left Shift make (0x2A) / break (0xAA)
+    if sc == 42:
+        do mem_write64(ks + off_kbd_shift, (mem_read64(ks + off_kbd_shift) | 1))
+        return
+    end
+    if sc == 170:
+        do mem_write64(ks + off_kbd_shift, (mem_read64(ks + off_kbd_shift) & (~1)))
+        return
+    end
+    -- Right Shift make (0x36) / break (0xB6)
+    if sc == 54:
+        do mem_write64(ks + off_kbd_shift, (mem_read64(ks + off_kbd_shift) | 2))
+        return
+    end
+    if sc == 182:
+        do mem_write64(ks + off_kbd_shift, (mem_read64(ks + off_kbd_shift) & (~2)))
+        return
+    end
+    -- Left Ctrl make (0x1D) / break (0x9D)
+    if sc == 29:
+        do mem_write64(ks + off_kbd_ctrl, (mem_read64(ks + off_kbd_ctrl) | 1))
+        return
+    end
+    if sc == 157:
+        do mem_write64(ks + off_kbd_ctrl, (mem_read64(ks + off_kbd_ctrl) & (~1)))
+        return
+    end
+    -- CapsLock make (0x3A)
+    if sc == 58:
+        do mem_write64(ks + off_kbd_caps, (mem_read64(ks + off_kbd_caps) ^ 1))
+        return
+    end
+    -- Ignore all other break codes (bit 7 set).
+    if (sc & 128) != 0: return end
+    -- Keypad minus (0x4A) and plus (0x4E).
+    if sc == 74:
+        do kbd_ring_push(ks, 45)
+        return
+    end
+    if sc == 78:
+        do kbd_ring_push(ks, 43)
+        return
+    end
+    if sc >= 58: return end
+    let base = get(sc_normal, sc)
+    if base == 0: return end
+    let shifted = get(sc_shift, sc)
+    let shift_on = mem_read64(ks + off_kbd_shift) != 0
+    let caps_on = mem_read64(ks + off_kbd_caps) != 0
+    let ch = base
+    if base >= 97 and base <= 122:
+        if shift_on != caps_on:
+            ch = shifted
+        end
+    elif shift_on:
+        ch = shifted
+    end
+    do kbd_ring_push(ks, ch)
+end
+
+func kbd_on_irq():
+    let ks = kstate_addr()
+    let n = 0
+    while n < 16:
+        let st = port_in8(ps2_status)
+        if (st & 1) == 0: return end
+        let sc = (port_in8(ps2_data) & 255)
+        -- Bit 5 (0x20) marks AUX/mouse data; consume to clear OBF, then ignore.
+        if (st & 32) == 0 and ks != 0:
+            do mem_write64(ks + off_irq_kbd, mem_read64(ks + off_irq_kbd) + 1)
+            do kbd_decode_scancode(ks, sc)
+        end
+        n = n + 1
+    end
+end
+
+func kbd_poll_char():
+    let ks = kstate_addr()
+    if ks == 0: return -1 end
+    return kbd_ring_pop(ks)
+end
+
+-- --------------------------------------------------------------------
+-- Clean shutdown (QEMU q35 0x604, i440fx/pc 0xB004, VirtualBox 0x4004)
+-- --------------------------------------------------------------------
+
+func poweroff():
+    do serial_write("[HERBERT-STAGE3] poweroff\n")
+    do port_out16(1540, 8192)
+    do port_out16(45060, 8192)
+    do port_out16(16388, 13312)
+    while true:
+        do cpu_cli()
+        do cpu_hlt()
+    end
+end

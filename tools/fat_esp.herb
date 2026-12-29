@@ -1,0 +1,336 @@
+-- Pure-Herbert bootable UEFI disk image emitter: Protective MBR + Primary &
+-- Backup GPT + FAT32 EFI System Partition containing /EFI/BOOT/BOOTX64.EFI.
+-- Zero external disk tools (no mkfs.fat, no mtools, no sgdisk).
+
+use files, linux, text
+
+constant esp_sector_bytes = 512
+constant esp_part_start_lba = 2048
+constant esp_reserved_sectors = 32
+constant esp_num_fats = 2
+constant esp_min_fat32_clusters = 65536
+constant esp_max_efi_bytes = 268435456
+constant esp_fat_date = 23965
+
+-- Standard IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320) for GPT headers
+-- and partition entry arrays.
+func crc32(b, off, n):
+    let c = 4294967295
+    for i in off until off + n:
+        c = c ^ buffer_get(b, i)
+        for bit in 0 until 8:
+            if (c & 1) != 0:
+                c = ((c >> 1) & 2147483647) ^ 3988292384
+            else:
+                c = (c >> 1) & 2147483647
+            end
+        end
+    end
+    return c ^ 4294967295
+end
+
+-- Write a 16-byte mixed-endian GPT GUID from its 32/16/16/64-bit parts.
+func put_guid(b, off, d1, d2, d3, tail):
+    do linux.put32(b, off, d1)
+    do linux.put16(b, off + 4, d2)
+    do linux.put16(b, off + 6, d3)
+    for i in 0 until 8:
+        do buffer_set(b, off + 8 + i, get(tail, i))
+    end
+end
+
+func put_utf16_ascii(b, off, s):
+    if false: do stderr_write(s) end
+    for i in 0 until count(s):
+        do linux.put16(b, off + i * 2, get(s, i))
+    end
+end
+
+func put_dirent(b, off, name11, attr, cluster, size):
+    if false: do stderr_write(name11) end
+    do linux.put_text(b, off, name11)
+    do buffer_set(b, off + 11, attr)
+    do buffer_set(b, off + 12, 0)
+    do buffer_set(b, off + 13, 0)
+    do linux.put16(b, off + 14, 0)
+    do linux.put16(b, off + 16, esp_fat_date)
+    do linux.put16(b, off + 18, esp_fat_date)
+    do linux.put16(b, off + 20, (cluster >> 16) & 65535)
+    do linux.put16(b, off + 22, 0)
+    do linux.put16(b, off + 24, esp_fat_date)
+    do linux.put16(b, off + 26, cluster & 65535)
+    do linux.put32(b, off + 28, size)
+end
+
+func write_zeros(fd, zeros, byte_count):
+    let chunk = buffer_length(zeros)
+    let rem = byte_count
+    while rem > 0:
+        let take = rem
+        if take > chunk: take = chunk end
+        let err = linux.write_all(fd, zeros, 0, take)
+        if err != 0: return err end
+        rem = rem - take
+    end
+    return 0
+end
+
+func write_string_chunks(fd, s):
+    if false: do stderr_write(s) end
+    let total = count(s)
+    let chunk = 65536
+    let buf = linux.bytes(chunk)
+    let off = 0
+    while off < total:
+        let n = total - off
+        if n > chunk: n = chunk end
+        for i in 0 until n:
+            do buffer_set(buf, i, get(s, off + i))
+        end
+        let err = linux.write_all(fd, buf, 0, n)
+        if err != 0: return err end
+        off = off + n
+    end
+    return 0
+end
+
+func build_protective_mbr(total_sectors):
+    let mbr = linux.bytes(esp_sector_bytes)
+    -- Protective MBR partition entry 0 covering LBA 1 .. total_sectors - 1.
+    let size_lba = total_sectors - 1
+    if size_lba > 4294967295: size_lba = 4294967295 end
+    do buffer_set(mbr, 446, 0)
+    do buffer_set(mbr, 447, 0)
+    do buffer_set(mbr, 448, 2)
+    do buffer_set(mbr, 449, 0)
+    do buffer_set(mbr, 450, 238)
+    do buffer_set(mbr, 451, 255)
+    do buffer_set(mbr, 452, 255)
+    do buffer_set(mbr, 453, 255)
+    do linux.put32(mbr, 454, 1)
+    do linux.put32(mbr, 458, size_lba)
+    do buffer_set(mbr, 510, 85)
+    do buffer_set(mbr, 511, 170)
+    return mbr
+end
+
+func build_gpt_entries(part_start, part_end):
+    let entries = linux.bytes(16384)
+    -- EFI System Partition Type GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+    do put_guid(entries, 0, 3240784680, 63519, 4562, "\xba\x4b\x00\xa0\xc9\x3e\xc9\x3b")
+    -- Deterministic Unique Partition GUID for Herbert Stage 3 ESP
+    do put_guid(entries, 16, 1212502594, 17746, 17459, "\x80\x01\x45\x53\x50\x30\x30\x31")
+    do linux.put64(entries, 32, part_start)
+    do linux.put64(entries, 40, part_end)
+    do linux.put64(entries, 48, 0)
+    do put_utf16_ascii(entries, 56, "HERBERT ESP")
+    return entries
+end
+
+func build_gpt_header(my_lba, alt_lba, last_usable, entries_lba, entries_crc):
+    let hdr = linux.bytes(esp_sector_bytes)
+    do linux.put_text(hdr, 0, "EFI PART")
+    do linux.put32(hdr, 8, 65536)
+    do linux.put32(hdr, 12, 92)
+    do linux.put32(hdr, 16, 0)
+    do linux.put32(hdr, 20, 0)
+    do linux.put64(hdr, 24, my_lba)
+    do linux.put64(hdr, 32, alt_lba)
+    do linux.put64(hdr, 40, 34)
+    do linux.put64(hdr, 48, last_usable)
+    -- Deterministic Disk GUID for Herbert Stage 3 disk image
+    do put_guid(hdr, 56, 1212502594, 17746, 17459, "\x80\x00\x44\x49\x53\x4b\x30\x31")
+    do linux.put64(hdr, 72, entries_lba)
+    do linux.put32(hdr, 80, 128)
+    do linux.put32(hdr, 84, 128)
+    do linux.put32(hdr, 88, entries_crc)
+    do linux.put32(hdr, 16, crc32(hdr, 0, 92))
+    return hdr
+end
+
+func build_fat32_vbr(sec_per_clus, part_sectors, fat_sectors):
+    let vbr = linux.bytes(esp_sector_bytes)
+    -- Jump + NOP
+    do buffer_set(vbr, 0, 235)
+    do buffer_set(vbr, 1, 88)
+    do buffer_set(vbr, 2, 144)
+    do linux.put_text(vbr, 3, "HERBERT ")
+    do linux.put16(vbr, 11, esp_sector_bytes)
+    do buffer_set(vbr, 13, sec_per_clus)
+    do linux.put16(vbr, 14, esp_reserved_sectors)
+    do buffer_set(vbr, 16, esp_num_fats)
+    do linux.put16(vbr, 17, 0)
+    do linux.put16(vbr, 19, 0)
+    do buffer_set(vbr, 21, 248)
+    do linux.put16(vbr, 22, 0)
+    do linux.put16(vbr, 24, 63)
+    do linux.put16(vbr, 26, 255)
+    do linux.put32(vbr, 28, esp_part_start_lba)
+    do linux.put32(vbr, 32, part_sectors)
+    do linux.put32(vbr, 36, fat_sectors)
+    do linux.put16(vbr, 40, 0)
+    do linux.put16(vbr, 42, 0)
+    do linux.put32(vbr, 44, 2)
+    do linux.put16(vbr, 48, 1)
+    do linux.put16(vbr, 50, 6)
+    do buffer_set(vbr, 64, 128)
+    do buffer_set(vbr, 65, 0)
+    do buffer_set(vbr, 66, 41)
+    do linux.put32(vbr, 67, 1212502594)
+    do linux.put_text(vbr, 71, "HERBERT ESP")
+    do linux.put_text(vbr, 82, "FAT32   ")
+    do buffer_set(vbr, 510, 85)
+    do buffer_set(vbr, 511, 170)
+    return vbr
+end
+
+func build_fsinfo(free_clusters, next_free):
+    let fsi = linux.bytes(esp_sector_bytes)
+    do linux.put32(fsi, 0, 1096897106)
+    do linux.put32(fsi, 484, 1631679090)
+    do linux.put32(fsi, 488, free_clusters)
+    do linux.put32(fsi, 492, next_free)
+    do linux.put32(fsi, 508, 2857697280)
+    return fsi
+end
+
+func build_fat_table(fat_sectors, efi_clusters):
+    let fat = linux.bytes(fat_sectors * esp_sector_bytes)
+    -- Reserved cluster entries 0 and 1
+    do linux.put32(fat, 0, 268435448)
+    do linux.put32(fat, 4, 268435455)
+    -- Cluster 2 (/), Cluster 3 (/EFI), Cluster 4 (/EFI/BOOT)
+    do linux.put32(fat, 8, 268435455)
+    do linux.put32(fat, 12, 268435455)
+    do linux.put32(fat, 16, 268435455)
+    -- Cluster chain for /EFI/BOOT/BOOTX64.EFI starting at cluster 5
+    for k in 0 until efi_clusters:
+        let cl = 5 + k
+        let next_val = 268435455
+        if k + 1 < efi_clusters: next_val = cl + 1 end
+        do linux.put32(fat, cl * 4, next_val)
+    end
+    return fat
+end
+
+-- Check minimal PE32+ x86-64 EFI signature ("MZ", PE\0\0, Machine=0x8664, Magic=0x20B, Subsystem=10).
+func is_pe32plus_efi(bytes):
+    if false: do stderr_write(bytes) end
+    let n = count(bytes)
+    if n < 256: return false end
+    if get(bytes, 0) != 77 or get(bytes, 1) != 90: return false end
+    let pe_off = get(bytes, 60) | (get(bytes, 61) << 8) | (get(bytes, 62) << 16) | (get(bytes, 63) << 24)
+    if pe_off < 64 or pe_off + 116 > n: return false end
+    if get(bytes, pe_off) != 80 or get(bytes, pe_off + 1) != 69 or get(bytes, pe_off + 2) != 0 or get(bytes, pe_off + 3) != 0:
+        return false
+    end
+    let machine = get(bytes, pe_off + 4) | (get(bytes, pe_off + 5) << 8)
+    let opt_magic = get(bytes, pe_off + 24) | (get(bytes, pe_off + 25) << 8)
+    let subsystem = get(bytes, pe_off + 92) | (get(bytes, pe_off + 93) << 8)
+    return machine == 34404 and opt_magic == 523 and subsystem == 10
+end
+
+-- Emit a complete GPT + FAT32 UEFI bootable disk image containing
+-- /EFI/BOOT/BOOTX64.EFI at out_path. Returns "" on success or an error string.
+func write_image(efi_bytes, out_path):
+    if false: do stderr_write(efi_bytes) end
+    if false: do stderr_write(out_path) end
+    let efi_size = count(efi_bytes)
+    if efi_size <= 0: return "fat_esp: BOOTX64.EFI payload is empty" end
+    if efi_size > esp_max_efi_bytes: return "fat_esp: BOOTX64.EFI payload exceeds 256 MiB limit" end
+    if count(out_path) == 0 or text.how_many(out_path, 0) > 0:
+        return "fat_esp: invalid output path"
+    end
+
+    let sec_per_clus = 1
+    if efi_size > 25165824: sec_per_clus = 8 end
+    let clus_bytes = sec_per_clus * esp_sector_bytes
+    let efi_clusters = floor((efi_size + clus_bytes - 1) / clus_bytes)
+    let used_clusters = 3 + efi_clusters
+    let min_clusters = esp_min_fat32_clusters
+    if used_clusters + 64 > min_clusters: min_clusters = used_clusters + 64 end
+    let min_fat_sectors = floor(((min_clusters + 2) * 4 + 511) / 512)
+    let min_part_sectors = esp_reserved_sectors + esp_num_fats * min_fat_sectors + min_clusters * sec_per_clus
+    -- Round partition size to a 2048-sector (1 MiB) boundary so GPT partition
+    -- start and end are both 1 MiB aligned with zero tool warnings.
+    let part_sectors = floor((min_part_sectors + 2047) / 2048) * 2048
+    let avail_sectors = part_sectors - esp_reserved_sectors
+    let fat_sectors = min_fat_sectors
+    let data_clusters = floor((avail_sectors - esp_num_fats * fat_sectors) / sec_per_clus)
+    while floor(((data_clusters + 2) * 4 + 511) / 512) > fat_sectors:
+        fat_sectors = fat_sectors + 1
+        data_clusters = floor((avail_sectors - esp_num_fats * fat_sectors) / sec_per_clus)
+    end
+    let data_sectors = data_clusters * sec_per_clus
+    let slack_sectors = avail_sectors - esp_num_fats * fat_sectors - data_sectors
+    let part_end_lba = esp_part_start_lba + part_sectors - 1
+    let backup_entries_lba = part_end_lba + 1
+    let backup_header_lba = backup_entries_lba + 32
+    let total_sectors = backup_header_lba + 1
+
+    let mbr = build_protective_mbr(total_sectors)
+    let entries = build_gpt_entries(esp_part_start_lba, part_end_lba)
+    let entries_crc = crc32(entries, 0, 16384)
+    let primary_hdr = build_gpt_header(1, backup_header_lba, part_end_lba, 2, entries_crc)
+    let backup_hdr = build_gpt_header(backup_header_lba, 1, part_end_lba, backup_entries_lba, entries_crc)
+    let vbr = build_fat32_vbr(sec_per_clus, part_sectors, fat_sectors)
+    let fsinfo = build_fsinfo(data_clusters - used_clusters, 2 + used_clusters)
+    let fat = build_fat_table(fat_sectors, efi_clusters)
+
+    let dir_root = linux.bytes(clus_bytes)
+    do put_dirent(dir_root, 0, "HERBERT ESP", 8, 0, 0)
+    do put_dirent(dir_root, 32, "EFI        ", 16, 3, 0)
+
+    let dir_efi = linux.bytes(clus_bytes)
+    do put_dirent(dir_efi, 0, ".          ", 16, 3, 0)
+    do put_dirent(dir_efi, 32, "..         ", 16, 0, 0)
+    do put_dirent(dir_efi, 64, "BOOT       ", 16, 4, 0)
+
+    let dir_boot = linux.bytes(clus_bytes)
+    do put_dirent(dir_boot, 0, ".          ", 16, 4, 0)
+    do put_dirent(dir_boot, 32, "..         ", 16, 3, 0)
+    do put_dirent(dir_boot, 64, "BOOTX64 EFI", 32, 5, efi_size)
+
+    let zeros = linux.bytes(65536)
+
+    -- O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC = 524865, mode 0644 = 420
+    let fd = linux.open(linux.cstring(out_path), 524865, 420)
+    if linux.is_error(fd):
+        return concat("fat_esp: cannot open ", out_path, ": ", files.reason(fd))
+    end
+
+    let err = linux.write_all(fd, mbr, 0, esp_sector_bytes)
+    if err == 0: err = linux.write_all(fd, primary_hdr, 0, esp_sector_bytes) end
+    if err == 0: err = linux.write_all(fd, entries, 0, 16384) end
+    -- Alignment gap LBA 34 .. 2047
+    if err == 0: err = write_zeros(fd, zeros, (esp_part_start_lba - 34) * esp_sector_bytes) end
+    -- FAT32 reserved region (32 sectors: VBR=0, FSInfo=1, zero=2..5, BkVBR=6, BkFSInfo=7, zero=8..31)
+    if err == 0: err = linux.write_all(fd, vbr, 0, esp_sector_bytes) end
+    if err == 0: err = linux.write_all(fd, fsinfo, 0, esp_sector_bytes) end
+    if err == 0: err = write_zeros(fd, zeros, 4 * esp_sector_bytes) end
+    if err == 0: err = linux.write_all(fd, vbr, 0, esp_sector_bytes) end
+    if err == 0: err = linux.write_all(fd, fsinfo, 0, esp_sector_bytes) end
+    if err == 0: err = write_zeros(fd, zeros, 24 * esp_sector_bytes) end
+    -- FAT1 and FAT2
+    if err == 0: err = linux.write_all(fd, fat, 0, fat_sectors * esp_sector_bytes) end
+    if err == 0: err = linux.write_all(fd, fat, 0, fat_sectors * esp_sector_bytes) end
+    -- Data clusters 2 (/), 3 (/EFI), 4 (/EFI/BOOT)
+    if err == 0: err = linux.write_all(fd, dir_root, 0, clus_bytes) end
+    if err == 0: err = linux.write_all(fd, dir_efi, 0, clus_bytes) end
+    if err == 0: err = linux.write_all(fd, dir_boot, 0, clus_bytes) end
+    -- Payload clusters 5 .. 5 + efi_clusters - 1
+    if err == 0: err = write_string_chunks(fd, efi_bytes) end
+    let pad_efi = efi_clusters * clus_bytes - efi_size
+    if err == 0 and pad_efi > 0: err = write_zeros(fd, zeros, pad_efi) end
+    -- Remaining free data clusters + any partition-tail alignment slack
+    let free_bytes = (data_clusters - used_clusters) * clus_bytes + slack_sectors * esp_sector_bytes
+    if err == 0 and free_bytes > 0: err = write_zeros(fd, zeros, free_bytes) end
+    -- Backup GPT entries and header
+    if err == 0: err = linux.write_all(fd, entries, 0, 16384) end
+    if err == 0: err = linux.write_all(fd, backup_hdr, 0, esp_sector_bytes) end
+
+    let closed = linux.close(fd)
+    if err != 0: return concat("fat_esp: write failed for ", out_path, ": ", files.reason(err)) end
+    if closed != 0: return concat("fat_esp: close failed for ", out_path, ": ", files.reason(closed)) end
+    return ""
+end

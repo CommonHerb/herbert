@@ -16,7 +16,9 @@ using it and rebuilds itself when the seed or a Herbert file
 in `tools/` or `lib/` is newer. Run one build at a time in a checkout.
 
 - `./build/forge help` lists the targets. `all` builds the scanner. Name one or more targets, for example
-  `./build/forge notes maze`, or use `./build/forge hosted-apps` for every hosted example.
+  `./build/forge notes maze`, use `./build/forge hosted-apps` for every hosted example, or use
+  `./build/forge machine-image` / `./build/forge machine` to build, pack, and boot the Stage-3 bare-metal kernel
+  ([docs/MACHINE.md](MACHINE.md)).
 - `./build/forge clean` removes the checkout's `build/`, including the tool there and any work kept under it.
   Use `./forge all` to build it again. A link inside `build/` goes away with the folder and its destination stays.
 - `./build/forge check` checks the tracked files and compiler source. [Verifying Herbert](../VERIFYING.md)
@@ -30,7 +32,9 @@ in `tools/` or `lib/` is newer. Run one build at a time in a checkout.
 herbert run show.herb one two     # builds the program in show.herb and starts it with the words one and two
 herbert build show.herb           # makes a program that stays, show, in the folder you are in
 herbert build show.herb to bin/s  # the same, bin/s
+herbert build --target=uefi machine/kernel.herb to build/BOOTX64.EFI  # freestanding x86-64 UEFI PE32+ image
 herbert check show.herb           # only looks for mistakes
+herbert check --target=uefi machine/kernel.herb                        # checks freestanding UEFI build
 ```
 
 `./build/forge herbert` in this checkout makes `./build/herbert`, and `./build/forge walker` makes `./build/walker`
@@ -102,6 +106,7 @@ Forge asks Git which files and folders it must protect.
 ./build/forge program SOURCE=my.herb OUTPUT='build/my program' SUPPORT=everyday
 ./build/forge program SOURCE='my program.herb'                 # the language alone
 ./build/forge program SOURCE=my.herb SUPPORT='linux text'      # with lib/linux.herb and lib/text.herb
+./build/forge program SOURCE=my.herb TARGET=uefi OUTPUT=build/my.efi  # freestanding UEFI PE32+ image
 ```
 
 `SUPPORT` names [library units](../lib/README.md), which the compiler is given with the source, in any order. `everyday`
@@ -112,7 +117,7 @@ Notes, the longest list:
 
 ```sh
 ./build/forge program SOURCE=examples/notes.herb OUTPUT=build/my-notes \
-  SUPPORT='linux x11 x11_clipboard pixel_text utf8 unicode_tables unicode_grapheme unicode_display file_io text_buffer session_recovery'
+  SUPPORT='linux x11 x11_clipboard glyphs pixel_text utf8 unicode_tables unicode_grapheme unicode_display file_io text_buffer session_recovery'
 ```
 
 What the compiler refuses names the file, by its path, and the line in it. So does a program that stops, by the file's

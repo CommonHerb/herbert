@@ -86,6 +86,7 @@ record Pool:
     core_funcs: int                  -- its functions among the program's,
     core_map: int                    -- and the node of its map; 0 while it is not open
     has_funcs: bool                  -- whether any function value has been typed
+    target: int                      -- 0 = Linux ELF64, 1 = freestanding UEFI PE32+
 end
 
 -- Each type that has parts is entered once, so two types are the same exactly
@@ -95,7 +96,7 @@ func nc_type_pool_new(source, files, program):
     while count(index) < nc_type_index_size:
         do add(index, 0)
     end
-    return Pool(new_array((int, array(int))), new_array(int), new_array(int), new_array(int), index, new_array(int), new_map(int, int), new_map(string, int), new_map(string, (int, int, int, int)), source, names_new(files), program, 0, 0, 0, false)
+    return Pool(new_array((int, array(int))), new_array(int), new_array(int), new_array(int), index, new_array(int), new_map(int, int), new_map(string, int), new_map(string, (int, int, int, int)), source, names_new(files), program, 0, 0, 0, false, 0)
 end
 
 constant nc_type_index_size = 4096
@@ -1610,8 +1611,23 @@ func nc_builtin_types(pool, name):
     if name == "buffer_copy":
         return ("mimii", nc_type_int_id)
     end
-    if name == "linux_syscall6":
+    if name == "linux_syscall6" or name == "efi_call":
         return ("iiiiiii", nc_type_int_id)
+    end
+    if name == "u64_lt":
+        return ("ii", nc_type_bool_id)
+    end
+    if name == "cpu_cpuid":
+        return ("iii", nc_type_int_id)
+    end
+    if name == "heap_use_physical" or name == "checked_add" or name == "checked_sub" or name == "checked_mul" or name == "int_sar" or name == "u64_div" or name == "u64_mod" or name == "mem_write8" or name == "mem_write16" or name == "mem_write32" or name == "mem_write64" or name == "port_out8" or name == "port_out16" or name == "port_out32" or name == "cpu_reload_segments" or name == "cpu_wrmsr":
+        return ("ii", nc_type_int_id)
+    end
+    if name == "heap_stat" or name == "mem_read8" or name == "mem_read16" or name == "mem_read32" or name == "mem_read64" or name == "checked_u8" or name == "checked_u16" or name == "checked_u32" or name == "checked_i8" or name == "checked_i16" or name == "checked_i32" or name == "int_u8" or name == "int_u16" or name == "int_u32" or name == "int_i8" or name == "int_i16" or name == "int_i32" or name == "port_in8" or name == "port_in16" or name == "port_in32" or name == "cpu_rdmsr" or name == "cpu_isr_stub_addr" or name == "cpu_lgdt" or name == "cpu_lidt" or name == "cpu_invlpg" or name == "cpu_write_cr0" or name == "cpu_write_cr3" or name == "cpu_write_cr4":
+        return ("i", nc_type_int_id)
+    end
+    if name == "heap_collect_now" or name == "cpu_cli" or name == "cpu_sti" or name == "cpu_hlt" or name == "cpu_pause" or name == "cpu_rdtsc" or name == "cpu_read_cr0" or name == "cpu_read_cr2" or name == "cpu_read_cr3" or name == "cpu_read_cr4" or name == "cpu_rsp" or name == "cpu_rflags" or name == "cpu_cs":
+        return ("", nc_type_int_id)
     end
     if name == "decimal":
         return ("i", nc_type_decimal_id)
@@ -1627,6 +1643,9 @@ func nc_builtin_types(pool, name):
     end
     if name == "stdin_read":
         return ("", nc_type_stdin_result(pool))
+    end
+    if name == "efi_image_handle" or name == "efi_system_table" or name == "image_base" or name == "image_size":
+        return ("", nc_type_int_id)
     end
     return ("?", nc_type_unknown)
 end
@@ -1690,6 +1709,9 @@ func nc_infer_builtin(cx, env, idx):
     let node = get(cx.nodes, idx)
     let name = get(node.1, 0)
     let kids = node.2
+    if cx.pool.target == 1 and (name == "linux_syscall6" or name == "stdin_read" or name == "clogger"):
+        do refuse_word(cx.pool, 499, node.3, concat("'", name, "' is not available on the freestanding UEFI target"))
+    end
     if name == "new_array":
         if count(kids) != 1:
             do nc_fail(434, place_line(node.3), "")
@@ -2035,8 +2057,35 @@ func nc_infer_do(cx, env, idx):
     if count(call.2) != err_void_builtin_arity(name):
         do nc_wrong_count(cx, at)
     end
+    if cx.pool.target == 1 and name == "fwriter":
+        do refuse_word(cx.pool, 499, call.3, concat("'", name, "' is not available on the freestanding UEFI target"))
+    end
     if name == "add" or name == "set":
         do nc_infer_store(cx, env, at)
+        return env
+    end
+    if name == "cpu_set_isr_handler":
+        let fn_node = nc_infer_kid(cx, at, 0)
+        let fn_t = nc_infer_expr(cx, env, fn_node)
+        if fn_t != nc_type_unknown:
+            if not nc_type_is_func(cx.pool, fn_t):
+                do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), "cpu_set_isr_handler needs a function of four ints")
+            end
+            let fn = nc_type_func_idx(cx.pool, fn_t)
+            if count(say_fn_parameters(cx, fn)) != 4:
+                do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), "cpu_set_isr_handler needs a function of four ints")
+            end
+            for k in 0 until 4: do nc_infer_part(cx, k, nc_type_int_id) end
+            let cur_copy = get(cx.copies, cx.at)
+            let was_ended = cx.ended
+            let was_cut = cur_copy.cut
+            let ret_t = nc_infer_call_to(cx, at, fn, 4)
+            cx.ended = was_ended
+            cur_copy.cut = was_cut
+            if ret_t != nc_type_unknown and ret_t != nc_type_nothing_id:
+                do refuse_word(cx.pool, 499, nc_infer_place(cx, fn_node), "an interrupt handler must return nothing")
+            end
+        end
         return env
     end
     do nc_infer_args(cx, env, at, nc_builtin_types(cx.pool, name).0)

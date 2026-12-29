@@ -1,10 +1,57 @@
 
+-- Parses compiler CLI arguments from /proc/self/cmdline:
+-- default (or --target=linux) -> 0, --target=uefi -> 1.
+-- Unknown arguments exit 1 with a diagnostic on stderr.
+func nc_driver_target():
+    let path = new_buffer()
+    do extend(path, "/proc/self/cmdline\0")
+    let fd = linux_syscall6(2, buffer_address(path), 524288, 0, 0, 0, 0)
+    if fd < 0: return 0 end
+    let buf = new_buffer()
+    let chunk = new_buffer()
+    do buffer_fill(chunk, 4096, 0)
+    while true:
+        let got = linux_syscall6(0, fd, buffer_address(chunk), 4096, 0, 0, 0)
+        if got == -4: continue end
+        if got <= 0: break end
+        let cur = buffer_length(buf)
+        do buffer_fill(buf, got, 0)
+        do buffer_copy(buf, cur, chunk, 0, got)
+        if buffer_length(buf) >= 65536: break end
+    end
+    do linux_syscall6(3, fd, 0, 0, 0, 0, 0)
+    let raw = freeze(buf)
+    let n = count(raw)
+    let target = 0
+    let arg_idx = 0
+    let from = 0
+    for i in 0 until n:
+        if get(raw, i) == 0:
+            if arg_idx > 0:
+                let arg = slice(raw, from, i)
+                if arg == "--target=uefi":
+                    target = 1
+                elif arg == "--target=linux":
+                    target = 0
+                else:
+                    do stderr_write(concat("compiler: unknown argument '", arg, "'\n"))
+                    do process_exit(1)
+                end
+            end
+            arg_idx = arg_idx + 1
+            from = i + 1
+        end
+    end
+    return target
+end
+
 func main():
+    let target = nc_driver_target()
     let incoming = stdin_read()
     if incoming.0 != 0:
         do stderr_write(concat("compiler: stdin read failed (errno ", incoming.0, ")\n"))
         do process_exit(1)
     end
     let source = incoming.1
-    do nc_drive(source)
+    do nc_drive_target(source, target)
 end

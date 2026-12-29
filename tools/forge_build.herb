@@ -77,6 +77,22 @@ func image(s):
     return count(s) >= 64 and text.begins(s, "\x7fELF\x02\x01") and slice(s, 18, 20) == ">\0"
 end
 
+func pe_image(s):
+    if false: do stderr_write(s) end
+    let n = count(s)
+    if n < 256: return false end
+    if get(s, 0) != 77 or get(s, 1) != 90: return false end
+    let pe_off = get(s, 60) | (get(s, 61) << 8) | (get(s, 62) << 16) | (get(s, 63) << 24)
+    if pe_off < 64 or pe_off + 116 > n: return false end
+    if get(s, pe_off) != 80 or get(s, pe_off + 1) != 69 or get(s, pe_off + 2) != 0 or get(s, pe_off + 3) != 0:
+        return false
+    end
+    let machine = get(s, pe_off + 4) | (get(s, pe_off + 5) << 8)
+    let opt_magic = get(s, pe_off + 24) | (get(s, pe_off + 25) << 8)
+    let subsystem = get(s, pe_off + 92) | (get(s, pe_off + 93) << 8)
+    return machine == 34404 and opt_magic == 523 and subsystem == 10
+end
+
 func digest(s):
     let sum = sha256.new()
     do sha256.of(sum, linux.cstring(s), 0, count(s))
@@ -126,9 +142,14 @@ end
 
 -- Compile in a fresh folder. Never accept an old a.out, a compiler's
 -- mistaken success marker or a link in place of a program.
-func compile(work, compiler, given, personal):
+func compile_for(work, compiler, given, personal, target):
+    if target != "" and target != "linux" and target != "uefi":
+        do fail(concat("forge: unknown TARGET=", target, "; use linux or uefi"))
+    end
     do files.save(concat(work, "/source.herb"), given)
-    let status = run(work, [compiler], "source.herb", "compiler.stdout", "compiler.stderr", 60)
+    let cmd = [compiler]
+    if target == "uefi": do add(cmd, "--target=uefi") end
+    let status = run(work, cmd, "source.herb", "compiler.stdout", "compiler.stderr", 60)
     do files.save(concat(work, "/compiler.status"), concat(status, "\n"))
     let errors = files.read(concat(work, "/compiler.stderr"))
     if status != 0:
@@ -140,9 +161,18 @@ func compile(work, compiler, given, personal):
         do fail(concat("forge: expected 0 and a newline alone, with no errors. Inspect ", work))
     end
     let out = concat(work, "/a.out")
+    if target == "uefi":
+        if files.kind(out) != "file" or not pe_image(files.read(out)): do fail(concat("forge: expected a UEFI PE32+ image in ", work)) end
+        do permit(out, 420)
+        return out
+    end
     if files.kind(out) != "file" or not image(files.read(out)): do fail(concat("forge: expected a Linux program in ", work)) end
     do permit(out, 493)
     return out
+end
+
+func compile(work, compiler, given, personal):
+    return compile_for(work, compiler, given, personal, "")
 end
 
 func library(names):

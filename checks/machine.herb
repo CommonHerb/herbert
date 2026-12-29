@@ -1,0 +1,1490 @@
+-- Automated headless Stage-3 bare-metal verification in pure Herbert:
+--   1. Compiles machine/kernel.herb to a freestanding PE32+ BOOTX64.EFI via
+--      `herbert build --target=uefi` and verifies PE32+ EFI headers.
+--   2. Emits a standalone bootable GPT + FAT32 ESP disk image via
+--      tools/fat_esp.herb (zero mkfs.fat/mtools) and verifies MBR, Primary &
+--      Backup GPT CRC-32s, FAT32 BPB/FSInfo, and exact BOOTX64.EFI payload.
+--   3. Boots the disk image headlessly in /usr/bin/qemu-system-x86_64
+--      (-display none -audio none -net none -m 256M -no-reboot) with OVMF
+--      firmware, COM1 serial capture, and a QMP UNIX domain socket.
+--   4. Connects to QMP in pure Herbert, waits for all 7 boot milestones up to
+--      `[HERBERT-STAGE3] ready` (proving UEFI GOP, memory map discovery,
+--      ExitBootServices, physical GC arena handoff, GDT/IDT/PIC/PIT/PS2 init).
+--   5. Injects real hardware PS/2 keystrokes via QMP `send-key` (`gc`, two
+--      `ticks` samples, `mem`, `echo stage3`) to prove IRQ1 keyboard decoding,
+--      live bare-metal garbage collection (`[GC-OK]`), and advancing IRQ0
+--      100 Hz hardware timer ticks (`t2 > t1 > 0`).
+--   6. Captures the GOP framebuffer via QMP `screendump`, parses binary P6 PPM
+--      in pure Herbert, and verifies dimensions and multi-region non-blank
+--      graphical rendering across header banner, multi-script panel, and
+--      interactive console.
+--   7. Triggers clean guest ACPI shutdown via `poweroff` PS/2 keystrokes (with
+--      QMP `quit` + SIGTERM/SIGKILL fallback on exact child PID) and reaps
+--      QEMU cleanly with zero stray processes.
+--   8. Runs planted-fault self-checks against every judge and validator.
+--
+-- Exit status: 0 = all checks passed (work dir removed); 1 = check failed
+-- (work dir kept for evidence); 2 = environment/usage error (missing QEMU or
+-- OVMF firmware, unwritable tmpdir, etc.).
+
+use child, fat_esp, files, folder, json, linux, program, text
+
+record Opts:
+    herbert_bin: string
+    root_dir: string
+    efi_path: string
+    img_path: string
+    tmpdir: string
+    firmware_mode: string
+    save_ppm: string
+    skip_compile: bool
+    plant_red: string
+    planted_only: bool
+end
+
+record CheckState:
+    opts: Opts
+    work_dir: string
+    work_leaf: string
+    work_parent_fd: int
+    passed: int
+    failed: int
+    clock_buf: buffer
+    nap_buf: buffer
+    status_buf: buffer
+    usage_buf: buffer
+end
+
+record QemuProc:
+    pid: int
+    exited: bool
+    exit_code: int
+    exit_sig: int
+    stderr_path: string
+end
+
+record QmpClient:
+    fd: int
+    rx_buf: buffer
+    rx_pos: int
+    poll_buf: buffer
+    clock_buf: buffer
+end
+
+record PpmImage:
+    ok: bool
+    err: string
+    width: int
+    height: int
+    data_offset: int
+    raw: buffer
+end
+
+record GopInfo:
+    ok: bool
+    width: int
+    height: int
+    stride: int
+    fmt: string
+    err: string
+end
+
+func die2(msg):
+    do stderr_write(concat("machine: ", msg, "\n"))
+    do process_exit(2)
+end
+
+func current_dir():
+    let b = linux.bytes(4096)
+    let n = linux_syscall6(79, buffer_address(b), 4096, 0, 0, 0, 0)
+    if n <= 1: return "." end
+    do shorten(b, n - 1)
+    return freeze(b)
+end
+
+func abs_path(path):
+    if false: do stderr_write(path) end
+    if path == "" or text.begins(path, "/"): return path end
+    let cwd = current_dir()
+    if path == ".": return cwd end
+    if cwd == "/": return concat("/", path) end
+    return concat(cwd, "/", path)
+end
+
+func now_ms(st):
+    let t = linux.clock_ms(st.clock_buf)
+    if linux.is_error(t): return 0 end
+    return t
+end
+
+func sleep_ms(st, ms):
+    if ms <= 0: return end
+    let sec = floor(ms / 1000)
+    let nsec = (ms % 1000) * 1000000
+    do linux.put64(st.nap_buf, 0, sec)
+    do linux.put64(st.nap_buf, 8, nsec)
+    let r = linux.sleep(st.nap_buf)
+    if r == -4: return end
+end
+
+func check_ok(st, label):
+    st.passed = st.passed + 1
+    do print("  [PASS] ", label)
+end
+
+func check_fail(st, label, detail):
+    st.failed = st.failed + 1
+    do stderr_write(concat("  [FAIL] ", label, ": ", detail, "\n"))
+end
+
+func require_ok(st, cond, label, detail):
+    if cond: do check_ok(st, label)
+    else: do check_fail(st, label, detail) end
+end
+
+-- ---------------------------------------------------------------------------
+-- Clean child process spawner & exact-PID reaper (zero pkill, PDEATHSIG=KILL)
+-- ---------------------------------------------------------------------------
+
+func high_fd(fd):
+    if fd > 2: return fd end
+    let up = linux_syscall6(72, fd, 1030, 3, 0, 0, 0)
+    do linux.close(fd)
+    return up
+end
+
+func dup_path_fd(path_cstr, flags, target_fd):
+    let fd = linux.open(path_cstr, flags, 384)
+    if linux.is_error(fd): return false end
+    if fd != target_fd:
+        do linux_syscall6(33, fd, target_fd, 0, 0, 0, 0)
+        do linux.close(fd)
+    end
+    return true
+end
+
+func make_clean_env(work_dir):
+    let envp = child.new_arguments(3)
+    do child.put_argument(envp, 0, linux.cstring(concat("HOME=", work_dir)))
+    do child.put_argument(envp, 1, linux.cstring(concat("TMPDIR=", work_dir)))
+    do child.put_argument(envp, 2, linux.cstring("PATH=/usr/bin:/bin"))
+    return envp
+end
+
+-- Run a short-lived command synchronously with clean DISPLAY-free env.
+func run_sync(st, cwd, bin_path, args, out_path, err_path, timeout_sec):
+    let argv = child.new_arguments(count(args) + 1)
+    do child.put_argument(argv, 0, linux.cstring(bin_path))
+    for i, a in args:
+        do child.put_argument(argv, i + 1, linux.cstring(a))
+    end
+    let envp = make_clean_env(st.work_dir)
+    let pipe_buf = linux.bytes(8)
+    let core_buf = linux.bytes(16)
+    do linux.put64(core_buf, 0, 1)
+    do linux.put64(core_buf, 8, 1)
+    if linux.is_error(linux_syscall6(293, buffer_address(pipe_buf), 524288, 0, 0, 0, 0)):
+        return (-104, "", "")
+    end
+    let reader = high_fd(linux.u32(pipe_buf, 0))
+    let writer = high_fd(linux.u32(pipe_buf, 4))
+    let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux.is_error(pid):
+        do linux.close(reader)
+        do linux.close(writer)
+        return (-104, "", "")
+    end
+    let cwd_c = linux.cstring(cwd)
+    let bin_c = linux.cstring(bin_path)
+    let out_c = linux.cstring(out_path)
+    let err_c = linux.cstring(err_path)
+    let null_c = linux.cstring("/dev/null")
+    if pid == 0:
+        do buffer_set(pipe_buf, 0, 3)
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+        let ready = linux_syscall6(110, 0, 0, 0, 0, 0, 0) == me
+        if ready and count(cwd) > 0: ready = not linux.is_error(linux_syscall6(80, buffer_address(cwd_c), 0, 0, 0, 0, 0)) end
+        if ready: ready = dup_path_fd(null_c, 0, 0) end
+        if ready: ready = dup_path_fd(out_c, 577, 1) end
+        if ready: ready = dup_path_fd(err_c, 577, 2) end
+        if ready:
+            do linux_syscall6(160, 4, buffer_address(core_buf), 0, 0, 0, 0)
+            if timeout_sec > 0: do linux_syscall6(37, linux.timeout(timeout_sec), 0, 0, 0, 0, 0) end
+            do linux_syscall6(59, buffer_address(bin_c), buffer_address(argv), buffer_address(envp), 0, 0, 0)
+            do buffer_set(pipe_buf, 0, 2)
+        end
+        do linux_syscall6(1, writer, buffer_address(pipe_buf), 1, 0, 0, 0)
+        do process_exit(127)
+    end
+    do linux.close(writer)
+    let told = linux_syscall6(0, reader, buffer_address(pipe_buf), 1, 0, 0, 0)
+    while told == -4:
+        told = linux_syscall6(0, reader, buffer_address(pipe_buf), 1, 0, 0, 0)
+    end
+    do linux.close(reader)
+    let w = linux_syscall6(61, pid, buffer_address(st.status_buf), 0, buffer_address(st.usage_buf), 0, 0)
+    while w == -4:
+        w = linux_syscall6(61, pid, buffer_address(st.status_buf), 0, buffer_address(st.usage_buf), 0, 0)
+    end
+    let out_s = ""
+    let err_s = ""
+    if files.there(out_path): out_s = files.read(out_path) end
+    if files.there(err_path): err_s = files.read(err_path) end
+    if linux.is_error(w) or told == 1:
+        return (-104, out_s, err_s)
+    end
+    let raw = linux.u32(st.status_buf, 0)
+    if (raw & 127) != 0: return (-(raw & 127), out_s, err_s) end
+    return (((raw >> 8) & 255), out_s, err_s)
+end
+
+-- Spawn QEMU headlessly in work_dir with PDEATHSIG=SIGKILL and hard alarm.
+func qemu_spawn(st, bin_path, args, stdout_path, stderr_path, hard_timeout_sec):
+    let argv = child.new_arguments(count(args) + 1)
+    do child.put_argument(argv, 0, linux.cstring(bin_path))
+    for i, a in args:
+        do child.put_argument(argv, i + 1, linux.cstring(a))
+    end
+    let envp = make_clean_env(st.work_dir)
+    let pipe_buf = linux.bytes(8)
+    let core_buf = linux.bytes(16)
+    do linux.put64(core_buf, 0, 1)
+    do linux.put64(core_buf, 8, 1)
+    if linux.is_error(linux_syscall6(293, buffer_address(pipe_buf), 524288, 0, 0, 0, 0)):
+        return QemuProc(-1, true, 127, 0, stderr_path)
+    end
+    let reader = high_fd(linux.u32(pipe_buf, 0))
+    let writer = high_fd(linux.u32(pipe_buf, 4))
+    let me = linux_syscall6(39, 0, 0, 0, 0, 0, 0)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if linux.is_error(pid):
+        do linux.close(reader)
+        do linux.close(writer)
+        return QemuProc(-1, true, 127, 0, stderr_path)
+    end
+    let cwd_c = linux.cstring(st.work_dir)
+    let bin_c = linux.cstring(bin_path)
+    let out_c = linux.cstring(stdout_path)
+    let err_c = linux.cstring(stderr_path)
+    let null_c = linux.cstring("/dev/null")
+    if pid == 0:
+        do buffer_set(pipe_buf, 0, 3)
+        do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+        let ready = linux_syscall6(110, 0, 0, 0, 0, 0, 0) == me
+        if ready: ready = not linux.is_error(linux_syscall6(80, buffer_address(cwd_c), 0, 0, 0, 0, 0)) end
+        if ready: ready = dup_path_fd(null_c, 0, 0) end
+        if ready: ready = dup_path_fd(out_c, 577, 1) end
+        if ready: ready = dup_path_fd(err_c, 577, 2) end
+        if ready:
+            do linux_syscall6(160, 4, buffer_address(core_buf), 0, 0, 0, 0)
+            if hard_timeout_sec > 0: do linux_syscall6(37, linux.timeout(hard_timeout_sec), 0, 0, 0, 0, 0) end
+            do linux_syscall6(59, buffer_address(bin_c), buffer_address(argv), buffer_address(envp), 0, 0, 0)
+            do buffer_set(pipe_buf, 0, 2)
+        end
+        do linux_syscall6(1, writer, buffer_address(pipe_buf), 1, 0, 0, 0)
+        do process_exit(127)
+    end
+    do linux.close(writer)
+    let told = linux_syscall6(0, reader, buffer_address(pipe_buf), 1, 0, 0, 0)
+    while told == -4:
+        told = linux_syscall6(0, reader, buffer_address(pipe_buf), 1, 0, 0, 0)
+    end
+    do linux.close(reader)
+    if told == 1:
+        let w = linux_syscall6(61, pid, buffer_address(st.status_buf), 0, buffer_address(st.usage_buf), 0, 0)
+        while w == -4:
+            w = linux_syscall6(61, pid, buffer_address(st.status_buf), 0, buffer_address(st.usage_buf), 0, 0)
+        end
+        return QemuProc(-1, true, 127, 0, stderr_path)
+    end
+    return QemuProc(pid, false, 0, 0, stderr_path)
+end
+
+func qemu_poll(st, proc):
+    if proc.exited or proc.pid <= 0: return true end
+    let r = linux_syscall6(61, proc.pid, buffer_address(st.status_buf), 1, buffer_address(st.usage_buf), 0, 0)
+    while r == -4:
+        r = linux_syscall6(61, proc.pid, buffer_address(st.status_buf), 1, buffer_address(st.usage_buf), 0, 0)
+    end
+    if r == proc.pid:
+        let raw = linux.u32(st.status_buf, 0)
+        proc.exited = true
+        proc.exit_sig = raw & 127
+        proc.exit_code = (raw >> 8) & 255
+        return true
+    end
+    if linux.is_error(r):
+        proc.exited = true
+        return true
+    end
+    return false
+end
+
+func qemu_wait_exit(st, proc, timeout_ms):
+    let started = now_ms(st)
+    while not proc.exited and now_ms(st) - started < timeout_ms:
+        if qemu_poll(st, proc): return true end
+        do sleep_ms(st, 25)
+    end
+    return qemu_poll(st, proc)
+end
+
+func qemu_reap(st, proc, q):
+    if q.fd >= 0:
+        if not proc.exited:
+            let quit_cmd = linux.cstring("{\"execute\":\"quit\"}\n")
+            do linux.send(q.fd, quit_cmd, 0, buffer_length(quit_cmd) - 1, linux.msg_nosignal() | linux.msg_dontwait())
+        end
+        do linux.close(q.fd)
+        q.fd = -1
+    end
+    if proc.pid <= 0 or proc.exited: return end
+    if qemu_wait_exit(st, proc, 2000): return end
+    do linux_syscall6(62, proc.pid, 15, 0, 0, 0, 0)
+    if qemu_wait_exit(st, proc, 2000): return end
+    do linux_syscall6(62, proc.pid, 9, 0, 0, 0, 0)
+    let w = linux_syscall6(61, proc.pid, buffer_address(st.status_buf), 0, buffer_address(st.usage_buf), 0, 0)
+    while w == -4:
+        w = linux_syscall6(61, proc.pid, buffer_address(st.status_buf), 0, buffer_address(st.usage_buf), 0, 0)
+    end
+    let raw = linux.u32(st.status_buf, 0)
+    proc.exited = true
+    proc.exit_sig = raw & 127
+    proc.exit_code = (raw >> 8) & 255
+end
+
+-- ---------------------------------------------------------------------------
+-- Pure-Herbert QMP Client over AF_UNIX stream socket
+-- ---------------------------------------------------------------------------
+
+func qmp_new():
+    return QmpClient(-1, linux.bytes(8192), 0, linux.bytes(8), linux.bytes(16))
+end
+
+-- Connect to QMP socket `sock_leaf` inside `work_dir` (handles long work_dir
+-- exceeding Linux's 107-byte sun_path limit by temporarily chdir-ing).
+func qmp_connect(st, proc, q, work_dir, sock_leaf, timeout_ms):
+    let full = concat(work_dir, "/", sock_leaf)
+    let use_rel = count(full) > 107
+    let saved_cwd = ""
+    if use_rel: saved_cwd = current_dir() end
+    let started = now_ms(st)
+    while now_ms(st) - started < timeout_ms:
+        if qemu_poll(st, proc):
+            return "QEMU exited before QMP socket became ready"
+        end
+        let fd = linux.socket(1, 524289, 0)
+        if linux.is_error(fd):
+            return concat("cannot create QMP UNIX socket: ", files.reason(fd))
+        end
+        let target = full
+        if use_rel:
+            do linux_syscall6(80, buffer_address(linux.cstring(work_dir)), 0, 0, 0, 0, 0)
+            target = sock_leaf
+        end
+        let addr = linux.bytes(110)
+        do linux.put16(addr, 0, 1)
+        do linux.put_text(addr, 2, target)
+        let res = linux.connect(fd, addr, 2 + count(target) + 1)
+        while res == -4:
+            res = linux.connect(fd, addr, 2 + count(target) + 1)
+        end
+        if use_rel:
+            do linux_syscall6(80, buffer_address(linux.cstring(saved_cwd)), 0, 0, 0, 0, 0)
+        end
+        if res == 0:
+            q.fd = fd
+            return ""
+        end
+        do linux.close(fd)
+        if res != -2 and res != -111 and res != -11:
+            return concat("QMP connect failed: ", files.reason(res))
+        end
+        do sleep_ms(st, 25)
+    end
+    return "timed out waiting for QEMU QMP socket"
+end
+
+func qmp_compact(q, consumed):
+    if consumed <= 0: return end
+    let rem = q.rx_pos - consumed
+    if rem > 0: do buffer_copy(q.rx_buf, 0, q.rx_buf, consumed, rem) end
+    q.rx_pos = rem
+end
+
+func qmp_find_nl(q):
+    for i in 0 until q.rx_pos:
+        if buffer_get(q.rx_buf, i) == 10: return i end
+    end
+    return -1
+end
+
+func qmp_read_line(st, proc, q, timeout_ms):
+    let started = now_ms(st)
+    while true:
+        let nl = qmp_find_nl(q)
+        if nl >= 0:
+            let stop = nl
+            if stop > 0 and buffer_get(q.rx_buf, stop - 1) == 13: stop = stop - 1 end
+            let line = text.of(q.rx_buf, 0, stop)
+            do qmp_compact(q, nl + 1)
+            return (true, line, "")
+        end
+        let elapsed = now_ms(st) - started
+        if elapsed >= timeout_ms:
+            return (false, "", "timed out waiting for QMP reply line")
+        end
+        if qemu_poll(st, proc):
+            return (false, "", "QEMU exited while waiting for QMP reply")
+        end
+        let rem = timeout_ms - elapsed
+        let slice_ms = rem
+        if slice_ms > 200: slice_ms = 200 end
+        let ready = linux.poll(q.fd, q.poll_buf, 1, slice_ms)
+        if ready == -4 or ready == 0: continue end
+        if linux.is_error(ready):
+            return (false, "", concat("QMP poll error: ", files.reason(ready)))
+        end
+        if buffer_length(q.rx_buf) - q.rx_pos < 2048:
+            do buffer_fill(q.rx_buf, 4096, 0)
+        end
+        let want = buffer_length(q.rx_buf) - q.rx_pos
+        let n = linux.receive(q.fd, q.rx_buf, q.rx_pos, want, linux.msg_dontwait())
+        if n == -4 or n == -11: continue end
+        if n == 0: return (false, "", "QMP socket closed unexpectedly") end
+        if linux.is_error(n):
+            return (false, "", concat("QMP read error: ", files.reason(n)))
+        end
+        q.rx_pos = q.rx_pos + n
+    end
+end
+
+func qmp_send_raw(q, payload):
+    if false: do stderr_write(payload) end
+    let b = linux.cstring(payload)
+    let err = linux.send_all(q.fd, b, 0, buffer_length(b) - 1, q.poll_buf, q.clock_buf)
+    if err != 0: return concat("QMP send error: ", files.reason(err)) end
+    return ""
+end
+
+-- Execute one QMP command JSON line, skipping any asynchronous QMP event
+-- messages (such as RTC_CHANGE, RESET, SHUTDOWN) until a `return` or `error`
+-- response arrives.
+func qmp_command(st, proc, q, cmd_json, timeout_ms):
+    let serr = qmp_send_raw(q, cmd_json)
+    if serr != "": return (false, "", serr) end
+    let started = now_ms(st)
+    while true:
+        let left = timeout_ms - (now_ms(st) - started)
+        if left <= 0: return (false, "", "timed out waiting for QMP response") end
+        let got = qmp_read_line(st, proc, q, left)
+        if not got.0: return (false, "", got.2) end
+        let parsed = json.try("qmp", got.1)
+        if not parsed.0: return (false, got.1, concat("invalid QMP JSON: ", parsed.2)) end
+        let v = parsed.1
+        if json.kind(v, "") != "object":
+            return (false, got.1, "QMP reply is not a JSON object")
+        end
+        if json.there(v, "event"):
+            continue
+        end
+        if json.there(v, "return"):
+            return (true, got.1, "")
+        end
+        if json.there(v, "error"):
+            return (false, got.1, concat("QMP error reply: ", got.1))
+        end
+    end
+end
+
+func qmp_handshake(st, proc, q, timeout_ms):
+    let greet = qmp_read_line(st, proc, q, timeout_ms)
+    if not greet.0: return concat("QMP greeting failed: ", greet.2) end
+    let parsed = json.try("qmp-greeting", greet.1)
+    if not parsed.0 or json.kind(parsed.1, "") != "object" or not json.there(parsed.1, "QMP"):
+        return concat("unexpected QMP greeting: ", greet.1)
+    end
+    let cap = qmp_command(st, proc, q, "{\"execute\":\"qmp_capabilities\"}\n", timeout_ms)
+    if not cap.0: return concat("qmp_capabilities failed: ", cap.2) end
+    return ""
+end
+
+func qmp_send_key(st, proc, q, qcode, hold_ms):
+    if false: do stderr_write(qcode) end
+    let cmd = concat(
+        "{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"",
+        qcode, "\"}],\"hold-time\":", hold_ms, "}}\n"
+    )
+    let r = qmp_command(st, proc, q, cmd, 5000)
+    if not r.0: return r.2 end
+    return ""
+end
+
+func char_to_qcode(c):
+    if c >= 'a' and c <= 'z': return (false, letter(c)) end
+    if c >= 'A' and c <= 'Z': return (true, letter(c + 32)) end
+    if c >= '0' and c <= '9': return (false, letter(c)) end
+    if c == ' ': return (false, "spc") end
+    if c == '\n': return (false, "ret") end
+    if c == '-': return (false, "minus") end
+    if c == '_': return (true, "minus") end
+    if c == '.': return (false, "dot") end
+    if c == '/': return (false, "slash") end
+    if c == '=': return (false, "equal") end
+    return (false, "")
+end
+
+func qmp_type_line(st, proc, q, line):
+    if false: do stderr_write(line) end
+    for i in 0 until count(line):
+        let shift, qc = char_to_qcode(get(line, i))
+        if qc == "": return concat("unsupported key character at index ", i) end
+        let err = ""
+        if shift:
+            let cmd = concat(
+                "{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"shift\"},{\"type\":\"qcode\",\"data\":\"",
+                qc, "\"}],\"hold-time\":25}}\n"
+            )
+            let r = qmp_command(st, proc, q, cmd, 5000)
+            if not r.0: err = r.2 end
+        else:
+            err = qmp_send_key(st, proc, q, qc, 25)
+        end
+        if err != "": return err end
+        do sleep_ms(st, 35)
+    end
+    let rerr = qmp_send_key(st, proc, q, "ret", 25)
+    if rerr != "": return rerr end
+    do sleep_ms(st, 35)
+    return ""
+end
+
+func json_escape(s):
+    if false: do stderr_write(s) end
+    let b = new_buffer()
+    for i in 0 until count(s):
+        let c = get(s, i)
+        if c == '"' or c == '\\': do append(b, '\\') end
+        do append(b, c)
+    end
+    return freeze(b)
+end
+
+func qmp_screendump(st, proc, q, ppm_path):
+    if false: do stderr_write(ppm_path) end
+    let cmd = concat("{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"", json_escape(ppm_path), "\"}}\n")
+    let r = qmp_command(st, proc, q, cmd, 10000)
+    if not r.0: return r.2 end
+    return ""
+end
+
+-- ---------------------------------------------------------------------------
+-- Serial log polling & Stage-3 milestone / command judges
+-- ---------------------------------------------------------------------------
+
+func read_serial_clean(path):
+    if not files.there(path): return "" end
+    let raw = files.read(path)
+    if not has(raw, "\r"): return raw end
+    return text.replace(raw, "\r", "")
+end
+
+func find_from(s, needle, start):
+    if false: do stderr_write(s) end
+    if false: do stderr_write(needle) end
+    if start < 0: start = 0 end
+    if start >= count(s): return -1 end
+    let sub = slice(s, start, count(s))
+    let p = find(sub, needle)
+    if p < 0: return -1 end
+    return start + p
+end
+
+func line_starting_at(s, pos):
+    if false: do stderr_write(s) end
+    let end_p = pos
+    while end_p < count(s) and get(s, end_p) != '\n':
+        end_p = end_p + 1
+    end
+    return slice(s, pos, end_p)
+end
+
+func wait_for_serial(st, proc, serial_path, needle, start_off, timeout_ms):
+    let started = now_ms(st)
+    while now_ms(st) - started < timeout_ms:
+        let s = read_serial_clean(serial_path)
+        let pos = find_from(s, needle, start_off)
+        if pos >= 0 and find_from(s, "\n", pos + count(needle)) >= 0: return (true, s, pos) end
+        if qemu_poll(st, proc):
+            let final_s = read_serial_clean(serial_path)
+            let final_p = find_from(final_s, needle, start_off)
+            return (final_p >= 0, final_s, final_p)
+        end
+        do sleep_ms(st, 35)
+    end
+    let last_s = read_serial_clean(serial_path)
+    let last_p = find_from(last_s, needle, start_off)
+    return (last_p >= 0, last_s, last_p)
+end
+
+-- Parse a nonnegative decimal integer immediately following `key` in `line`.
+func parse_kv_int(line, key):
+    if false: do stderr_write(line) end
+    if false: do stderr_write(key) end
+    let p = find(line, key)
+    if p < 0: return (false, 0) end
+    let i = p + count(key)
+    let ok, val, stop = text.read_whole_in(line, i, count(line))
+    if not ok or stop == i: return (false, 0) end
+    return (true, val)
+end
+
+-- Parse `gop=<W>x<H> stride=<S> fmt=<BGRX|RGBX> fb=0x<HEX>`.
+func parse_gop_line(line):
+    if false: do stderr_write(line) end
+    let p = find(line, "gop=")
+    if p < 0: return GopInfo(false, 0, 0, 0, "", "missing gop= token") end
+    let i = p + 4
+    let ok_w, w, after_w = text.read_whole_in(line, i, count(line))
+    if not ok_w or after_w >= count(line) or get(line, after_w) != 'x':
+        return GopInfo(false, 0, 0, 0, "", "malformed gop=<W>x<H> width")
+    end
+    let ok_h, h, after_h = text.read_whole_in(line, after_w + 1, count(line))
+    if not ok_h: return GopInfo(false, 0, 0, 0, "", "malformed gop=<W>x<H> height") end
+    let ok_s, stride = parse_kv_int(line, "stride=")
+    if not ok_s: return GopInfo(false, 0, 0, 0, "", "missing stride= in gop line") end
+    let fp = find(line, "fmt=")
+    if fp < 0: return GopInfo(false, 0, 0, 0, "", "missing fmt= in gop line") end
+    let fmt = text.piece_at(line, fp + 4, ' ').0
+    if fmt != "BGRX" and fmt != "RGBX":
+        return GopInfo(false, 0, 0, 0, fmt, concat("unexpected GOP pixel format: ", fmt))
+    end
+    if not has(line, "fb=0x"):
+        return GopInfo(false, 0, 0, 0, fmt, "missing fb=0x address in gop line")
+    end
+    if w < 640 or h < 480 or stride < w:
+        return GopInfo(false, w, h, stride, fmt, concat("invalid GOP geometry ", w, "x", h, " stride=", stride))
+    end
+    return GopInfo(true, w, h, stride, fmt, "")
+end
+
+-- Judge all 7 Stage-3 boot milestones in strict chronological order.
+func judge_boot_milestones(serial_text):
+    if false: do stderr_write(serial_text) end
+    let markers = [
+        "[HERBERT-STAGE3] uefi-entry",
+        "[HERBERT-STAGE3] gop=",
+        "[HERBERT-STAGE3] memmap ",
+        "[HERBERT-STAGE3] exit-boot-services=ok",
+        "[HERBERT-STAGE3] gc-init=ok",
+        "[HERBERT-STAGE3] idt-pic-pit-kbd=ok",
+        "[HERBERT-STAGE3] ready"
+    ]
+    let prev = -1
+    let gop = GopInfo(false, 0, 0, 0, "", "")
+    for idx, m in markers:
+        let pos = find_from(serial_text, m, 0)
+        if pos < 0:
+            return (concat("missing boot milestone: ", m), gop, -1)
+        end
+        if pos <= prev:
+            return (concat("boot milestone out of order: ", m), gop, -1)
+        end
+        let ln = line_starting_at(serial_text, pos)
+        if idx == 1:
+            gop = parse_gop_line(ln)
+            if not gop.ok: return (concat("bad GOP milestone: ", gop.err), gop, -1) end
+        elif idx == 2:
+            let ok_r, regions = parse_kv_int(ln, "regions=")
+            let ok_m, umib = parse_kv_int(ln, "usable_mib=")
+            let ok_g, gmib = parse_kv_int(ln, "gc_mib=")
+            if not ok_r or regions <= 0 or not ok_m or umib < 32 or not ok_g or gmib < 8 or not has(ln, "gc_base=0x"):
+                return (concat("bad memmap milestone: ", ln), gop, -1)
+            end
+        elif idx == 4:
+            let ok_u, usable = parse_kv_int(ln, "usable=")
+            if not ok_u or usable < 1048576:
+                return (concat("bad gc-init milestone: ", ln), gop, -1)
+            end
+        end
+        prev = pos
+    end
+    return ("", gop, prev)
+end
+
+func judge_gc_reply(serial_text, after_pos):
+    if false: do stderr_write(serial_text) end
+    let pos = find_from(serial_text, "[HERBERT-STAGE3] [GC-OK]", after_pos)
+    if pos < 0: return ("missing [HERBERT-STAGE3] [GC-OK] confirmation", -1) end
+    let ln = line_starting_at(serial_text, pos)
+    let ok_a, alloc = parse_kv_int(ln, "allocated=")
+    let ok_c, colls = parse_kv_int(ln, "collections=")
+    let ok_cap, cap = parse_kv_int(ln, "cap=")
+    if not ok_a or alloc <= 0 or not ok_c or colls <= 0 or not ok_cap or cap < 1048576:
+        return (concat("invalid [GC-OK] metrics: ", ln), pos)
+    end
+    return ("", pos + count(ln))
+end
+
+-- Parse a signed decimal integer immediately following `key` in `line`.
+func parse_kv_signed_int(line, key):
+    if false: do stderr_write(line) end
+    if false: do stderr_write(key) end
+    let p = find(line, key)
+    if p < 0: return (false, 0) end
+    let i = p + count(key)
+    let neg = false
+    if i < count(line) and get(line, i) == '-':
+        neg = true
+        i = i + 1
+    end
+    let ok, val, stop = text.read_whole_in(line, i, count(line))
+    if not ok or stop == i: return (false, 0) end
+    if neg: return (true, -val) end
+    return (true, val)
+end
+
+func parse_ticks_reply(serial_text, after_pos):
+    if false: do stderr_write(serial_text) end
+    let pos = find_from(serial_text, "[HERBERT-STAGE3] [TICKS]", after_pos)
+    if pos < 0: return (false, 0, 0, -1, "missing [HERBERT-STAGE3] [TICKS] reply") end
+    let ln = line_starting_at(serial_text, pos)
+    let ok_t, ticks = parse_kv_int(ln, "count=")
+    let ok_tsc, tsc = parse_kv_signed_int(ln, "tsc=")
+    if not ok_t: return (false, 0, 0, pos, concat("missing count= in [TICKS]: ", ln)) end
+    if not ok_tsc: return (false, ticks, 0, pos, concat("missing tsc= in [TICKS]: ", ln)) end
+    return (true, ticks, tsc, pos + count(ln), "")
+end
+
+func judge_ticks_pair(ok1, t1, tsc1, ok2, t2, tsc2):
+    if not ok1: return "first ticks sample missing" end
+    if not ok2: return "second ticks sample missing" end
+    if t1 <= 0: return concat("IRQ0 timer tick count is not positive: ", t1) end
+    if t2 <= t1: return concat("IRQ0 timer ticks did not advance (", t1, " -> ", t2, ")") end
+    if tsc1 == 0 or tsc2 == 0 or tsc2 == tsc1: return concat("TSC did not advance (", tsc1, " -> ", tsc2, ")") end
+    return ""
+end
+
+func judge_mem_reply(serial_text, after_pos):
+    if false: do stderr_write(serial_text) end
+    let pos = find_from(serial_text, "[HERBERT-STAGE3] [MEM]", after_pos)
+    if pos < 0: return ("missing [HERBERT-STAGE3] [MEM] reply", -1) end
+    let ln = line_starting_at(serial_text, pos)
+    let ok_m, umib = parse_kv_int(ln, "usable_mib=")
+    let ok_c, gcap = parse_kv_int(ln, "gc_cap=")
+    if not ok_m or umib < 32 or not ok_c or gcap < 1048576:
+        return (concat("invalid [MEM] metrics: ", ln), pos)
+    end
+    return ("", pos + count(ln))
+end
+
+func judge_echo_reply(serial_text, after_pos, expected):
+    if false: do stderr_write(serial_text) end
+    if false: do stderr_write(expected) end
+    let needle = concat("[HERBERT-STAGE3] [ECHO] ", expected)
+    let pos = find_from(serial_text, needle, after_pos)
+    if pos < 0: return (concat("missing echo reply: ", needle), -1) end
+    return ("", pos + count(needle))
+end
+
+-- ---------------------------------------------------------------------------
+-- Pure-Herbert Binary P6 PPM Framebuffer Parser & Visual Judge
+-- ---------------------------------------------------------------------------
+
+func is_ppm_space(c):
+    return c == 32 or c == 9 or c == 10 or c == 13
+end
+
+func ppm_next_token(b, pos, limit):
+    let i = pos
+    while i < limit:
+        let c = buffer_get(b, i)
+        if is_ppm_space(c):
+            i = i + 1
+        elif c == 35:
+            while i < limit and buffer_get(b, i) != 10: i = i + 1 end
+        else:
+            break
+        end
+    end
+    let start = i
+    while i < limit:
+        let c = buffer_get(b, i)
+        if is_ppm_space(c) or c == 35: break end
+        i = i + 1
+    end
+    return (start, i)
+end
+
+func parse_ppm_buf(b):
+    let n = buffer_length(b)
+    if n < 16: return PpmImage(false, "PPM file is too short", 0, 0, 0, b) end
+    let t0 = ppm_next_token(b, 0, n)
+    if t0.1 - t0.0 != 2 or buffer_get(b, t0.0) != 80 or buffer_get(b, t0.0 + 1) != 54:
+        return PpmImage(false, "PPM magic is not P6", 0, 0, 0, b)
+    end
+    let t1 = ppm_next_token(b, t0.1, n)
+    let t2 = ppm_next_token(b, t1.1, n)
+    let t3 = ppm_next_token(b, t2.1, n)
+    if t1.0 == t1.1 or t2.0 == t2.1 or t3.0 == t3.1:
+        return PpmImage(false, "truncated PPM header", 0, 0, 0, b)
+    end
+    let w_res = text.read_whole_at(b, t1.0, t1.1)
+    let h_res = text.read_whole_at(b, t2.0, t2.1)
+    let m_res = text.read_whole_at(b, t3.0, t3.1)
+    if not w_res.0 or w_res.2 != t1.1 or not h_res.0 or h_res.2 != t2.1 or not m_res.0 or m_res.2 != t3.1:
+        return PpmImage(false, "non-integer PPM header dimensions", 0, 0, 0, b)
+    end
+    let w = w_res.1
+    let h = h_res.1
+    let maxv = m_res.1
+    if w < 64 or h < 64 or w > 8192 or h > 8192:
+        return PpmImage(false, concat("out-of-range PPM dimensions: ", w, "x", h), w, h, 0, b)
+    end
+    if maxv != 255:
+        return PpmImage(false, concat("unsupported PPM maxval: ", maxv), w, h, 0, b)
+    end
+    if t3.1 >= n or not is_ppm_space(buffer_get(b, t3.1)):
+        return PpmImage(false, "missing whitespace separator after PPM maxval", w, h, 0, b)
+    end
+    let data_off = t3.1 + 1
+    let need = w * h * 3
+    if n - data_off != need:
+        return PpmImage(false, concat("PPM pixel byte count mismatch (got ", n - data_off, ", expected ", need, ")"), w, h, data_off, b)
+    end
+    return PpmImage(true, "", w, h, data_off, b)
+end
+
+func read_ppm_file(path):
+    let r = linux.read_file(path, 67108864)
+    if r.0 != 0:
+        return PpmImage(false, concat("cannot read PPM ", path, ": ", files.reason(r.0)), 0, 0, 0, new_buffer())
+    end
+    return parse_ppm_buf(r.1)
+end
+
+func ppm_rgb(ppm, x, y):
+    let off = ppm.data_offset + (y * ppm.width + x) * 3
+    return (buffer_get(ppm.raw, off) << 16) | (buffer_get(ppm.raw, off + 1) << 8) | buffer_get(ppm.raw, off + 2)
+end
+
+-- Inspect horizontal band [y0, y1): returns (dominant_color, non_dominant_pixels,
+-- non_black_pixels, distinct_color_count) using a small bounded color map.
+func analyze_ppm_band(ppm, y0, y1, global_colors):
+    let counts = new_map(int, int)
+    let non_black = 0
+    for y in y0 until y1:
+        for x in 0 until ppm.width:
+            let rgb = ppm_rgb(ppm, x, y)
+            if rgb != 0: non_black = non_black + 1 end
+            if has(counts, rgb) or count(counts) < 64:
+                do set(counts, rgb, get(counts, rgb, 0) + 1)
+            end
+            if not has(global_colors, rgb) and count(global_colors) < 128:
+                do set(global_colors, rgb, 1)
+            end
+        end
+    end
+    let dom_col = 0
+    let dom_cnt = -1
+    for col, cnt in counts:
+        if cnt > dom_cnt:
+            dom_cnt = cnt
+            dom_col = col
+        end
+    end
+    let total = ppm.width * (y1 - y0)
+    let non_dom = total - dom_cnt
+    return (dom_col, non_dom, non_black, count(counts))
+end
+
+func judge_framebuffer(ppm, expected_w, expected_h):
+    if not ppm.ok: return concat("PPM parse failed: ", ppm.err) end
+    if expected_w > 0 and ppm.width != expected_w:
+        return concat("framebuffer width mismatch: PPM ", ppm.width, " vs GOP ", expected_w)
+    end
+    if expected_h > 0 and ppm.height != expected_h:
+        return concat("framebuffer height mismatch: PPM ", ppm.height, " vs GOP ", expected_h)
+    end
+    let global_colors = new_map(int, int)
+    let b1_end = floor(ppm.height * 12 / 100)
+    let b2_end = floor(ppm.height * 45 / 100)
+    let header = analyze_ppm_band(ppm, 0, b1_end, global_colors)
+    let panel = analyze_ppm_band(ppm, b1_end, b2_end, global_colors)
+    let console = analyze_ppm_band(ppm, b2_end, ppm.height, global_colors)
+    if header.2 < 500 or header.1 < 400 or header.3 < 2:
+        return concat("header banner region looks blank/unrendered (non_dom=", header.1, " non_black=", header.2, " colors=", header.3, ")")
+    end
+    if panel.2 < 800 or panel.1 < 600 or panel.3 < 2:
+        return concat("system/multi-script panel region looks blank/unrendered (non_dom=", panel.1, " non_black=", panel.2, " colors=", panel.3, ")")
+    end
+    if console.2 < 500 or console.1 < 400 or console.3 < 2:
+        return concat("interactive console region looks blank/unrendered (non_dom=", console.1, " non_black=", console.2, " colors=", console.3, ")")
+    end
+    if count(global_colors) < 4:
+        return concat("framebuffer has too few distinct colors (", count(global_colors), "); expected banner + panel + console + glyph foreground")
+    end
+    return ""
+end
+
+-- ---------------------------------------------------------------------------
+-- Pure-Herbert ESP GPT + FAT32 Structural Validator (reads via seek+read)
+-- ---------------------------------------------------------------------------
+
+func read_at_exact(fd, offset, size):
+    let s = linux_syscall6(8, fd, offset, 0, 0, 0, 0)
+    if linux.is_error(s): return (false, new_buffer()) end
+    let b = linux.bytes(size)
+    let got = 0
+    while got < size:
+        let n = linux.read(fd, b, got, size - got)
+        if n == -4: continue end
+        if n <= 0: return (false, b) end
+        got = got + n
+    end
+    return (true, b)
+end
+
+func verify_esp_image(img_path, expected_efi):
+    if false: do stderr_write(img_path) end
+    if false: do stderr_write(expected_efi) end
+    let fd = linux.open(linux.cstring(img_path), linux.o_cloexec(), 0)
+    if linux.is_error(fd): return concat("cannot open ESP image: ", files.reason(fd)) end
+    let facts = linux.bytes(144)
+    if linux.fstat(fd, facts) != 0:
+        do linux.close(fd)
+        return "cannot fstat ESP image"
+    end
+    let img_size = files.size(facts)
+    if img_size < 1048576 * 32 or img_size % 512 != 0:
+        do linux.close(fd)
+        return concat("unexpected ESP image size: ", img_size)
+    end
+    let total_sectors = floor(img_size / 512)
+    let mbr = read_at_exact(fd, 0, 512)
+    let hdr = read_at_exact(fd, 512, 512)
+    let ents = read_at_exact(fd, 1024, 16384)
+    let bhdr = read_at_exact(fd, (total_sectors - 1) * 512, 512)
+    if not mbr.0 or not hdr.0 or not ents.0 or not bhdr.0:
+        do linux.close(fd)
+        return "short read while checking ESP GPT structures"
+    end
+    -- Protective MBR check
+    if buffer_get(mbr.1, 450) != 238 or buffer_get(mbr.1, 510) != 85 or buffer_get(mbr.1, 511) != 170:
+        do linux.close(fd)
+        return "invalid Protective MBR signature or partition type"
+    end
+    -- Primary GPT header & CRC check
+    if not text.is_exactly(hdr.1, 0, 8, "EFI PART"):
+        do linux.close(fd)
+        return "missing Primary GPT signature"
+    end
+    let saved_crc = linux.u32(hdr.1, 16)
+    do linux.put32(hdr.1, 16, 0)
+    let calc_crc = fat_esp.crc32(hdr.1, 0, 92)
+    if saved_crc != calc_crc:
+        do linux.close(fd)
+        return "Primary GPT HeaderCRC32 mismatch"
+    end
+    if linux.u32(hdr.1, 88) != fat_esp.crc32(ents.1, 0, 16384):
+        do linux.close(fd)
+        return "Primary GPT PartitionEntryArrayCRC32 mismatch"
+    end
+    -- Backup GPT header & CRC check
+    if not text.is_exactly(bhdr.1, 0, 8, "EFI PART"):
+        do linux.close(fd)
+        return "missing Backup GPT signature"
+    end
+    let b_saved_crc = linux.u32(bhdr.1, 16)
+    do linux.put32(bhdr.1, 16, 0)
+    if b_saved_crc != fat_esp.crc32(bhdr.1, 0, 92):
+        do linux.close(fd)
+        return "Backup GPT HeaderCRC32 mismatch"
+    end
+    if linux.u64(bhdr.1, 24) != total_sectors - 1 or linux.u64(bhdr.1, 32) != 1:
+        do linux.close(fd)
+        return "Backup GPT MyLBA/AlternateLBA mismatch"
+    end
+    -- ESP partition VBR & FSInfo check
+    let part_start = linux.u64(ents.1, 32)
+    let vbr = read_at_exact(fd, part_start * 512, 512)
+    let fsi = read_at_exact(fd, (part_start + 1) * 512, 512)
+    if not vbr.0 or not fsi.0:
+        do linux.close(fd)
+        return "short read on FAT32 VBR/FSInfo"
+    end
+    if not text.is_exactly(vbr.1, 82, 90, "FAT32   ") or buffer_get(vbr.1, 510) != 85 or buffer_get(vbr.1, 511) != 170:
+        do linux.close(fd)
+        return "invalid FAT32 VBR signature"
+    end
+    if linux.u32(fsi.1, 0) != 1096897106 or linux.u32(fsi.1, 484) != 1631679090 or linux.u32(fsi.1, 508) != 2857697280:
+        do linux.close(fd)
+        return "invalid FAT32 FSInfo signatures"
+    end
+    -- Verify exact BOOTX64.EFI payload at cluster 5
+    let sec_per_clus = buffer_get(vbr.1, 13)
+    let rsvd = linux.u16(vbr.1, 14)
+    let nfats = buffer_get(vbr.1, 16)
+    let fat_sz = linux.u32(vbr.1, 36)
+    let data_start_lba = part_start + rsvd + nfats * fat_sz
+    let efi_lba = data_start_lba + 3 * sec_per_clus
+    let payload = read_at_exact(fd, efi_lba * 512, count(expected_efi))
+    do linux.close(fd)
+    if not payload.0 or not text.is_exactly(payload.1, 0, count(expected_efi), expected_efi):
+        return "ESP /EFI/BOOT/BOOTX64.EFI payload does not match compiled binary"
+    end
+    return ""
+end
+
+-- ---------------------------------------------------------------------------
+-- OVMF Firmware Discovery
+-- ---------------------------------------------------------------------------
+
+-- Returns (kind, code_path, vars_path):
+--   kind = "pflash" (split CODE+VARS) | "bios" (unified OVMF.fd) | "" (missing)
+func find_ovmf(mode):
+    if false: do stderr_write(mode) end
+    if mode != "bios":
+        if files.there("/usr/share/OVMF/OVMF_CODE_4M.fd") and files.there("/usr/share/OVMF/OVMF_VARS_4M.fd"):
+            return ("pflash", "/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd")
+        end
+        if files.there("/usr/share/OVMF/OVMF_CODE.fd") and files.there("/usr/share/OVMF/OVMF_VARS.fd"):
+            return ("pflash", "/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd")
+        end
+    end
+    if mode != "pflash":
+        if files.there("/usr/share/ovmf/OVMF.fd"):
+            return ("bios", "/usr/share/ovmf/OVMF.fd", "")
+        end
+    end
+    return ("", "", "")
+end
+
+-- ---------------------------------------------------------------------------
+-- Planted-Fault Self-Verification (RED proof of every judge & validator)
+-- ---------------------------------------------------------------------------
+
+func make_solid_ppm(w, h, r, g, b_col):
+    let hdr = concat("P6\n", w, " ", h, "\n255\n")
+    let out = new_buffer()
+    do extend(out, hdr)
+    let n = w * h
+    for i in 0 until n:
+        do append(out, r)
+        do append(out, g)
+        do append(out, b_col)
+    end
+    return out
+end
+
+func run_planted_checks(st, good_serial, good_img, good_efi):
+    -- 1. Missing exit-boot-services=ok milestone must fail
+    let no_ebs = text.replace(good_serial, "exit-boot-services=ok", "exit-boot-services=FAIL")
+    let e1 = judge_boot_milestones(no_ebs).0
+    do require_ok(st, has(e1, "exit-boot-services=ok"), "planted: missing exit-boot-services=ok milestone rejected", concat("got=", text.quoted(e1)))
+
+    -- 2. Out-of-order boot milestones must fail
+    let swapped = concat(
+        "[HERBERT-STAGE3] ready\n",
+        "[HERBERT-STAGE3] uefi-entry\n",
+        "[HERBERT-STAGE3] gop=1024x768 stride=1024 fmt=BGRX fb=0x80000000\n",
+        "[HERBERT-STAGE3] memmap regions=10 usable_mib=240 gc_base=0x2000000 gc_mib=64\n",
+        "[HERBERT-STAGE3] exit-boot-services=ok\n",
+        "[HERBERT-STAGE3] gc-init=ok usable=60000000 live=1024 collections=1\n",
+        "[HERBERT-STAGE3] idt-pic-pit-kbd=ok\n"
+    )
+    let e2 = judge_boot_milestones(swapped).0
+    do require_ok(st, has(e2, "out of order"), "planted: out-of-order boot milestones rejected", concat("got=", text.quoted(e2)))
+
+    -- 3. Missing [GC-OK] must fail
+    let e3 = judge_gc_reply("no gc output here\n", 0).0
+    do require_ok(st, has(e3, "[GC-OK]"), "planted: missing [GC-OK] rejected", concat("got=", text.quoted(e3)))
+
+    -- 4. Zero / non-advancing IRQ0 timer ticks must fail
+    let e4a = judge_ticks_pair(true, 0, 1000, true, 5, 2000)
+    let e4b = judge_ticks_pair(true, 42, 1000, true, 42, 2000)
+    do require_ok(st, has(e4a, "not positive") and has(e4b, "did not advance"), "planted: zero and stalled IRQ0 ticks rejected", concat("e4a=", e4a, " e4b=", e4b))
+
+    -- 5. Solid black PPM framebuffer must fail
+    let black_ppm = parse_ppm_buf(make_solid_ppm(128, 96, 0, 0, 0))
+    let e5 = judge_framebuffer(black_ppm, 128, 96)
+    do require_ok(st, has(e5, "blank/unrendered"), "planted: solid-black framebuffer rejected", concat("got=", text.quoted(e5)))
+
+    -- 6. Single-color non-black PPM framebuffer must fail
+    let flat_ppm = parse_ppm_buf(make_solid_ppm(128, 96, 20, 40, 80))
+    let e6 = judge_framebuffer(flat_ppm, 128, 96)
+    do require_ok(st, has(e6, "blank/unrendered"), "planted: flat single-color framebuffer rejected", concat("got=", text.quoted(e6)))
+
+    -- 7. Corrupted / truncated PPM header & body must fail
+    let trunc_buf = new_buffer()
+    do extend(trunc_buf, "P6\n100 100\n255\nABC")
+    let bad_ppm = parse_ppm_buf(trunc_buf)
+    do require_ok(st, not bad_ppm.ok and has(bad_ppm.err, "mismatch"), "planted: truncated PPM rejected", concat("err=", text.quoted(bad_ppm.err)))
+
+    -- 8. Non-PE32+ binary rejected by PE32+ validator
+    do require_ok(st, not fat_esp.is_pe32plus_efi("\x7fELF\x02\x01\x01\0not-pe32plus"), "planted: ELF/non-PE32+ image rejected", "validator accepted ELF")
+
+    -- 9. Corrupted GPT header CRC in ESP image rejected
+    if good_img != "" and files.there(good_img):
+        let bad_img = concat(st.work_dir, "/planted_bad_crc.img")
+        -- Copy first 1 MiB + corrupt byte 520 (inside GPT header) via open+read+write
+        let src_fd = linux.open(linux.cstring(good_img), linux.o_cloexec(), 0)
+        let dst_fd = linux.open(linux.cstring(bad_img), 524865, 420)
+        let ok_copy = not linux.is_error(src_fd) and not linux.is_error(dst_fd)
+        if ok_copy:
+            let chunk = linux.bytes(65536)
+            let total = 0
+            while true:
+                let n = linux.read(src_fd, chunk, 0, 65536)
+                if n == -4: continue end
+                if n <= 0: break end
+                if total == 0 and n > 530:
+                    do buffer_set(chunk, 520, buffer_get(chunk, 520) ^ 255)
+                end
+                do linux.write_all(dst_fd, chunk, 0, n)
+                total = total + n
+            end
+        end
+        if not linux.is_error(src_fd): do linux.close(src_fd) end
+        if not linux.is_error(dst_fd): do linux.close(dst_fd) end
+        let e9 = verify_esp_image(bad_img, good_efi)
+        do require_ok(st, has(e9, "HeaderCRC32"), "planted: corrupted GPT HeaderCRC32 rejected", concat("got=", text.quoted(e9)))
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- End-to-End Stage-3 Build, ESP Packing & Headless QEMU+OVMF Verification
+-- ---------------------------------------------------------------------------
+
+func run_machine_checks(st):
+    let opts = st.opts
+
+    -- Step 1: Compile machine/kernel.herb -> BOOTX64.EFI via `herbert build --target=uefi`
+    let efi_file = concat(st.work_dir, "/BOOTX64.EFI")
+    if opts.skip_compile:
+        if opts.efi_path == "" or not files.there(opts.efi_path):
+            do die2("--skip-compile requires an existing --efi PATH")
+        end
+        efi_file = opts.efi_path
+        do check_ok(st, concat("using prebuilt EFI image: ", efi_file))
+    else:
+        if not files.there(opts.herbert_bin):
+            do die2(concat("missing herbert command at ", opts.herbert_bin))
+        end
+        let kernel_src = concat(opts.root_dir, "/machine/kernel.herb")
+        if not files.there(kernel_src):
+            do die2(concat("missing Stage-3 kernel source at ", kernel_src))
+        end
+        let comp = run_sync(
+            st, opts.root_dir, opts.herbert_bin,
+            ["build", "--target=uefi", kernel_src, "to", efi_file],
+            concat(st.work_dir, "/compile.stdout"),
+            concat(st.work_dir, "/compile.stderr"),
+            120
+        )
+        do require_ok(
+            st,
+            comp.0 == 0 and comp.2 == "" and files.there(efi_file),
+            "herbert build --target=uefi compiles machine/kernel.herb to BOOTX64.EFI",
+            concat("status=", comp.0, " stderr=", text.quoted(comp.2))
+        )
+        if not files.there(efi_file): return end
+    end
+
+    let efi_bytes = files.read(efi_file)
+    if opts.plant_red == "bad-efi": efi_bytes = "NOT-PE32PLUS" end
+    do require_ok(
+        st,
+        fat_esp.is_pe32plus_efi(efi_bytes),
+        "compiled BOOTX64.EFI is a valid x86-64 PE32+ EFI application (Subsystem=10)",
+        concat("size=", count(efi_bytes))
+    )
+    if not fat_esp.is_pe32plus_efi(efi_bytes): return end
+
+    -- Step 2: Emit standalone bootable GPT + FAT32 ESP image in pure Herbert
+    let esp_img = concat(st.work_dir, "/esp.img")
+    let esp_err = fat_esp.write_image(efi_bytes, esp_img)
+    do require_ok(
+        st,
+        esp_err == "",
+        "pure-Herbert fat_esp.write_image emits bootable GPT + FAT32 ESP .img",
+        esp_err
+    )
+    if esp_err != "": return end
+
+    let ver_err = verify_esp_image(esp_img, efi_bytes)
+    do require_ok(
+        st,
+        ver_err == "",
+        "ESP image passes MBR + Primary/Backup GPT CRC-32 + FAT32 + payload checks",
+        ver_err
+    )
+    if ver_err != "": return end
+
+    -- Also verify prebuilt --img if Forge passed one
+    if opts.img_path != "" and files.there(opts.img_path):
+        let pre_err = verify_esp_image(opts.img_path, efi_bytes)
+        do require_ok(
+            st,
+            pre_err == "",
+            "Forge-staged build/machine.img passes GPT + FAT32 + payload checks",
+            pre_err
+        )
+    end
+
+    -- Step 3: Verify QEMU + OVMF availability (fail loudly with status 2 if missing)
+    let qemu_bin = "/usr/bin/qemu-system-x86_64"
+    if not files.there(qemu_bin):
+        do die2("missing /usr/bin/qemu-system-x86_64; install qemu-system-x86")
+    end
+    let fw_kind, fw_code, fw_vars = find_ovmf(opts.firmware_mode)
+    if fw_kind == "":
+        do die2("missing OVMF firmware (/usr/share/OVMF/OVMF_CODE_4M.fd or /usr/share/ovmf/OVMF.fd); install ovmf")
+    end
+
+    let qemu_args = new_array(string)
+    for tok in ["-display", "none", "-audio", "none", "-net", "none", "-m", "256M", "-no-reboot"]:
+        do add(qemu_args, tok)
+    end
+    if fw_kind == "pflash":
+        let vars_copy = concat(st.work_dir, "/ovmf_vars.fd")
+        do files.save(vars_copy, files.read(fw_vars))
+        do add(qemu_args, "-drive")
+        do add(qemu_args, concat("if=pflash,format=raw,readonly=on,file=", fw_code))
+        do add(qemu_args, "-drive")
+        do add(qemu_args, concat("if=pflash,format=raw,file=", vars_copy))
+    else:
+        do add(qemu_args, "-bios")
+        do add(qemu_args, fw_code)
+    end
+    let serial_path = concat(st.work_dir, "/serial.log")
+    do add(qemu_args, "-drive")
+    do add(qemu_args, concat("format=raw,file=", esp_img))
+    do add(qemu_args, "-serial")
+    do add(qemu_args, concat("file:", serial_path))
+    do add(qemu_args, "-qmp")
+    do add(qemu_args, "unix:qmp.sock,server=on,wait=off")
+
+    let proc = qemu_spawn(
+        st, qemu_bin, qemu_args,
+        concat(st.work_dir, "/qemu.stdout"),
+        concat(st.work_dir, "/qemu.stderr"),
+        90
+    )
+    do require_ok(
+        st,
+        proc.pid > 0 and not proc.exited,
+        concat("headless QEMU+OVMF (", fw_kind, ") launched"),
+        "failed to spawn qemu-system-x86_64"
+    )
+    if proc.pid <= 0: return end
+
+    let q = qmp_new()
+    let cerr = qmp_connect(st, proc, q, st.work_dir, "qmp.sock", 10000)
+    if cerr == "": cerr = qmp_handshake(st, proc, q, 10000) end
+    do require_ok(st, cerr == "", "pure-Herbert QMP AF_UNIX handshake & qmp_capabilities", cerr)
+    if cerr != "":
+        do qemu_reap(st, proc, q)
+        return
+    end
+
+    -- Step 4: Wait for [HERBERT-STAGE3] ready and verify all 7 boot milestones
+    let booted = wait_for_serial(st, proc, serial_path, "[HERBERT-STAGE3] ready", 0, 30000)
+    let boot_serial = booted.1
+    if opts.plant_red == "milestone":
+        boot_serial = text.replace(boot_serial, "exit-boot-services=ok", "exit-boot-services=BROKEN")
+    end
+    let boot_err, gop, ready_pos = judge_boot_milestones(boot_serial)
+    do require_ok(
+        st,
+        booted.0 and boot_err == "",
+        "UEFI boot -> GOP -> memory map -> ExitBootServices -> physical GC -> IDT/PIC/PIT/PS2 -> ready",
+        concat(boot_err, " (serial_bytes=", count(boot_serial), ")")
+    )
+    if not booted.0 or boot_err != "":
+        do qemu_reap(st, proc, q)
+        return
+    end
+
+    let cursor_pos = ready_pos
+
+    -- Step 5a: PS/2 keyboard IRQ1 -> `gc` -> live bare-metal GC (`[GC-OK]`)
+    let kerr = qmp_type_line(st, proc, q, "gc")
+    do require_ok(st, kerr == "", "QMP send-key injects PS/2 keystrokes for `gc`", kerr)
+    let gc_wait = wait_for_serial(st, proc, serial_path, "[HERBERT-STAGE3] [GC-OK]", cursor_pos, 15000)
+    let gc_serial = gc_wait.1
+    if opts.plant_red == "gc": gc_serial = text.replace(gc_serial, "[GC-OK]", "[GC-MISSING]") end
+    let gc_err, after_gc = judge_gc_reply(gc_serial, cursor_pos)
+    do require_ok(st, gc_wait.0 and gc_err == "", "PS/2 `gc` executes live bare-metal garbage collection ([GC-OK])", gc_err)
+    if after_gc > cursor_pos: cursor_pos = after_gc end
+
+    -- Step 5b: PS/2 keyboard IRQ1 -> two `ticks` samples -> IRQ0 100 Hz timer advancing
+    let kerr2 = qmp_type_line(st, proc, q, "ticks")
+    do require_ok(st, kerr2 == "", "QMP send-key injects PS/2 keystrokes for first `ticks`", kerr2)
+    let t1_wait = wait_for_serial(st, proc, serial_path, "[HERBERT-STAGE3] [TICKS]", cursor_pos, 10000)
+    let t1 = parse_ticks_reply(t1_wait.1, cursor_pos)
+    if t1.3 > cursor_pos: cursor_pos = t1.3 end
+
+    do sleep_ms(st, 250)
+
+    let kerr3 = qmp_type_line(st, proc, q, "ticks")
+    do require_ok(st, kerr3 == "", "QMP send-key injects PS/2 keystrokes for second `ticks`", kerr3)
+    let t2_wait = wait_for_serial(st, proc, serial_path, "[HERBERT-STAGE3] [TICKS]", cursor_pos, 10000)
+    let t2 = parse_ticks_reply(t2_wait.1, cursor_pos)
+    if t2.3 > cursor_pos: cursor_pos = t2.3 end
+
+    let t2_val = t2.1
+    if opts.plant_red == "ticks": t2_val = t1.1 end
+    let ticks_err = judge_ticks_pair(t1.0, t1.1, t1.2, t2.0, t2_val, t2.2)
+    do require_ok(
+        st,
+        ticks_err == "",
+        concat("IRQ0 100 Hz PIT timer ticks are positive and advancing (", t1.1, " -> ", t2_val, ")"),
+        ticks_err
+    )
+
+    -- Step 5c: `mem` and `echo stage3` interactive console verification
+    let kerr4 = qmp_type_line(st, proc, q, "mem")
+    let mem_wait = wait_for_serial(st, proc, serial_path, "[HERBERT-STAGE3] [MEM]", cursor_pos, 10000)
+    let mem_err, after_mem = judge_mem_reply(mem_wait.1, cursor_pos)
+    do require_ok(st, kerr4 == "" and mem_wait.0 and mem_err == "", "PS/2 `mem` reports UEFI physical RAM & GC bounds", concat(kerr4, " ", mem_err))
+    if after_mem > cursor_pos: cursor_pos = after_mem end
+
+    let kerr5 = qmp_type_line(st, proc, q, "echo stage3")
+    let echo_wait = wait_for_serial(st, proc, serial_path, "[HERBERT-STAGE3] [ECHO] stage3", cursor_pos, 10000)
+    let echo_err, after_echo = judge_echo_reply(echo_wait.1, cursor_pos, "stage3")
+    do require_ok(st, kerr5 == "" and echo_wait.0 and echo_err == "", "PS/2 `echo stage3` renders & confirms over serial", concat(kerr5, " ", echo_err))
+    if after_echo > cursor_pos: cursor_pos = after_echo end
+
+    -- Brief settle so GOP backbuffer blit completes before screendump
+    do sleep_ms(st, 120)
+
+    -- Step 6: QMP `screendump` -> pure-Herbert P6 PPM parse & multi-region visual proof
+    let ppm_path = concat(st.work_dir, "/screen.ppm")
+    let dump_err = qmp_screendump(st, proc, q, ppm_path)
+    do require_ok(st, dump_err == "" and files.there(ppm_path), "QMP screendump writes P6 PPM framebuffer", dump_err)
+    if dump_err == "" and files.there(ppm_path):
+        if opts.save_ppm != "":
+            do files.save(opts.save_ppm, files.read(ppm_path))
+        end
+        let ppm = read_ppm_file(ppm_path)
+        if opts.plant_red == "blank-ppm":
+            ppm = parse_ppm_buf(make_solid_ppm(gop.width, gop.height, 0, 0, 0))
+        elif opts.plant_red == "bad-ppm":
+            let bad_b = new_buffer()
+            do extend(bad_b, "P3\n10 10\n255\n")
+            ppm = parse_ppm_buf(bad_b)
+        end
+        let fb_err = judge_framebuffer(ppm, gop.width, gop.height)
+        do require_ok(
+            st,
+            fb_err == "",
+            concat("GOP framebuffer P6 PPM (", ppm.width, "x", ppm.height, ") renders banner, panel & console glyphs"),
+            fb_err
+        )
+    end
+
+    -- Step 7: Guest ACPI shutdown via PS/2 `poweroff` + clean QEMU PID reaping
+    let perr = qmp_type_line(st, proc, q, "poweroff")
+    let pwait = wait_for_serial(st, proc, serial_path, "[HERBERT-STAGE3] poweroff", cursor_pos, 8000)
+    let clean_exit = qemu_wait_exit(st, proc, 8000)
+    let acpi_ok = perr == "" and pwait.0 and clean_exit and proc.exit_sig == 0 and proc.exit_code == 0
+    do qemu_reap(st, proc, q)
+    do require_ok(
+        st,
+        acpi_ok,
+        "PS/2 `poweroff` triggers clean guest ACPI shutdown (QEMU exit 0) and child PID reaped",
+        concat("send=", perr, " marker=", pwait.0, " exited=", clean_exit, " code=", proc.exit_code, " sig=", proc.exit_sig)
+    )
+
+    -- Step 8: Planted-fault self-checks against live captured artifacts
+    do run_planted_checks(st, boot_serial, esp_img, efi_bytes)
+end
+
+func parse_args():
+    let opts = Opts("build/herbert", ".", "", "", "/tmp", "auto", "", false, "", false)
+    let env = linux.environment()
+    let env_tmp = linux.env(env, "TMPDIR")
+    if env_tmp != "": opts.tmpdir = env_tmp end
+    let args = program.arguments()
+    let i = 0
+    while i < count(args):
+        let a = get(args, i)
+        i = i + 1
+        if a == "--herbert" and i < count(args):
+            opts.herbert_bin = get(args, i)
+            i = i + 1
+        elif a == "--root" and i < count(args):
+            opts.root_dir = get(args, i)
+            i = i + 1
+        elif a == "--efi" and i < count(args):
+            opts.efi_path = get(args, i)
+            i = i + 1
+        elif a == "--img" and i < count(args):
+            opts.img_path = get(args, i)
+            i = i + 1
+        elif a == "--tmpdir" and i < count(args):
+            opts.tmpdir = get(args, i)
+            i = i + 1
+        elif a == "--firmware" and i < count(args):
+            opts.firmware_mode = get(args, i)
+            i = i + 1
+        elif a == "--save-ppm" and i < count(args):
+            opts.save_ppm = get(args, i)
+            i = i + 1
+        elif a == "--skip-compile":
+            opts.skip_compile = true
+        elif a == "--planted-only":
+            opts.planted_only = true
+        elif a == "--plant-red" and i < count(args):
+            opts.plant_red = get(args, i)
+            i = i + 1
+        else:
+            do die2(concat("unknown or incomplete argument: ", a))
+        end
+    end
+    opts.herbert_bin = abs_path(opts.herbert_bin)
+    opts.root_dir = abs_path(opts.root_dir)
+    if opts.efi_path != "": opts.efi_path = abs_path(opts.efi_path) end
+    if opts.img_path != "": opts.img_path = abs_path(opts.img_path) end
+    opts.tmpdir = abs_path(opts.tmpdir)
+    if opts.save_ppm != "": opts.save_ppm = abs_path(opts.save_ppm) end
+    return opts
+end
+
+func main():
+    let opts = parse_args()
+    let err, work_dir, leaf, parent_fd = folder.own(opts.tmpdir, "herbert-machine")
+    if err != 0:
+        do die2(concat("cannot create work folder in ", opts.tmpdir, ": ", files.reason(err)))
+    end
+    let st = CheckState(opts, work_dir, leaf, parent_fd, 0, 0, linux.bytes(16), linux.bytes(16), linux.bytes(8), linux.bytes(144))
+    do print("=== Herbert Stage-3 Headless QEMU+OVMF Verification ===")
+    if opts.planted_only:
+        let sample_serial = concat(
+            "[HERBERT-STAGE3] uefi-entry\n",
+            "[HERBERT-STAGE3] gop=1024x768 stride=1024 fmt=BGRX fb=0x80000000\n",
+            "[HERBERT-STAGE3] memmap regions=12 usable_mib=240 gc_base=0x2000000 gc_mib=64\n",
+            "[HERBERT-STAGE3] exit-boot-services=ok\n",
+            "[HERBERT-STAGE3] gc-init=ok usable=60000000 live=1024 collections=1\n",
+            "[HERBERT-STAGE3] idt-pic-pit-kbd=ok\n",
+            "[HERBERT-STAGE3] ready\n"
+        )
+        do run_planted_checks(st, sample_serial, "", "")
+    else:
+        do run_machine_checks(st)
+    end
+    do print("machine checks: ", st.passed, " passed, ", st.failed, " failed")
+    if st.failed == 0:
+        let derr = folder.delete(st.work_parent_fd, linux.cstring(st.work_leaf))
+        do linux.close(st.work_parent_fd)
+        if derr != 0:
+            do die2(concat("cannot remove work folder ", st.work_dir, ": ", files.reason(derr)))
+        end
+        do process_exit(0)
+    end
+    do linux.close(st.work_parent_fd)
+    do stderr_write(concat("machine checks: FAILED; what the run left is in ", st.work_dir, "\n"))
+    do process_exit(1)
+end

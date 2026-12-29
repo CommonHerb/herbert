@@ -1,0 +1,186 @@
+-- Sovereign x86-64 CPU descriptor tables, dual 8259A PIC remapping (vectors 32..47),
+-- and 100% zero-heap pure-Herbert interrupt/exception dispatcher.
+
+use boot_uefi, console_gfx, drivers
+
+-- 64-bit Ring-0 GDT descriptors:
+--   0x08 Code: G=1, D=0, L=1, P=1, DPL=0, S=1, Type=0xA (Exec/Read) -> 0x00AF9A000000FFFF
+--   0x10 Data: G=1, D=1, L=0, P=1, DPL=0, S=1, Type=0x2 (Read/Write) -> 0x00CF92000000FFFF
+constant gdt_code64 = 49427445715107839
+constant gdt_data64 = 58425848876826623
+
+-- 8259A PIC I/O ports.
+constant pic1_cmd = 32
+constant pic1_data = 33
+constant pic2_cmd = 160
+constant pic2_data = 161
+constant pic_eoi = 32
+
+func io_wait():
+    do port_out8(128, 0)
+end
+
+-- Master zero-heap interrupt/exception handler registered with cpu_set_isr_handler.
+-- Compiler statically enforces `not heap.may` so an IRQ can never re-enter the GC.
+func on_interrupt(vector, error_code, rip, rsp):
+    if vector < 32:
+        do drivers.serial_write("\n[HERBERT-STAGE3] EXCEPTION vec=")
+        do drivers.serial_write_int(vector)
+        do drivers.serial_write(" err=0x")
+        do drivers.serial_write_hex(error_code)
+        do drivers.serial_write(" rip=0x")
+        do drivers.serial_write_hex(rip)
+        do drivers.serial_write(" rsp=0x")
+        do drivers.serial_write_hex(rsp)
+        do drivers.serial_write(" cr2=0x")
+        do drivers.serial_write_hex(cpu_read_cr2())
+        do drivers.serial_write("\n")
+        let ks = drivers.kstate_addr()
+        if ks != 0:
+            let fb_base = mem_read64(ks + drivers.off_fb_base)
+            if fb_base != 0:
+                let fb_w = mem_read64(ks + drivers.off_fb_width)
+                let fb_h = mem_read64(ks + drivers.off_fb_height)
+                let fb_stride = mem_read64(ks + drivers.off_fb_stride)
+                let fb_fmt = mem_read64(ks + drivers.off_fb_format)
+                do console_gfx.draw_fault_banner(
+                    fb_base, fb_w, fb_h, fb_stride, fb_fmt,
+                    vector, error_code, rip, rsp
+                )
+            end
+        end
+        while true:
+            do cpu_cli()
+            do cpu_hlt()
+        end
+    end
+    -- IRQ0: PIT 100 Hz timer (vector 32)
+    if vector == 32:
+        do drivers.pit_on_irq()
+        do port_out8(pic1_cmd, pic_eoi)
+        return
+    end
+    -- IRQ1: PS/2 keyboard (vector 33)
+    if vector == 33:
+        do drivers.kbd_on_irq()
+        do port_out8(pic1_cmd, pic_eoi)
+        return
+    end
+    -- IRQ7: check Master ISR for spurious interrupt (vector 39)
+    if vector == 39:
+        do port_out8(pic1_cmd, 11)
+        let isr = port_in8(pic1_cmd)
+        if (isr & 128) == 0:
+            let ks = drivers.kstate_addr()
+            if ks != 0:
+                do mem_write64(ks + drivers.off_irq_spurious, mem_read64(ks + drivers.off_irq_spurious) + 1)
+            end
+            return
+        end
+        do port_out8(pic1_cmd, pic_eoi)
+        return
+    end
+    -- IRQ15: check Slave ISR for spurious interrupt (vector 47)
+    if vector == 47:
+        do port_out8(pic2_cmd, 11)
+        let isr = port_in8(pic2_cmd)
+        if (isr & 128) == 0:
+            let ks = drivers.kstate_addr()
+            if ks != 0:
+                do mem_write64(ks + drivers.off_irq_spurious, mem_read64(ks + drivers.off_irq_spurious) + 1)
+            end
+            -- Spurious IRQ15: send EOI to Master PIC only!
+            do port_out8(pic1_cmd, pic_eoi)
+            return
+        end
+        do port_out8(pic2_cmd, pic_eoi)
+        do port_out8(pic1_cmd, pic_eoi)
+        return
+    end
+    -- Any other remapped PIC IRQ (32..47).
+    if vector < 48:
+        if vector >= 40:
+            do port_out8(pic2_cmd, pic_eoi)
+        end
+        do port_out8(pic1_cmd, pic_eoi)
+    end
+end
+
+func init_gdt(kstate_base):
+    let gdt = kstate_base + drivers.off_gdt
+    do mem_write64(gdt + 0, 0)
+    do mem_write64(gdt + 8, gdt_code64)
+    do mem_write64(gdt + 16, gdt_data64)
+    let gdtr = kstate_base + drivers.off_gdtr
+    do mem_write16(gdtr + 0, 23)
+    do mem_write64(gdtr + 2, gdt)
+    do cpu_lgdt(gdtr)
+    do cpu_reload_segments(8, 16)
+    do drivers.kstate_bind(kstate_base)
+    if (cpu_cs() & 65535) != 8:
+        do drivers.serial_write("[HERBERT-STAGE3] FATAL gdt CS reload mismatch\n")
+        while true:
+            do cpu_cli()
+            do cpu_hlt()
+        end
+    end
+end
+
+func init_idt(kstate_base):
+    do cpu_set_isr_handler(on_interrupt)
+    let idt = kstate_base + drivers.off_idt
+    for vec in 0 until 256:
+        let stub = cpu_isr_stub_addr(vec)
+        let entry = idt + vec * 16
+        do mem_write16(entry + 0, (stub & 65535))
+        do mem_write16(entry + 2, 8)
+        do mem_write8(entry + 4, 0)
+        do mem_write8(entry + 5, 142)
+        do mem_write16(entry + 6, ((stub >> 16) & 65535))
+        do mem_write32(entry + 8, ((stub >> 32) & 4294967295))
+        do mem_write32(entry + 12, 0)
+    end
+    let idtr = kstate_base + drivers.off_idtr
+    do mem_write16(idtr + 0, 4095)
+    do mem_write64(idtr + 2, idt)
+    do cpu_lidt(idtr)
+end
+
+func remap_pic():
+    -- ICW1: initialize both PICs, ICW4 needed.
+    do port_out8(pic1_cmd, 17)
+    do io_wait()
+    do port_out8(pic2_cmd, 17)
+    do io_wait()
+    -- ICW2: Master vectors 32..39 (0x20), Slave vectors 40..47 (0x28).
+    do port_out8(pic1_data, 32)
+    do io_wait()
+    do port_out8(pic2_data, 40)
+    do io_wait()
+    -- ICW3: Master cascade on IRQ2 (bit 2 = 4), Slave cascade identity 2.
+    do port_out8(pic1_data, 4)
+    do io_wait()
+    do port_out8(pic2_data, 2)
+    do io_wait()
+    -- ICW4: 8086/88 mode.
+    do port_out8(pic1_data, 1)
+    do io_wait()
+    do port_out8(pic2_data, 1)
+    do io_wait()
+    -- OCW1: Master unmasks IRQ0 (PIT), IRQ1 (PS/2 KBD), IRQ2 (cascade) -> 0xF8 = 248.
+    -- Slave masks all IRQs -> 0xFF = 255.
+    do port_out8(pic1_data, 248)
+    do port_out8(pic2_data, 255)
+end
+
+func init(kstate_base, boot):
+    do drivers.kstate_init(kstate_base)
+    do drivers.kstate_set_fb(boot.fb_base, boot.width, boot.height, boot.stride, boot.pixel_format)
+    do init_gdt(kstate_base)
+    do init_idt(kstate_base)
+    do remap_pic()
+    do drivers.pit_init()
+    do drivers.kbd_init()
+    do cpu_sti()
+    do drivers.serial_write("[HERBERT-STAGE3] idt-pic-pit-kbd=ok\n")
+end

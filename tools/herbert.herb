@@ -151,12 +151,14 @@ func in_the_way(path, name):
         let fd = linux.open(linux.cstring(path), linux.o_cloexec() + linux.o_nonblock(), 0)
         found = fd
         if not linux.is_error(fd):
-            let head = linux.bytes(112)
-            found = linux.read(fd, head, 0, 112)
+            let head = linux.bytes(512)
+            found = linux.read(fd, head, 0, 512)
             do linux.close(fd)
-            if found == 112 and is_program(head, files.size(facts)):
+            if found >= 112 and is_program(head, files.size(facts)):
                 what = "is a program that nobody may start"
                 if (linux.u32(facts, 24) & 73) != 0: what = "" end
+            elif found == 512 and is_pe_program(head, files.size(facts)):
+                what = ""
             end
         end
     end
@@ -175,6 +177,22 @@ func is_program(head, size):
                       "\x40\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x40\0\x38\0\x01\0\0\0\0\0\0\0",
                       "\x01\0\0\0\x05\0\0\0\0\0\0\0\0\0\0\0\0\0\x40\0\0\0\0\0\0\0\x40\0\0\0\0\0")
     return text.is_exactly(head, 0, 96, same) and linux.u64(head, 96) == size and linux.u64(head, 104) == size
+end
+
+-- Whether a file of this size whose first 512 bytes are head is a UEFI PE32+ image as the
+-- compiler writes one (stack/compiler/pe_uefi.herb): MZ, e_lfanew 0x80, PE\0\0, AMD64, 3
+-- sections (.text, .data, .reloc), PE32+ magic, EFI_APPLICATION subsystem, and exact raw size.
+func is_pe_program(head, size):
+    if size < 12288: return false end
+    if not text.is_exactly(head, 0, 2, "MZ"): return false end
+    if linux.u32(head, 60) != 128: return false end
+    if not text.is_exactly(head, 128, 132, "PE\0\0"): return false end
+    if linux.u16(head, 132) != 34404 or linux.u16(head, 134) != 3: return false end
+    if linux.u16(head, 152) != 523 or linux.u16(head, 220) != 10: return false end
+    if not text.is_exactly(head, 392, 400, ".text\0\0\0"): return false end
+    if not text.is_exactly(head, 432, 440, ".data\0\0\0"): return false end
+    if not text.is_exactly(head, 472, 480, ".reloc\0\0"): return false end
+    return linux.u32(head, 492) + linux.u32(head, 488) == size
 end
 
 -- Writes s to standard output, and gives back whether that could be done.
@@ -347,7 +365,7 @@ end
 -- Builds the program of w in own, a new folder of this command's, as a.out. When the compiler
 -- refuses it, this ends here, with the compiler's words. They are said once the folder is
 -- gone, for where nobody reads them any more Linux ends this command on the spot.
-func compile(w, own):
+func compile(w, own, target):
     let fd = linux.open(linux.cstring(concat(own.1, "/source")), 577 + linux.o_cloexec(), 384)
     let failed = fd
     if not linux.is_error(fd):
@@ -360,8 +378,11 @@ func compile(w, own):
     end
     if failed != 0: do give_up(own, concat("cannot write in ", own.1, ": ", files.reason(failed))) end
     let c = child.new()
-    let argv = child.new_arguments(1)
+    let argc = 1
+    if target == "uefi": argc = 2 end
+    let argv = child.new_arguments(argc)
     do child.put_argument(argv, 0, linux.cstring("compiler"))
+    if target == "uefi": do child.put_argument(argv, 1, linux.cstring("--target=uefi")) end
     let ran = child.run(c, linux.cstring(own.1), linux.cstring(concat(w.home, "compiler")), argv, linux.cstring("source"), linux.cstring("marker"), linux.cstring("errors"), 0)
     if ran.0 == 2: do give_up(own, concat("cannot start the compiler, ", w.home, "compiler")) end
     if ran.0 > 2: do give_up(own, concat("Linux gives no process for the compiler, or no files for it in ", own.1, "; is the disk full, or is too much open?")) end
@@ -492,6 +513,19 @@ func main():
         do stderr_write(concat("herbert: '", verb, "' is not one of its three words\n", uses))
         do process_exit(2)
     end
+    let target = "linux"
+    if count(words) > 1 and text.begins(get(words, 1), "--target="):
+        target = text.after(get(words, 1), "=")
+        if target != "linux" and target != "uefi": do quit(concat("unknown target '", target, "'; expected linux or uefi")) end
+        do remove(words, 1)
+    elif verb != "run" and count(words) > 2 and text.begins(get(words, 2), "--target="):
+        target = text.after(get(words, 2), "=")
+        if target != "linux" and target != "uefi": do quit(concat("unknown target '", target, "'; expected linux or uefi")) end
+        do remove(words, 2)
+    end
+    if verb == "run" and target == "uefi":
+        do quit("cannot run a UEFI program on Linux; use herbert build --target=uefi FILE to NAME")
+    end
     if count(words) == 1: do quit(concat("which file? herbert ", verb, " show.herb")) end
     let file = get(words, 1)
     let name = leaf(file)
@@ -528,11 +562,12 @@ func main():
     if verb == "build": under = folder_of(output) end
     let own = folder.own(under, ".herbert")
     if own.0 != 0: do quit(concat("cannot make a folder to work in, in ", under, ": ", files.new_reason(own.0))) end
-    do compile(w, own)
+    do compile(w, own, target)
     -- What stays may be started by all whom a new file of this person's is for.
     let made = concat(own.1, "/a.out")
     let whom = (493 & ~before.mask)
     if verb == "run": whom = 448 end
+    if verb == "build" and target == "uefi": whom = (420 & ~before.mask) end
     let ready = linux_syscall6(90, buffer_address(linux.cstring(made)), whom, 0, 0, 0, 0)
     if ready != 0: do give_up(own, concat("cannot make what was built a program that can be started: ", files.reason(ready))) end
     if verb == "run": do start(own, before, name, slice(words, 2, count(words)), environment) end

@@ -1,0 +1,483 @@
+-- UEFI Boot Services discovery, GOP mode selection, GetMemoryMap parsing
+-- (strictly using runtime DescriptorSize stride), ExitBootServices retry loop,
+-- and physical RAM garbage-collector arena handoff + live verification pass.
+
+use drivers
+
+record BootInfo:
+    fb_base: int
+    fb_size: int
+    width: int
+    height: int
+    stride: int
+    pixel_format: int
+    total_ram_mib: int
+    region_count: int
+    gc_base: int
+    gc_bytes: int
+    gc_usable: int
+end
+
+record GcProbe:
+    id: int
+    tag: string
+    nums: array(int)
+end
+
+-- UEFI status codes (top bit set = error).
+constant efi_invalid_parameter = ((1 << 63) | 2)
+constant efi_buffer_too_small = ((1 << 63) | 5)
+
+-- EFI_SYSTEM_TABLE and EFI_BOOT_SERVICES byte offsets (x86-64).
+constant st_off_boot_services = 96
+constant bs_off_get_memory_map = 56
+constant bs_off_free_pool = 72
+constant bs_off_exit_boot_services = 232
+constant bs_off_set_watchdog = 256
+constant bs_off_locate_protocol = 320
+
+-- EFI_MEMORY_TYPE constants.
+constant efi_boot_services_code = 3
+constant efi_boot_services_data = 4
+constant efi_conventional_memory = 7
+
+-- Minimum physical start (1 MiB) and maximum GC arena cap (128 MiB).
+constant min_phys_base = 1048576
+constant max_gc_bytes = 134217728
+
+func halt_fatal(msg):
+    do drivers.serial_write("[HERBERT-STAGE3] FATAL ")
+    do drivers.serial_write(msg)
+    do drivers.serial_write("\n")
+    while true:
+        do cpu_cli()
+        do cpu_hlt()
+    end
+end
+
+func align_up(v, a):
+    return ((v + a - 1) & (~(a - 1)))
+end
+
+func align_down(v, a):
+    return (v & (~(a - 1)))
+end
+
+-- Returns the largest sub-interval of [start, finish) disjoint from [ex_start, ex_end),
+-- using unsigned 64-bit address ordering.
+func clip_largest(start, finish, ex_start, ex_end):
+    if not u64_lt(start, finish): return (0, 0) end
+    if not u64_lt(ex_start, ex_end): return (start, finish) end
+    if not u64_lt(start, ex_end) or not u64_lt(ex_start, finish):
+        return (start, finish)
+    end
+    let left_len = 0
+    if u64_lt(start, ex_start):
+        left_len = ex_start - start
+    end
+    let right_len = 0
+    if u64_lt(ex_end, finish):
+        right_len = finish - ex_end
+    end
+    if left_len == 0 and right_len == 0: return (0, 0) end
+    if u64_lt(left_len, right_len):
+        return (ex_end, finish)
+    end
+    return (start, ex_start)
+end
+
+-- Parses UEFI memory descriptors at baddr using the runtime desc_size stride
+-- (never hardcoding 40 or 48). Selects an aligned physical block in EfiConventionalMemory
+-- above 1 MiB, disjoint from the kernel image, GOP framebuffer, and current stack,
+-- carving 64 KiB for kstate followed by up to 128 MiB for Herbert's GC heap.
+func parse_memory_map(baddr, map_size, desc_size, img_base, img_size, fb_base, fb_size, cur_rsp):
+    if desc_size < 40 or map_size < desc_size:
+        return (0, 0, 0, 0, 0)
+    end
+    let img_ex_start = img_base
+    if u64_lt(65536, img_ex_start): img_ex_start = img_ex_start - 65536 else: img_ex_start = 0 end
+    let img_ex_end = img_base + img_size + 65536
+    let fb_ex_start = fb_base
+    let fb_ex_end = fb_base + fb_size
+    let stk_ex_start = cur_rsp
+    if u64_lt(1048576, stk_ex_start): stk_ex_start = stk_ex_start - 1048576 else: stk_ex_start = 0 end
+    let stk_ex_end = cur_rsp + 1048576
+
+    let regions = 0
+    let total_usable_bytes = 0
+    let best_start = 0
+    let best_len = 0
+    let off = 0
+    while off + desc_size <= map_size:
+        let d = baddr + off
+        let mtype = mem_read32(d + 0)
+        let phys = mem_read64(d + 8)
+        let pages = mem_read64(d + 24)
+        let bytes = (pages << 12)
+        regions = regions + 1
+        if mtype == efi_conventional_memory or mtype == efi_boot_services_code or mtype == efi_boot_services_data:
+            total_usable_bytes = total_usable_bytes + bytes
+        end
+        if mtype == efi_conventional_memory and pages > 0 and u64_lt(pages, 1073741824):
+            let s = phys
+            let e = phys + bytes
+            if u64_lt(s, e):
+                if u64_lt(s, min_phys_base): s = min_phys_base end
+                if u64_lt(s, e):
+                    let c1 = clip_largest(s, e, img_ex_start, img_ex_end)
+                    let c2 = clip_largest(c1.0, c1.1, fb_ex_start, fb_ex_end)
+                    let c3 = clip_largest(c2.0, c2.1, stk_ex_start, stk_ex_end)
+                    let a_start = align_up(c3.0, 4096)
+                    let a_end = align_down(c3.1, 4096)
+                    if a_start > 0 and a_end > a_start and not u64_lt(a_start, c3.0):
+                        let span = a_end - a_start
+                        if u64_lt(best_len, span):
+                            best_start = a_start
+                            best_len = span
+                        end
+                    end
+                end
+            end
+        end
+        off = off + desc_size
+    end
+    let total_mib = floor(total_usable_bytes / 1048576)
+    if u64_lt(best_len, drivers.kstate_size + 131072):
+        return (regions, total_mib, 0, 0, 0)
+    end
+    let kstate_base = best_start
+    let gc_base = best_start + drivers.kstate_size
+    let gc_bytes = align_down(best_len - drivers.kstate_size, 4096)
+    if gc_bytes > max_gc_bytes:
+        gc_bytes = max_gc_bytes
+    end
+    return (regions, total_mib, kstate_base, gc_base, gc_bytes)
+end
+
+func effective_pixel_format(info):
+    let fmt = mem_read32(info + 12)
+    if fmt == 0 or fmt == 1: return fmt end
+    if fmt == 2:
+        let rmask = mem_read32(info + 16)
+        let gmask = mem_read32(info + 20)
+        let bmask = mem_read32(info + 24)
+        if rmask == 16711680 and gmask == 65280 and bmask == 255: return 1 end
+        if rmask == 255 and gmask == 65280 and bmask == 16711680: return 0 end
+    end
+    return -1
+end
+
+func mode_score(w, h, fmt, is_cur):
+    if fmt != 0 and fmt != 1: return -1 end
+    let score = 1000
+    if w == 1024 and h == 768: score = 10000
+    elif w == 800 and h == 600: score = 8000
+    elif w == 1280 and (h == 800 or h == 720 or h == 1024): score = 6000
+    elif is_cur and w >= 640 and h >= 480: score = 5000
+    elif w >= 640 and w <= 1280 and h >= 480 and h <= 1024: score = 4000
+    end
+    if fmt == 1: score = score + 1 end
+    return score
+end
+
+func discover_gop(bs):
+    let scratch = new_buffer()
+    do buffer_fill(scratch, 64, 0)
+    let saddr = buffer_address(scratch)
+    -- EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID = 9042a9de-23dc-4a38-96fb-7aded080516a
+    do mem_write32(saddr + 0, 2420287966)
+    do mem_write16(saddr + 4, 9180)
+    do mem_write16(saddr + 6, 19000)
+    do mem_write8(saddr + 8, 150)
+    do mem_write8(saddr + 9, 251)
+    do mem_write8(saddr + 10, 122)
+    do mem_write8(saddr + 11, 222)
+    do mem_write8(saddr + 12, 208)
+    do mem_write8(saddr + 13, 128)
+    do mem_write8(saddr + 14, 81)
+    do mem_write8(saddr + 15, 106)
+    do mem_write64(saddr + 16, 0)
+
+    let locate_proto = mem_read64(bs + bs_off_locate_protocol)
+    let free_pool = mem_read64(bs + bs_off_free_pool)
+    let rc = efi_call(locate_proto, saddr, 0, saddr + 16, 0, 0, 0)
+    let gop = mem_read64(saddr + 16)
+    if rc != 0 or gop == 0:
+        do halt_fatal("gop LocateProtocol failed")
+    end
+    let query_mode = mem_read64(gop + 0)
+    let set_mode = mem_read64(gop + 8)
+    let mode_ptr = mem_read64(gop + 24)
+    if mode_ptr == 0:
+        do halt_fatal("gop Mode is null")
+    end
+    let max_mode = mem_read32(mode_ptr + 0)
+    let cur_mode = mem_read32(mode_ptr + 4)
+    let limit = max_mode
+    if limit > 256: limit = 256 end
+
+    let best_mode = -1
+    let best_score = -1
+    for m in 0 until limit:
+        do mem_write64(saddr + 24, 0)
+        do mem_write64(saddr + 32, 0)
+        let qrc = efi_call(query_mode, gop, m, saddr + 24, saddr + 32, 0, 0)
+        if qrc == 0:
+            let ip = mem_read64(saddr + 32)
+            if ip != 0:
+                let w = mem_read32(ip + 4)
+                let h = mem_read32(ip + 8)
+                let fmt = effective_pixel_format(ip)
+                if free_pool != 0:
+                    let frc = efi_call(free_pool, ip, 0, 0, 0, 0, 0)
+                end
+                let sc = mode_score(w, h, fmt, m == cur_mode)
+                if sc > best_score:
+                    best_score = sc
+                    best_mode = m
+                end
+            end
+        end
+    end
+    if best_mode >= 0 and best_mode != cur_mode:
+        let src = efi_call(set_mode, gop, best_mode, 0, 0, 0, 0)
+    end
+    mode_ptr = mem_read64(gop + 24)
+    let info = mem_read64(mode_ptr + 8)
+    let fb_base = mem_read64(mode_ptr + 24)
+    let fb_size = mem_read64(mode_ptr + 32)
+    let width = mem_read32(info + 4)
+    let height = mem_read32(info + 8)
+    let pixel_format = effective_pixel_format(info)
+    if pixel_format < 0: pixel_format = 1 end
+    let stride = mem_read32(info + 32)
+    if fb_base == 0 or fb_size == 0 or width == 0 or height == 0:
+        do halt_fatal("gop framebuffer unavailable")
+    end
+
+    do drivers.serial_write("[HERBERT-STAGE3] gop=")
+    do drivers.serial_write_int(width)
+    do drivers.serial_write("x")
+    do drivers.serial_write_int(height)
+    do drivers.serial_write(" stride=")
+    do drivers.serial_write_int(stride)
+    do drivers.serial_write(" fmt=")
+    if pixel_format == 0:
+        do drivers.serial_write("RGBX")
+    else:
+        do drivers.serial_write("BGRX")
+    end
+    do drivers.serial_write(" fb=0x")
+    do drivers.serial_write_hex(fb_base)
+    do drivers.serial_write("\n")
+    return (fb_base, fb_size, width, height, stride, pixel_format)
+end
+
+func query_memory_map(get_mem_map, map_buf, maddr):
+    for attempt in 0 until 6:
+        let cap = buffer_length(map_buf)
+        let baddr = buffer_address(map_buf)
+        do mem_write64(maddr + 0, cap)
+        do mem_write64(maddr + 8, 0)
+        do mem_write64(maddr + 16, 0)
+        do mem_write32(maddr + 24, 0)
+        let rc = efi_call(get_mem_map, maddr + 0, baddr, maddr + 8, maddr + 16, maddr + 24, 0)
+        if rc == 0:
+            return (true, mem_read64(maddr + 0), mem_read64(maddr + 8), mem_read64(maddr + 16))
+        end
+        if rc == efi_buffer_too_small:
+            let need = mem_read64(maddr + 0)
+            let dsz = mem_read64(maddr + 16)
+            if dsz < 40: dsz = 48 end
+            let target = need + 4 * dsz
+            if target > cap:
+                do buffer_fill(map_buf, target - cap, 0)
+            end
+        else:
+            return (false, rc, 0, 0)
+        end
+    end
+    return (false, -1, 0, 0)
+end
+
+-- Live bare-metal GC verification: allocates strings, arrays, records, and maps,
+-- generates unreferenced garbage, forces collection, verifies survival & reuse.
+func verify_bare_metal_gc(boot):
+    let kept = new_array(GcProbe)
+    let index = new_map(string, int)
+    for i in 0 until 64:
+        let nums = new_array(int)
+        for j in 0 until 8:
+            do add(nums, i * 100 + j)
+        end
+        let tag = concat("probe-", i)
+        do add(kept, GcProbe(i, tag, nums))
+        do set(index, tag, i * 7 + 3)
+    end
+    -- Allocate unreferenced garbage strings, arrays, and records to exercise reclamation.
+    for g in 0 until 384:
+        let junk_s = concat("garbage-slab-", g, "-payload-0123456789abcdef")
+        let junk_a = [g, g + 1, g + 2, g + 3, count(junk_s)]
+        let junk_r = GcProbe(g, junk_s, junk_a)
+        if junk_r.id < 0: do halt_fatal("unreachable gc probe") end
+    end
+    let gc_before = heap_stat(3)
+    let live_after = heap_collect_now()
+    if heap_stat(3) <= gc_before or live_after <= 0:
+        do halt_fatal("bare-metal gc did not collect")
+    end
+    -- Verify every surviving record, array, string, map entry, and BootInfo field.
+    if count(kept) != 64 or count(index) != 64:
+        do halt_fatal("bare-metal gc lost container count")
+    end
+    for i in 0 until 64:
+        let p = get(kept, i)
+        let expect_tag = concat("probe-", i)
+        if p.id != i or p.tag != expect_tag or count(p.nums) != 8:
+            do halt_fatal("bare-metal gc corrupted record")
+        end
+        if get(p.nums, 0) != i * 100 or get(p.nums, 7) != i * 100 + 7:
+            do halt_fatal("bare-metal gc corrupted array")
+        end
+        if not has(index, expect_tag) or get(index, expect_tag) != i * 7 + 3:
+            do halt_fatal("bare-metal gc corrupted map")
+        end
+    end
+    if boot.width <= 0 or boot.height <= 0 or boot.gc_usable <= 0:
+        do halt_fatal("bare-metal gc corrupted BootInfo")
+    end
+    -- Second allocation + collection wave to verify freed hole reuse.
+    for g in 0 until 256:
+        let reuse = concat("reuse-wave-", g, "-abcdefghijklmnopqrstuvwxyz")
+        if count(reuse) < 10: do halt_fatal("reuse alloc failed") end
+    end
+    let final_live = heap_collect_now()
+    return (final_live, heap_stat(3))
+end
+
+-- Runs all UEFI Boot Services calls (GOP discovery, GetMemoryMap, ExitBootServices)
+-- in its own stack frame so all temporary early-.bss buffers leave the stack before
+-- heap_use_physical() hands the physical RAM arena to Herbert's collector.
+func uefi_discover_and_exit():
+    let img = efi_image_handle()
+    let st = efi_system_table()
+    if st == 0:
+        do halt_fatal("efi_system_table is null")
+    end
+    let bs = mem_read64(st + st_off_boot_services)
+    if bs == 0:
+        do halt_fatal("BootServices is null")
+    end
+    -- Disable UEFI 5-minute watchdog timer (best effort).
+    let set_wd = mem_read64(bs + bs_off_set_watchdog)
+    if set_wd != 0:
+        let wd_rc = efi_call(set_wd, 0, 0, 0, 0, 0, 0)
+    end
+
+    let fb_base, fb_size, width, height, stride, pixel_format = discover_gop(bs)
+
+    let get_mem_map = mem_read64(bs + bs_off_get_memory_map)
+    let exit_bs = mem_read64(bs + bs_off_exit_boot_services)
+    if get_mem_map == 0 or exit_bs == 0:
+        do halt_fatal("BootServices memory/exit pointers null")
+    end
+
+    let meta = new_buffer()
+    do buffer_fill(meta, 64, 0)
+    let maddr = buffer_address(meta)
+    let map_buf = new_buffer()
+    do buffer_fill(map_buf, 32768, 0)
+
+    let ok, map_size, map_key, desc_size = query_memory_map(get_mem_map, map_buf, maddr)
+    if not ok:
+        do halt_fatal("GetMemoryMap failed")
+    end
+    let img_base = image_base()
+    let img_size = image_size()
+    let cur_rsp = cpu_rsp()
+    let regions, total_mib, kstate_base, gc_base, gc_bytes = parse_memory_map(
+        buffer_address(map_buf), map_size, desc_size,
+        img_base, img_size, fb_base, fb_size, cur_rsp
+    )
+    if kstate_base == 0 or gc_base == 0 or gc_bytes == 0:
+        do halt_fatal("no usable conventional memory region found")
+    end
+
+    do drivers.serial_write("[HERBERT-STAGE3] memmap regions=")
+    do drivers.serial_write_int(regions)
+    do drivers.serial_write(" usable_mib=")
+    do drivers.serial_write_int(total_mib)
+    do drivers.serial_write(" gc_base=0x")
+    do drivers.serial_write_hex(gc_base)
+    do drivers.serial_write(" gc_mib=")
+    do drivers.serial_write_int(floor(gc_bytes / 1048576))
+    do drivers.serial_write("\n")
+
+    -- ExitBootServices with immediate GetMemoryMap retry loop on EFI_INVALID_PARAMETER.
+    let erc = efi_call(exit_bs, img, map_key, 0, 0, 0, 0)
+    let retries = 0
+    while erc != 0 and retries < 8:
+        let rok, rsize, rkey, rdsz = query_memory_map(get_mem_map, map_buf, maddr)
+        if not rok:
+            do halt_fatal("GetMemoryMap retry failed")
+        end
+        let r_reg, r_mib, r_ks, r_gcb, r_gcl = parse_memory_map(
+            buffer_address(map_buf), rsize, rdsz,
+            img_base, img_size, fb_base, fb_size, cur_rsp
+        )
+        if r_ks != 0 and r_gcb != 0 and r_gcl != 0:
+            regions = r_reg
+            total_mib = r_mib
+            kstate_base = r_ks
+            gc_base = r_gcb
+            gc_bytes = r_gcl
+        end
+        erc = efi_call(exit_bs, img, rkey, 0, 0, 0, 0)
+        retries = retries + 1
+    end
+    if erc != 0:
+        do drivers.serial_write("[HERBERT-STAGE3] FATAL ExitBootServices rc=0x")
+        do drivers.serial_write_hex(erc)
+        do drivers.serial_write("\n")
+        while true:
+            do cpu_cli()
+            do cpu_hlt()
+        end
+    end
+    -- UEFI firmware is gone; Herbert now owns the CPU. Mask interrupts until IDT is live.
+    do cpu_cli()
+    do drivers.serial_write("[HERBERT-STAGE3] exit-boot-services=ok\n")
+    return (fb_base, fb_size, width, height, stride, pixel_format, total_mib, regions, kstate_base, gc_base, gc_bytes)
+end
+
+func boot_and_init_heap():
+    let fb_base, fb_size, width, height, stride, pixel_format, total_mib, regions, kstate_base, gc_base, gc_bytes = uefi_discover_and_exit()
+
+    -- Hand discovered physical RAM arena to Herbert's garbage collector.
+    let usable = heap_use_physical(gc_base, gc_bytes)
+    if usable <= 0:
+        do halt_fatal("heap_use_physical failed")
+    end
+
+    -- Allocate BootInfo in the physical GC heap and run bare-metal GC verification.
+    let boot = BootInfo(
+        fb_base, fb_size, width, height, stride, pixel_format,
+        total_mib, regions, gc_base, gc_bytes, usable
+    )
+    let live_after, collections = verify_bare_metal_gc(boot)
+    -- Collect once more now that temporary verify_bare_metal_gc objects are dead.
+    let live_clean = heap_collect_now()
+    let total_collections = heap_stat(3)
+    if live_clean <= 0: live_clean = live_after end
+    if total_collections < collections: total_collections = collections end
+
+    do drivers.serial_write("[HERBERT-STAGE3] gc-init=ok usable=")
+    do drivers.serial_write_int(usable)
+    do drivers.serial_write(" live=")
+    do drivers.serial_write_int(live_clean)
+    do drivers.serial_write(" collections=")
+    do drivers.serial_write_int(total_collections)
+    do drivers.serial_write("\n")
+
+    return (boot, kstate_base)
+end

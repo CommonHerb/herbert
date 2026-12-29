@@ -3,11 +3,12 @@
 New to programming? [Learn Herbert](docs/LEARN.md) takes you from your first line to a working TV timing sheet.
 
 Herbert is a programming language that is fully its own. Its compiler is written in Herbert, rebuilds itself byte for
-byte from the committed seed (`bootstrap/seed/gen1.seed`), and writes finished x86-64 Linux programs by itself, with no
-assembler, linker, C library or foreign runtime. It is built to make programs that get used.
+byte from the committed seed (`bootstrap/seed/gen1.seed`), and writes both standalone x86-64 Linux ELF programs and
+freestanding x86-64 UEFI PE32+ images by itself, with no assembler, linker, C library or foreign runtime. It is built to
+make programs that get used—and now boots its own 64-bit bare-metal kernel (`machine/`, [docs/MACHINE.md](docs/MACHINE.md)).
 [ROADMAP.md](ROADMAP.md) has the long plan: first a language worth choosing, then the language things get built in,
-then its own operating system. The first operating-system experiments, from 2026, are not in this tree; all of them
-are kept at git tag `os-experiments-2026-11-09`.
+then its own operating system. The earlier 2026 operating-system experiments are separate and kept at git tag
+`os-experiments-2026-11-09`.
 
 ## A first program
 
@@ -121,12 +122,27 @@ foreign runtime is linked in. Linux and the desktop's display server and drivers
 Every rule and limit, with its error number, is in [the language guide](docs/LANGUAGE.md); its G items are the ones
 people hit first. The editor's own limits are in [the Notes guide](examples/notes.md).
 
+## Stage 3: Herbert's own machine
+
+[docs/MACHINE.md](docs/MACHINE.md) covers Stage 3: Herbert's freestanding `--target=uefi` compiler target, pure-Herbert
+GPT + FAT32 bootable disk image builder (`tools/fat_esp.herb`), and fresh 64-bit graphical bare-metal kernel (`machine/`).
+After UEFI `ExitBootServices`, the kernel owns the machine directly—running Herbert's garbage collector on discovered
+physical RAM, driving the GOP framebuffer with shared multi-script bitmap glyphs (`lib/glyphs.herb`), and handling
+100 Hz PIT timer (IRQ0), PS/2 keyboard (IRQ1), and COM1 serial I/O in an interactive bare-metal console.
+
+```sh
+./build/forge machine-image   # builds build/BOOTX64.EFI and bootable GPT+FAT32 build/machine.img
+./build/forge machine         # builds, packs, boots headlessly in QEMU + OVMF, and verifies via QMP + serial + PPM
+```
+
 ## The documents
 
 - [docs/LANGUAGE.md](docs/LANGUAGE.md): the language, its builtins, input and output, errors, limits and examples;
   enough to write correct Herbert from.
 - [docs/WALKER.md](docs/WALKER.md): Walker (`.walk`), Herbert's first sister language, its `walker` command and its
   sum types, exhaustive `match`, `let`/`var` rules, pipelines and `check ... else` guards.
+- [docs/MACHINE.md](docs/MACHINE.md): Stage 3 — Herbert's freestanding UEFI target, pure-Herbert ESP disk images,
+  64-bit bare-metal kernel, and headless QEMU + OVMF verification.
 - [docs/BUILDING.md](docs/BUILDING.md): the `herbert` and `walker` commands, and building a program without them.
 - [docs/COMPILER.md](docs/COMPILER.md): the compiler's source stages and how to change it.
 - [docs/UNICODE.md](docs/UNICODE.md): UTF-8 text, grapheme boundaries and the bitmap font.
@@ -142,7 +158,9 @@ people hit first. The editor's own limits are in [the Notes guide](examples/note
 - `lib/` and `examples/`: the support libraries and the programs.
 - `bootstrap/seed/`: the committed compiler and its checksum.
 - `checks/`: the checks, written in Herbert, and their cases: programs with their right answers.
-- `tools/`: `forge_boot.herb` and `forge.herb`, the build tool, `herbert.herb`, the command, `walker.herb`, Walker's
+- `machine/`: Stage-3 freestanding 64-bit UEFI-to-bare-metal kernel (`boot_uefi`, `cpu_idt`, `drivers`, `console_gfx`, `kernel`).
+- `tools/`: `forge_boot.herb` and `forge.herb`, the build tool, `fat_esp.herb`, the pure-Herbert GPT + FAT32 ESP image
+  emitter, `herbert.herb`, the command, `walker.herb`, Walker's
   compiler and command, `scan.herb`, the allowlist scanner, `reseed.herb`, the seed maker, and `core_text.herb`, which
   makes a part of the compiler's source of another. No C, Python or shell source is left.
 - `BOOTSTRAP-ALLOWLIST`: every tracked file that is not `.herb`, checked by `./build/forge check`.

@@ -48,7 +48,7 @@ chance, in calls that stop by themselves and say why.
   asked by paths (`"items.0.title"`), put into, and written. For bad input `json.try` gives a
   reason and lets the program go on. Requires `linux.herb`, `text.herb` and `files.herb`. Used by feedsheet and weather.
 - [`canvas.herb`](#canvasherb) draws pixels, shapes and letters, cuts out or resizes a picture, and
-  exchanges pixels with X11. It needs `linux.herb` and `text.herb`.
+  exchanges pixels with X11. Pure Herbert with no other library dependency.
 - [`png.herb`](#pngherb) reads and saves PNG pictures using `canvas`, `files` and `inflate`.
   See [chart](../examples/chart.md) for a spreadsheet turned into a picture.
   `./build/forge program SOURCE=examples/chart.herb SUPPORT=pictures` includes the everyday and picture libraries.
@@ -168,9 +168,11 @@ chance, in calls that stop by themselves and say why.
   or SendEvent there (Notes sends none that can fail); any other X11 error still
   stops the program. Call `x11_clipboard.enable` at startup and `x11_clipboard.serve` after
   each `x11.events`.
-- `pixel_text.herb` draws UTF-8 strings, buffer spans and decimal numbers with
-  original 5×7 [Latin, Greek, Cyrillic and symbol bitmaps](../docs/UNICODE.md#bitmap-letters).
-  Each scalar takes one cell, with no temporary per-frame strings.
+- `glyphs.herb` holds the pure OS-independent 5×7 [Latin, Greek, Cyrillic, box-drawing and symbol
+  bitmaps](../docs/UNICODE.md#bitmap-letters), UTF-8 scalar decoder, and RGBX/BGRX pixel surface
+  drawing routines shared by hosted X11 apps and the bare-metal Stage-3 machine.
+- `pixel_text.herb` draws UTF-8 strings, buffer spans and decimal numbers to X11 windows using
+  `glyphs.herb`. Each scalar takes one cell, with no temporary per-frame strings.
 - `grid_map.herb`: bounded rectangular ASCII tile maps with enclosure, unique
   spawn and reachable collectible checks. Used by the maze.
 - `utf8.herb`: strict scalar decoding/encoding in buffers, without normalization. Used by Notes. (A

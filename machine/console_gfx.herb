@@ -1,0 +1,943 @@
+-- Sovereign Stage-3 "Herbert Machine" Graphical Console, Fast GOP Compositor,
+-- and Live Interactive Bare-Metal Shell (PS/2 IRQ1 + COM1 Serial).
+-- 100% pure Herbert: renders into a tightly-packed RAM backbuffer in the
+-- hardware GOP pixel format (BGRX or RGBX), tracks dirty scanline bands, and
+-- blits to UEFI GOP MMIO FrameBufferBase using 64-bit/32-bit writes respecting
+-- PixelsPerScanLine stride.
+
+use boot_uefi, drivers, glyphs
+
+-- High-contrast broadcast-instrument dark slate palette (canonical 0xRRGGBB).
+constant col_bg = 725016          -- 0x0B1018
+constant col_header = 1120808     -- 0x111A28
+constant col_panel = 1054498      -- 0x101722
+constant col_console = 527636     -- 0x080D14
+constant col_prompt = 1187117     -- 0x121D2D
+constant col_border = 2504011     -- 0x26354B
+constant col_pill = 1582392       -- 0x182538
+constant col_pill_edge = 3031904  -- 0x2E4360
+constant col_mode_bg = 1059101    -- 0x10291D
+constant col_accent = 3726030     -- 0x38DACE
+constant col_gold = 16303158      -- 0xF8C436
+constant col_green = 3462776      -- 0x34D678
+constant col_blue = 6006008       -- 0x5BA4F8
+constant col_violet = 11832568    -- 0xB48CF8
+constant col_red = 15221330       -- 0xE84252
+constant col_ink = 15791868       -- 0xF0F6FC
+constant col_muted = 10268873     -- 0x9CB0C9
+constant col_dim = 6453396        -- 0x627894
+
+constant max_log_lines = 64
+constant max_input_len = 160
+constant max_history = 16
+
+record Console:
+    boot: boot_uefi.BootInfo
+    surf: glyphs.Surface
+    pad: int
+    header_h: int
+    sys_y: int
+    sys_h: int
+    left_w: int
+    right_x: int
+    right_w: int
+    con_y: int
+    con_h: int
+    log_y: int
+    log_h: int
+    log_scale: int
+    line_pitch: int
+    max_cols: int
+    visible_rows: int
+    prompt_y: int
+    prompt_h: int
+    clock_x: int
+    clock_y: int
+    clock_w: int
+    clock_h: int
+    gc_pill_x: int
+    gc_pill_y: int
+    gc_pill_w: int
+    gc_pill_h: int
+    log_texts: array(string)
+    log_colors: array(int)
+    input: buffer
+    history: array(string)
+    hist_pos: int
+    last_ticks: int
+    last_tenth: int
+    cursor_on: bool
+    last_gc_count: int
+    last_gc_live: int
+    dirty_y0: int
+    dirty_y1: int
+end
+
+-- --------------------------------------------------------------------
+-- Dirty-band tracking & fast 64-bit/32-bit RAM -> GOP MMIO compositor
+-- --------------------------------------------------------------------
+
+func mark_dirty(con, y0, y1):
+    let top = y0
+    let bot = y1
+    if top < 0: top = 0 end
+    if bot > con.boot.height: bot = con.boot.height end
+    if top >= bot: return end
+    if top < con.dirty_y0: con.dirty_y0 = top end
+    if bot > con.dirty_y1: con.dirty_y1 = bot end
+end
+
+func flush(con):
+    if con.dirty_y0 >= con.dirty_y1: return end
+    let y0 = con.dirty_y0
+    let y1 = con.dirty_y1
+    con.dirty_y0 = con.boot.height
+    con.dirty_y1 = 0
+    if con.boot.fb_base == 0: return end
+    let src_base = buffer_address(con.surf.pixels)
+    let fb_base = con.boot.fb_base
+    let fb_size = con.boot.fb_size
+    let fb_limit = fb_base + fb_size
+    let src_pitch = con.boot.width * 4
+    let dst_pitch = con.boot.stride * 4
+    let qbytes = floor(src_pitch / 8) * 8
+    let has_tail = (src_pitch & 4) != 0
+    for y in y0 until y1:
+        let s_row = src_base + y * src_pitch
+        let d_row = fb_base + y * dst_pitch
+        if fb_size > 0 and d_row + src_pitch > fb_limit: break end
+        let off = 0
+        while off < qbytes:
+            do mem_write64(d_row + off, mem_read64(s_row + off))
+            off = off + 8
+        end
+        if has_tail:
+            do mem_write32(d_row + off, mem_read32(s_row + off))
+        end
+    end
+end
+
+-- --------------------------------------------------------------------
+-- Pure freestanding string / formatting helpers (zero lib/text needed)
+-- --------------------------------------------------------------------
+
+func hex_nibble(v):
+    let d = v & 15
+    if d < 10: return '0' + d end
+    return 'A' + (d - 10)
+end
+
+func hex_text(n, min_digits):
+    let b = new_buffer()
+    let digits = min_digits
+    let needed = 1
+    let tmp = n >> 4
+    while tmp != 0:
+        needed = needed + 1
+        tmp = tmp >> 4
+    end
+    if needed > digits: digits = needed end
+    if digits > 16: digits = 16 end
+    let shift = (digits - 1) * 4
+    while shift >= 0:
+        do append(b, hex_nibble(n >> shift))
+        shift = shift - 4
+    end
+    return freeze(b)
+end
+
+func two_digits(n):
+    let v = n % 100
+    if v < 0: v = 0 end
+    let b = new_buffer()
+    do append(b, '0' + floor(v / 10))
+    do append(b, '0' + (v % 10))
+    return freeze(b)
+end
+
+func trim_spaces(s):
+    let n = count(s)
+    let lo = 0
+    while lo < n and (get(s, lo) == 32 or get(s, lo) == 9): lo = lo + 1 end
+    let hi = n
+    while hi > lo and (get(s, hi - 1) == 32 or get(s, hi - 1) == 9): hi = hi - 1 end
+    return slice(s, lo, hi)
+end
+
+func starts_with(s, prefix):
+    let pn = count(prefix)
+    if count(s) < pn: return false end
+    return slice(s, 0, pn) == prefix
+end
+
+func fmt_name(pixel_format):
+    if pixel_format == 1: return "BGRX" end
+    return "RGBX"
+end
+
+-- --------------------------------------------------------------------
+-- Header Banner, Live Uptime Clock Pill & Status Pills
+-- --------------------------------------------------------------------
+
+func draw_pill(surf, x, y, w, h, bg, edge, label, label_col, value, value_col):
+    do glyphs.surface_fill_rect(surf, x, y, w, h, bg)
+    do glyphs.surface_frame(surf, x, y, w, h, 1, edge)
+    let ty = y + floor((h - 7) / 2)
+    let tx = x + 8
+    if count(label) > 0:
+        tx = glyphs.surface_draw_utf8(surf, label, tx, ty, 1, label_col)
+    end
+    if count(value) > 0:
+        do glyphs.surface_draw_utf8(surf, value, tx, ty, 1, value_col)
+    end
+end
+
+func draw_clock_pill(con, ticks):
+    let s = con.surf
+    let x = con.clock_x
+    let y = con.clock_y
+    let w = con.clock_w
+    let h = con.clock_h
+    do glyphs.surface_fill_rect(s, x, y, w, h, col_pill)
+    do glyphs.surface_frame(s, x, y, w, h, 1, col_gold)
+    let pulse = col_green
+    if floor(ticks / 50) % 2 == 1: pulse = col_gold end
+    do glyphs.surface_fill_rect(s, x + 9, y + floor((h - 6) / 2), 6, 6, pulse)
+    do glyphs.surface_draw_utf8(s, "UP", x + 21, y + floor((h - 7) / 2), 1, col_muted)
+    let total_cs = ticks
+    if total_cs < 0: total_cs = 0 end
+    let cs = total_cs % 100
+    let total_s = floor(total_cs / 100)
+    let sec = total_s % 60
+    let mins = floor(total_s / 60) % 100
+    let stamp = concat(two_digits(mins), ":", two_digits(sec), ".", two_digits(cs))
+    do glyphs.surface_draw_utf8(s, stamp, x + 40, y + floor((h - 14) / 2), 2, col_gold)
+    do mark_dirty(con, y, y + h)
+end
+
+func draw_gc_pill(con):
+    let s = con.surf
+    let cap_mib = floor(heap_stat(0) / 1048576)
+    if cap_mib <= 0: cap_mib = floor(con.boot.gc_usable / 1048576) end
+    let live_kib = floor(heap_stat(2) / 1024)
+    let cols = heap_stat(3)
+    con.last_gc_count = cols
+    con.last_gc_live = heap_stat(2)
+    let val = concat(live_kib, "K/", cap_mib, "M · ", cols, " GC")
+    do draw_pill(s, con.gc_pill_x, con.gc_pill_y, con.gc_pill_w, con.gc_pill_h,
+                 col_pill, col_pill_edge, "GC ", col_gold, val, col_ink)
+    do mark_dirty(con, con.gc_pill_y, con.gc_pill_y + con.gc_pill_h)
+end
+
+func draw_header(con):
+    let s = con.surf
+    let w = con.boot.width
+    let pad = con.pad
+    do glyphs.surface_fill_rect(s, 0, 0, w, con.header_h, col_header)
+    do glyphs.surface_fill_rect(s, 0, 0, w, 3, col_accent)
+    do glyphs.surface_hline(s, 0, con.header_h - 1, w, col_border)
+
+    -- Brand emblem square with crisp 2x 'H'.
+    do glyphs.surface_fill_rect(s, pad, 13, 20, 20, col_accent)
+    do glyphs.surface_draw_glyph(s, glyphs.ascii_glyph('H'), pad + 5, 16, 2, col_bg)
+
+    -- Main Stage-3 banner title.
+    let title = "HERBERT STAGE 3 · SOVEREIGN x86-64 MACHINE"
+    if w < 900: title = "HERBERT STAGE 3 · x86-64 MACHINE" end
+    do glyphs.surface_draw_utf8(s, title, pad + 28, 16, 2, col_ink)
+
+    -- Live 100 Hz uptime clock pill on the right.
+    do draw_clock_pill(con, con.last_ticks)
+
+    -- Status pills row.
+    let py = 47
+    let ph = 25
+    let gap = 10
+    if w < 900: gap = 7 end
+    let px = pad
+
+    let mode_text = "• UEFI→BARE METAL"
+    let mode_w = glyphs.measure_width(mode_text, 1) + 18
+    do draw_pill(s, px, py, mode_w, ph, col_mode_bg, col_green, mode_text, col_green, "", col_ink)
+    px = px + mode_w + gap
+
+    let gop_val = concat(con.boot.width, "x", con.boot.height, " ", fmt_name(con.boot.pixel_format))
+    let gop_w = glyphs.measure_width(concat("GOP ", gop_val), 1) + 18
+    do draw_pill(s, px, py, gop_w, ph, col_pill, col_pill_edge, "GOP ", col_accent, gop_val, col_ink)
+    px = px + gop_w + gap
+
+    let ram_val = concat(con.boot.total_ram_mib, " MiB (", con.boot.region_count, " reg)")
+    let ram_w = glyphs.measure_width(concat("RAM ", ram_val), 1) + 18
+    do draw_pill(s, px, py, ram_w, ph, col_pill, col_pill_edge, "RAM ", col_blue, ram_val, col_ink)
+    px = px + ram_w + gap
+
+    con.gc_pill_x = px
+    con.gc_pill_y = py
+    con.gc_pill_w = 158
+    if w < 900: con.gc_pill_w = 148 end
+    con.gc_pill_h = ph
+    do draw_gc_pill(con)
+    px = px + con.gc_pill_w + gap
+
+    let irq_text = "PIT 100Hz · PS/2 · COM1"
+    if w < 900: irq_text = "100Hz · PS/2 · COM1" end
+    let irq_w = glyphs.measure_width(irq_text, 1) + 18
+    if px + irq_w <= w - pad:
+        do draw_pill(s, px, py, irq_w, ph, col_pill, col_pill_edge, irq_text, col_muted, "", col_ink)
+    end
+
+    if w >= 960:
+        let arch_text = "64-BIT LONG MODE"
+        let arch_w = glyphs.measure_width(arch_text, 1) + 18
+        let arch_x = w - pad - arch_w
+        if arch_x >= px + irq_w + gap:
+            do draw_pill(s, arch_x, py, arch_w, ph, col_pill, col_accent, arch_text, col_accent, "", col_ink)
+        end
+    end
+
+    do mark_dirty(con, 0, con.header_h)
+end
+
+-- --------------------------------------------------------------------
+-- System Telemetry & Multi-Script Pure Glyph Panel
+-- --------------------------------------------------------------------
+
+func draw_sys_gc_row(con):
+    let s = con.surf
+    let x = con.pad + 12
+    let y = con.sys_y + 88
+    let row_w = con.left_w - 24
+    do glyphs.surface_fill_rect(s, x, y - 2, row_w, 12, col_panel)
+    let live_kib = floor(heap_stat(2) / 1024)
+    let top_kib = floor(heap_stat(1) / 1024)
+    let cols = heap_stat(3)
+    do glyphs.surface_draw_utf8(s, "GC STATE", x, y, 1, col_muted)
+    let line = concat("live ", live_kib, " KiB · top ", top_kib, " KiB · ", cols, " GC")
+    do glyphs.surface_draw_utf8(s, line, x + 58, y, 1, col_ink)
+    do mark_dirty(con, y - 2, y + 10)
+end
+
+func draw_system_panels(con):
+    let s = con.surf
+    let pad = con.pad
+    let sy = con.sys_y
+    let sh = con.sys_h
+    let lw = con.left_w
+    let rx = con.right_x
+    let rw = con.right_w
+
+    -- Left card: Hardware & Memory Topology.
+    do glyphs.surface_fill_rect(s, pad, sy, lw, sh, col_panel)
+    do glyphs.surface_frame(s, pad, sy, lw, sh, 1, col_border)
+    do glyphs.surface_fill_rect(s, pad + 1, sy + 1, lw - 2, 2, col_blue)
+    do glyphs.surface_draw_utf8(s, "■ SYSTEM · MEMORY & INTERRUPTS", pad + 12, sy + 11, 1, col_gold)
+    let right_tag = "PURE HERBERT"
+    let tag_w = glyphs.measure_width(right_tag, 1)
+    do glyphs.surface_draw_utf8(s, right_tag, pad + lw - 12 - tag_w, sy + 11, 1, col_green)
+    do glyphs.surface_hline(s, pad + 10, sy + 24, lw - 20, col_border)
+
+    let lx = pad + 12
+    let vx = lx + 58
+    let r1 = sy + 34
+    let r2 = sy + 52
+    let r3 = sy + 70
+    let r5 = sy + 106
+    let r6 = sy + 124
+    let r7 = sy + 142
+
+    do glyphs.surface_draw_utf8(s, "UEFI GOP", lx, r1, 1, col_muted)
+    let gop_str = concat(con.boot.width, "x", con.boot.height, " ", fmt_name(con.boot.pixel_format),
+                         " stride ", con.boot.stride, " @ 0x", hex_text(con.boot.fb_base, 8))
+    do glyphs.surface_draw_utf8(s, gop_str, vx, r1, 1, col_ink)
+
+    do glyphs.surface_draw_utf8(s, "PHYS RAM", lx, r2, 1, col_muted)
+    let ram_str = concat(con.boot.total_ram_mib, " MiB usable across ", con.boot.region_count, " UEFI regions")
+    do glyphs.surface_draw_utf8(s, ram_str, vx, r2, 1, col_ink)
+
+    do glyphs.surface_draw_utf8(s, "GC ARENA", lx, r3, 1, col_muted)
+    let gc_mib = floor(con.boot.gc_usable / 1048576)
+    let gc_str = concat("0x", hex_text(con.boot.gc_base, 8), " · ", gc_mib, " MiB fixed physical")
+    do glyphs.surface_draw_utf8(s, gc_str, vx, r3, 1, col_ink)
+
+    do draw_sys_gc_row(con)
+
+    do glyphs.surface_draw_utf8(s, "CPU/IDT", lx, r5, 1, col_muted)
+    do glyphs.surface_draw_utf8(s, "GDT 0x08/0x10 · IDT 256 · PIC 32..47", vx, r5, 1, col_ink)
+
+    do glyphs.surface_draw_utf8(s, "DRIVERS", lx, r6, 1, col_muted)
+    do glyphs.surface_draw_utf8(s, "IRQ0 PIT 100Hz · IRQ1 PS/2 · COM1 0x3F8", vx, r6, 1, col_ink)
+
+    do glyphs.surface_draw_utf8(s, "STATUS", lx, r7, 1, col_muted)
+    do glyphs.surface_draw_utf8(s, "✓ ExitBootServices OK · Zero Syscalls", vx, r7, 1, col_green)
+
+    -- Right card: Pure Multi-Script Glyph Engine Showcase.
+    do glyphs.surface_fill_rect(s, rx, sy, rw, sh, col_panel)
+    do glyphs.surface_frame(s, rx, sy, rw, sh, 1, col_border)
+    do glyphs.surface_fill_rect(s, rx + 1, sy + 1, rw - 2, 2, col_violet)
+    do glyphs.surface_draw_utf8(s, "■ MULTI-SCRIPT GLYPH ENGINE", rx + 12, sy + 11, 1, col_gold)
+    let g_tag = "lib/glyphs.herb · ZERO X11"
+    let g_tag_w = glyphs.measure_width(g_tag, 1)
+    do glyphs.surface_draw_utf8(s, g_tag, rx + rw - 12 - g_tag_w, sy + 11, 1, col_accent)
+    do glyphs.surface_hline(s, rx + 10, sy + 24, rw - 20, col_border)
+
+    let gx = rx + 12
+    let gv = gx + 44
+    do glyphs.surface_draw_utf8(s, "LATIN", gx, sy + 34, 1, col_muted)
+    do glyphs.surface_draw_utf8(s, "Herbert OS — Café · Łódź · Ångström · naïve", gv, sy + 34, 1, col_ink)
+
+    do glyphs.surface_draw_utf8(s, "GREEK", gx, sy + 52, 1, col_muted)
+    do glyphs.surface_draw_utf8(s, "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ · αβγδεζηθλμπσφω", gv, sy + 52, 1, col_blue)
+
+    do glyphs.surface_draw_utf8(s, "CYRIL", gx, sy + 70, 1, col_muted)
+    do glyphs.surface_draw_utf8(s, "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЭЮЯ · привет", gv, sy + 70, 1, col_green)
+
+    do glyphs.surface_draw_utf8(s, "MATH", gx, sy + 88, 1, col_muted)
+    do glyphs.surface_draw_utf8(s, "← ↑ → ↓ ↔ ⇐ ⇒ ↵  ∆ ∑ − √ ∞ ≈ ≠ ≤ ≥  € £ ±", gv, sy + 88, 1, col_gold)
+
+    do glyphs.surface_draw_utf8(s, "BOX", gx, sy + 106, 1, col_muted)
+    do glyphs.surface_draw_utf8(s, "┌────┬────┐ ═════ ░▒▓█▀▄ ■□ ♠♣♥♦ ✓✗ ★☆", gv, sy + 106, 1, col_violet)
+
+    -- Crisp 2x integer-scaled multi-script strip proving 2x scaling on GOP.
+    do glyphs.surface_hline(s, rx + 10, sy + 122, rw - 20, col_border)
+    do glyphs.surface_draw_utf8(s, "2X", gx, sy + 137, 1, col_dim)
+    do glyphs.surface_draw_utf8(s, "HERBERT · ΩΔΣ · ЖДФ · ⇐⇒ ✓", rx + 36, sy + 132, 2, col_accent)
+
+    do mark_dirty(con, sy, sy + sh)
+end
+
+-- --------------------------------------------------------------------
+-- Interactive Console Output Pane & Prompt Bar
+-- --------------------------------------------------------------------
+
+func draw_console_chrome(con):
+    let s = con.surf
+    let pad = con.pad
+    let cw = con.boot.width - 2 * pad
+    let cy = con.con_y
+    let ch = con.con_h
+
+    do glyphs.surface_fill_rect(s, pad, cy, cw, ch, col_console)
+    do glyphs.surface_frame(s, pad, cy, cw, ch, 1, col_border)
+    do glyphs.surface_fill_rect(s, pad + 1, cy + 1, cw - 2, 2, col_accent)
+
+    -- Console title bar.
+    do glyphs.surface_fill_rect(s, pad + 1, cy + 3, cw - 2, 24, col_header)
+    do glyphs.surface_hline(s, pad + 1, cy + 27, cw - 2, col_border)
+    do glyphs.surface_draw_utf8(s, "» INTERACTIVE BARE-METAL SHELL", pad + 12, cy + 11, 1, col_ink)
+
+    let hint = "PS/2 IRQ1 + COM1 · help | mem | gc | ticks | echo | clear | poweroff"
+    let hint_w = glyphs.measure_width(hint, 1)
+    if hint_w + 220 < cw:
+        do glyphs.surface_draw_utf8(s, hint, pad + cw - 12 - hint_w, cy + 11, 1, col_muted)
+    end
+
+    do mark_dirty(con, cy, cy + ch)
+end
+
+func draw_console_log(con):
+    let s = con.surf
+    let pad = con.pad
+    let cw = con.boot.width - 2 * pad
+    do glyphs.surface_fill_rect(s, pad + 1, con.log_y, cw - 2, con.log_h, col_console)
+    let total = count(con.log_texts)
+    let start = 0
+    if total > con.visible_rows: start = total - con.visible_rows end
+    let y = con.log_y + 6
+    let lx = pad + 12
+    for i in start until total:
+        do glyphs.surface_draw_utf8(s, get(con.log_texts, i), lx, y, con.log_scale, get(con.log_colors, i))
+        y = y + con.line_pitch
+    end
+    do mark_dirty(con, con.log_y, con.log_y + con.log_h)
+end
+
+func draw_prompt(con):
+    let s = con.surf
+    let pad = con.pad
+    let cw = con.boot.width - 2 * pad
+    let py = con.prompt_y
+    let ph = con.prompt_h
+    let sc = con.log_scale
+
+    do glyphs.surface_hline(s, pad + 1, py, cw - 2, col_accent)
+    do glyphs.surface_fill_rect(s, pad + 1, py + 1, cw - 2, ph - 2, col_prompt)
+
+    let ty = py + floor((ph - 7 * sc) / 2)
+    let px = pad + 12
+    let after_prompt = glyphs.surface_draw_utf8(s, "herbert> ", px, ty, sc, col_accent)
+
+    let raw_len = buffer_length(con.input)
+    let room_chars = con.max_cols - 11
+    if room_chars < 8: room_chars = 8 end
+    let view_start = 0
+    if raw_len > room_chars: view_start = raw_len - room_chars end
+    let view_len = raw_len - view_start
+    let pen = after_prompt
+    if view_len > 0:
+        pen = glyphs.surface_draw_utf8_buf(s, con.input, view_start, view_len, after_prompt, ty, sc, col_ink)
+    end
+
+    let cur_w = 5 * sc
+    let cur_h = 7 * sc
+    if con.cursor_on:
+        do glyphs.surface_fill_rect(s, pen, ty, cur_w, cur_h, col_gold)
+    else:
+        do glyphs.surface_frame(s, pen, ty, cur_w, cur_h, 1, col_dim)
+    end
+
+    do mark_dirty(con, py, py + ph)
+end
+
+func push_wrapped_line(con, line, color):
+    let total = count(line)
+    if total == 0:
+        do add(con.log_texts, "")
+        do add(con.log_colors, color)
+    else:
+        let pos = 0
+        let max_c = con.max_cols
+        if max_c < 16: max_c = 16 end
+        while pos < total:
+            let cells = 0
+            let cut = pos
+            let last_space = -1
+            let last_space_cells = 0
+            while cut < total and cells < max_c:
+                let cp, next = glyphs.utf8_step(line, cut)
+                if cp == 32 and cells > 0:
+                    last_space = cut
+                    last_space_cells = cells
+                end
+                cut = next
+                cells = cells + 1
+            end
+            if cut < total and last_space > pos and (max_c - last_space_cells) <= 20:
+                do add(con.log_texts, slice(line, pos, last_space))
+                do add(con.log_colors, color)
+                pos = last_space + 1
+            else:
+                if cut == pos: cut = pos + 1 end
+                do add(con.log_texts, slice(line, pos, cut))
+                do add(con.log_colors, color)
+                pos = cut
+            end
+        end
+    end
+    while count(con.log_texts) > max_log_lines:
+        do remove(con.log_texts, 0)
+        do remove(con.log_colors, 0)
+    end
+end
+
+func emit_line(con, line, color):
+    do push_wrapped_line(con, line, color)
+    do drivers.serial_write(line)
+    do drivers.serial_write("\n")
+end
+
+func refresh_gc_widgets(con):
+    do draw_gc_pill(con)
+    do draw_sys_gc_row(con)
+end
+
+-- --------------------------------------------------------------------
+-- Built-In Bare-Metal Shell Commands
+-- --------------------------------------------------------------------
+
+func cmd_help(con):
+    do emit_line(con, "Available bare-metal commands:", col_gold)
+    do emit_line(con, "  help          - list built-in commands", col_ink)
+    do emit_line(con, "  mem           - show UEFI memory map & GC arena bounds", col_ink)
+    do emit_line(con, "  gc            - allocate dynamic objects & verify GC", col_ink)
+    do emit_line(con, "  ticks         - show 100 Hz IRQ0 tick count & TSC", col_ink)
+    do emit_line(con, "  echo <text>   - print text to GOP console and COM1", col_ink)
+    do emit_line(con, "  clear         - clear console output log", col_ink)
+    do emit_line(con, "  poweroff      - clean ACPI shutdown (0x604 / 0xB004)", col_ink)
+end
+
+func cmd_mem(con):
+    let cap = heap_stat(0)
+    let top = heap_stat(1)
+    let live = heap_stat(2)
+    let cols = heap_stat(3)
+    let base = heap_stat(4)
+    if base == 0: base = con.boot.gc_base end
+    let marker = concat("[HERBERT-STAGE3] [MEM] usable_mib=", con.boot.total_ram_mib,
+                        " gc_base=0x", hex_text(base, 8),
+                        " gc_cap=", cap, " gc_top=", top)
+    do emit_line(con, marker, col_blue)
+    let detail = concat("  regions=", con.boot.region_count,
+                        " arena=", con.boot.gc_bytes, "B",
+                        " usable=", con.boot.gc_usable, "B",
+                        " live=", live, "B collections=", cols)
+    do emit_line(con, detail, col_muted)
+    do refresh_gc_widgets(con)
+end
+
+func cmd_gc(con):
+    let keep_arr = new_array(string)
+    let keep_map = new_map(string, int)
+    for k in 0 until 32:
+        let label = concat("keep-", k)
+        do add(keep_arr, label)
+        if k < 16: do set(keep_map, concat("k", k), k * 13 + 7) end
+    end
+    let total_alloc = 0
+    let trash_arr = new_array(string)
+    let trash_map = new_map(string, int)
+    for i in 0 until 1024:
+        let item = concat("stage3-obj-", i, "-", i * 7)
+        do add(trash_arr, item)
+        total_alloc = total_alloc + 1
+        if i < 256:
+            do set(trash_map, concat("m-", i), i * 31)
+            total_alloc = total_alloc + 1
+        end
+    end
+    for j in 0 until 1024:
+        let pair = [j, j + 1, j + 2]
+        let tag = concat("tmp-", get(pair, 0), ":", get(pair, 2))
+        if count(tag) > 0: total_alloc = total_alloc + 1 end
+    end
+    let live_mid = heap_collect_now()
+    do shorten(trash_arr, 0)
+    let trash_keys = keys(trash_map)
+    for tk in trash_keys: do remove(trash_map, tk) end
+    let live_after = heap_collect_now()
+    let ok = count(keep_arr) == 32 and count(keep_map) == 16
+    for k in 0 until 32:
+        if get(keep_arr, k) != concat("keep-", k): ok = false end
+        if k < 16:
+            if get(keep_map, concat("k", k), -1) != k * 13 + 7: ok = false end
+        end
+    end
+    let cap = heap_stat(0)
+    let cols = heap_stat(3)
+    let live = heap_stat(2)
+    if live == 0: live = live_after end
+    if ok:
+        let marker = concat("[HERBERT-STAGE3] [GC-OK] allocated=", total_alloc,
+                            " collections=", cols, " live=", live, " cap=", cap)
+        do emit_line(con, marker, col_green)
+        let detail = concat("  survivors=48/48 verified  mid=", live_mid, "B  after=", live_after, "B")
+        do emit_line(con, detail, col_muted)
+    else:
+        do emit_line(con, "[HERBERT-STAGE3] [GC-FAIL] survivor integrity check failed", col_red)
+    end
+    do refresh_gc_widgets(con)
+end
+
+func cmd_ticks(con):
+    let t = drivers.ticks()
+    let tsc = cpu_rdtsc()
+    let marker = concat("[HERBERT-STAGE3] [TICKS] count=", t, " tsc=", tsc)
+    do emit_line(con, marker, col_gold)
+end
+
+func cmd_echo(con, body):
+    let marker = concat("[HERBERT-STAGE3] [ECHO] ", body)
+    do emit_line(con, marker, col_ink)
+end
+
+func cmd_clear(con):
+    do shorten(con.log_texts, 0)
+    do shorten(con.log_colors, 0)
+    do drivers.serial_write("[HERBERT-STAGE3] [CLEAR]\n")
+end
+
+func cmd_poweroff(con):
+    do push_wrapped_line(con, "Initiating clean ACPI poweroff...", col_gold)
+    do draw_console_log(con)
+    do flush(con)
+    do drivers.poweroff()
+end
+
+func record_history(con, cmd):
+    if count(cmd) == 0: return end
+    let n = count(con.history)
+    if n > 0 and get(con.history, n - 1) == cmd:
+        con.hist_pos = n
+        return
+    end
+    do add(con.history, cmd)
+    while count(con.history) > max_history:
+        do remove(con.history, 0)
+    end
+    con.hist_pos = count(con.history)
+end
+
+func dispatch(con, raw):
+    let cmd = trim_spaces(raw)
+    do push_wrapped_line(con, concat("herbert> ", cmd), col_accent)
+    if count(cmd) == 0:
+        return
+    end
+    do record_history(con, cmd)
+    if cmd == "help":
+        do cmd_help(con)
+    elif cmd == "mem":
+        do cmd_mem(con)
+    elif cmd == "gc":
+        do cmd_gc(con)
+    elif cmd == "ticks":
+        do cmd_ticks(con)
+    elif cmd == "echo":
+        do cmd_echo(con, "")
+    elif starts_with(cmd, "echo "):
+        do cmd_echo(con, slice(cmd, 5, count(cmd)))
+    elif cmd == "clear":
+        do cmd_clear(con)
+    elif cmd == "poweroff":
+        do cmd_poweroff(con)
+    else:
+        do emit_line(con, concat("unknown command: '", cmd, "' (type 'help')"), col_red)
+    end
+end
+
+-- --------------------------------------------------------------------
+-- Public Lifecycle: init, poll_tick, on_char
+-- --------------------------------------------------------------------
+
+func init(boot):
+    let w = boot.width
+    let h = boot.height
+    if w < 320: w = 320 end
+    if h < 240: h = 240 end
+    let pad = 16
+    if w < 900: pad = 12 end
+    let header_h = 84
+    let sys_y = header_h + 12
+    let sys_h = 166
+    let inner_w = w - 2 * pad
+    let gap = 12
+    let left_w = floor((inner_w - gap) * 48 / 100)
+    let right_x = pad + left_w + gap
+    let right_w = inner_w - left_w - gap
+    let con_y = sys_y + sys_h + 12
+    let con_h = h - con_y - pad
+    if con_h < 100: con_h = 100 end
+
+    let log_scale = 2
+    if w < 720: log_scale = 1 end
+    let prompt_h = 34
+    if log_scale == 1: prompt_h = 24 end
+    let line_pitch = 19
+    if log_scale == 1: line_pitch = 12 end
+    let log_y = con_y + 28
+    let prompt_y = con_y + con_h - prompt_h
+    let log_h = prompt_y - log_y
+    if log_h < line_pitch: log_h = line_pitch end
+    let visible_rows = floor((log_h - 10) / line_pitch)
+    if visible_rows < 1: visible_rows = 1 end
+    let max_cols = floor((inner_w - 24) / (6 * log_scale))
+    if max_cols < 24: max_cols = 24 end
+
+    let clock_w = 168
+    let clock_h = 26
+    let clock_x = w - pad - clock_w
+    let clock_y = 11
+
+    let surf = glyphs.surface_new(w, h, w, boot.pixel_format, col_bg)
+    let con = Console(
+        boot, surf, pad, header_h, sys_y, sys_h, left_w, right_x, right_w,
+        con_y, con_h, log_y, log_h, log_scale, line_pitch, max_cols, visible_rows,
+        prompt_y, prompt_h, clock_x, clock_y, clock_w, clock_h,
+        pad, 47, 160, 25,
+        new_array(string), new_array(int), new_buffer(), new_array(string), 0,
+        0, -1, true, -1, -1, 0, h)
+
+    let rule = new_buffer()
+    let rule_cols = max_cols
+    if rule_cols > 78: rule_cols = 78 end
+    for i in 0 until rule_cols: do extend(rule, "─") end
+    do push_wrapped_line(con, "Herbert Stage 3 bare-metal kernel online (UEFI → x86-64 long mode)", col_green)
+    do push_wrapped_line(con, "Type 'help' for commands, 'gc' for live collector test, 'mem', 'ticks'.", col_muted)
+    do push_wrapped_line(con, freeze(rule), col_dim)
+
+    do draw_header(con)
+    do draw_system_panels(con)
+    do draw_console_chrome(con)
+    do draw_console_log(con)
+    do draw_prompt(con)
+    do flush(con)
+    return con
+end
+
+func poll_tick(con, ticks):
+    if ticks == con.last_ticks: return end
+    con.last_ticks = ticks
+    let tenth = floor(ticks / 10)
+    if tenth != con.last_tenth:
+        con.last_tenth = tenth
+        do draw_clock_pill(con, ticks)
+    end
+    let blink = (floor(ticks / 50) % 2) == 0
+    if blink != con.cursor_on:
+        con.cursor_on = blink
+        do draw_prompt(con)
+    end
+    let gc_cols = heap_stat(3)
+    let gc_live = heap_stat(2)
+    if gc_cols != con.last_gc_count or gc_live != con.last_gc_live:
+        do refresh_gc_widgets(con)
+    end
+    do flush(con)
+end
+
+func load_history(con, idx):
+    do shorten(con.input, 0)
+    if idx >= 0 and idx < count(con.history):
+        do extend(con.input, get(con.history, idx))
+    end
+    con.cursor_on = true
+    do draw_prompt(con)
+    do flush(con)
+end
+
+func on_char(con, ch):
+    if ch == 10 or ch == 13:
+        let line = freeze(con.input)
+        do shorten(con.input, 0)
+        con.hist_pos = count(con.history)
+        con.cursor_on = true
+        do dispatch(con, line)
+        do draw_console_log(con)
+        do draw_prompt(con)
+        do flush(con)
+        return
+    end
+    if ch == 8 or ch == 127:
+        let n = buffer_length(con.input)
+        if n > 0:
+            do shorten(con.input, n - 1)
+            con.cursor_on = true
+            do draw_prompt(con)
+            do flush(con)
+        end
+        return
+    end
+    if ch == 27:
+        if buffer_length(con.input) > 0:
+            do shorten(con.input, 0)
+            con.hist_pos = count(con.history)
+            con.cursor_on = true
+            do draw_prompt(con)
+            do flush(con)
+        end
+        return
+    end
+    if ch == drivers.key_up:
+        if count(con.history) > 0:
+            if con.hist_pos > 0: con.hist_pos = con.hist_pos - 1 end
+            do load_history(con, con.hist_pos)
+        end
+        return
+    end
+    if ch == drivers.key_down:
+        if count(con.history) > 0:
+            if con.hist_pos < count(con.history): con.hist_pos = con.hist_pos + 1 end
+            do load_history(con, con.hist_pos)
+        end
+        return
+    end
+    if ch == 9: ch = 32 end
+    if ch >= 32 and ch <= 126:
+        if buffer_length(con.input) < max_input_len:
+            do append(con.input, ch)
+            con.cursor_on = true
+            do draw_prompt(con)
+            do flush(con)
+        end
+    end
+end
+
+-- --------------------------------------------------------------------
+-- 100% Zero-Heap CPU Exception Fault Banner (ISR-safe: not heap.may!)
+-- Uses ONLY constant ASCII glyphs and direct 32-bit GOP MMIO writes.
+-- --------------------------------------------------------------------
+
+func fault_pack(pixel_format, r, g, b):
+    if pixel_format == 1:
+        return (r << 16) | (g << 8) | b
+    end
+    return (255 << 24) | (b << 16) | (g << 8) | r
+end
+
+func fault_rect(fb_base, width, height, stride, x, y, w, h, px):
+    if w <= 0 or h <= 0 or x >= width or y >= height: return end
+    let left = x
+    let right = x + w
+    let top = y
+    let bottom = y + h
+    if left < 0: left = 0 end
+    if top < 0: top = 0 end
+    if right > width: right = width end
+    if bottom > height: bottom = height end
+    if left >= right or top >= bottom: return end
+    let pitch = stride * 4
+    for row in top until bottom:
+        let row_addr = fb_base + row * pitch
+        for col in left until right:
+            do mem_write32(row_addr + col * 4, px)
+        end
+    end
+end
+
+func fault_char(fb_base, width, height, stride, ch, x, y, scale, px):
+    let bits = glyphs.ascii_glyph(ch)
+    for row in 0 until 7:
+        let base = row * 5
+        for col in 0 until 5:
+            if get(bits, base + col) == 49:
+                do fault_rect(fb_base, width, height, stride, x + col * scale, y + row * scale, scale, scale, px)
+            end
+        end
+    end
+end
+
+func fault_str(fb_base, width, height, stride, s, x, y, scale, px):
+    let pen = x
+    let step = 6 * scale
+    for i in 0 until count(s):
+        do fault_char(fb_base, width, height, stride, get(s, i), pen, y, scale, px)
+        pen = pen + step
+    end
+    return pen
+end
+
+func fault_hex(fb_base, width, height, stride, val, digits, x, y, scale, px):
+    let pen = x
+    let step = 6 * scale
+    let shift = (digits - 1) * 4
+    while shift >= 0:
+        let d = (val >> shift) & 15
+        let ch = '0' + d
+        if d >= 10: ch = 'A' + (d - 10) end
+        do fault_char(fb_base, width, height, stride, ch, pen, y, scale, px)
+        pen = pen + step
+        shift = shift - 4
+    end
+    return pen
+end
+
+func draw_fault_banner(fb_base, width, height, stride, pixel_format, vector, err_code, rip, rsp):
+    if fb_base == 0 or width < 160 or height < 120 or stride < width: return end
+    let banner_h = 156
+    if banner_h > height: banner_h = height end
+    let bg = fault_pack(pixel_format, 128, 18, 28)
+    let bar = fault_pack(pixel_format, 248, 196, 54)
+    let ink = fault_pack(pixel_format, 255, 255, 255)
+    let muted = fault_pack(pixel_format, 255, 214, 180)
+    do fault_rect(fb_base, width, height, stride, 0, 0, width, banner_h, bg)
+    do fault_rect(fb_base, width, height, stride, 0, 0, width, 4, bar)
+    do fault_rect(fb_base, width, height, stride, 0, banner_h - 3, width, 3, bar)
+    do fault_str(fb_base, width, height, stride, "HERBERT STAGE 3 - CPU EXCEPTION HALT", 20, 18, 2, ink)
+    let x1 = fault_str(fb_base, width, height, stride, "VECTOR 0x", 20, 52, 2, muted)
+    let x2 = fault_hex(fb_base, width, height, stride, vector, 2, x1, 52, 2, bar)
+    let x3 = fault_str(fb_base, width, height, stride, "   ERR 0x", x2, 52, 2, muted)
+    do fault_hex(fb_base, width, height, stride, err_code, 16, x3, 52, 2, ink)
+    let r1 = fault_str(fb_base, width, height, stride, "RIP    0x", 20, 82, 2, muted)
+    do fault_hex(fb_base, width, height, stride, rip, 16, r1, 82, 2, ink)
+    let s1 = fault_str(fb_base, width, height, stride, "RSP    0x", 20, 112, 2, muted)
+    do fault_hex(fb_base, width, height, stride, rsp, 16, s1, 112, 2, ink)
+end

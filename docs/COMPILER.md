@@ -16,11 +16,12 @@ source composition; the compiler's own source has no part lines and no `use`.
 | `heap_text.herb` | The collector, as text; made by the same tool of `stack/heap.herb` and `stack/heap_pace.herb`, never edited |
 | `metadata.herb` | Bytecode validation, typed stack analysis and per-instruction metadata |
 | `hand.herb` | Register-tracked operand hand, callee-saved loop homes, cold-code splitting and x86-64 instruction encoding |
-| `hosted_emitter.herb` | Single-pass native code generation, runtime helpers and ELF emission |
+| `hosted_emitter.herb` | Single-pass native code generation, runtime helpers, dynamic heap startup, low-level/ISR/EFI codegen, and ELF64 emission |
+| `pe_uefi.herb` | Freestanding x86-64 UEFI PE32+ emission (`--target=uefi`), `.reloc` base relocations, `efi_main` prologue, and COM1 serial/halt freestanding runtime |
 | `decimals.herb` | Numbers with a point: how one is read, what an operator on numbers works in, the `DECIMAL_` instructions, and the block of machine code that does their sums |
 | `routes.herb` | Top-level dispatch (`nc_drive`): the `ast-dump` route, the refusal of any other `-- emit:` route by name (ERR 443), and the hosted compile |
 | `explain.herb` | What the compiler says when it refuses a program: the table of words, the file, the line and its mark, blocks and their ends, near names |
-| `driver.herb` | `main`: reads stdin and calls `nc_drive` |
+| `driver.herb` | `main`: parses optional `--target=uefi` from `/proc/self/cmdline`, reads stdin, and calls `nc_drive` |
 
 The order is declared once by `stages` in `tools/forge.herb`. Concatenation
 adds no separators, banners or rewritten newlines. The initial split reproduces
@@ -305,6 +306,22 @@ A program that takes heap carries a collector, `stack/heap.herb`, ordinary Herbe
 program's own functions (`nc_heap_join`). An instruction that takes heap moves r14 up to at most r15. When there is no
 room it calls the **doorway** (`nc_emit_heap_doorway`), which calls `heap_need`: a hole among what is free, or more of the
 heap, or a collection first. Nothing moves and no value carries anything for it.
+
+The heap state (`xmm15`) stores parameterized arena bounds (`heap_base`, `marks_base`, `seen_base`, `pins_base`,
+`rows_base`, `flags`, `gc_count`, `live_granules`, `envp_ptr`, and `image_base`). On hosted Linux (`flags == 0`),
+startup reserves 1 MiB of state/metadata and an initial 16 MiB heap arena via `MAP_FIXED_NOREPLACE`, then grows the
+heap in place on demand up to 3.5 GiB (or `HERBERT_HEAP_BYTES`), reallocating bitmaps and unmapping old ones so live
+pointers never move and initial `VmSize` stays small. On freestanding UEFI (`--target=uefi`, `flags == 1`), `efi_main`
+initializes a 1 MiB zero-filled `.bss` early heap inside `.data` via `heap_init_physical`, and `heap_use_physical`
+switches cleanly to a physical RAM arena discovered from the UEFI memory map with zero Linux syscalls. `heap_reach` and
+`heap_reach_bytes` skip addresses outside `[heap_base, heap_base + cap_bytes)`, keeping static strings and
+pre-switch boot objects immortal.
+
+When `--target=uefi` is selected, `nc_core_parse` substitutes freestanding `core_chance` (`cpu_rdtsc()`) and
+`core_stop_said` (COM1 `stderr_write` + `process_exit`), `nc_heap_join` supplies freestanding no-syscall heap growth
+stubs, `op_push_str` and fault/root tables use RIP-relative / RVA-relative addressing (subtracting `state[71]`
+`image_base` during stack walks), reachable Linux-only syscalls are refused (`ERR 499`), and `pe_uefi.herb` writes a
+3-section page-aligned PE32+ image (`.text`, `.data`, `.reloc`) directly with no external linker or `objcopy`.
 
 The first collection comes when 128 MiB have been **handed out**, and `heap_pace` says when the next does. What is
 handed out is room, and input counts as well. A block of more than 32 KiB has a room of its own size; a smaller one

@@ -2796,4 +2796,364 @@ herbert: nodes.herb line 19: show: a record in it leads back to itself, so writi
 herbert: nodes.herb line 24: show: a record in it leads back to itself, so writing it would never end; write out its fields instead
 ----
 end
-cases 84
+case memory: dynamic heap starts at tens of MiB rather than 3.5 GiB
+libs linux text
+source until ----
+use linux, text
+
+func vm_size_kib():
+    let s = linux.read_file("/proc/self/status", 8192)
+    let t = slice(freeze(s.1), 0, s.2)
+    let line = text.line_at(t, text.place(t, "VmSize:", 0)).0
+    return text.whole(text.trim(text.before(text.after(line, "VmSize:"), "kB")))
+end
+
+func main():
+    let a = new_array(int)
+    for i in 0 until 1000: do add(a, i) end
+    let vm = vm_size_kib()
+    return (vm > 0 and vm < 65536, heap_stat(0) == 33554432, heap_stat(5) == 3758096384, count(a))
+end
+----
+stdout until ----
+(true, true, true, 1000)
+----
+end
+case memory: HERBERT_HEAP_BYTES caps the dynamic heap and stops when exceeded
+libs linux text child
+source until ----
+use child, linux, text
+
+func vm_size_kib():
+    let s = linux.read_file("/proc/self/status", 8192)
+    let t = slice(freeze(s.1), 0, s.2)
+    let line = text.line_at(t, text.place(t, "VmSize:", 0)).0
+    return text.whole(text.trim(text.before(text.after(line, "VmSize:"), "kB")))
+end
+
+func run_with_env(role):
+    let here = linux.cstring("./a.out")
+    let argv = child.new_arguments(2)
+    do child.put_argument(argv, 0, here)
+    do child.put_argument(argv, 1, linux.cstring(role))
+    let envp = child.new_arguments(1)
+    do child.put_argument(envp, 0, linux.cstring("HERBERT_HEAP_BYTES=4M"))
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0:
+        let out_fd = linux.open(linux.cstring("env.out"), 577, 384)
+        let err_fd = linux.open(linux.cstring("env.err"), 577, 384)
+        do linux_syscall6(33, out_fd, 1, 0, 0, 0, 0)
+        do linux_syscall6(33, err_fd, 2, 0, 0, 0, 0)
+        do linux_syscall6(59, buffer_address(here), buffer_address(argv), buffer_address(envp), 0, 0, 0)
+        do process_exit(9)
+    end
+    let st = linux.bytes(8)
+    do linux_syscall6(61, pid, buffer_address(st), 0, 0, 0, 0)
+    let code = (linux.u32(st, 0) >> 8) & 255
+    let out = linux.read_file("env.out", 4096)
+    let err = linux.read_file("env.err", 4096)
+    return (code, slice(freeze(out.1), 0, out.2), slice(freeze(err.1), 0, err.2))
+end
+
+func main():
+    let args = linux.arguments()
+    let role = linux.argument(args, 1)
+    if role == "check":
+        let a = new_array(int)
+        for i in 0 until 64: do add(a, i) end
+        let vm = vm_size_kib()
+        do print((vm > 0 and vm < 16384, heap_stat(0) == 4194304, heap_stat(5) == 4194304))
+        do process_exit(0)
+    end
+    if role == "oom":
+        let b = new_buffer()
+        do buffer_fill(b, 6291456, 65)
+        do print(buffer_length(b))
+        do process_exit(0)
+    end
+    let r1 = run_with_env("check")
+    let r2 = run_with_env("oom")
+    do write(concat(r1.0, " ", r1.1, r2.0, " ", text.begins(r2.2, "herbert: "), " ", text.place(r2.2, "out of memory", 0) > 0, "\n"))
+    do process_exit(0)
+    return
+end
+----
+stdout until ----
+0 (true, true, true)
+1 true true
+----
+end
+case memory: dynamic heap grows in place past 32 MiB and reads 36 MiB from stdin
+source until ----
+func main():
+    let early = "pinned-before-growth"
+    let keep = new_array(string)
+    for i in 0 until 15:
+        let b = new_buffer()
+        do buffer_fill(b, 4194304, 65 + (i % 26))
+        do add(keep, freeze(b))
+    end
+    let cap_after = heap_stat(0)
+    let live_after = heap_collect_now()
+    let intact = early == "pinned-before-growth" and count(keep) == 15 and get(get(keep, 0), 0) == 65 and get(get(keep, 14), 4194303) == 79
+    let fds = new_buffer()
+    do buffer_fill(fds, 8, 0)
+    do linux_syscall6(22, buffer_address(fds), 0, 0, 0, 0, 0)
+    let rfd = mem_read32(buffer_address(fds))
+    let wfd = mem_read32(buffer_address(fds) + 4)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0:
+        do linux_syscall6(3, rfd, 0, 0, 0, 0, 0)
+        let chunk = new_buffer()
+        do buffer_fill(chunk, 1048576, 88)
+        let ca = buffer_address(chunk)
+        for j in 0 until 36:
+            let sent = 0
+            while sent < 1048576:
+                let n = linux_syscall6(1, wfd, ca + sent, 1048576 - sent, 0, 0, 0)
+                if n <= 0: do process_exit(2) end
+                sent = sent + n
+            end
+        end
+        do linux_syscall6(3, wfd, 0, 0, 0, 0, 0)
+        do process_exit(0)
+    end
+    do linux_syscall6(3, wfd, 0, 0, 0, 0, 0)
+    do linux_syscall6(33, rfd, 0, 0, 0, 0, 0)
+    do linux_syscall6(3, rfd, 0, 0, 0, 0, 0)
+    let got = stdin_read()
+    do linux_syscall6(61, pid, 0, 0, 0, 0, 0)
+    return (intact, cap_after >= 67108864, live_after >= 62914560, got.0, count(got.1), get(got.1, 0) + 0, get(got.1, 37748735) + 0, heap_stat(0) >= 100663296)
+end
+----
+stdout until ----
+(true, true, true, 0, 37748736, 88, 88, true)
+----
+end
+case memory: heap_use_physical runs strings, arrays, records, maps, and GC inside a raw buffer
+source until ----
+record Item:
+    id: int
+    label: string
+end
+
+func main():
+    let immortal = "allocated-before-switch"
+    let arena = linux_syscall6(9, 0, 4194304, 3, 34, -1, 0)
+    let bad = heap_use_physical(arena, 4096)
+    let usable = heap_use_physical(arena, 4194304)
+    let base = heap_stat(4)
+    let m = new_map(string, Item)
+    let arr = new_array(Item)
+    for i in 0 until 200:
+        let b = new_buffer()
+        do buffer_fill(b, 49152, 65 + (i % 26))
+        let s = freeze(b)
+        if i % 50 == 0:
+            let it = Item(i, slice(s, 0, 8))
+            do add(arr, it)
+            do set(m, concat("k", i), it)
+        end
+    end
+    let gcs = heap_stat(3)
+    let live = heap_collect_now()
+    let probe = new_buffer()
+    do buffer_fill(probe, 64, 7)
+    let pa = buffer_address(probe)
+    let in_arena = pa >= base and pa < base + usable
+    return (bad == 0, usable > 3900000 and usable < 4194304, heap_stat(0) == usable, heap_stat(5) == usable, gcs >= 2, live > 0 and live < usable, in_arena, immortal == "allocated-before-switch", count(arr), get(m, "k150").id, get(m, "k150").label)
+end
+----
+stdout until ----
+(true, true, true, true, true, true, true, true, 4, 150, "UUUUUUUU")
+----
+end
+case memory: heap_use_physical stops at its arena size without growing via Linux mmap
+source until ----
+func main():
+    let arena = linux_syscall6(9, 0, 262144, 3, 34, -1, 0)
+    let usable = heap_use_physical(arena, 262144)
+    if usable <= 0: return 99 end
+    let b = new_buffer()
+    do buffer_fill(b, 524288, 1)
+    return buffer_length(b)
+end
+----
+stdout 0
+
+stderr until ----
+herbert: line 6: out of memory (no room in the 3.5 GiB heap)
+----
+status 1
+end
+case memory: pre-switch containers trace new-arena targets, grown backings, and cycles across heap_use_physical
+source until ----
+record Node:
+    tag: string
+    links: array(Node)
+end
+
+func main():
+    -- Containers allocated BEFORE heap_use_physical in the original Linux heap.
+    let kept_inline = new_array(string)
+    let kept_grown = new_array(string)
+    let kept_ints = new_array(int)
+    let kept_buf = new_buffer()
+    do extend(kept_buf, "PRE-")
+    let kept_map = new_map(string, string)
+    let old_node = Node("old-root", new_array(Node))
+    let arena = linux_syscall6(9, 0, 1048576, 3, 34, -1, 0)
+    if heap_use_physical(arena, 1048576) == 0: return (false, false, false, false, false, false) end
+    -- Add new-arena strings and force backing growth in the new physical arena.
+    do add(kept_inline, concat("ORIG", "INAL"))
+    for i in 0 until 20:
+        do add(kept_grown, concat("item-", i))
+        do add(kept_ints, i * 10)
+    end
+    let big = new_buffer()
+    do buffer_fill(big, 4096, 90)
+    do extend(kept_buf, freeze(big))
+    do set(kept_map, concat("key", "1"), concat("val", "1"))
+    -- Cycle crossing old -> new -> old -> new.
+    let new_node = Node(concat("new-", "leaf"), new_array(Node))
+    do add(old_node.links, new_node)
+    do add(new_node.links, old_node)
+    -- Force multiple collections and overwrite freed memory with fresh allocations.
+    for round in 0 until 4:
+        do heap_collect_now()
+        let junk = new_array(string)
+        for j in 0 until 32:
+            let jb = new_buffer()
+            do buffer_fill(jb, 2048, 88)
+            do add(junk, freeze(jb))
+        end
+    end
+    do heap_collect_now()
+    let other = concat("REPL", "ACED")
+    let ok_inline = get(kept_inline, 0) == "ORIGINAL" and other == "REPLACED"
+    let ok_grown = count(kept_grown) == 20 and get(kept_grown, 0) == "item-0" and get(kept_grown, 19) == "item-19"
+    let ok_ints = count(kept_ints) == 20 and get(kept_ints, 0) == 0 and get(kept_ints, 19) == 190
+    let ok_buf = buffer_length(kept_buf) == 4100 and buffer_get(kept_buf, 0) == 80 and buffer_get(kept_buf, 4099) == 90
+    let ok_map = get(kept_map, "key1") == "val1"
+    let ok_cycle = get(old_node.links, 0).tag == "new-leaf" and get(get(old_node.links, 0).links, 0).tag == "old-root"
+    return (ok_inline, ok_grown, ok_ints, ok_buf, ok_map, ok_cycle)
+end
+----
+stdout until ----
+(true, true, true, true, true, true)
+----
+end
+case memory: heap_use_physical rejects negative/MIN_INT sizes safely and preserves slot 3 across arena reuse
+source until ----
+func make_arena(sz):
+    return linux_syscall6(9, 0, sz, 3, 34, -1, 0)
+end
+
+func make_str(ch):
+    let b = new_buffer()
+    do buffer_fill(b, 64, ch)
+    return freeze(b)
+end
+
+func main():
+    let b = new_buffer()
+    do buffer_fill(b, 131072, 0)
+    let mn = -9223372036854775807 - 1
+    let mx = 9223372036854775807
+    let bad_neg = heap_use_physical(buffer_address(b) + 1, mn) == 0 and heap_use_physical(buffer_address(b) + 1, mn + 14) == 0 and heap_use_physical(buffer_address(b) + 15, mn + 1) == 0 and heap_use_physical(mx - 4, 131072) == 0
+    -- Fill all 4 prior-arena slots [A3, A2, A1, A0], then reuse m1 when A4 is empty:
+    -- slot 3 (A0) must shift cleanly into slot 2 and keep new-arena targets alive.
+    let a0 = new_array(string)
+    let m1 = make_arena(1048576)
+    let m2 = make_arena(1048576)
+    let m3 = make_arena(1048576)
+    let m4 = make_arena(1048576)
+    do heap_use_physical(m1, 1048576)
+    let x1 = make_str(49)
+    do heap_use_physical(m2, 1048576)
+    let x2 = make_str(50)
+    do heap_use_physical(m3, 1048576)
+    let x3 = make_str(51)
+    do heap_use_physical(m4, 1048576)
+    x1 = ""
+    do heap_use_physical(m1, 1048576)
+    do add(a0, make_str(65))
+    do heap_collect_now()
+    for j in 0 until 64:
+        let junk = make_str(88)
+        if count(junk) == 0: return (false, false) end
+    end
+    let kept_ok = slice(get(a0, 0), 0, 8) == "AAAAAAAA" and count(x2) == 64 and count(x3) == 64
+    return (bad_neg, kept_ok)
+end
+----
+stdout until ----
+(true, true)
+----
+end
+case memory: stdin_read ENOMEM under fixed arena does not advance top or break later small reads
+source until ----
+func make_pipe_with(n, ch):
+    let fds = new_buffer()
+    do buffer_fill(fds, 8, 0)
+    do linux_syscall6(22, buffer_address(fds), 0, 0, 0, 0, 0)
+    let rfd = mem_read32(buffer_address(fds))
+    let wfd = mem_read32(buffer_address(fds) + 4)
+    let pid = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0:
+        do linux_syscall6(3, rfd, 0, 0, 0, 0, 0)
+        let chunk = new_buffer()
+        let csz = 65536
+        if n < csz: csz = n end
+        do buffer_fill(chunk, csz, ch)
+        let ca = buffer_address(chunk)
+        let left = n
+        while left > 0:
+            let want = csz
+            if left < want: want = left end
+            let wrote = linux_syscall6(1, wfd, ca, want, 0, 0, 0)
+            if wrote <= 0: do process_exit(0) end
+            left = left - wrote
+        end
+        do linux_syscall6(3, wfd, 0, 0, 0, 0, 0)
+        do process_exit(0)
+    end
+    do linux_syscall6(3, wfd, 0, 0, 0, 0, 0)
+    return (rfd, pid)
+end
+
+func main():
+    let arena = linux_syscall6(9, 0, 4194304, 3, 34, -1, 0)
+    if heap_use_physical(arena, 4194304) == 0: return (false, 0, 0, 0) end
+    let sizes = [5000000, 16]
+    let top_ok = true
+    let err1 = 0
+    let err2 = 0
+    let len2 = 0
+    for i in 0 until 2:
+        let rfd, pid = make_pipe_with(get(sizes, i), 65 + i)
+        if rfd != 0:
+            do linux_syscall6(33, rfd, 0, 0, 0, 0, 0)
+            do linux_syscall6(3, rfd, 0, 0, 0, 0, 0)
+        end
+        let top_before = heap_stat(1)
+        let res = stdin_read()
+        do linux_syscall6(3, 0, 0, 0, 0, 0, 0)
+        do linux_syscall6(61, pid, 0, 0, 0, 0, 0)
+        let top_after = heap_stat(1)
+        if i == 0:
+            top_ok = top_after == top_before
+            err1 = res.0
+        else:
+            err2 = res.0
+            len2 = count(res.1)
+        end
+    end
+    return (top_ok, err1, err2, len2)
+end
+----
+stdout until ----
+(true, 12, 0, 16)
+----
+end
+cases 92

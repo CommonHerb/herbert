@@ -1,12 +1,12 @@
 -- Build from the root of the checkout. One name is one target, and an
 -- argument such as SOURCE=two words.herb stays one argument throughout.
-use files, folder, forge_boot, forge_build, forge_install, forge_program, linux, program, text
+use fat_esp, files, folder, forge_boot, forge_build, forge_install, forge_program, linux, program, text
 use absolute, compile, current, directory, done, executable, fail, library, publish, require, run, source, workspace from forge_build
 
 constant apps = "first-steps maze notes rundown scope scope-helper knock election snake countdown prompter overdue feedsheet weather headlines signup chat chart chime"
-constant suites = "check answers stress-part cli command walker shotbox-check tae-v-check learn hands seeds helper syscalls unicode player audio"
+constant suites = "check answers stress-part cli command walker shotbox-check tae-v-check learn hands seeds helper syscalls unicode player audio machine"
 constant cases = "rebuild first language loops types numbers decimals nothing functions words parts messages libraries rundown sound fragments memory memory_long planted"
-constant stages = "frontend_vm names types_and_inference core core_text metadata hand hosted_emitter heap_text decimals routes explain driver"
+constant stages = "frontend_vm names types_and_inference core core_text metadata hand hosted_emitter pe_uefi heap_text decimals routes explain driver"
 
 record Project:
     root: string
@@ -21,7 +21,7 @@ end
 func options():
     let settings = new_map(string, string)
     let env = linux.environment()
-    let keys = text.words("PREFIX SOURCE SUPPORT OUTPUT COMPILER SAME TMPDIR")
+    let keys = text.words("PREFIX SOURCE SUPPORT OUTPUT COMPILER SAME TMPDIR TARGET")
     for key in keys: do set(settings, key, linux.env(env, key)) end
     do set(settings, "BUILD", "build")
     let goals = new_array(string)
@@ -62,7 +62,7 @@ end
 func recipe(name):
     let base = "linux text"
     let tools = "linux text sha256 files folder child"
-    let desktop = "linux x11 pixel_text"
+    let desktop = "linux x11 glyphs pixel_text"
     let command = concat(forge_build.everyday, " folder child")
     let libs = base
     let path = concat("checks/", name, ".herb")
@@ -132,6 +132,11 @@ func recipe(name):
         let parts = library(concat(forge_build.media, " folder child x11"))
         do add(parts, "checks/wireboard.herb")
         do add(parts, "checks/tae_v.herb")
+        return parts
+    elif name == "machine-check":
+        let parts = library("linux text sha256 files program folder child json")
+        do add(parts, "tools/fat_esp.herb")
+        do add(parts, "checks/machine.herb")
         return parts
     elif name == "forge": return forge_boot.parts()
     else: do fail(concat("forge: no program called ", name, ". Try ./forge help")) end
@@ -438,6 +443,34 @@ func walker_app(p, name):
     return out
 end
 
+func machine_image(p):
+    do target(p, "herbert")
+    let efi = concat(p.out, "/BOOTX64.EFI")
+    let img = concat(p.out, "/machine.img")
+    let herbert = concat(p.out, "/herbert")
+    let work = workspace(p.out, "machine-esp")
+    let staged_efi = concat(work.0, "/BOOTX64.EFI")
+    let staged_img = concat(work.0, "/machine.img")
+    if run("", [herbert, "build", "--target=uefi", "machine/kernel.herb", "to", staged_efi], "", "", "", 0) != 0:
+        do done(work)
+        do fail("machine: failed to compile machine/kernel.herb for --target=uefi")
+    end
+    let efi_bytes = files.read(staged_efi)
+    if not fat_esp.is_pe32plus_efi(efi_bytes):
+        do done(work)
+        do fail(concat("machine: ", staged_efi, " is not a valid x86-64 UEFI PE32+ image"))
+    end
+    let err = fat_esp.write_image(efi_bytes, staged_img)
+    if err != "":
+        do done(work)
+        do fail(err)
+    end
+    do publish(staged_efi, efi)
+    do publish(staged_img, img)
+    do done(work)
+    return (efi, img)
+end
+
 func target(p, goal):
     if goal == "all": do build(p, "scan")
     elif goal == "herbert" or goal == "install" or goal == "uninstall":
@@ -504,6 +537,10 @@ func target(p, goal):
         do require([check_player, p.out, concat(p.root, "/examples")])
         do require([check_player, "--chat", concat(p.out, "/chat"), p.under])
     elif goal == "audio": do require([build(p, "audio"), p.under])
+    elif goal == "machine-image": do machine_image(p)
+    elif goal == "machine":
+        let efi, img = machine_image(p)
+        do require([build(p, "machine-check"), "--herbert", concat(p.out, "/herbert"), "--root", p.root, "--efi", efi, "--img", img, "--tmpdir", p.under])
     elif goal == "verify-local":
         for name in text.words(suites): do target(p, name) end
     elif goal == "program": do forge_program.build(p.root, p.settings)
@@ -524,10 +561,10 @@ func target(p, goal):
         p.built = new_map(string, string)
     elif goal == "help" or goal == "--help":
         do print("Usage: ./forge TARGET ... [NAME=value ...]\n",
-            "all herbert walker install uninstall program hosted-apps clean\n", apps, " wireboard shotbox tae-v\n",
+            "all herbert walker install uninstall program hosted-apps machine-image clean\n", apps, " wireboard shotbox tae-v\n",
             "compiler-source-membership compiler-source-check compiler-source reseed\n",
             "verify-local stress ", suites, " notes-events\n",
-            "SOURCE=path SUPPORT=everyday OUTPUT=build/program PREFIX=path COMPILER=path SAME=path TMPDIR=path")
+            "SOURCE=path SUPPORT=everyday TARGET=linux|uefi OUTPUT=build/program PREFIX=path COMPILER=path SAME=path TMPDIR=path")
     else: do fail(concat("forge: unknown target ", goal, ". Try ./forge help")) end
 end
 

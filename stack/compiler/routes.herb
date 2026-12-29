@@ -29,12 +29,21 @@ func nc_publish_marker():
     do process_exit(1)
 end
 
+-- Platform mmap/munmap hooks appended to nc_heap_text(). On freestanding targets
+-- (UEFI), stubs return -1/0 so zero Linux syscall (0F 05) bytes exist in .EFI output.
+func nc_heap_os_text(freestanding):
+    if freestanding:
+        return "func heap_os_map(addr, size, flags): return -1 end\nfunc heap_os_unmap(addr, size): return 0 end\n"
+    end
+    return "func heap_os_map(addr, size, flags): return linux_syscall6(9, addr, size, 3, flags, -1, 0) end\nfunc heap_os_unmap(addr, size): return linux_syscall6(11, addr, size, 0, 0, 0, 0) end\n"
+end
+
 -- The collector behind a program that takes heap: compiled from its own text as a program of
 -- its own, so that no name of it meets one of the program's, and then its functions, but
 -- for its main, put behind the program's, with their calls and texts numbered anew. Then
 -- heap knows which functions can lead to a collection, and which of these the program calls.
-func nc_heap_join(prog, metas, heap):
-    let source = nc_heap_text()
+func nc_heap_join_target(prog, metas, heap, freestanding):
+    let source = concat(nc_heap_text(), nc_heap_os_text(freestanding))
     let files = files_read(source)
     let nodes = pool_new()
     let program = files_parse(files, nodes)
@@ -63,6 +72,43 @@ func nc_heap_join(prog, metas, heap):
     return calls + 1
 end
 
+func nc_heap_join(prog, metas, heap):
+    return nc_heap_join_target(prog, metas, heap, false)
+end
+
+-- Verifies that every function registered via cpu_set_isr_handler (and everything it
+-- calls transitively) neither allocates heap nor touches heap pinning/switching state.
+func nc_isr_check_safe(funcs, heap, pool):
+    for fn in funcs:
+        for k, instr in fn.4:
+            if instr.0 == op_cpu_set_isr_handler:
+                let line = get(fn.6, k)
+                let seen = new_array(bool)
+                for f in funcs: do add(seen, false) end
+                let queue = [instr.1]
+                do set(seen, instr.1, true)
+                let next = 0
+                while next < count(queue):
+                    let cur = get(queue, next)
+                    next = next + 1
+                    if get(heap.may, cur):
+                        do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), "an interrupt handler cannot allocate memory")
+                    end
+                    for ins in get(funcs, cur).4:
+                        if ins.0 == op_buffer_address or ins.0 == op_heap_use_physical or ins.0 == op_heap_collect_now or ins.0 == op_stdin_read or ins.0 == op_clogger:
+                            do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), "an interrupt handler cannot touch the heap")
+                        end
+                        if ins.0 == op_call and not get(seen, ins.1):
+                            do set(seen, ins.1, true)
+                            do add(queue, ins.1)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
 -- The number of the collector's function name, one of those from from on.
 func nc_heap_find(prog, name, from):
     for i in from until count(prog.0):
@@ -75,15 +121,26 @@ end
 -- function, or 0 for a program that takes no heap. func_lines holds (run_line, place_line) for
 -- each function for stack-overflow reporting.
 func nc_write_program_lines(prog, metas, heap, own, pool, func_lines):
+    if pool.target == 1:
+        do nc_write_uefi_program(prog, metas, heap, own, pool, func_lines)
+        return
+    end
     let funcs = prog.0
+    do nc_isr_check_safe(funcs, heap, pool)
     let out = nc_out_new(heap)
     let buf = out.hand.buf
     out.faults = count(prog.1)
     do nc_add_fault_texts(prog.1)
     if own != 0:
+        heap.has_heap = true
         heap.need = nc_heap_find(prog, "heap_need", own)
         heap.rest = nc_heap_find(prog, "heap_rest", own)
         heap.pin = nc_heap_find(prog, "heap_pin", own)
+        heap.grow_input = nc_heap_find(prog, "heap_grow_input", own)
+        heap.init_phys = nc_heap_find(prog, "heap_init_physical", own)
+        heap.switch_phys = nc_heap_find(prog, "heap_switch_physical", own)
+        heap.stat_get = nc_heap_find(prog, "heap_stat_get", own)
+        heap.force = nc_heap_find(prog, "heap_force", own)
     end
     for fn in funcs: do add(out.starts, 0) end
     let align_hi = 0
@@ -103,11 +160,14 @@ func nc_write_program_lines(prog, metas, heap, own, pool, func_lines):
     let main_ret = get(metas, prog.2).ret
     let main_rplan = nc_build_render_plan(pool, main_ret)
     let has_decimals = nc_prog_has_decimals(funcs, main_ret, main_rplan)
-    do nc_emit_fault_block(out, names_has_files(pool), has_decimals)
+    let has_checked = nc_funcs_have_op(funcs, op_checked_arith) or nc_funcs_have_op(funcs, op_checked_narrow)
+    let has_isr = nc_funcs_have_op(funcs, op_cpu_isr_stub_addr) or nc_funcs_have_op(funcs, op_cpu_set_isr_handler)
+    do nc_emit_fault_block(out, names_has_files(pool), has_decimals, has_checked, has_isr)
     if own != 0:
         do nc_emit_heap_doorway(out)
         do nc_emit_grow(out)
         do nc_emit_pin_call(out)
+        do nc_emit_heap_force_tramp(out)
     end
     do nc_emit_entry(out, prog.2, main_ret, main_rplan, own != 0)
     let ways = nc_ways_new()
@@ -116,7 +176,14 @@ func nc_write_program_lines(prog, metas, heap, own, pool, func_lines):
     let code_end = buffer_length(buf)
     -- The function table and, behind it, the collector's table stand behind the code, on a word.
     do buffer_fill(buf, (-buffer_length(buf)) % 8, 0)
-    do put_far_at(buf, out.func_table_ref, buffer_length(buf))
+    if count(out.isr_handler_refs) > 0:
+        let isr_slot = buffer_length(buf)
+        buf = nc_append_le64(buf, 0)
+        for ref in out.isr_handler_refs: do put_far_at(buf, ref, isr_slot) end
+    end
+    if out.func_table_ref != 0:
+        do put_far_at(buf, out.func_table_ref, buffer_length(buf))
+    end
     buf = append_str(buf, nc_func_table(out.starts, func_lines, code_end))
     if own != 0:
         do put_far_at(buf, heap.table, buffer_length(buf))
@@ -124,6 +191,12 @@ func nc_write_program_lines(prog, metas, heap, own, pool, func_lines):
     end
     let img = nc_roundup_page(buffer_length(buf))
     if img > 2143289344: do nc_fail(427, 0, "") end
+    for at in out.img_size_refs:
+        do buffer_set(buf, at, (img & 255))
+        do buffer_set(buf, at + 1, ((img >> 8) & 255))
+        do buffer_set(buf, at + 2, ((img >> 16) & 255))
+        do buffer_set(buf, at + 3, ((img >> 24) & 255))
+    end
     do buffer_fill(buf, img - buffer_length(buf), 0)
     let sizes = nc_append_le64(nc_append_le64(new_buffer(), img), img)
     do buffer_copy(buf, 96, sizes, 0, 16)
@@ -135,6 +208,10 @@ func nc_write_program(prog, metas, heap, own, pool):
 end
 
 func nc_drive(source):
+    do nc_drive_target(source, 0)
+end
+
+func nc_drive_target(source, target):
     if nc_is_ast_dump(source):
         do nc_emit_ast_dump_program(source)
         return
@@ -152,6 +229,7 @@ func nc_drive(source):
     let nodes = pool_new()
     let program = files_parse(files, nodes)
     let type_pool = nc_type_pool_new(source, files, program)
+    type_pool.target = target
     do nc_check_tree(type_pool, nodes)
     do names_settle(type_pool, nodes)
     nodes = retag_do_calls(retag_record_calls(nodes, type_pool.records))
@@ -164,7 +242,7 @@ func nc_drive(source):
     let heap = nc_heap_maps_new(type_pool)
     let own = 0
     if has_heap != 0:
-        own = nc_heap_join(prog, metas, heap)
+        own = nc_heap_join_target(prog, metas, heap, target == 1)
     else:
         heap.may = nc_heap_may(prog.0, metas)
     end
