@@ -29285,4 +29285,224 @@ HTTP/1.1 415
 127.88.0.3 two true "two+&%" A B
 ----
 end
-cases 678
+case http: reject conflicting Transfer-Encoding with Content-Length, bare LF trailers, bare trailing chunk-size spaces and 64-bit chunk-size wraparound
+libs linux text net sha256 hash aead curves certs wire tls http
+source until ----
+use http, linux, net, text, wire
+
+func buf_of(s):
+    let b = new_buffer()
+    do extend(b, s)
+    return b
+end
+
+func serve(answers):
+    let fd = linux.socket(linux.af_inet(), linux.sock_stream(), 0)
+    let a = linux.bytes(16)
+    do net.sockaddr(a, 2136473617, 0)
+    if fd < 0 or linux.bind(fd, a, 16) != 0 or linux.listen(fd, 16) != 0: do stop("bind failed") end
+    let sz = linux.bytes(4)
+    do linux.put32(sz, 0, 16)
+    do linux_syscall6(51, fd, buffer_address(a), buffer_address(sz), 0, 0, 0)
+    let port = buffer_get(a, 2) * 256 + buffer_get(a, 3)
+    let child = linux_syscall6(57, 0, 0, 0, 0, 0, 0)
+    if child < 0: do stop("fork failed") end
+    if child != 0:
+        do linux.close(fd)
+        return (port, child)
+    end
+    do linux_syscall6(157, 1, 9, 0, 0, 0, 0)
+    let req = linux.bytes(4096)
+    for ans in answers:
+        let c = linux_syscall6(43, fd, 0, 0, 0, 0, 0)
+        if c < 0: do process_exit(1) end
+        let _n = linux.read(c, req, 0, 4096)
+        let ab = buf_of(ans)
+        do linux.write_all(c, ab, 0, buffer_length(ab))
+        do linux_syscall6(48, c, 1, 0, 0, 0, 0)
+        do linux.close(c)
+    end
+    do process_exit(0)
+end
+
+func main():
+    do print((
+        http.chunk_size(buf_of("7fffffffffffffff"), linux.largest()),
+        http.chunk_size(buf_of("8000000000000000"), linux.largest()),
+        http.chunk_size(buf_of("10000000000000001"), linux.largest()),
+        http.chunk_size(buf_of("3   "), 1024),
+        http.chunk_size(buf_of("3 ;ext=1"), 1024),
+        http.chunk_size(buf_of("1"), -1)
+    ))
+    let h = "HTTP/1.1 200 OK\r\n"
+    let answers = [
+        concat(h, "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n3\r\nabc\r\n0\r\n\r\n"),
+        concat(h, "Transfer-Encoding: chunked\r\nContent-Length: bad\r\n\r\n3\r\nabc\r\n0\r\n\r\n"),
+        concat(h, "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\n\n"),
+        concat(h, "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n"),
+        concat(h, "Transfer-Encoding: chunked\r\n\r\n3   \r\nabc\r\n0\r\n\r\n"),
+        concat(h, "Transfer-Encoding: chunked\r\n\r\n10000000000000001\r\nX\r\n0\r\n\r\n")
+    ]
+    let port, child = serve(answers)
+    let client = http.new()
+    let w = wire.new()
+    let u = http.new_url()
+    let body = new_buffer()
+    let clk = linux.bytes(16)
+    if http.url(u, concat("http://127.88.0.17:", port, "/")) != 0: do stop("bad url") end
+    for i in 0 until count(answers):
+        let until = linux.clock_ms(clk) + 3000
+        if wire.open(w, 2136473617, port, until) != 0: do stop("open failed") end
+        if i == 5:
+            let sc = http.start(client, w, u, "check/1", until)
+            do http.words(client, w, body, linux.largest(), until)
+            do print((sc, buffer_length(body)))
+        else:
+            let fc = http.fetch(client, w, u, "check/1", body, 1024, until)
+            do print((fc, freeze(body)))
+        end
+        do wire.close(w)
+    end
+    let st = linux.bytes(4)
+    let got = linux_syscall6(61, child, buffer_address(st), 0, 0, 0, 0)
+    while got == -4: got = linux_syscall6(61, child, buffer_address(st), 0, 0, 0, 0) end
+    if got != child or linux.u32(st, 0) != 0: do stop("child failed") end
+end
+----
+stdout until ----
+(9223372036854775807, -2, -2, -1, 3, -1)
+(164, "")
+(164, "")
+(166, "")
+(0, "abc")
+(166, "")
+(0, 0)
+----
+end
+case feeds: require exact closing tags for prefixed roots and refuse non-Atom or empty-prefix roots
+libs linux text files clock json net sha256 hash aead curves certs dns inflate wire tls http web feeds
+source until ----
+use feeds
+func main():
+    for s in [
+        "<a:rss><channel/></rss>",
+        "<a:rss><channel/></a:rss>",
+        "<:feed><entry/></:feed>",
+        "<a:feed><entry/></feed>",
+        "<a:feed><a:entry></entry></a:feed>",
+        "<a:feed><a:entry><a:title>ok</a:title></a:entry></a:feed>"
+    ]:
+        let ok, feed, why = feeds.try(s)
+        if ok:
+            do print("ok ", count(feed.stories), " ", get(feed.stories, 0).title)
+        else:
+            do print("no ", why)
+        end
+    end
+end
+----
+stdout until ----
+no it is of a kind that is not known here, <a:rss>
+no it is of a kind that is not known here, <a:rss>
+no it is of a kind that is not known here, <:feed>
+no </feed> closes what is not open: <a:feed> is
+no </entry> closes what is not open: <a:entry> is
+ok 1 ok
+----
+end
+case certs: refuse malformed DER lengths, bad wildcard SANs, NUL-byte SANs, empty-label wildcard, CA:FALSE signers and malformed second extensions
+libs linux text sha256 hash curves certs
+source until ----
+use certs, curves, linux, text
+
+func buf_of(s):
+    let b = new_buffer()
+    do extend(b, s)
+    return b
+end
+
+func der_tlv(tag, body):
+    let out = new_buffer()
+    do append(out, tag)
+    let n = buffer_length(body)
+    if n < 128:
+        do append(out, n)
+    elif n < 256:
+        do append(out, 129)
+        do append(out, n)
+    else:
+        do append(out, 130)
+        do append(out, (n >> 8) & 255)
+        do append(out, n & 255)
+    end
+    do text.add_span(out, body, 0, n)
+    return out
+end
+
+func der_seq(parts):
+    let b = new_buffer()
+    for p in parts: do text.add_span(b, p, 0, buffer_length(p)) end
+    return der_tlv(48, b)
+end
+
+func der_ext(oid_raw, critical, val_buf):
+    let parts = [der_tlv(6, buf_of(oid_raw))]
+    if critical: do add(parts, der_tlv(1, buf_of("\xff"))) end
+    do add(parts, der_tlv(4, val_buf))
+    return der_seq(parts)
+end
+
+func make_cert(pub65, exts):
+    let alg = buf_of("\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02")
+    let nm = der_seq([der_tlv(49, der_seq([der_tlv(6, buf_of("\x55\x04\x03")), der_tlv(12, buf_of("x"))]))])
+    let val = der_seq([der_tlv(23, buf_of("250101000000Z")), der_tlv(23, buf_of("300101000000Z"))])
+    let bits = new_buffer()
+    do append(bits, 0)
+    do extend(bits, pub65)
+    let spki = der_seq([buf_of("\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"), der_tlv(3, bits)])
+    let tbs = der_seq([der_tlv(160, der_tlv(2, buf_of("\x02"))), der_tlv(2, buf_of("\x01")), alg, nm, val, nm, spki, der_tlv(163, der_seq(exts))])
+    let sig = der_tlv(3, buf_of("\x00\x30\x06\x02\x01\x01\x02\x01\x01"))
+    return der_seq([tbs, alg, sig])
+end
+
+func main():
+    let math = curves.new()
+    let c = certs.new(math)
+    for raw in ["\x30\x80\x00\x00", "\x30\x88\xff\xff\xff\xff\xff\xff\xff\xff", "\x30\x02\x30\x05"]:
+        let b = buf_of(raw)
+        do certs.start(c)
+        if certs.push(c, b, 0, buffer_length(b)) != 503: do stop("accepted bad DER") end
+    end
+    for pair in [
+        ("*.com", "foo.com", false),
+        ("a*b.example.com", "axb.example.com", false),
+        ("example.com\x00.evil.com", "example.com", false),
+        ("*.example.com", ".example.com", false),
+        ("*.example.com", "a.example.com", true)
+    ]:
+        let b = buf_of(pair.0)
+        if certs.matches(b, 0, buffer_length(b), pair.1) != pair.2: do stop("bad SAN match") end
+    end
+    let sec = linux.bytes(32)
+    do buffer_set(sec, 31, 1)
+    let pub = linux.bytes(65)
+    if not curves.p256_public(math, pub, 0, sec, 0): do stop("p256") end
+    let pub_s = freeze(pub)
+    let san = der_ext("\x55\x1d\x11", false, der_seq([der_tlv(130, buf_of("example.com"))]))
+    let bad2 = der_seq([der_tlv(5, buf_of("")), der_tlv(4, buf_of(""))])
+    let ct_bad2 = make_cert(pub_s, [san, bad2])
+    do certs.start(c)
+    let rc_bad2 = certs.push(c, ct_bad2, 0, buffer_length(ct_bad2))
+    let bc_false = der_ext("\x55\x1d\x13", true, der_seq(new_array(buffer)))
+    let ct_notca = make_cert(pub_s, [bc_false])
+    do certs.start(c)
+    let rc_notca = certs.push(c, ct_notca, 0, buffer_length(ct_notca))
+    let sf = certs.signer_fault(get(c.sent, 0))
+    do print((rc_bad2, rc_notca, sf))
+end
+----
+stdout until ----
+(503, 0, 518)
+----
+end
+cases 681

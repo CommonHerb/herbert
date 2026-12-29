@@ -470,19 +470,36 @@ func body_length(h):
 end
 
 -- 9112 7.1: the size in a chunk's line, hex digits, and behind them nothing or a ";" and what may be ignored (7.1.1),
--- with blanks before it; -1 when it is no such line. One larger than most comes as most + 1, however many its digits.
+-- with blanks only before ";"; -1 when it is no such line. One larger than most comes as most + 1 (or -2 when most is
+-- linux.largest()), however many its digits, without overflowing 64-bit arithmetic.
 func chunk_size(b, most):
+    if most < 0: return -1 end
     let stop = buffer_length(b)
     let size = 0
+    let over = false
     let i = 0
     while i < stop and hex(buffer_get(b, i)) >= 0:
-        size = size * 16 + hex(buffer_get(b, i))
-        if size > most: size = most + 1 end
+        let d = hex(buffer_get(b, i))
+        if not over:
+            if size > floor((most - d) / 16):
+                over = true
+            else:
+                size = size * 16 + d
+            end
+        end
         i = i + 1
     end
     if i == 0: return -1 end
-    i = text.skip(b, i, stop)
-    if i < stop and buffer_get(b, i) != ';': return -1 end
+    let after = text.skip(b, i, stop)
+    if after < stop:
+        if buffer_get(b, after) != ';': return -1 end
+    elif after > i:
+        return -1
+    end
+    if over:
+        if most < linux.largest(): return most + 1 end
+        return -2
+    end
     return size
 end
 
@@ -495,15 +512,15 @@ func chunk_line(h, w, lone, until):
 end
 
 -- 9112 7.1.3, as its steps go: a chunk's size, that many bytes and a CR LF, over and over until a size of 0; then the
--- trailer (7.1.2), lines like those of a head, held to the same rules and dropped, and an empty line.
+-- trailer (7.1.2), lines like those of a head, held to the same rules (CR LF terminated) and dropped, and an empty line.
 func chunks(h, w, body, most, until):
     while true:
         let code = chunk_line(h, w, false, until)
         if code != 0: return code end
         let size = chunk_size(h.line, most)
-        if size < 0: return 166 end
+        if size == -1: return 166 end
+        if size == -2 or size > most - buffer_length(body): return 167 end
         if size == 0: break end
-        if size > most - buffer_length(body): return 167 end
         code = take(h, w, body, size, until)
         if code != 0: return code end
         for wanted in "\r\n":
@@ -513,7 +530,7 @@ func chunks(h, w, body, most, until):
         end
     end
     for lines in 0 until 101:
-        let code = chunk_line(h, w, true, until)
+        let code = chunk_line(h, w, false, until)
         if code != 0: return code end
         if buffer_length(h.line) == 0: return 0 end
         if not field(h.line, 0): return 166 end
@@ -549,10 +566,11 @@ func body(h, w, body, most, until):
     let packed = header(h, "content-encoding")
     if packed.0 and find_header(h, "content-encoding", packed.1).0: return 165 end
     -- 2. is about CONNECT, which is never asked.
-    -- 3. A Transfer-Encoding goes before a Content-Length, which is then not looked at.
+    -- 3. Both Transfer-Encoding and Content-Length together may indicate smuggling (9112 6.3 rule 3): refuse as 164.
     -- 4. The one coding there is here is chunked. From HTTP/1.0 none can be believed (6.1).
     let coded, at, size = header(h, "transfer-encoding")
     if coded:
+        if header(h, "content-length").0: return 164 end
         let again = find_header(h, "transfer-encoding", at + size)
         if again.0 or size != 7 or buffer_get(h.head, 7) == '0': return 165 end
         for i, c in "chunked":
@@ -640,6 +658,8 @@ end
 -- Instead of the second, for an answer that is no page: what the site wrote behind it goes into body when all of it
 -- comes, most bytes at most, by the moment until, and else body is empty. The status and the head stay as they are.
 func words(h, w, body, most, until):
+    if most < 0: do linux.die("http.words: most cannot be below zero\n") end
+    if most > 4294967296: most = 4294967296 end
     do shorten(body, 0)
     if body(h, w, body, most, until) != 0: do shorten(body, 0) end
     h.part = 0

@@ -27,7 +27,7 @@ func silence(rate, channels, frames): return new(rate, channels, frames) end
 func rate(clip): return clip.rate end
 func channels(clip): return clip.channels end
 func frames(clip): return clip.frames end
-func duration_ms(clip): return floor((clip.frames * 1000 + floor(clip.rate / 2)) / clip.rate) end
+func duration_ms(clip): if clip.rate < 1: return 0 end return floor((clip.frames * 1000 + floor(clip.rate / 2)) / clip.rate) end
 
 func inside(c, frame, ch):
     return frame >= 0 and frame < c.frames and ch >= 0 and ch < c.channels
@@ -156,8 +156,15 @@ func tone(shape, rate, frames, f, amplitude):
     if f < 0: do stop("sound: frequency cannot be negative") end
     let amp = max(0, min(amplitude, 32767))
     if f == 0 or amp == 0: return c end
-    -- Whole turns between samples leave the phase unchanged.
-    if f >= rate: f = f - floor(f / rate) * decimal(rate) end
+    -- Whole turns between samples leave the phase unchanged. Reduce huge
+    -- decimal frequencies by powers of ten first so floor(f / rate) fits in int.
+    let stride = decimal(rate)
+    while f >= stride * 1000000000000.0:
+        let scale = stride
+        while scale <= f / 10.0: scale = scale * 10.0 end
+        f = f - scale
+    end
+    if f >= rate: f = f - floor(f / rate) * stride end
     let step = round(f * turn / rate) & 4294967295
     let phase = 0
     for i in 0 until frames:
@@ -290,9 +297,12 @@ end
 -- Keep 16 fractional bits in the state as well as in the coefficient.
 func filtered(clip, cutoff, high):
     if cutoff <= 0: do stop("sound: cutoff must be above zero") end
-    let dt = 1.0 / clip.rate
-    let rc = 1.0 / (6.283185307179586 * cutoff)
-    let alpha = round(65536 * dt / (rc + dt))
+    let alpha = 65536
+    if cutoff < decimal(clip.rate) * 100000.0:
+        let dt = 1.0 / clip.rate
+        let rc = 1.0 / (6.283185307179586 * cutoff)
+        alpha = round(65536 * dt / (rc + dt))
+    end
     let out = new(clip.rate, clip.channels, clip.frames)
     for ch in 0 until clip.channels:
         let low = 0
