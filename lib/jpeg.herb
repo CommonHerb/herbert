@@ -640,3 +640,203 @@ func must_read(path):
     if not ok: do linux.fail(why) end
     return pic
 end
+
+-- Writing. Annex K tables K.1 and K.2 in picture order. Quality 50
+-- leaves them as given. Baseline quantizers must fit in one byte.
+func quantization(quality, chroma):
+    let q = [16, 11, 10, 16, 24, 40, 51, 61,
+             12, 12, 14, 19, 26, 58, 60, 55,
+             14, 13, 16, 24, 40, 57, 69, 56,
+             14, 17, 22, 29, 51, 87, 80, 62,
+             18, 22, 37, 56, 68, 109, 103, 77,
+             24, 35, 55, 64, 81, 104, 113, 92,
+             49, 64, 78, 87, 103, 121, 120, 101,
+             72, 92, 95, 98, 112, 100, 103, 99]
+    if chroma:
+        q = [17, 18, 24, 47, 99, 99, 99, 99,
+             18, 21, 26, 66, 99, 99, 99, 99,
+             24, 26, 56, 99, 99, 99, 99, 99,
+             47, 66, 99, 99, 99, 99, 99, 99,
+             99, 99, 99, 99, 99, 99, 99, 99,
+             99, 99, 99, 99, 99, 99, 99, 99,
+             99, 99, 99, 99, 99, 99, 99, 99,
+             99, 99, 99, 99, 99, 99, 99, 99]
+    end
+    let scale = 200 - 2 * quality
+    if quality < 50: scale = floor(5000 / quality) end
+    for i in 0 until 64: do set(q, i, max(1, min(255, floor((get(q, i) * scale + 50) / 100)))) end
+    return q
+end
+
+-- Pair opposite pixels. Sums feed even frequencies, differences odd
+-- ones. Store transposed so both passes can read consecutive samples.
+-- Each pass scales by sqrt(8) * 8192. Round only when quantizing.
+func forward(src, dst):
+    for i in 0 until 8:
+        let j = i * 8
+        let x0 = get(src, j)
+        let x1 = get(src, j + 1)
+        let x2 = get(src, j + 2)
+        let x3 = get(src, j + 3)
+        let x4 = get(src, j + 4)
+        let x5 = get(src, j + 5)
+        let x6 = get(src, j + 6)
+        let x7 = get(src, j + 7)
+        let s0 = x0 + x7
+        let s1 = x1 + x6
+        let s2 = x2 + x5
+        let s3 = x3 + x4
+        do set(dst, i, (s0 + s1 + s2 + s3) * 8192)
+        do set(dst, i + 16, (s0 - s3) * 10703 + (s1 - s2) * 4433)
+        do set(dst, i + 32, (s0 - s1 - s2 + s3) * 8192)
+        do set(dst, i + 48, (s0 - s3) * 4433 - (s1 - s2) * 10703)
+        let a = x0 - x7
+        let b = x1 - x6
+        let c = x2 - x5
+        let d = x3 - x4
+        do set(dst, i + 8, 11363*a + 9633*b + 6436*c + 2260*d)
+        do set(dst, i + 24, 9633*a - 2260*b - 11363*c - 6436*d)
+        do set(dst, i + 40, 6436*a - 11363*b + 2260*c + 9633*d)
+        do set(dst, i + 56, 2260*a - 6436*b + 9633*c - 11363*d)
+    end
+end
+
+func quantized(value, step):
+    let unit = step * 536870912
+    let half = step * 268435456
+    if value < 0: return -floor((half - value) / unit) end
+    return floor((half + value) / unit)
+end
+
+record Output:
+    data: buffer
+    bits: int
+    used: int
+    order: array(int)
+    work: array(int)
+end
+
+func send(w, bits, n):
+    w.bits = (w.bits << n) | bits
+    w.used = w.used + n
+    while w.used >= 8:
+        w.used = w.used - 8
+        let byte = (w.bits >> w.used) & 255
+        do append(w.data, byte)
+        if byte == 255: do append(w.data, 0) end
+    end
+end
+
+-- A run of zeros, the length of the next coefficient, then its bits.
+func point(w, table, run, value):
+    let n = 0
+    let m = abs(value)
+    while m > 0:
+        n = n + 1
+        m = m >> 1
+    end
+    if value < 0: value = value + (1 << n) - 1 end
+    let code = get(table, run * 16 + n)
+    do send(w, ((code >> 5) << n) | value, (code & 31) + n)
+end
+
+func write_block(w, a, q, dc, ac, previous):
+    do forward(a, w.work)
+    do forward(w.work, a)
+    let current = quantized(get(a, 0), get(q, 0))
+    do point(w, dc, 0, current - previous)
+    let run = 0
+    for k in 1 until 64:
+        let i = get(w.order, k)
+        let value = quantized(get(a, i), get(q, i))
+        if value == 0:
+            run = run + 1
+        else:
+            while run >= 16:
+                do point(w, ac, 15, 0)
+                run = run - 16
+            end
+            do point(w, ac, run, value)
+            run = 0
+        end
+    end
+    if run > 0: do point(w, ac, 0, 0) end
+    return current
+end
+
+-- JFIF full-range YCbCr, already centred for the transform. Extend
+-- partial blocks with copies of their last row and column.
+func colours(pic, left, top, y, cb, cr):
+    let src = pic.pixels
+    for row in 0 until 8:
+        let at = min(top + row, pic.height - 1) * pic.width
+        for col in 0 until 8:
+            let i = 4 * (at + min(left + col, pic.width - 1))
+            let r = buffer_get(src, i)
+            let g = buffer_get(src, i + 1)
+            let b = buffer_get(src, i + 2)
+            let k = row * 8 + col
+            do set(y, k, ((19595*r + 38470*g + 7471*b + 32768) >> 16) - 128)
+            do set(cb, k, floor((32768*b - 11059*r - 21709*g + 32767) / 65536))
+            do set(cr, k, floor((32768*r - 27439*g - 5329*b + 32767) / 65536))
+        end
+    end
+end
+
+func put_word(b, n):
+    do append(b, n >> 8)
+    do append(b, n & 255)
+end
+
+func encode(pic, quality):
+    if not dimensions(pic.width, pic.height) or buffer_length(pic.pixels) < pic.width * pic.height * 4:
+        do stop("jpeg.encode: use a complete canvas up to 8192 by 8192 and 16777216 pixels")
+    end
+    quality = max(1, min(100, quality))
+    let luma = quantization(quality, false)
+    let chroma = quantization(quality, true)
+    let tables = code_slots()
+    let why = huffman(tables, defaults, true)
+    if why != "": do stop(why) end
+    let b = new_buffer()
+    let w = Output(b, 0, 0, zigzag(), numbers(64))
+    do extend(b, "\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0")
+    do extend(b, "\xff\xdb\0\x84\0")
+    for k in w.order: do append(b, get(luma, k)) end
+    do append(b, 1)
+    for k in w.order: do append(b, get(chroma, k)) end
+    do extend(b, "\xff\xc0\0\x11\x08")
+    do put_word(b, pic.height)
+    do put_word(b, pic.width)
+    do extend(b, "\x03\x01\x11\0\x02\x11\x01\x03\x11\x01\xff\xc4")
+    do put_word(b, count(defaults) + 2)
+    do extend(b, defaults, "\xff\xda\0\x0c\x03\x01\0\x02\x11\x03\x11\0\x3f\0")
+    let y = numbers(64)
+    let cb = numbers(64)
+    let cr = numbers(64)
+    let last_y = 0
+    let last_cb = 0
+    let last_cr = 0
+    let dc_y = get(tables, 0).writing
+    let dc_c = get(tables, 1).writing
+    let ac_y = get(tables, 4).writing
+    let ac_c = get(tables, 5).writing
+    for row in 0 until ceiling(pic.height, 8):
+        for col in 0 until ceiling(pic.width, 8):
+            do colours(pic, col * 8, row * 8, y, cb, cr)
+            last_y = write_block(w, y, luma, dc_y, ac_y, last_y)
+            last_cb = write_block(w, cb, chroma, dc_c, ac_c, last_cb)
+            last_cr = write_block(w, cr, chroma, dc_c, ac_c, last_cr)
+        end
+    end
+    if w.used != 0: do send(w, (1 << (8 - w.used)) - 1, 8 - w.used) end
+    do extend(b, "\xff\xd9")
+    return freeze(b)
+end
+
+func try_save(path, pic, quality): return files.try_save(path, encode(pic, quality)) end
+
+func save(path, pic, quality):
+    let why = try_save(path, pic, quality)
+    if why != "": do linux.fail(why) end
+end
