@@ -419,17 +419,21 @@ func scan(f, r, s):
                 -- that component occupies several in an interleaved scan.
                 cols = ceiling(p.width, 8)
                 rows = ceiling(p.height, 8)
-                p.h = 1
-                p.v = 1
+                blocks = 1
+            else:
+                blocks = blocks + p.h * p.v
             end
-            blocks = blocks + p.h * p.v
             do add(parts, p)
         end
         if count(parts) != i + 1: return "unknown JPEG scan component" end
     end
     if blocks > 10: return "too many blocks per JPEG coding unit" end
     if cols * rows * blocks > (count(r.data) - r.at) * 4: return "cut short JPEG scan" end
-    for p in parts: do buffer_fill(p.samples, p.stride * rows * p.v * 8, 0) end
+    for p in parts:
+        let high = rows
+        if n > 1: high = high * p.v end
+        do buffer_fill(p.samples, p.stride * high * 8, 0)
+    end
     let next = f.interval
     let rst = 0
     for y in 0 until rows:
@@ -442,6 +446,10 @@ func scan(f, r, s):
                 for p in parts: p.previous = 0 end
             end
             for p in parts:
+                if n == 1:
+                    if not read_block(f, r, p, (y * p.stride + x) * 8): return "invalid or incomplete JPEG block" end
+                    continue
+                end
                 for dy in 0 until p.v:
                     let at = ((y * p.v + dy) * p.stride + x * p.h) * 8
                     for dx in 0 until p.h:
@@ -460,18 +468,19 @@ end
 -- Interpolate between centred chroma samples with weights 3:1. Keep
 -- the vertical sums unrounded until after the horizontal pass. Repeat
 -- the true edge sample, never the padding of the last block.
-func chroma_row(p, y, width, height, out):
+func chroma_row(f, p, y, out):
     let src = p.samples
+    let width = f.width
     let row = y
     let near = y
-    let vertical = p.height < height
+    let vertical = p.v < f.down
     if vertical:
         row = y >> 1
         near = max(0, min(p.height - 1, row + (y & 1) * 2 - 1))
     end
     let at = row * p.stride
     let other = near * p.stride
-    if p.width == width:
+    if p.h == f.across:
         if not vertical:
             do buffer_copy(out, 0, src, at, width)
         else:
@@ -508,8 +517,8 @@ func paint(f, dst):
     let i = 0
     for y in 0 until f.height:
         if not grey:
-            do chroma_row(get(f.planes, 1), y, f.width, f.height, cb)
-            do chroma_row(get(f.planes, 2), y, f.width, f.height, cr)
+            do chroma_row(f, get(f.planes, 1), y, cb)
+            do chroma_row(f, get(f.planes, 2), y, cr)
         end
         let row = y * y_plane.stride
         for x in 0 until f.width:
