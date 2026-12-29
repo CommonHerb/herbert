@@ -1,0 +1,395 @@
+-- Classic RIFF AVI. Opening keeps the file, two numbers per picture and
+-- the audio. Only a request for a picture reads its JPEG or bitmap pixels.
+use canvas, files, jpeg, linux, sound, text
+
+record Video:
+    ok: bool
+    why: string
+    width: int
+    height: int
+    fps_num: int
+    fps_den: int
+    frame_count: int
+    duration_ms: int
+    codec: string
+    has_audio: bool
+    audio_clip: sound.Clip
+    data: string
+    frame_offsets: array(int)
+    frame_sizes: array(int)
+    frame_is_rgb: bool
+    rgb_bpp: int
+    rgb_top_down: bool
+    audio_format: int
+    audio_raw: string
+end
+
+func failure(why):
+    return Video(false, why, 0, 0, 0, 0, 0, 0, "", false, sound.silence(44100, 1, 0),
+                 "", new_array(int), new_array(int), false, 0, false, 0, "")
+end
+
+-- floor(value * factor / unit). Both rates are unsigned 32-bit fields,
+-- one multiplied by 1000. If the product would overflow, bring down
+-- one bit of value at a time. The remainder stays smaller than unit.
+func scaled(value, factor, unit):
+    if value <= 0 or factor <= 0 or unit <= 0: return 0 end
+    let most = linux.largest()
+    if value <= floor(most / factor): return floor(value * factor / unit) end
+    let result = 0
+    let remainder = 0
+    for i in 0 until 63:
+        remainder = 2 * remainder + ((value >> (62 - i)) & 1) * factor
+        let part = floor(remainder / unit)
+        if result > floor((most - part) / 2): return most end
+        result = result * 2 + part
+        remainder = remainder % unit
+    end
+    return result
+end
+
+func frame_at_ms(v, ms):
+    if v.frame_count < 1: return 0 end
+    return min(v.frame_count - 1, scaled(ms, v.fps_num, v.fps_den * 1000))
+end
+
+func frame_ms(v, idx): return scaled(idx, v.fps_den * 1000, v.fps_num) end
+
+func u16(s, at): return get(s, at) + 256 * get(s, at + 1) end
+func u32(s, at): return u16(s, at) + 65536 * u16(s, at + 2) end
+func tag(s, at): return slice(s, at, at + 4) end
+
+-- The payload excludes its even-byte padding. Both must fit in the
+-- enclosing list. An empty name signals a damaged chunk.
+func chunk(s, pos, limit):
+    if limit - pos < 8: return ("", 0, 0, 0) end
+    let n = u32(s, pos + 4)
+    let at = pos + 8
+    let stop = at + n
+    let next = stop + (n & 1)
+    if next > limit or (tag(s, pos) == "LIST" and n < 4): return ("", 0, 0, 0) end
+    return (tag(s, pos), at, stop, next)
+end
+
+record Tracks:
+    video: string
+    audio: string
+    video_length: int
+    audio_rate: int
+    channels: int
+    bits: int
+    samples: buffer
+end
+
+func motion(code): return code == "MJPG" or code == "mjpg" or code == "JPEG" or code == "jpeg" end
+func bitmap(code): return code == "DIB " or code == "RGB " or code == "\0\0\0\0" end
+
+func video_header(v, t, number, h, f):
+    if t.video != "": return "use an AVI with one video stream" end
+    if count(f) < 40 or u32(f, 0) < 40 or u32(f, 0) > count(f): return "invalid AVI bitmap header size" end
+    v.width = u32(f, 4)
+    let height = (u32(f, 8) ^ 2147483648) - 2147483648
+    v.height = abs(height)
+    if not jpeg.dimensions(v.width, v.height): return "AVI dimensions must be 1 to 8192 with at most 16777216 pixels" end
+    if u16(f, 12) != 1: return "use a single bitmap plane in this AVI" end
+    v.fps_den = u32(h, 20)
+    v.fps_num = u32(h, 24)
+    if v.fps_den == 0 or v.fps_num == 0: return "the AVI video rate and scale must be positive" end
+    let code = tag(f, 16)
+    let handler = tag(h, 4)
+    if motion(code):
+        v.codec = "MJPG"
+    elif bitmap(code) and (bitmap(handler) or handler == "raw "):
+        v.rgb_bpp = u16(f, 14)
+        if v.rgb_bpp != 24 and v.rgb_bpp != 32: return "use 24-bit BGR or 32-bit BGRA in this AVI" end
+        v.codec = "DIB "
+        v.frame_is_rgb = true
+        v.rgb_top_down = height < 0
+    else:
+        return "use Motion JPEG or an uncompressed RGB bitmap in this AVI"
+    end
+    t.video = number
+    t.video_length = u32(h, 32)
+    return ""
+end
+
+func audio_header(v, t, number, f):
+    if t.audio != "": return "use an AVI with at most one audio stream" end
+    if count(f) < 16: return "short AVI audio format" end
+    if count(f) >= 18 and u16(f, 16) > count(f) - 18: return "short AVI audio format extension" end
+    v.audio_format = u16(f, 0)
+    t.channels = u16(f, 2)
+    t.audio_rate = u32(f, 4)
+    t.bits = u16(f, 14)
+    if v.audio_format == 1:
+        if t.channels != 1 and t.channels != 2: return "use mono or stereo PCM in this AVI" end
+        if t.audio_rate < 8000 or t.audio_rate > 192000: return "use AVI audio at 8000 to 192000 Hz" end
+        if t.bits != 8 and t.bits != 16: return "use 8-bit or 16-bit PCM in this AVI" end
+        let step = t.channels * floor(t.bits / 8)
+        if u16(f, 12) != step or u32(f, 8) != step * t.audio_rate: return "wrong AVI PCM sample size or byte rate" end
+    elif v.audio_format != 85:
+        return "use PCM or MP3 audio in this AVI"
+    end
+    t.audio = number
+    v.has_audio = true
+    return ""
+end
+
+func stream(v, t, number, pos, limit):
+    let s = v.data
+    let h = ""
+    let f = ""
+    while pos < limit:
+        let name, at, stop, next = chunk(s, pos, limit)
+        if name == "": return "short AVI stream chunk" end
+        if name == "strh":
+            if h != "" or stop - at < 48: return "short or repeated AVI stream header" end
+            h = slice(s, at, stop)
+        elif name == "strf":
+            if f != "" or stop == at: return "empty or repeated AVI stream format" end
+            f = slice(s, at, stop)
+        end
+        pos = next
+    end
+    if h == "": return "missing AVI stream header" end
+    if tag(h, 0) == "vids": return video_header(v, t, number, h, f) end
+    if tag(h, 0) == "auds": return audio_header(v, t, number, f) end
+    return ""
+end
+
+func headers(v, t, pos, limit):
+    let s = v.data
+    let main = ""
+    let streams = 0
+    while pos < limit:
+        let name, at, stop, next = chunk(s, pos, limit)
+        if name == "": return "short AVI header chunk" end
+        if name == "avih":
+            if main != "" or stop - at < 56: return "short or repeated AVI main header" end
+            main = slice(s, at, stop)
+        elif name == "LIST" and tag(s, at) == "strl":
+            if streams >= 100: return "too many AVI streams for two-digit stream numbers" end
+            let why = stream(v, t, zeros(streams, 2), at + 4, stop)
+            if why != "": return why end
+            streams = streams + 1
+        end
+        pos = next
+    end
+    if main == "": return "missing AVI main header" end
+    if t.video == "": return "missing AVI video stream" end
+    if u32(main, 24) != streams: return "wrong AVI stream count" end
+    if u32(main, 32) != v.width or u32(main, 36) != v.height: return "AVI headers disagree on picture size" end
+    let frames = u32(main, 16)
+    if t.video_length == 0: t.video_length = frames end
+    if frames != 0 and t.video_length != frames: return "AVI headers disagree on frame count" end
+    return ""
+end
+
+func row_size(v): return (v.width * floor(v.rgb_bpp / 8) + 3) & -4 end
+
+func picture(v, at, size):
+    if v.frame_count >= 16777216: return "too many frames in this AVI" end
+    if size == 0:
+        -- An empty chunk holds the previous picture for one more frame.
+        if v.frame_count == 0: return "the first AVI picture is empty" end
+        at = get(v.frame_offsets, v.frame_count - 1)
+        size = get(v.frame_sizes, v.frame_count - 1)
+    elif v.frame_is_rgb and size < row_size(v) * v.height:
+        return "short AVI bitmap"
+    end
+    do add(v.frame_offsets, at)
+    do add(v.frame_sizes, size)
+    v.frame_count = v.frame_count + 1
+    return ""
+end
+
+func audio_bytes(v, t, at, stop):
+    let b = t.samples
+    let n = stop - at
+    if v.audio_format == 85:
+        if buffer_length(b) + n > 268435456: return "the AVI MP3 stream exceeds 256 MiB" end
+    elif t.bits == 8:
+        if buffer_length(b) + n * 2 > sound.most_samples * 2: return "the AVI audio clip is too large" end
+        for i in at until stop:
+            do append(b, 0)
+            do append(b, get(v.data, i) ^ 128)
+        end
+        return ""
+    elif buffer_length(b) + n > sound.most_samples * 2:
+        return "the AVI audio clip is too large"
+    end
+    do extend(b, slice(v.data, at, stop))
+    return ""
+end
+
+-- Each rec list has its own boundary. Save the enclosing one and where
+-- to continue, so nested lists cannot run through a following chunk.
+func movie(v, t, pos, limit):
+    let s = v.data
+    let parents = new_array((int, int))
+    while true:
+        if pos == limit:
+            if count(parents) == 0: break end
+            let parent = remove(parents, count(parents) - 1)
+            pos = parent.0
+            limit = parent.1
+            continue
+        end
+        let name, at, stop, next = chunk(s, pos, limit)
+        if name == "": return "short AVI movie chunk or missing padding" end
+        let id = slice(name, 0, 2)
+        let kind = slice(name, 2, 4)
+        let why = ""
+        if name == "LIST" and tag(s, at) == "rec ":
+            if count(parents) >= 32: return "AVI record lists are nested too deeply" end
+            do add(parents, (next, limit))
+            pos = at + 4
+            limit = stop
+            continue
+        elif id == t.video and (kind == "dc" or kind == "db"):
+            why = picture(v, at, stop - at)
+        elif id == t.audio and kind == "wb":
+            why = audio_bytes(v, t, at, stop)
+        end
+        if why != "": return why end
+        pos = next
+    end
+    if v.frame_count == 0: return "no video frames in this AVI" end
+    if t.video_length != 0 and t.video_length != v.frame_count: return "wrong AVI frame count" end
+    if v.audio_format == 1:
+        let step = 2 * t.channels
+        let n = buffer_length(t.samples)
+        if n % step != 0: return "AVI audio ends within a PCM frame" end
+        v.audio_clip = sound.Clip(t.audio_rate, t.channels, floor(n / step), t.samples)
+    elif v.audio_format == 85:
+        v.audio_raw = freeze(t.samples)
+    end
+    return ""
+end
+
+-- Old writers used absolute offsets, or measured from the first
+-- chunk rather than the movi tag. Check the index where present, but
+-- only use positions found by walking the movie for random access.
+func indexed(s, at, start, limit, name, size):
+    return at >= start and at + 8 + size <= limit and tag(s, at) == name and u32(s, at + 4) == size
+end
+
+func index_ok(s, pos, limit, start, stop):
+    if (limit - pos) % 16 != 0: return false end
+    while pos < limit:
+        let name = tag(s, pos)
+        let offset = u32(s, pos + 8)
+        let size = u32(s, pos + 12)
+        if (u32(s, pos + 4) & 1) == 0:
+            if not indexed(s, start - 4 + offset, start, stop, name, size) and
+               not indexed(s, offset, start, stop, name, size) and
+               not indexed(s, start + offset, start, stop, name, size): return false end
+        end
+        pos = pos + 16
+    end
+    return true
+end
+
+func from_bytes(bytes):
+    if count(bytes) < 12 or tag(bytes, 0) != "RIFF" or tag(bytes, 8) != "AVI ": return failure("expected a RIFF AVI file") end
+    if u32(bytes, 4) + 8 != count(bytes): return failure("the AVI RIFF size does not match the file") end
+    let v = failure("")
+    v.data = bytes
+    let t = Tracks("", "", 0, 0, 0, 0, new_buffer())
+    let start = 0
+    let limit = 0
+    let index = 0
+    let index_end = 0
+    let pos = 12
+    while pos < count(bytes):
+        let name, at, stop, next = chunk(bytes, pos, count(bytes))
+        if name == "": return failure("short AVI chunk or missing padding") end
+        if name == "LIST":
+            let kind = tag(bytes, at)
+            if kind == "hdrl":
+                if t.video != "": return failure("repeated AVI header list") end
+                let why = headers(v, t, at + 4, stop)
+                if why != "": return failure(why) end
+            elif kind == "movi":
+                if start != 0: return failure("more than one AVI movie list") end
+                start = at + 4
+                limit = stop
+            end
+        elif name == "idx1":
+            if index != 0: return failure("repeated AVI index") end
+            index = at
+            index_end = stop
+        end
+        pos = next
+    end
+    if t.video == "": return failure("missing AVI header list") end
+    if start == 0: return failure("missing AVI movie list") end
+    if not index_ok(bytes, index, index_end, start, limit): return failure("invalid AVI index") end
+    let why = movie(v, t, start, limit)
+    if why != "": return failure(why) end
+    v.duration_ms = frame_ms(v, v.frame_count)
+    v.ok = true
+    return v
+end
+
+func open(path):
+    let data, why = jpeg.file_bytes(path, 1073741824)
+    if why != "": return failure(why) end
+    let v = from_bytes(data)
+    if not v.ok: v.why = files.cannot("read", path, v.why) end
+    return v
+end
+
+func frame_trouble(v, idx):
+    if not v.ok: return v.why end
+    if idx < 0 or idx >= v.frame_count: return "the frame number is outside this AVI" end
+    if not jpeg.dimensions(v.width, v.height) or idx >= count(v.frame_offsets) or idx >= count(v.frame_sizes):
+        return "invalid AVI frame information"
+    end
+    return ""
+end
+
+func decode_frame(v, idx, dst):
+    let why = frame_trouble(v, idx)
+    if why != "": return (false, why) end
+    if dst.width != v.width or dst.height != v.height or buffer_length(dst.pixels) < v.width * v.height * 4:
+        return (false, "use a canvas the size of the AVI picture")
+    end
+    let at = get(v.frame_offsets, idx)
+    let size = get(v.frame_sizes, idx)
+    if at < 0 or size <= 0 or size > count(v.data) - at: return (false, "AVI frame is outside the file") end
+    if not v.frame_is_rgb:
+        why = jpeg.decode_into(slice(v.data, at, at + size), dst)
+        if why != "": return (false, concat("AVI frame ", idx, " could not be read. ", why)) end
+        return (true, "")
+    end
+    let stride = row_size(v)
+    if (v.rgb_bpp != 24 and v.rgb_bpp != 32) or size < stride * v.height: return (false, "invalid AVI bitmap") end
+    let bytes = floor(v.rgb_bpp / 8)
+    let pixels = dst.pixels
+    let out = 0
+    for y in 0 until v.height:
+        let row = y
+        if not v.rgb_top_down: row = v.height - 1 - y end
+        let i = at + row * stride
+        for x in 0 until v.width:
+            do buffer_set(pixels, out, get(v.data, i + 2))
+            do buffer_set(pixels, out + 1, get(v.data, i + 1))
+            do buffer_set(pixels, out + 2, get(v.data, i))
+            let alpha = 255
+            if bytes == 4: alpha = get(v.data, i + 3) end
+            do buffer_set(pixels, out + 3, alpha)
+            i = i + bytes
+            out = out + 4
+        end
+    end
+    return (true, "")
+end
+
+func get_frame(v, idx):
+    let why = frame_trouble(v, idx)
+    if why != "": return (false, canvas.new(1, 1, 0), why) end
+    let dst = canvas.new(v.width, v.height, 0)
+    let ok, issue = decode_frame(v, idx, dst)
+    return (ok, dst, issue)
+end
