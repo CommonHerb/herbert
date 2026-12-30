@@ -79,6 +79,7 @@ func say_lexical_rows():
         "115 -- a digit cannot follow \\0 in a text: write \\x1b for escape, or \\x00 for a zero byte before a digit\n",
         "116 -- a ',' or an operator is missing before '-': write [-2, -3] for two items, or put a blank after '-' to take away\n",
         "117 -- a carriage return alone ends no comment: save the file with LF or CRLF line endings\n",
+        "118 -- this number is not written right: write hex as 0xff, binary as 0b1010, and '_' only singly between digits, as in 1_000\n",
         "113 ^ _ return -- '--' starts a comment: put a blank on each side of it, or write one '-' for a number below zero, as in return -5\n",
         "113 ^ I|N|(|-|\"|' -- '--' starts a comment: put a blank on each side of it, or write 'a - -1' to take away a number below zero\n",
         "113 -- '--' starts a comment and takes nothing away: put a blank on each side of it, or write i = i - 1 to count down\n")
@@ -113,7 +114,7 @@ func say_line_rows():
         "205|207|212|215|225|2221 + f|r|b|u|F \"* -- text has no letter in front of its quotes; a value goes beside it, as in print(\"n is \", n)\n",
         "205|207|212|215|225|2221 + N e|e0*|e1*|e2*|e3*|e4*|e5*|e6*|e7*|e8*|e9*|E0*|E1*|E2*|E3*|E4*|E5*|E6*|E7*|E8*|E9* -- a number is written with all its digits, as in 1500.0 for 1.5e3 and 0.0015 for 1.5e-3\n",
         "205|207|212|215|225|2221 + N E* -|+ N -- a number is written with all its digits, as in 1500.0 for 1.5e3 and 0.0015 for 1.5e-3\n",
-        "205|207|212|215|2221 + 0 x*|b*|o* -- a number is written in decimal digits only\n",
+        "205|207|212|215|2221 + 0 o*|O* -- there are no octal numbers: write hex with 0x, binary with 0b, or decimal digits\n",
         "205|207|212|215 . _ mod -- write '%' for the remainder: 7 % 2\n",
         "205|207|212|215 . _ in -- there is no 'in' here: has(x, y) asks whether y is in x, an array, a map or a text\n",
         "215 . _ is -- two values are compared with == and !=\n",
@@ -126,7 +127,6 @@ func say_line_rows():
         "205|207|212|215 , new I ( -- a record is made without 'new': {b}(...)\n",
         "205|207|212|215 , new I . I ( -- a record is made without 'new': {b}.{d}(...)\n",
         "205|207|212|215|2221 . N x|X N|I|( -- write '*' to multiply\n",
-        "205|207|212|215|2221 . N _* -- a number has no '_' in it; write its digits alone\n",
         "207 . _ = -- a call takes values alone, without names for them; to compare, write '=='\n",
         "212 . let|, = -- a name belongs after '{a}', before the '='\n",
         "205|212|215 . _ = -- '=' gives a name its value; to compare, write '=='\n")
@@ -576,7 +576,8 @@ end
 -- What the library has under this name for programs to call, as FILE.NAME, but for file p of
 -- the program and those that it uses. Suggest checks, system calls, pictures, sound and the
 -- lower levels of the web client only when no everyday file offers that name.
-func say_homes(names, p, name):
+func say_homes(pool, p, name):
+    let names = pool.names
     let all = say_pages()
     let lower = "aead|audio|avi|canvas|certs|curves|dns|fault|flac|hash|http|inflate|jpeg|linux|mp3|png|sound|stage|tls|wav|wire"
     let homes = new_array(string)
@@ -586,7 +587,19 @@ func say_homes(names, p, name):
         while i < count(all):
             let file = slice(all, i, say_upto(all, i, ' '))
             let stop = say_upto(all, i, ';')
-            if say_fits(lower, 0, count(lower), file) == last and say_fits(all, i + count(file) + 1, stop - 1, name) and (p < 0 or (names_used(names, p, file) == -1 and get(names.files, p).name != file)):
+            let already_used = false
+            if p >= 0:
+                if names_used(names, p, file) != -1 or get(names.files, p).name == file:
+                    already_used = true
+                else:
+                    for pair in get(names.files, p).uses:
+                        if get(names.files, pair.1).name == file or say_library_unit_name(pool, pair.1) == file:
+                            already_used = true
+                        end
+                    end
+                end
+            end
+            if say_fits(lower, 0, count(lower), file) == last and say_fits(all, i + count(file) + 1, stop - 1, name) and not already_used:
                 do add(homes, concat(file, ".", name))
             end
             i = say_upto(all, stop, '\n') + 1
@@ -641,34 +654,433 @@ func say_folder(path):
     return slice(path, 0, count(path) - count(file_leaf(path)))
 end
 
+func say_file_stdlib_unit_name(files, q, lib_mode, lib_folder, path_aliases, real_libs):
+    let last = count(files) - 1
+    if q < 0 or q >= last: return "" end
+    if lib_mode == 1: return "" end
+    let file = get(files, q)
+    if lib_mode == 2:
+        if has(real_libs, file.canon):
+            let rl = get(real_libs, file.canon)
+            if say_library_has(rl):
+                return rl
+            end
+            return ""
+        end
+        let canon_target = names_follow_alias_map(path_aliases, file.canon)
+        if has(real_libs, canon_target):
+            let rl2 = get(real_libs, canon_target)
+            if say_library_has(rl2):
+                return rl2
+            end
+            return ""
+        end
+        if say_library_has(file.name) and say_folder(file.canon) == lib_folder:
+            return file.name
+        end
+        if say_folder(canon_target) == lib_folder and say_library_has(file_leaf(canon_target)):
+            return file_leaf(canon_target)
+        end
+        for alt_c in keys(path_aliases):
+            if say_folder(alt_c) == lib_folder and names_follow_alias_map(path_aliases, alt_c) == canon_target and say_library_has(file_leaf(alt_c)):
+                return file_leaf(alt_c)
+            end
+        end
+        return ""
+    end
+    if not say_library_has(file.name): return "" end
+    if nc_marker_match(file.canon, "lib/") or find(file.canon, "/lib/") >= 0: return file.name end
+    let q_folder = say_folder(file.canon)
+    let last_folder = say_folder(get(files, last).canon)
+    if q_folder == last_folder: return "" end
+    if names_is_child_subfolder(q_folder, last_folder, true): return "" end
+    if names_is_outside_cwd(q_folder): return file.name end
+    return ""
+end
+
+-- Returns the stdlib module name (e.g. "text") if file q is a true stdlib unit, else "".
+func say_library_unit_name(pool, q):
+    let last = count(pool.names.files) - 1
+    if q < 0 or q >= last: return "" end
+    if names_find(pool.names, q, "main") != -1: return "" end
+    return say_file_stdlib_unit_name(pool.names.files, q, pool.lib_mode, pool.lib_folder, pool.path_aliases, pool.real_libs)
+end
+
 -- Whether file q of the source is one of the library's own files, and not a file of the
 -- program that happens to share a name with one.
 func say_is_library_unit(pool, q):
-    let last = count(pool.names.files) - 1
-    if q < 0 or q >= last: return false end
-    let file = get(pool.names.files, q)
-    if not say_library_has(file.name) or names_find(pool.names, q, "main") != -1: return false end
-    if nc_marker_match(file.path, "lib/") or find(file.path, "/lib/") >= 0: return true end
-    return count(file.path) > 0 and say_folder(file.path) != say_folder(get(pool.names.files, last).path)
+    return count(say_library_unit_name(pool, q)) > 0
 end
 
--- Whether token at, a word of the language behind a dot, was asked of a library file that
--- this file uses (and no local above it in the function shadows that file's name), where
--- a row of 1484 explains what that file has instead, as for json.array.
-func say_used_part_word(cx, at):
-    let tokens = cx.tokens
-    if at < 2 or at >= count(tokens) or not tok_is_punct_text(tokens, at - 1, ".") or (at >= 3 and tok_is_punct_text(tokens, at - 3, ".")): return false end
-    let part = get(tokens, at - 2).1
-    let word = get(tokens, at).1
-    if not err_is_reserved_word(word) or not has(cx.parts, part) or not say_library_has(part) or not say_has_part_row(part, word): return false end
-    let unit = at - 2
-    while unit > 0 and not say_starts_unit(tokens, unit): unit = unit - 1 end
-    if tok_is_ident_text(tokens, unit, "func"):
-        for i in unit + 1 until at - 2:
-            if tok_is_ident_text(tokens, i, part) and not tok_is_punct_text(tokens, i + 1, ".") and not tok_is_punct_text(tokens, i - 1, "."): return false end
+func say_replace_str(s, old, repl, word_start):
+    let n = count(s)
+    let m = count(old)
+    if m == 0 or n < m:
+        return s
+    end
+    let out = new_buffer()
+    let i = 0
+    while i < n:
+        let ok = i + m <= n and slice(s, i, i + m) == old
+        if ok and word_start and i > 0 and (is_ident_start(get(s, i - 1)) or is_digit(get(s, i - 1))):
+            ok = false
+        end
+        if ok:
+            do extend(out, repl)
+            i = i + m
+        else:
+            do append(out, get(s, i))
+            i = i + 1
         end
     end
-    return true
+    return freeze(out)
+end
+
+func say_fresh_lib_alias(lib, avoid):
+    let pref = concat(lib, "_lib")
+    if lib == "files": pref = "fs"
+    elif lib == "text": pref = "txt"
+    elif lib == "linux": pref = "lnx"
+    elif lib == "folder": pref = "fld"
+    elif lib == "json": pref = "js"
+    elif lib == "csv": pref = "tbl"
+    elif lib == "random": pref = "rng"
+    elif lib == "clock": pref = "clk"
+    elif lib == "terminal": pref = "term"
+    elif lib == "program": pref = "prog"
+    elif lib == "web": pref = "wb"
+    elif lib == "feeds": pref = "fd"
+    elif lib == "server": pref = "srv"
+    elif lib == "sha256": pref = "sha"
+    end
+    if not has(avoid, pref) and not err_is_reserved_word(pref) and not err_is_builtin_name(pref):
+        return pref
+    end
+    let k = 2
+    while has(avoid, concat(pref, int_to_str(k))) or err_is_reserved_word(concat(pref, int_to_str(k))) or err_is_builtin_name(concat(pref, int_to_str(k))):
+        k = k + 1
+    end
+    return concat(pref, int_to_str(k))
+end
+
+func say_rewrite_lib_map(msg, lib_name, qual, mod_map, occupied, avoid, fn_locals):
+    let s = msg
+    for k in keys(mod_map):
+        let v = get(mod_map, k)
+        if v != k and (k == lib_name or not has(fn_locals, v)):
+            s = say_replace_str(s, concat(", once use ", k, " stands at the top of the file"), "", false)
+            s = say_replace_str(s, concat(", once use ", k, " stands at the top of this one"), "", false)
+            s = say_replace_str(s, concat(" (with use ", k, ")"), "", false)
+        end
+    end
+    let eff_map = new_map(string, string)
+    let used_names = new_map(string, bool)
+    for k in keys(occupied):
+        do set(used_names, k, true)
+    end
+    for k in keys(avoid):
+        do set(used_names, k, true)
+    end
+    for k in keys(fn_locals):
+        do set(used_names, k, true)
+    end
+    for k in keys(mod_map):
+        let v = get(mod_map, k)
+        do set(used_names, v, true)
+        if k == lib_name or not has(fn_locals, v):
+            do set(eff_map, k, v)
+        end
+    end
+    let extra_suffix = ""
+    let si = 0
+    let sn = count(s)
+    while si < sn:
+        let sc = get(s, si)
+        if is_ident_start(sc) and (si == 0 or not (is_ident_start(get(s, si - 1)) or is_digit(get(s, si - 1)))):
+            let sj = end_of_ident(s, si, sn)
+            let sw = slice(s, si, sj)
+            let need_fresh = not has(eff_map, sw) and say_library_has(sw) and (has(occupied, sw) or (has(mod_map, sw) and has(fn_locals, get(mod_map, sw))))
+            if sj < sn and get(s, sj) == '.' and need_fresh:
+                let fresh = say_fresh_lib_alias(sw, used_names)
+                do set(used_names, fresh, true)
+                do set(eff_map, sw, fresh)
+                let once_pat = concat("once use ", sw, " ")
+                let with_pat = concat("(with use ", sw, ")")
+                if find(s, once_pat) >= 0:
+                    s = say_replace_str(s, once_pat, concat("once use ", sw, " as ", fresh, " "), false)
+                    sn = count(s)
+                elif find(s, with_pat) >= 0:
+                    s = say_replace_str(s, with_pat, concat("(with use ", sw, " as ", fresh, ")"), false)
+                    sn = count(s)
+                else:
+                    extra_suffix = concat(extra_suffix, " (with use ", sw, " as ", fresh, ")")
+                end
+            end
+            si = sj
+        else:
+            si = si + 1
+        end
+    end
+    let q_quoted = concat("'", lib_name, "'")
+    let q_repl = concat("'", qual, "'")
+    let q_len = count(q_quoted)
+    let out = new_buffer()
+    let i = 0
+    let n = count(s)
+    while i < n:
+        let c = get(s, i)
+        if qual != lib_name and c == '\'' and i + q_len <= n and slice(s, i, i + q_len) == q_quoted:
+            do extend(out, q_repl)
+            i = i + q_len
+        elif is_ident_start(c) and (i == 0 or not (is_ident_start(get(s, i - 1)) or is_digit(get(s, i - 1)))):
+            let j = end_of_ident(s, i, n)
+            let w = slice(s, i, j)
+            if j < n and get(s, j) == '.' and has(eff_map, w):
+                do extend(out, get(eff_map, w), ".")
+                i = j + 1
+            else:
+                do extend(out, w)
+                i = j
+            end
+        else:
+            do append(out, c)
+            i = i + 1
+        end
+    end
+    do extend(out, extra_suffix)
+    return freeze(out)
+end
+
+func say_refuse_1484_map(source, place, qual, lib_name, word, near, mod_map, occupied, avoid, fn_locals):
+    let has_any_alias = qual != lib_name
+    for k in keys(mod_map):
+        let v = get(mod_map, k)
+        if v != k or (k != lib_name and has(fn_locals, v)):
+            has_any_alias = true
+        end
+    end
+    for ok in keys(occupied):
+        if not has(mod_map, ok) and say_library_has(ok):
+            has_any_alias = true
+        end
+    end
+    if not has_any_alias:
+        return refuse(source, 1484, place, say_three(lib_name, word, near))
+    end
+    let row = say_find(1484, say_three(lib_name, word, near), 0)
+    let out = new_buffer()
+    let rewritten = (row.0, say_rewrite_lib_map(row.1, lib_name, qual, mod_map, occupied, avoid, fn_locals), row.2)
+    do say_block(out, source, 1484, place, rewritten, say_three(qual, word, near))
+    return say_end(out)
+end
+
+func say_refuse_1484(source, place, qual, lib_name, word, near):
+    let m = new_map(string, string)
+    let occ = new_map(string, bool)
+    let fn_locals = new_map(string, bool)
+    do set(m, lib_name, qual)
+    do set(occ, qual, true)
+    return say_refuse_1484_map(source, place, qual, lib_name, word, near, m, occ, occ, fn_locals)
+end
+
+func say_cx_resolves_to_stdlib_name(cx, spec):
+    if cx.lib_mode == 1: return "" end
+    let has_slash = say_upto(spec, 0, '/') < count(spec)
+    if count(cx.files) == 0 or (count(cx.files) == 1 and count(get(cx.files, 0).path) == 0):
+        if not has_slash and say_library_has(spec): return spec end
+        return ""
+    end
+    let res = names_try_resolve_spec(cx.files, cx.file_idx, cx.lib_mode, cx.lib_folder, cx.path_aliases, cx.real_libs, spec)
+    if res.0 < 0: return "" end
+    return say_file_stdlib_unit_name(cx.files, res.0, cx.lib_mode, cx.lib_folder, cx.path_aliases, cx.real_libs)
+end
+
+func say_is_dot_member(tokens, i):
+    return i > 0 and tok_is_punct_text(tokens, i - 1, ".")
+end
+
+func say_mark_enclosing_fn_locals(tokens, place, fn_locals):
+    if place == 0 or count(tokens) == 0:
+        return
+    end
+    let fn_start = -1
+    let fn_stop = count(tokens)
+    let ti = 0
+    let n = count(tokens)
+    while ti < n:
+        if tok_is_ident_text(tokens, ti, "func") and not say_is_dot_member(tokens, ti):
+            let cur_start = ti
+            let depth = 1
+            let k = ti + 1
+            while k < n and depth > 0:
+                if not say_is_dot_member(tokens, k):
+                    if tok_is_ident_text(tokens, k, "if") or tok_is_ident_text(tokens, k, "while") or tok_is_ident_text(tokens, k, "for") or tok_is_ident_text(tokens, k, "func") or err_is_record_head(tokens, k):
+                        depth = depth + 1
+                    elif tok_is_ident_text(tokens, k, "end"):
+                        depth = depth - 1
+                    end
+                end
+                k = k + 1
+            end
+            if get(tokens, cur_start).2 <= place and (k >= n or place <= get(tokens, k - 1).2):
+                fn_start = cur_start
+                fn_stop = k
+            end
+            ti = k
+        else:
+            ti = ti + 1
+        end
+    end
+    if fn_start == -1:
+        return
+    end
+    if tok_is_punct_text(tokens, fn_start + 2, "("):
+        let pdepth = 1
+        let pi = fn_start + 3
+        let want_param = true
+        while pi < fn_stop and pdepth > 0:
+            if tok_is_punct_text(tokens, pi, "("):
+                pdepth = pdepth + 1
+            elif tok_is_punct_text(tokens, pi, ")"):
+                pdepth = pdepth - 1
+            elif pdepth == 1:
+                if want_param and err_is_valid_name_token(tokens, pi):
+                    do set(fn_locals, get(tokens, pi).1, true)
+                    want_param = false
+                elif tok_is_punct_text(tokens, pi, ","):
+                    want_param = true
+                end
+            end
+            pi = pi + 1
+        end
+    end
+    for k in fn_start + 2 until fn_stop:
+        if not say_is_dot_member(tokens, k):
+            if tok_is_ident_text(tokens, k, "let"):
+                let m = k + 1
+                let want_var = true
+                while m < fn_stop and not tok_is_op_text(tokens, m, "=") and not tok_is_punct_text(tokens, m, ":"):
+                    if want_var and err_is_valid_name_token(tokens, m):
+                        do set(fn_locals, get(tokens, m).1, true)
+                        want_var = false
+                    elif tok_is_punct_text(tokens, m, ","):
+                        want_var = true
+                    else:
+                        break
+                    end
+                    m = m + 1
+                end
+            elif tok_is_ident_text(tokens, k, "for"):
+                let m = k + 1
+                let want_var = true
+                while m < fn_stop and not (not want_var and tok_is_ident_text(tokens, m, "in")):
+                    if want_var and err_is_valid_name_token(tokens, m):
+                        do set(fn_locals, get(tokens, m).1, true)
+                        want_var = false
+                    elif tok_is_punct_text(tokens, m, ","):
+                        want_var = true
+                    else:
+                        break
+                    end
+                    m = m + 1
+                end
+            end
+        end
+    end
+end
+
+func say_cx_stdlib_alias_ctx(cx, queried_lib, qual, place):
+    let m = new_map(string, string)
+    let occ = new_map(string, bool)
+    let avoid = new_map(string, bool)
+    let fn_locals = new_map(string, bool)
+    do set(occ, qual, true)
+    do set(avoid, qual, true)
+    for local_al in keys(cx.parts):
+        do set(occ, local_al, true)
+        do set(avoid, local_al, true)
+        let sp = local_al
+        if has(cx.part_specs, local_al):
+            sp = get(cx.part_specs, local_al)
+        end
+        let tlib = say_cx_resolves_to_stdlib_name(cx, sp)
+        if count(tlib) > 0:
+            if not has(m, tlib) or local_al == tlib:
+                do set(m, tlib, local_al)
+            end
+        end
+    end
+    for tk in keys(cx.taken):
+        do set(occ, tk, true)
+        do set(avoid, tk, true)
+    end
+    let tokens = cx.tokens
+    do say_mark_enclosing_fn_locals(tokens, place, fn_locals)
+    for lk in keys(fn_locals):
+        do set(occ, lk, true)
+        do set(avoid, lk, true)
+    end
+    for ti, tok in tokens:
+        if tok.0 == 0:
+            do set(avoid, tok.1, true)
+            if not say_is_dot_member(tokens, ti):
+                if tok.1 == "use":
+                    let j = ti + 1
+                    let more_items = true
+                    while more_items and err_is_valid_name_token(tokens, j):
+                        j = j + 1
+                        more_items = tok_is_punct_text(tokens, j, ",")
+                        if more_items:
+                            j = j + 1
+                        end
+                    end
+                    if j > ti + 1 and tok_is_ident_text(tokens, j, "from"):
+                        for k in ti + 1 until j:
+                            if err_is_valid_name_token(tokens, k):
+                                do set(occ, get(tokens, k).1, true)
+                            end
+                        end
+                    end
+                elif tok_is_ident_text(tokens, ti, "func") and err_is_valid_name_token(tokens, ti + 1) and get(tokens, ti + 1).1 != "main":
+                    do set(occ, get(tokens, ti + 1).1, true)
+                elif tok_is_ident_text(tokens, ti, "constant") and err_is_valid_name_token(tokens, ti + 1) and tok_is_op_text(tokens, ti + 2, "="):
+                    do set(occ, get(tokens, ti + 1).1, true)
+                elif err_is_record_head(tokens, ti) and err_is_valid_name_token(tokens, ti + 1):
+                    do set(occ, get(tokens, ti + 1).1, true)
+                elif err_is_ref_record_head(tokens, ti) and err_is_valid_name_token(tokens, ti + 2):
+                    do set(occ, get(tokens, ti + 2).1, true)
+                end
+            end
+        end
+    end
+    do set(m, queried_lib, qual)
+    return (m, occ, avoid, fn_locals)
+end
+
+-- Returns target stdlib module name (e.g. "text" or "json") when token at is a reserved
+-- word behind a dot on a local qualifier bound to that true stdlib module; else "".
+func say_used_part_word_target(cx, at):
+    let tokens = cx.tokens
+    if at < 2 or at >= count(tokens) or not tok_is_punct_text(tokens, at - 1, ".") or (at >= 3 and tok_is_punct_text(tokens, at - 3, ".")): return "" end
+    let qual = get(tokens, at - 2).1
+    let word = get(tokens, at).1
+    if not err_is_reserved_word(word) or not has(cx.parts, qual): return "" end
+    let fn_locals = new_map(string, bool)
+    do say_mark_enclosing_fn_locals(tokens, say_place(tokens, at), fn_locals)
+    if has(fn_locals, qual): return "" end
+    let spec = qual
+    if has(cx.part_specs, qual):
+        spec = get(cx.part_specs, qual)
+    end
+    let tlib = say_cx_resolves_to_stdlib_name(cx, spec)
+    if count(tlib) > 0 and say_has_part_row(tlib, word):
+        return tlib
+    end
+    return ""
+end
+
+func say_used_part_word(cx, at):
+    return count(say_used_part_word_target(cx, at)) > 0
 end
 
 -- The file of the library that a name starts as, text for text_split: the longest that
@@ -749,6 +1161,7 @@ func say_name_rows():
         "429 -- the language has a function '{a}' already; give this one another name\n",
         "1429 -- function '{a}' is made twice; give one of them another name\n",
         "2429 -- main takes no parameters: write func main():\n",
+        "4429 -- 'main' starts the program and cannot be private\n",
         "3429 ^ E -- there is no func main(), where a program starts\n",
         "3429 -- {a} has no func main(), where a program starts; a file that others use is checked with the program that uses it\n")
 end
@@ -963,7 +1376,6 @@ func say_part_rows():
         "1484 ^ random choose -- the file 'random' has no 'choose': random.pick(r, a) takes one thing of an array\n",
         "1484 ^ program args|argv -- the file 'program' has no '{b}': program.arguments() gives what was typed behind the program's name\n",
         "1484 ^ program env|getenv -- the file 'program' has no '{b}': linux.env(linux.environment(), name) gives what an environment variable holds\n",
-        "484 ^ ", say_library, " _ E -- the file '{a}' has no '{b}'; lib/README.md lists what it has\n",
         "7484 -- '{a}' is that file itself: put use {a} on a line of its own, and take names from it on another\n",
         "10484 -- '{a}' is made in a file that this one uses: write {b}\n",
         "11484 -- '{a}' is made in more than one file that this one uses: write {b}\n",
@@ -975,22 +1387,25 @@ end
 
 -- Files, constants and use lines.
 func say_file_rows():
-    return concat(
+    let top = concat(
         "12 -- here '{a}.' means the file\n",
         "4206 -- there is no '{a}' here; a file that is used is named first: use {a}\n",
         "221 -- a constant is written constant NAME = VALUE\n",
         "2221 ^ _ = -- '=' gives a name its value; to compare, write '=='\n",
+        "4222 -- 'use' cannot be private\n",
+        "2222 -- names before 'from' belong to the file named behind it: write use NAME from folder/file\n",
         "222 ^ _ \"* -- a file is named without quotes: use files, text\n",
         "222 ^ _ * -- name what is taken: use name, size from deck\n",
-        "222 ^ _ .|/|~ -- a file is named without its folder: use files, text; it lies beside this one, or in the library\n",
+        "222 ^ / / -- write one '/' between a folder and a file: use folder/name\n",
+        "222 ^ _ .|/|~ -- a file is named without '..', leading '/' or '~': use folder/name or use name\n",
         "222 . _ W -- '{b}' is a word of the language, so no file that is used can have that name\n",
         "222 > -- a name belongs after '{a}': use files, text for whole files, or use name, size from deck for names of one\n",
         "222 -- a name belongs here: use files, text for whole files, or use name, size from deck for names of one\n",
         "1222 ^ _ . herb -- a file is named without its '.herb': use {a}\n",
         "1222 ^ _ . -- a file is named alone here: use {a}, and then {a}.{c}; or use {c} from {a}\n",
-        "1222 ^ _ / -- a file is named without its folder: use files, text; it lies beside this one, or in the library\n",
+        "1222 ^ _ / -- write a folder and its file together, with no blank around '/': use folder/name\n",
         "1222 ^ _ - -- a file that is used is called by one word, with no '-' in it; write _ for each, in the file's own name too\n",
-        "1222 ^ _ as -- a file keeps its name, and so does what is taken from one; take out 'as' and the name behind it\n",
+        "1222 ^ _ as -- what is taken from a file keeps its name; 'as' gives a file another name, as in use deck as d\n",
         "1222 ^ _ , -- one file stands behind 'from'; give each other one a use line of its own\n",
         "1222 ^ _ : -- a use line has no ':'; for names of one file write use NAME, NAME from {a}\n",
         "1222 ^ _ and -- a ',' stands between two names, not 'and'\n",
@@ -1002,10 +1417,13 @@ func say_file_rows():
         "3222 -- use lines come first in a file, above everything else\n",
         "5452 -- '{a}' is a constant, and means that everywhere in this file; pick another name\n",
         "3405 -- this line stands behind line {a} of its file, the last that a program made of files can name; make two files of it\n",
+        "5405 -- this line stands behind line {a}, the last that a program can name\n")
+    let rest = concat(
         "481 -- '{a}' is a constant, and nothing changes it; give the new value a name of its own with let, or, if '{a}' is to change, make it with let in main\n",
         "1481 -- '{a}' is a file that this function uses, too; give this one another name\n",
         "2481 -- '{a}' is a file that this one uses; pick another name here\n",
         "3481 -- '{a}' already means something in this file; leave it out here, and write {b}.{a}\n",
+        "7481 -- '{a}' already names another file in this file ({b}); give one an alias with 'use {c} as OTHER'\n",
         "4481 -- '{a}' is a word of the language; pick another name for the constant\n",
         "5481 -- '{a}' is another file, and what is made there cannot be given a value here\n",
         "6481 -- '{a}' is made twice in this file; give one of the two another name\n",
@@ -1025,8 +1443,10 @@ func say_file_rows():
         "1483 -- this file is '{a}' itself, so take the name out here; inside it, what it makes is called without '{a}.'\n",
         "2483 ^ E -- a line that starts '-- part: ' names a file, and this one names none\n",
         "2483 -- the file '{a}' cannot be used by another: its name has to be one word of letters, digits and _, and none of the language's own\n",
-        "3483 -- two files are called '{a}', {b} and {c}; a program has one of each name\n",
+        "3483 -- two files have the path '{a}', {b} and {c}; a program includes each file once\n",
+        "5483 -- '{a}' matches more than one file ({b} and {c}); write 'use folder/{a} as NAME' to say which\n",
         "4483 -- this program is made of more than {a} files, the compiler's limit\n",
+        "1484 ^ ", say_library, " _ E -- the file '{a}' has no '{b}'; lib/README.md lists what it has\n",
         "484 ^ _ _ E -- the file '{a}' has no '{b}'\n",
         "484 -- the file '{a}' has no '{b}'; did you mean '{c}'?\n",
         "2484|15212 -- '{a}' is a constant, and takes no brackets\n",
@@ -1034,7 +1454,9 @@ func say_file_rows():
         "4484 -- '{a}' is a function and no type; a record of another file is written FILE.NAME\n",
         "6484 -- '{a}' is made in another file: put use {b} at the top of this one, and write {b}.{a}\n",
         "8484 -- '{a}' is a constant of the file '{b}': write {b}.{a}\n",
-        "9484 -- '{a}' is made in the program's own file, '{b}', and no use line can say that name; move it to a file that both use\n")
+        "9484 -- '{a}' is made in the program's own file, '{b}', and no use line can say that name; move it to a file that both use\n",
+        "485 -- '{b}' is private to '{a}' and cannot be used from here\n")
+    return concat(top, rest)
 end
 
 -- --------------------------------------------------------------------
@@ -1264,7 +1686,7 @@ end
 -- A source that is one text (own is "") has none.
 func say_spoken(text, own):
     if count(own) == 0:
-        return text
+        return name_unescape_part(text)
     end
     let out = new_buffer()
     let from = 0
@@ -1276,20 +1698,21 @@ func say_spoken(text, own):
             end
             let mark = say_upto(slice(text, 0, i), from, '\x02')
             if mark < i:
-                do append_str_loop(out, text, from, mark)
+                do extend(out, name_unescape_part(slice(text, from, mark)))
                 from = mark + 1
                 part = from
-            end
-            if slice(text, part, i) == own:
-                do append_str_loop(out, text, from, part)
             else:
-                do append_str_loop(out, text, from, i)
+                do extend(out, name_unescape_part(slice(text, from, part)))
+            end
+            let raw_part = name_unescape_part(slice(text, part, i))
+            if raw_part != own:
+                do extend(out, raw_part)
                 do append(out, '.')
             end
             from = i + 1
         end
     end
-    do append_str_loop(out, text, from, count(text))
+    do extend(out, name_unescape_part(slice(text, from, count(text))))
     return freeze(out)
 end
 
@@ -1346,7 +1769,7 @@ func say_mark_end(source, at, stop):
     let c = get(source, at)
     if is_ident_cont(c):
         let end_at = end_of_ident(source, at, stop)
-        if is_digit(c) and end_at + 1 < stop and get(source, end_at) == '.' and is_digit(get(source, end_at + 1)):
+        if is_digit(c) and end_at + 1 < stop and get(source, end_at) == '.' and (is_digit(get(source, end_at + 1)) or get(source, end_at + 1) == '_'):
             return end_of_ident(source, end_at + 1, stop)
         end
         return end_at
@@ -1453,9 +1876,120 @@ func say_excerpt(out, source, place):
     do append_str(out, "\n")
 end
 
+func say_pragma_num_text(source, from, stop):
+    if stop > from and get(source, stop - 1) == '\r':
+        stop = stop - 1
+    end
+    let num_start = from + 9
+    for k in num_start until stop:
+        if get(source, k) == ' ':
+            num_start = k + 1
+        end
+    end
+    while num_start + 1 < stop and get(source, num_start) == '0':
+        num_start = num_start + 1
+    end
+    return slice(source, num_start, stop)
+end
+
+func say_add_line_delta(base_str, delta):
+    if delta <= 0:
+        return base_str
+    end
+    let digits = new_array(int)
+    let carry = delta
+    let i = count(base_str)
+    while i > 0 or carry > 0:
+        let sum = carry % 10
+        carry = floor(carry / 10)
+        if i > 0:
+            i = i - 1
+            sum = sum + (get(base_str, i) - '0')
+        end
+        if sum >= 10:
+            carry = carry + 1
+            sum = sum - 10
+        end
+        do add(digits, sum)
+    end
+    let out = new_buffer()
+    let k = count(digits)
+    while k > 0:
+        k = k - 1
+        do append(out, '0' + get(digits, k))
+    end
+    return freeze(out)
+end
+
+-- Resolves logical (display_path, logical_line_text) for place by scanning any column-1
+-- '-- line: [PATH] N' pragmas in that file up to the physical line of place.
+func say_logical_place(source, place):
+    if place == 0:
+        return ("", "0")
+    end
+    let raw = place_line(place)
+    let target_phys = line_number(raw)
+    let f = file_of(source, line_file(raw))
+    let cur_path = f.0
+    let at = f.1
+    let base_phys = 1
+    let base_str = "1"
+    let phys = 1
+    while phys < target_phys and at < count(source):
+        let stop = end_of_line(source, at, count(source))
+        if get(source, at) == '-':
+            let pr = parse_line_pragma(source, at, stop)
+            if pr.0:
+                if pr.1:
+                    cur_path = pr.2
+                end
+                base_phys = phys + 1
+                if pr.3 > 0:
+                    base_str = int_to_str(pr.3)
+                else:
+                    base_str = say_pragma_num_text(source, at, stop)
+                end
+            end
+        end
+        at = say_least(stop + 1, count(source))
+        phys = phys + 1
+    end
+    if base_phys == 1 and base_str == "1":
+        return (cur_path, int_to_str(target_phys))
+    end
+    return (cur_path, say_add_line_delta(base_str, target_phys - base_phys))
+end
+
+func say_own_part_name(source, fnum, raw_path):
+    if count(raw_path) == 0:
+        return ""
+    end
+    let own_leaf = file_called(raw_path)
+    let own_canon = file_canon(raw_path)
+    let at = 0
+    let idx = 1
+    let shared = false
+    while file_starts(source, at):
+        let p = file_path(source, at)
+        let next = file_next(source, file_line_behind(source, at))
+        if idx != fnum and next < count(source) and file_called(p) == own_leaf:
+            shared = true
+        end
+        at = next
+        idx = idx + 1
+    end
+    if shared:
+        return own_canon
+    end
+    return own_leaf
+end
+
 -- One block: the line, its words with the number, the excerpt.
 func say_block(out, source, code, place, row, texts):
-    let path = file_of(source, line_file(place_line(place))).0
+    let fnum = line_file(place_line(place))
+    let raw_path = file_of(source, fnum).0
+    let display = say_logical_place(source, place)
+    let path = display.0
     if place == 0:
         do append_str(out, "program: ")
     elif count(path) > 0:
@@ -1463,9 +1997,9 @@ func say_block(out, source, code, place, row, texts):
         do append_str(out, " ")
     end
     if place != 0:
-        do extend(out, "line ", line_number(place_line(place)), ": ")
+        do extend(out, "line ", display.1, ": ")
     end
-    do say_words(out, row.1, texts, row.2, file_called(path))
+    do say_words(out, row.1, texts, row.2, say_own_part_name(source, fnum, raw_path))
     if code > 99:
         do extend(out, " (ERR ", code % 1000, ")")
     end
@@ -1641,9 +2175,13 @@ func say_is_unit(tokens, i):
     return tok_is_ident_text(tokens, i, "func") or err_is_record_head(tokens, i)
 end
 
--- The same, or the ref in front of a record, or a constant.
-func say_starts_unit(tokens, i):
+-- The same, or the ref/private in front of a unit, or a constant.
+func say_starts_bare_unit(tokens, i):
     return say_is_unit(tokens, i) or err_is_ref_record_head(tokens, i) or (tok_is_ident_text(tokens, i, "constant") and err_is_valid_name_token(tokens, i + 1) and tok_is_op_text(tokens, i + 2, "="))
+end
+
+func say_starts_unit(tokens, i):
+    return say_starts_bare_unit(tokens, i) or (err_is_top_priv_mod(tokens, i) and err_is_private_modifier(tokens, i))
 end
 
 -- Whether token i opens a block that an end closes.
@@ -1936,13 +2474,13 @@ func say_wants_record(tokens, code, at):
     return (code == 206 or code == 211) and err_is_valid_name_token(tokens, at)
 end
 
--- The first token behind the use lines at the top. One may go on in the next line, at a ',' or at
--- its from.
+-- The first token behind the use lines at the top. One may go on in the next line, at a ',',
+-- '/', 'as' or its from.
 func say_behind_uses(tokens):
     let i = 0
-    let joins = ",|from"
+    let joins = ",|from|/|as"
     while tok_is_ident_text(tokens, i, "use"):
-        -- The name behind it is the line's, on whatever line it stands (err_parse_use).
+        -- The name behind it is the line's, on whatever line it stands (parse_checked_use).
         i = i + 2
         while say_goes_on(tokens, i) or say_fits(joins, 0, count(joins), say_token(tokens, i)) or say_fits(joins, 0, count(joins), say_token(tokens, i + 1)): i = i + 1 end
     end
@@ -1970,6 +2508,9 @@ func say_broken_head(tokens):
     let start = say_behind_uses(tokens)
     for i in start until count(tokens):
         if depth == 0 and (i == start or tok_is_ident_text(tokens, i - 1, "end")) and not say_starts_unit(tokens, i):
+            if tok_is_ident_text(tokens, i, "private") and say_goes_on(tokens, i + 1) and err_is_valid_name_token(tokens, i + 1) and say_goes_on(tokens, i + 2) and err_is_valid_name_token(tokens, i + 2):
+                return i + 1
+            end
             if err_is_valid_name_token(tokens, i) and err_is_valid_name_token(tokens, i + 1):
                 return i
             end
@@ -2009,9 +2550,15 @@ func say_declared_in(cx, part, word):
             return ""
         end
     end
+    let spec = ""
+    if part != "" and has(cx.part_specs, part):
+        spec = get(cx.part_specs, part)
+    end
     let files = files_lexed(cx.source)
     for i, file in files:
-        if part != "" and file.name == part: return say_declares(file.tokens, word) end
+        if part != "" and (file.name == part or file.canon == spec or (count(spec) > 0 and file_ends_with(file.canon, concat("/", spec)))):
+            return say_declares(file.tokens, word)
+        end
         -- A record called by its plain name under the older rule (names_old_way).
         if part == "" and ((count(cx.parts) == 0 and i + 1 < count(files)) or has(cx.parts, file.name)):
             if say_declares(file.tokens, word) == "record": return "record" end
@@ -2064,12 +2611,12 @@ func say_bare_answer(cx, at, alone):
     let tokens = cx.tokens
     let code = 13212
     if tok_is_punct_text(tokens, at + 1, "(") or say_calls_dotted(tokens, at):
-        let value = err_parse_expr(cx, at)
-        if tok_is_punct_text(tokens, value.0, ")") or tok_is_punct_text(tokens, value.0, "]"):
-            return err_refuse(cx, 205, value.0)
+        let value = parse_checked_expr(cx, at, pool_new())
+        if tok_is_punct_text(tokens, value.1, ")") or tok_is_punct_text(tokens, value.1, "]"):
+            return err_refuse(cx, 205, value.1)
         end
         code = 12212
-        if value.1: code = alone end
+        if value.2: code = alone end
     end
     return refuse(cx.source, code, say_place(tokens, at), atoms1(get(tokens, at).1))
 end
@@ -2268,7 +2815,11 @@ func say_structural(cx, code, at):
         do say_blocks(source, tokens, at)
     end
     if code == 206 and say_used_part_word(cx, at):
-        return refuse(source, 1484, say_place(tokens, at), say_three(get(tokens, at - 2).1, get(tokens, at).1, ""))
+        let lib_target = say_used_part_word_target(cx, at)
+        let qual = get(tokens, at - 2).1
+        let place = say_place(tokens, at)
+        let actx = say_cx_stdlib_alias_ctx(cx, lib_target, qual, place)
+        return say_refuse_1484_map(source, place, qual, lib_target, get(tokens, at).1, "", actx.0, actx.1, actx.2, actx.3)
     elif code == 206 and say_means_file(tokens, at):
         return say_no_file(cx, true, at - 2)
     elif code == 211 and err_is_valid_name_token(tokens, at) and tok_is_punct_text(tokens, at + 1, ".") and err_is_valid_name_token(tokens, at + 2):
@@ -2562,7 +3113,7 @@ func nc_unbound(cx, idx, name):
     let all = say_names(names, 0, "|")
     let near = say_near(name, all, 0, count(all), '|')
     if code == 7404:
-        near = names_near(cx.pool.names, p, name, names, "constant")
+        near = names_near(cx.pool, p, name, names, "constant")
     elif code == 9404 and names_used(cx.pool.names, p, near) != -1:
         code = 10404
     end
@@ -2594,21 +3145,34 @@ func nc_no_function(cx, idx, name):
     end
     -- text_split, or text_add: the file that it starts as, and what that calls it now.
     let front = say_library_file(name)
-    for q in get(cx.pool.names.files, p).uses:
+    for pair in get(cx.pool.names.files, p).uses:
+        let alias = pair.0
+        let q = pair.1
+        let q_lib_name = say_library_unit_name(cx.pool, q)
+        let q_lib = count(q_lib_name) > 0
         let part = get(cx.pool.names.files, q).name
+        if q_lib and nc_marker_match(name, concat(q_lib_name, "_")):
+            part = q_lib_name
+        end
         if nc_marker_match(name, concat(part, "_")):
-            let now = say_renamed(part, slice(name, count(part) + 1, count(name)))
+            let now = ""
+            if q_lib:
+                now = say_renamed(q_lib_name, slice(name, count(part) + 1, count(name)))
+            end
             if count(now) == 0: now = slice(name, count(part) + 1, count(name)) end
-            if names_find(cx.pool.names, q, now) != -1: do refuse(cx.pool.source, 2419, nc_infer_place(cx, idx), say_three(part, name, now)) end
+            let nt = names_find(cx.pool.names, q, now)
+            if nt != -1 and not get(cx.pool.names.priv, nt) and not (q_lib and say_is_step(q_lib_name, now)):
+                do refuse(cx.pool.source, 2419, nc_infer_place(cx, idx), say_three(alias, name, now))
+            end
         end
     end
     let names = names_callable(cx.pool.names, p, "func")
     let code = 1419
-    let near = names_near(cx.pool.names, p, name, names, "func")
+    let near = names_near(cx.pool, p, name, names, "func")
     let library = false
     -- What is near is this file's own, or a file's that it uses, with a dot in it; the library's
     -- very word goes before that one.
-    let homes = say_homes(cx.pool.names, p, name)
+    let homes = say_homes(cx.pool, p, name)
     -- The picture and sound readers share a name. A path written out
     -- in this call can tell us which of them the writer meant.
     if name == "must_read" and count(homes) > 1 and count(get(cx.nodes, idx).2) == 1:
@@ -2644,7 +3208,7 @@ func nc_no_function(cx, idx, name):
     end
     if get(cx.pool.names.files, p).name == front:
         front = ""
-    elif count(near) == 0 and not say_has_row(name) and names_used(cx.pool.names, p, front) != -1:
+    elif count(near) == 0 and not say_has_row(name) and names_used(cx.pool.names, p, front) != -1 and say_is_library_unit(cx.pool, names_used(cx.pool.names, p, front)):
         do refuse(cx.pool.source, 3419, nc_infer_place(cx, idx), say_three(front, name, "("))
     elif count(near) == 0 and not say_has_row(name) and count(front) > 0:
         let now = say_renamed(front, slice(name, count(front) + 1, count(name)))
@@ -4139,12 +4703,21 @@ func nc_no_value(cx, idx):
     return say_end(out)
 end
 
--- Use the tokens of the file as they were read. Starting the lexer in the
--- middle of a for, for instance, would take its 'in' for an ordinary name.
+-- Lazily re-lexes file k if its tokens were reclaimed after parsing. Starting the
+-- lexer at the file's beginning preserves contextual tokens like a for's 'in'.
 func say_tokens(pool, place):
-    let k = line_file(place_line(place))
-    if k > 0: k = k - 1 end
-    return get(pool.names.files, k).tokens
+    let fnum = line_file(place_line(place))
+    let k = 0
+    if fnum > 0: k = fnum - 1 end
+    let file = get(pool.names.files, k)
+    if count(file.tokens) == 0:
+        if fnum == 0:
+            file.tokens = lex_source(pool.source)
+        else:
+            file.tokens = lex_file(pool.source, file.from, file_next(pool.source, file.from), (fnum << 32) | 1)
+        end
+    end
+    return file.tokens
 end
 
 func say_name_place(pool, place, name):
@@ -4242,12 +4815,14 @@ func nc_wrong_count(cx, idx):
     let texts = atoms1(int_to_str(count(node.2)))
     do say_add(texts, say_shape(cx, name))
     let part = name_part_end(name)
-    if part > 0 and say_is_step(slice(name, 0, part - 1), name_plain(name)) and not say_is_library_unit(cx.pool, say_file(cx.nodes, idx)): do say_add(texts, "step") end
     let made = nc_func_lookup(cx.pool, name).3
     let decl = nc_record_decl_find(cx.pool, cx.nodes, name)
     if decl != -1:
         made = nc_infer_place(cx, decl)
     end
+    let tfile = line_file(place_line(made)) - 1
+    let tlib = say_library_unit_name(cx.pool, tfile)
+    if part > 0 and count(tlib) > 0 and say_is_step(tlib, name_plain(name)) and not say_is_library_unit(cx.pool, say_file(cx.nodes, idx)): do say_add(texts, "step") end
     let out = new_buffer()
     do say(out, cx.pool.source, 420, node.3, texts)
     if made != 0:

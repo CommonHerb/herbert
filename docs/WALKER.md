@@ -44,9 +44,11 @@ walker emit  FILE.walk                  # writes lowered nominal Herbert source 
   When `<exe_dir>/lib` is absent, `walker` checks `HERBERT_LIB`. When run as `./build/walker` before `build/compiler`
   exists, or when `--herbert ROOT` is given, `walker` verifies `bootstrap/seed/gen1.seed.sha256` in pure Herbert
   (`lib/sha256.herb`) before invoking `gen1.seed`.
-- **Safe output publication & Stage-2 line remapping:** `walker build` refuses to overwrite plain text files, directories,
+- **Safe output publication & `-- line:` source mapping:** `walker build` refuses to overwrite plain text files, directories,
   symlinks, or non-Herbert binaries (replacing only nothing or a freestanding Herbert ELF binary), `walker run` deletes
-  its private temporary folder before `execveat`, and any Stage-2 compiler diagnostic is remapped back to `<file>.walk:<line>`.
+  its private temporary folder before `execveat`, and lowered `.herb` output carries `-- line: <file>.walk <line>` pragmas
+  so both Stage-2 compile-time diagnostics (`<file>.walk:<line>`) and runtime faults (`get` bounds, division by zero,
+  OOM, and stack overflow; hosted `stop(...)` keeps its `<program>: <message>` prefix) report exact `<file>.walk` file and line numbers natively.
 
 [Shotbox](../examples/shotbox.md) is a four-module example. Follow a cue from JSON through the `Template`
 sum in `shot_types.walk`, the canvas and audio pipelines in `shot_render.walk`, and the `Action` match
@@ -60,10 +62,12 @@ shared by the keyboard and mouse in `shot_desk.walk`.
 ## 2. Herbert Baseline, Types, and Multi-File `.walk` / `.herb` `use`
 
 Every Herbert value type and library works directly in `.walk`:
-- Primitive types: `int` (signed 64-bit), `decimal` (fixed-point decimal, e.g. `2.5`, formatted with `places(d, 2)`),
-  `bool` (`true`, `false`), `string` (immutable byte/UTF-8 text; string conversion via `show(x)` or `concat(...)`),
-  `buffer` (`new_buffer()`, `extend(b, ...)`, `freeze(b)`). (All five primitive types are built into the language; do not
-  write `use decimal` or `use int`.)
+- Primitive types: `int` (signed 64-bit; decimal `1_000_000`, hexadecimal `0xFF` / `0X1a_2B` / `0xFFFF_FFFF_FFFF_FFFF`,
+  and binary `0b1111_0000` / `0B1010_0101` literals with full unsigned 64-bit hex/binary range and optional single `_`
+  digit separators; malformed literals refused with `ERR 118`, >64-bit overflow with `ERR 103`), `decimal` (fixed-point
+  decimal, e.g. `2.5` or `1_234.567_8`, formatted with `places(d, 2)`), `bool` (`true`, `false`), `string` (immutable
+  byte/UTF-8 text; string conversion via `show(x)` or `concat(...)`), `buffer` (`new_buffer()`, `extend(b, ...)`,
+  `freeze(b)`). (All five primitive types are built into the language; do not write `use decimal` or `use int`.)
 - Compound types:
   - `array(T)`: literals `[1, 2]` or empty `new_array(T)`; operations `count(xs)`, `get(xs, i)`, `set(xs, i, v)`, `add(xs, v)`, `remove(xs, i)` (removes and returns item `i`), `has(xs, v)`.
   - `map(K, V)` (`K` is `int` or `string`): literals `["a": 1, "b": 2]` or empty `new_map(K, V)`; operations `get(m, k)`, `get(m, k, default)`, `set(m, k, v)`, `remove(m, k)` (removes and returns value for `k`), `has(m, k)`, `keys(m)`.
@@ -234,8 +238,9 @@ end
 1. `./build/walker-check --plant-c01` activates the historical tuple-erasure + discarded branch-environment fault,
    observes the wrong runtime output `20\n` in place of `30\n`, and **must exit `1` (`RED`)** (Forge fails closed if
    this gate ever exits `0`).
-2. `./build/walker-check` verifies the `C-01` bite witness automatically and runs all **102** language, multi-file,
-   Stage-2 line-remapping, seed-checksum, example, adversarial regression, and installed-mode checks (`GREEN`, exit `0`).
+2. `./build/walker-check` verifies the `C-01` bite witness automatically and runs all **220** language, numeric-literal
+   (`0x`/`0b`/`_`), `-- line:` runtime-fault accuracy, multi-file, Stage-2 line-remapping, seed-checksum, example,
+   adversarial regression, and installed-mode checks (`GREEN`, exit `0`).
 3. `./build/wireboard-check` (`checks/wireboard.herb`) compiles [Wireboard](../examples/wireboard.md)
    (`examples/wireboard/wire_types.walk`, `wire_feed.walk`, `wireboard.walk`) with `./build/walker` and runs all **31**
    end-to-end CLI (`--help`, `--summary`, RSS/Atom/JSON Feed parsing, malformed-input refusals), `880x540` RGBA PNG

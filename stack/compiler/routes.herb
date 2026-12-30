@@ -44,9 +44,8 @@ end
 -- heap knows which functions can lead to a collection, and which of these the program calls.
 func nc_heap_join_target(prog, metas, heap, freestanding):
     let source = concat(nc_heap_text(), nc_heap_os_text(freestanding))
-    let files = files_read(source)
     let nodes = pool_new()
-    let program = files_parse(files, nodes)
+    let files, program = files_read_and_parse(source, nodes)
     let pool = nc_type_pool_new(source, files, program)
     do names_settle(pool, nodes)
     let typed = nc_verify_ast(retag_do_calls(nodes), program, pool)
@@ -78,8 +77,8 @@ end
 
 -- Verifies that every function registered via cpu_set_isr_handler or cpu_set_panic_hook
 -- (and everything it calls transitively) neither allocates heap nor touches heap state.
-func nc_isr_check_safe(funcs, heap, pool):
-    for fn in funcs:
+func nc_isr_check_safe_raw(funcs, heap, pool, raw_lines):
+    for fn_idx, fn in funcs:
         for k, instr in fn.4:
             if instr.0 == op_cpu_set_isr_handler or instr.0 == op_cpu_set_panic_hook:
                 let is_panic = instr.0 == op_cpu_set_panic_hook
@@ -89,7 +88,12 @@ func nc_isr_check_safe(funcs, heap, pool):
                     alloc_msg = "a panic hook cannot allocate memory"
                     touch_msg = "a panic hook cannot touch the heap"
                 end
-                let line = get(fn.6, k)
+                let raw_line = 0
+                if fn_idx < count(raw_lines) and k < count(get(raw_lines, fn_idx)):
+                    raw_line = get(get(raw_lines, fn_idx), k)
+                else:
+                    raw_line = run_line_back(pool, get(fn.6, k))
+                end
                 let seen = new_array(bool)
                 for f in funcs: do add(seen, false) end
                 let queue = [instr.1]
@@ -99,11 +103,11 @@ func nc_isr_check_safe(funcs, heap, pool):
                     let cur = get(queue, next)
                     next = next + 1
                     if get(heap.may, cur):
-                        do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), alloc_msg)
+                        do refuse_word(pool, 499, place_of(raw_line, 0), alloc_msg)
                     end
                     for ins in get(funcs, cur).4:
                         if ins.0 == op_buffer_address or ins.0 == op_heap_use_physical or ins.0 == op_heap_collect_now or ins.0 == op_stdin_read or ins.0 == op_clogger:
-                            do refuse_word(pool, 499, place_of(run_line_back(pool, line), 0), touch_msg)
+                            do refuse_word(pool, 499, place_of(raw_line, 0), touch_msg)
                         end
                         if ins.0 == op_call and not get(seen, ins.1):
                             do set(seen, ins.1, true)
@@ -114,6 +118,10 @@ func nc_isr_check_safe(funcs, heap, pool):
             end
         end
     end
+end
+
+func nc_isr_check_safe(funcs, heap, pool):
+    do nc_isr_check_safe_raw(funcs, heap, pool, new_array(array(int)))
 end
 
 -- The number of the collector's function name, one of those from from on.
@@ -159,6 +167,13 @@ func nc_write_program_lines(prog, metas, heap, own, pool, func_lines):
     buf = nc_emit_phdr(buf, 0, align_hi)
     -- A jump over the texts and the pieces to the way in.
     do append_str(buf, "\xe9\x00\x00\x00\x00")
+    let total_texts = 0
+    for text in prog.1: total_texts = total_texts + count(text) end
+    if total_texts > 65536:
+        let saved_len = buffer_length(buf)
+        do buffer_fill(buf, total_texts + 65536, 0)
+        do shorten(buf, saved_len)
+    end
     for text in prog.1:
         do add(out.texts, 4194304 + buffer_length(buf))
         buf = append_str(buf, text)
@@ -214,11 +229,33 @@ func nc_write_program(prog, metas, heap, own, pool):
     do nc_write_program_lines(prog, metas, heap, own, pool, new_array((int, int)))
 end
 
+func nc_canon_lib_folder(raw_lib_dir):
+    if count(raw_lib_dir) == 0:
+        return ""
+    end
+    if get(raw_lib_dir, count(raw_lib_dir) - 1) == '/':
+        return say_folder(file_canon(concat(raw_lib_dir, "__p.herb")))
+    end
+    return say_folder(file_canon(concat(raw_lib_dir, "/__p.herb")))
+end
+
 func nc_drive(source):
-    do nc_drive_target(source, 0)
+    do nc_drive_options(source, 0, 0, "")
 end
 
 func nc_drive_target(source, target):
+    do nc_drive_options(source, target, 0, "")
+end
+
+func nc_drive_options(source, target, lib_mode, raw_lib_dir):
+    do nc_drive_options_aliases(source, target, lib_mode, raw_lib_dir, new_array(string), new_array(string))
+end
+
+func nc_drive_options_aliases(source, target, lib_mode, raw_lib_dir, alias_from, alias_to):
+    do nc_drive_options_full(source, target, lib_mode, raw_lib_dir, alias_from, alias_to, new_array(string), new_array(string))
+end
+
+func nc_drive_options_full(source, target, lib_mode, raw_lib_dir, alias_from, alias_to, real_from, real_name):
     if nc_is_ast_dump(source):
         do nc_emit_ast_dump_program(source)
         return
@@ -227,16 +264,47 @@ func nc_drive_target(source, target):
     -- names a route this compiler does not have, and is refused by name rather
     -- than read as a comment and compiled as an ordinary program.
     if nc_marker_match(source, "-- emit: "):
-        do refuse(source, 443, 0, atoms1(slice(source, 9, end_of_line(source, 9, count(source)))))
+        do refuse(source, 443, 0, atoms1(name_escape_part(slice(source, 9, end_of_line(source, 9, count(source))))))
     end
     -- Diagnostic priority is lexical, then structural, then native AST/type
     -- checks; this does not promise the globally earliest source-position error.
     -- This is an interim two-pass front end, not checked AST construction.
-    let files = files_read(source)
+    let lib_folder = ""
+    if lib_mode == 2:
+        lib_folder = nc_canon_lib_folder(raw_lib_dir)
+    end
+    let path_aliases = new_map(string, string)
+    let pair_n = count(alias_from)
+    if count(alias_to) < pair_n:
+        pair_n = count(alias_to)
+    end
+    for ai in 0 until pair_n:
+        let af = file_canon(get(alias_from, ai))
+        let at = file_canon(get(alias_to, ai))
+        if count(af) > 0 and count(at) > 0 and af != at:
+            do set(path_aliases, af, at)
+        end
+    end
+    let real_libs = new_map(string, string)
+    let rpair_n = count(real_from)
+    if count(real_name) < rpair_n:
+        rpair_n = count(real_name)
+    end
+    for ri in 0 until rpair_n:
+        let rf = file_canon(get(real_from, ri))
+        let rn = file_leaf(file_canon(get(real_name, ri)))
+        if count(rf) > 0:
+            do set(real_libs, rf, rn)
+        end
+    end
     let nodes = pool_new()
-    let program = files_parse(files, nodes)
+    let files, program = files_read_and_parse_full(source, nodes, lib_mode, lib_folder, path_aliases, real_libs)
     let type_pool = nc_type_pool_new(source, files, program)
     type_pool.target = target
+    type_pool.lib_mode = lib_mode
+    type_pool.lib_folder = lib_folder
+    type_pool.path_aliases = path_aliases
+    type_pool.real_libs = real_libs
     do nc_check_tree(type_pool, nodes)
     do names_settle(type_pool, nodes)
     nodes = retag_do_calls(retag_record_calls(nodes, type_pool.records))
@@ -245,6 +313,12 @@ func nc_drive_target(source, target):
     let analyzed = nc_analyze_program(type_pool, prog, typed.1)
     let metas = analyzed.1
     let has_heap = analyzed.3
+    let raw_lines = new_array(array(int))
+    for fn in prog.0:
+        let copy_lines = new_array(int)
+        for ln in fn.6: do add(copy_lines, ln) end
+        do add(raw_lines, copy_lines)
+    end
     do run_lines(type_pool, prog.0)
     let heap = nc_heap_maps_new(type_pool)
     let own = 0
@@ -253,6 +327,7 @@ func nc_drive_target(source, target):
     else:
         heap.may = nc_heap_may(prog.0, metas)
     end
+    do nc_isr_check_safe_raw(prog.0, heap, type_pool, raw_lines)
     let func_lines = nc_func_lines(type_pool, nodes, program, typed.0, prog.0)
     do nc_write_program_lines(prog, metas, heap, own, type_pool, func_lines)
     do nc_publish_marker()

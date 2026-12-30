@@ -21,7 +21,7 @@ source composition; the compiler's own source has no part lines and no `use`.
 | `decimals.herb` | Numbers with a point: how one is read, what an operator on numbers works in, the `DECIMAL_` instructions, and the block of machine code that does their sums |
 | `routes.herb` | Top-level dispatch (`nc_drive`): the `ast-dump` route, the refusal of any other `-- emit:` route by name (ERR 443), and the hosted compile |
 | `explain.herb` | What the compiler says when it refuses a program: the table of words, the file, the line and its mark, blocks and their ends, near names |
-| `driver.herb` | `main`: parses optional `--target=uefi` from `/proc/self/cmdline`, reads stdin, and calls `nc_drive` |
+| `driver.herb` | `main`: parses optional `--target=uefi`, `--library=DIR`, and `--alias-from`/`--alias-to` pairs from `/proc/self/cmdline`, reads stdin, and calls `nc_drive` |
 
 The order is declared once by `stages` in `tools/forge.herb`. Concatenation
 adds no separators, banners or rewritten newlines. The initial split reproduces
@@ -123,8 +123,9 @@ To add a message:
    under a name of its own, `text.middle` for `center`, is a row of `say_library_rows`: 419 for a call, and 1484 for a
    name asked of a file of the library, `random.choice`. A new builtin
    or word goes into `say_builtins` too, written as it is called: near names and the refusals of a wrong call are read
-   from there. A function that comes to `lib/`, or to a table of `lib/README.md`, goes into `say_pages`, which no hint names
-   a step from (`./build/forge command` holds it, and says the row it wants). What a word takes, when more than one type will do, is a number of its own beside the types
+   from there. A public function that comes to `lib/`, or to a table of `lib/README.md`, goes into `say_pages`, which no hint names
+   a step from (`./build/forge command` holds it, skips `private func` helpers, verifies every listed API is public, and
+   says the row it wants). What a word takes, when more than one type will do, is a number of its own beside the types
    (`nc_core_wants`), with its name and, in `say_kinds`, its kinds. For a word of the core that is not all:
    `nc_core_takes` says how many values it takes, `nc_core_only_answers` whether it only gives an answer (left out there,
    it escapes both 472 and 477 without a sign), and `say_takes` which kinds of value show that a mistake is the caller's.
@@ -139,15 +140,26 @@ type aside.
 
 ## Files, names and constants
 
-`files_read` (`names.herb`) takes the source apart at its part lines, has each file made into tokens, and then each checked
-as a program is built (`err_parse_program`). `files_parse` puts the trees of all of them into one pool, and `names_settle`
-gives every name in it its meaning. After that no stage knows of files:
+`files_read_and_parse` (`names.herb` & `frontend_vm.herb`) takes the source apart at its part lines (recording any column-1
+`-- line: [PATH] N` pragmas in `File.line_map`), lexes every file (including `0x`/`0b`/`_` numeric literals), runs
+`lex_commas` and cross-file record pre-scanning, and parses each file in a **single checked AST-building pass** (preserving
+structural `ERR 2xx` priority ahead of `ERR 442` via `Check.class_mix_place`). String-literal AST nodes store the decoded
+raw byte string directly in `atoms[0]` (eliminating per-byte `text_atoms` blowup while `ser_dump` keeps `-- emit: ast-dump`
+byte-identical). Once parsing succeeds, token arrays are released and `say_tokens` lazily re-lexes only on error.
+`names_settle` then gives every name in the pool its meaning, using resizing power-of-2 hash tables (load factor 0.75) in
+`Names.heads`, `Pool.buckets`/`next_link`, and `HeapMaps.buckets`/`next_link` to support up to `nc_poly_max_instances = 65536`
+function instances and `file_limit = 16383` files. After that no stage knows of files:
 
-- A function or a record that a part makes is called `PART`, a byte 1 and `NAME`, which no source can spell; what the
-  program's own file makes keeps its name. A call has that name, and so have a type and a function or record named as a
-  value (`names_name`, `names_dot`), unless a local in reach has the name. Where an unqualified call stands inside the
-  reach of a local of the same name, the file's top-level name is carried behind the local's (`names_call`) so inference
-  can try the local first and still reach the file's function when the local holds a plain value.
+- Each `File` carries its raw `path`, normalized `canon` (without `.herb`), `leaf` (last segment without `.herb`), and
+  `uses: array((string, int))` mapping local aliases to target file indices so `use folder/part` and `use PATH as ALIAS`
+  work and same-leaf files in distinct directories coexist without `ERR 3483`. A function or record that a part makes is
+  mangled as `LEAF\x01NAME` when `leaf` is unique, or `\x02CANON\x01NAME` when `leaf` is shared; what the program's own file
+  makes keeps its name. A call has that name, and so have a type and a function or record named as a value (`names_name`,
+  `names_dot`), unless a local in reach has the name. Where an unqualified call stands inside the reach of a local of the
+  same name, the file's top-level name is carried behind the local's (`names_call`) so inference can try the local first and
+  still reach the file's function when the local holds a plain value.
+- Top-level `private` declarations (`private func`/`record`/`constant`) are recorded in `Names.priv`: visible inside their
+  declaring file, refused across files with `ERR 485`, and omitted from cross-file typo suggestions.
 - A call that names nothing in its file is a word of the language, `.find` for `find`. One that is still nothing gets the
   name it would have in its own file, and is refused if the program comes to it (419).
 - A constant is worked out here, and where it is used its value stands, as a node like that of one written out, with the
@@ -158,20 +170,23 @@ gives every name in it its meaning. After that no stage knows of files:
   the decimals of a constant are worked out, as text.
 - What a name must not be is refused here for every function, also one that nothing calls.
 
-**In the running program** a line is one number of 31 bits (`run_line`), which a fault's site loads and the core is given:
-2^21 times its file's number, and the line. The files are numbered in the order the compiled functions meet them, and their
-names are the program's first text, a line each (`names_carried`): a file of which nothing is compiled is not there.
+**In the running program** a line is a 35-bit packed integer (`run_line`: 14-bit file index up to `16,383` times `2^21`
+plus the 21-bit line up to `2,097,151`), loaded via 64-bit `put_number` in `nc_emit_fault_route` / `nc_emit_heap_trap_line`
+and stored as one full 64-bit word per safepoint in `nc_heap_table` (`heap_line`). `logical_line_of` maps physical lines
+through `File.line_map` (from `-- line: [PATH] N`) for both compile-time `say_block` banners (keeping physical excerpts)
+and runtime `run_line` / `names_carried`. The origin files are numbered in the order the compiled functions meet them, and
+their leaves are the program's first text, a line each (`names_carried`): a file of which nothing is compiled is not there.
 Two pieces of code take the number apart, `nc_emit_place_helper` in the fault block and `core_stop_in_file` in the core. A
-source that is one text has the plain line and neither of the two. Behind the program's texts, on an 8-byte word (and in
-front of `nc_heap_table` when the program takes heap), stands `nc_func_table`: for every emitted function, 16 bytes
-holding its code offset, its `func` line's 31-bit `run_line`, and its 64-bit source order `place_line` (numbering only the
-files kept by `names_carried`, and `0` for the core and the collector). At startup `nc_emit_stack_setup` sets aside 16 KiB
-at the top of the stack and installs the one-shot `SIGSEGV` handler `nc_emit_stack_handler` on it: a hardware fault within
-64 KiB below the stack pointer (up to the alternate stack) gathers up to 64 user frames (across up to 65,536 raw frames,
-including `[rsp]` when a prologue faults on `push rbp`, and unwinding through `nc_emit_heap_doorway`'s frame) through
-`nc_func_table` and reports a full stack at the earliest-in-source repeating user function (or the innermost user function
-when none repeats yet, via `nc_emit_place_helper` when made of files), while any other bad address or an external `SIGSEGV`
-(`si_code <= 0`) re-raises signal 11.
+single-file source with no external `-- line: PATH N` origin has the plain line and neither of the two. Behind the program's
+texts, on an 8-byte word (and in front of `nc_heap_table` when the program takes heap), stands `nc_func_table`: for every
+emitted function, 24 bytes holding its 64-bit code offset, its `func` line's 64-bit `run_line`, and its 64-bit source order
+`place_line` (numbering only the files kept by `names_carried`, and `0` for the core and the collector). At startup
+`nc_emit_stack_setup` sets aside 16 KiB at the top of the stack and installs the one-shot `SIGSEGV` handler
+`nc_emit_stack_handler` on it: a hardware fault within 64 KiB below the stack pointer (up to the alternate stack) gathers up
+to 64 user frames (across up to 65,536 raw frames, including `[rsp]` when a prologue faults on `push rbp`, and unwinding
+through `nc_emit_heap_doorway`'s frame) through `nc_func_table` and reports a full stack at the earliest-in-source repeating
+user function (or the innermost user function when none repeats yet, via `nc_emit_place_helper` when made of files), while
+any other bad address or an external `SIGSEGV` (`si_code <= 0`) re-raises signal 11.
 
 ## How types are found
 
@@ -462,10 +477,8 @@ the line of the call stands in the table for this function's frame alone. Heap
 entries are `(kind, elemWords, elemType)`, with kinds 1 array creation, 2 get, 3 add
 and 4 buffer creation;
 buffer creation is `(4,0,0)` and the default is zero. There is no later patching.
-Stream construction is linear in instruction count. The pre-existing tail-call
-check separately scans the function body for each candidate; this does not claim
-linear complexity for the full pass or compiler, or control-flow fixed-point
-verification.
+Stream construction is linear in instruction count; tail-call checking precomputes per-function `branch_targets: array(bool)`
+once per function in `nc_build_one_meta` so `nc_is_tail_call` checks branch targets in O(1).
 
 A source map is not proof that another maintainer can repair a stage, and a
 successful narrow repair does not establish understanding of the whole compiler

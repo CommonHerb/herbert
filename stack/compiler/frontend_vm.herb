@@ -71,6 +71,30 @@ func is_hex_digit(c):
     return is_digit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
 end
 
+func is_bin_digit(c):
+    return c == '0' or c == '1'
+end
+
+func strip_underscores(s):
+    let has_u = false
+    for c in s:
+        if c == '_':
+            has_u = true
+            break
+        end
+    end
+    if not has_u:
+        return s
+    end
+    let out = new_buffer()
+    for c in s:
+        if c != '_':
+            do append(out, c)
+        end
+    end
+    return freeze(out)
+end
+
 func hex_digit_value(c):
     if is_digit(c):
         return c - '0'
@@ -141,14 +165,13 @@ end
 -- ====================================================================
 
 func append_str_loop(buf, s, first, n):
-    for i in first until n:
-        do append(buf, get(s, i))
-    end
+    do extend(buf, slice(s, first, n))
     return buf
 end
 
 func append_str(buf, s):
-    return append_str_loop(buf, s, 0, count(s))
+    do extend(buf, s)
+    return buf
 end
 
 -- ====================================================================
@@ -235,16 +258,25 @@ end
 -- Walk s[1 .. length(s)-1) decoding \n \\ \" \t \r \0 \xNN into a buffer;
 -- returns the frozen byte string.
 func decode_string(s):
-    let buf = new_buffer()
-    let i = 1
     let end_i = count(s) - 1
+    let first_esc = 1
+    while first_esc < end_i and get(s, first_esc) != '\\':
+        first_esc = first_esc + 1
+    end
+    if first_esc == end_i:
+        return slice(s, 1, end_i)
+    end
+    let buf = new_buffer()
+    if first_esc > 1:
+        do extend(buf, slice(s, 1, first_esc))
+    end
+    let i = first_esc
     while i < end_i:
         let c = get(s, i)
         if c == '\\':
             let c2 = get(s, i + 1)
             if c2 == 'x':
                 do append(buf, hex_pair(s, i + 2))
-                -- past the two digits here, and past the \x below
                 i = i + 2
             elif c2 == 'n':
                 do append(buf, 10)
@@ -261,43 +293,15 @@ func decode_string(s):
             end
             i = i + 2
         else:
-            do append(buf, c)
+            let run_start = i
             i = i + 1
+            while i < end_i and get(s, i) != '\\':
+                i = i + 1
+            end
+            do extend(buf, slice(s, run_start, i))
         end
     end
     return freeze(buf)
-end
-
--- Append decimal forms of each byte of `bytes` (a string) as a fresh
--- entry in the `atoms` array.
-func collect_str_atoms(atoms, bytes, n):
-    for i in 0 until n:
-        do add(atoms, int_to_str(get(bytes, i)))
-    end
-    return atoms
-end
-
--- Large literals reuse the immutable decimal strings for all 256 byte values.
--- Keep the same AST atoms while avoiding one new decimal buffer per byte.
-func collect_str_atoms_cached(atoms, bytes, n, cache):
-    for i in 0 until n:
-        do add(atoms, get(cache, get(bytes, i)))
-    end
-    return atoms
-end
-
--- The atoms of a text: how many bytes it has, and each of them.
-func text_atoms(text):
-    let n = count(text)
-    let atoms = atoms1(int_to_str(n))
-    if n < 1024:
-        return collect_str_atoms(atoms, text, n)
-    end
-    let cache = new_array(string)
-    for i in 0 until 256:
-        do add(cache, int_to_str(i))
-    end
-    return collect_str_atoms_cached(atoms, text, n, cache)
 end
 
 -- ====================================================================
@@ -332,90 +336,97 @@ end
 -- TYPE EXPRESSIONS (inside new_array(...) and new_map(...), and of a record's fields)
 -- ====================================================================
 
-func parse_type(tokens, pos, pool):
-    let t = get(tokens, pos)
+func parse_checked_type(cx, pos, pool):
+    if pos >= count(cx.tokens):
+        return (0, err_refuse(cx, 211, pos))
+    end
+    let t = get(cx.tokens, pos)
     let ln = t.2
     if t.0 == 0:
-        if t.1 == "array":
-            -- array ( TYPE )
-            pos = pos + 2
-            let r = parse_type(tokens, pos, pool)
-            pos = r.1 + 1
-            return (add_node(pool, "type-array", atoms0(), kids1(r.0), ln), pos)
-        end
-        if t.1 == "map" and tok_is_punct_text(tokens, pos + 1, "("):
-            -- map ( KEY , VALUE )
-            let key = parse_type(tokens, pos + 2, pool)
-            let value = parse_type(tokens, key.1 + 1, pool)
-            return (add_node(pool, "type-map", atoms0(), kids2(key.0, value.0), ln), value.1 + 1)
-        end
-        if tok_is_punct_text(tokens, pos + 1, "."):
-            -- PART.NAME, a record of another file
-            let name = get(tokens, pos + 2)
+        if err_is_part_name(cx, pos):
+            let name = get(cx.tokens, pos + 2)
             return (add_node(pool, "type", atoms1(concat(t.1, ".", name.1)), kids0(), name.2), pos + 3)
         end
-        return (add_node(pool, "type", atoms1(t.1), kids0(), ln), pos + 1)
+        if t.1 == "int" or t.1 == "decimal" or t.1 == "bool" or t.1 == "string" or t.1 == "buffer":
+            return (add_node(pool, "type", atoms1(t.1), kids0(), ln), pos + 1)
+        end
+        -- A record that some file calls map has no bracket behind it in a type.
+        if t.1 == "map" and tok_is_punct_text(cx.tokens, pos + 1, "("):
+            if tok_is_punct_text(cx.tokens, pos + 2, ")"):
+                return (0, err_refuse(cx, 2227, pos + 2))
+            end
+            let key = parse_checked_type(cx, pos + 2, pool)
+            let after_comma = err_want(cx, 2227, key.1, ",")
+            let value = parse_checked_type(cx, after_comma, pool)
+            let after_rparen = err_want(cx, 1227, value.1, ")")
+            return (add_node(pool, "type-map", atoms0(), kids2(key.0, value.0), ln), after_rparen)
+        end
+        if has(cx.records, t.1) or has(cx.taken, t.1) or (cx.core and nc_marker_match(t.1, "core_")):
+            return (add_node(pool, "type", atoms1(t.1), kids0(), ln), pos + 1)
+        end
+        if t.1 == "array":
+            do err_want(cx, 1211, pos + 1, "(")
+            let r = parse_checked_type(cx, pos + 2, pool)
+            let after_rparen = err_want(cx, 1211, r.1, ")")
+            return (add_node(pool, "type-array", atoms0(), kids1(r.0), ln), after_rparen)
+        end
+        return (0, err_refuse(cx, 211, pos))
     end
-    -- LPAREN starts a tuple type
-    pos = pos + 1
-    let kids = new_array(int)
-    let r = parse_type(tokens, pos, pool)
-    do add(kids, r.0)
-    pos = parse_type_tail(tokens, r.1, pool, kids)
-    pos = pos + 1
-    return (add_node(pool, "type-tuple", atoms0(), kids, ln), pos)
-end
-
-func parse_type_tail(tokens, pos, pool, kids):
-    while tok_is_punct_text(tokens, pos, ","):
-        let r = parse_type(tokens, pos + 1, pool)
+    if tok_is_punct_text(cx.tokens, pos, "("):
+        let tuple_at = pos
+        let kids = new_array(int)
+        let r = parse_checked_type(cx, pos + 1, pool)
         do add(kids, r.0)
         pos = r.1
+        while tok_is_punct_text(cx.tokens, pos, ","):
+            let elem = parse_checked_type(cx, pos + 1, pool)
+            do add(kids, elem.0)
+            pos = elem.1
+        end
+        pos = err_want(cx, 1211, pos, ")")
+        if count(kids) < 2:
+            return (0, err_refuse(cx, 211, tuple_at))
+        end
+        return (add_node(pool, "type-tuple", atoms0(), kids, ln), pos)
     end
-    return pos
+    return (0, err_refuse(cx, 211, pos))
 end
 
 -- ====================================================================
 -- EXPRESSIONS
 -- ====================================================================
 
-func parse_expr(tokens, pos, pool):
-    return parse_bitwise(tokens, pos, pool)
+func parse_checked_expr(cx, pos, pool):
+    return parse_checked_bitwise(cx, pos, pool)
 end
 
--- Bitwise/shift level (settled precedence c). Sits above the classless ladder:
--- parse a classless expression; if a bitwise/shift operator follows, the left
--- operand must be a single parenthesised/atomic primary (not a bare classless
--- chain) and the whole chain must stay within one class. A mix plants an
--- `nc_class_mix` poison node that nc_verify_ast rejects with ERR 442. This makes
--- `a & b | c`, `a << 2 + 3`, `x & 1 == 0`, and `1 + 2 << 1` all reject while
--- their fully-parenthesised forms parse. The existing ladder is unchanged.
-
--- Plant the `nc_class_mix` poison node and STOP the parser cleanly. The node is
--- added to the pool (so the post-parse all-functions scan in nc_verify_ast finds
--- it and rejects with ERR 442, regardless of reachability), and the returned
--- position is end-of-input so the enclosing body/func/program parse terminates
--- immediately instead of misparsing the leftover tokens (which, in a function
--- followed by more `func`s, runs parse_atom off the token stream -> a `get: out
--- of range` crash). A class-mix is always a reject, so discarding any trailing
--- tokens is correct -- the program will be rejected whole.
-func plant_class_mix(tokens, pool, line):
-    return (add_node(pool, "nc_class_mix", atoms0(), kids0(), line), count(tokens))
+-- Record the first class-mix poison node at `line`, then keep consuming any
+-- remaining binary operands structurally so later ERR 2xx errors in the same
+-- expression, function, or file still take strict priority over ERR 442.
+func finish_class_mix(cx, pos, pool, lidx, line):
+    lidx = add_node(pool, "nc_class_mix", atoms0(), kids1(lidx), line)
+    while bin_op_class(cx.tokens, pos) != 0:
+        let op_tok = get(cx.tokens, pos)
+        let rhs = parse_checked_not(cx, pos + 1, pool)
+        lidx = make_binop(pool, "add", lidx, rhs.0, op_tok.2)
+        pos = rhs.1
+    end
+    return (lidx, pos, false)
 end
 
-func parse_bitwise(tokens, pos, pool):
-    -- Retain the first primary's endpoint while completing the same classless
-    -- ladder. Re-parsing it duplicates every nested left bitwise subtree.
-    let primary = parse_not(tokens, pos, pool)
-    let r = parse_mul_loop(tokens, primary.1, pool, primary.0)
-    r = parse_add_loop(tokens, r.1, pool, r.0)
-    r = parse_cmp_loop(tokens, r.1, pool, r.0)
-    r = parse_and_loop(tokens, r.1, pool, r.0)
+func parse_checked_bitwise(cx, pos, pool):
+    let tokens = cx.tokens
+    let primary = parse_checked_not(cx, pos, pool)
+    let r = parse_checked_mul_loop(cx, primary.1, pool, primary.0)
+    r = parse_checked_add_loop(cx, r.1, pool, r.0)
+    r = parse_checked_cmp_loop(cx, r.1, pool, r.0)
+    r = parse_checked_and_loop(cx, r.1, pool, r.0)
     while tok_is_ident_text(tokens, r.1, "or"):
         let op_tok = get(tokens, r.1)
-        let right = parse_and(tokens, r.1 + 1, pool)
+        let right = parse_checked_and(cx, r.1 + 1, pool)
         r = (make_binop(pool, "or", r.0, right.0, op_tok.2), right.1)
     end
+    let is_call = primary.2 and r.1 == primary.1
     let cls = 0
     if r.1 < count(tokens):
         cls = bit_class(get(tokens, r.1).1)
@@ -424,45 +435,37 @@ func parse_bitwise(tokens, pos, pool):
         end
     end
     if cls == 0:
-        return r
+        return (r.0, r.1, is_call)
     end
-    -- A bitwise/shift op follows. A different endpoint means the ladder consumed
-    -- an unparenthesised classless operator after the primary -> mix.
     if primary.1 != r.1:
-        return plant_class_mix(tokens, pool, get(tokens, r.1).2)
+        return finish_class_mix(cx, r.1, pool, r.0, get(tokens, r.1).2)
     end
     let lidx = r.0
     pos = r.1
     while true:
         let oc = bin_op_class(tokens, pos)
         if oc == 0:
-            -- End of the expression (`)`, `,`, `:`, `.`, `end`, EOF, ...).
-            return (lidx, pos)
-        end
-        if oc == 5:
-            -- A classless binary op after a committed bitwise chain: mix.
-            return plant_class_mix(tokens, pool, get(tokens, pos).2)
+            return (lidx, pos, false)
         end
         if oc != cls:
-            -- A different bitwise class without parentheses: mix.
-            return plant_class_mix(tokens, pool, get(tokens, pos).2)
+            return finish_class_mix(cx, pos, pool, lidx, get(tokens, pos).2)
         end
         let op_tok = get(tokens, pos)
-        let right = parse_not(tokens, pos + 1, pool)
+        let right = parse_checked_not(cx, pos + 1, pool)
         lidx = make_binop(pool, bit_tag(op_tok.1), lidx, right.0, op_tok.2)
         pos = right.1
     end
 end
 
-func parse_and(tokens, pos, pool):
-    let r = parse_cmp(tokens, pos, pool)
-    return parse_and_loop(tokens, r.1, pool, r.0)
+func parse_checked_and(cx, pos, pool):
+    let r = parse_checked_cmp(cx, pos, pool)
+    return parse_checked_and_loop(cx, r.1, pool, r.0)
 end
 
-func parse_and_loop(tokens, pos, pool, lidx):
-    while tok_is_ident_text(tokens, pos, "and"):
-        let op_tok = get(tokens, pos)
-        let r = parse_cmp(tokens, pos + 1, pool)
+func parse_checked_and_loop(cx, pos, pool, lidx):
+    while tok_is_ident_text(cx.tokens, pos, "and"):
+        let op_tok = get(cx.tokens, pos)
+        let r = parse_checked_cmp(cx, pos + 1, pool)
         pos = r.1
         lidx = make_binop(pool, "and", lidx, r.0, op_tok.2)
     end
@@ -491,14 +494,14 @@ func cmp_tag(text):
     return ""
 end
 
-func parse_cmp(tokens, pos, pool):
-    let r = parse_add(tokens, pos, pool)
-    return parse_cmp_loop(tokens, r.1, pool, r.0)
+func parse_checked_cmp(cx, pos, pool):
+    let r = parse_checked_add(cx, pos, pool)
+    return parse_checked_cmp_loop(cx, r.1, pool, r.0)
 end
 
-func parse_cmp_loop(tokens, pos, pool, lidx):
-    while pos < count(tokens):
-        let t = get(tokens, pos)
+func parse_checked_cmp_loop(cx, pos, pool, lidx):
+    while pos < count(cx.tokens):
+        let t = get(cx.tokens, pos)
         if t.0 != 5:
             return (lidx, pos)
         end
@@ -506,7 +509,7 @@ func parse_cmp_loop(tokens, pos, pool, lidx):
         if tag == "":
             return (lidx, pos)
         end
-        let r = parse_add(tokens, pos + 1, pool)
+        let r = parse_checked_add(cx, pos + 1, pool)
         lidx = make_binop(pool, tag, lidx, r.0, t.2)
         pos = r.1
     end
@@ -523,9 +526,6 @@ func add_tag(text):
     return ""
 end
 
--- Multiplicative operator -> AST tag. `*` `/` `%` bind tighter than `+ -`. They
--- are ordinary arithmetic (same operator class as add/sub), so no class-mix
--- poison applies to them; they just join the arithmetic ladder a tier tighter.
 func mul_tag(text):
     if text == "*":
         return "mul"
@@ -539,11 +539,6 @@ func mul_tag(text):
     return ""
 end
 
--- The bitwise/shift operators split into mutually-exclusive classes:
--- 1 = AND (&), 2 = OR (|), 3 = XOR (^), 4 = SHIFT (<< >>). 0 = not a
--- bitwise/shift op. Mirrors the C bootstrap's bit_class. Same-class chaining is
--- allowed and left-associative; mixing classes (or mixing with the classless
--- ladder) without parentheses is a parse-time reject (settled precedence c).
 func bit_class(text):
     if text == "&":
         return 1
@@ -563,7 +558,6 @@ func bit_class(text):
     return 0
 end
 
--- AST tag for a bitwise/shift operator token (only called when bit_class != 0).
 func bit_tag(text):
     if text == "&":
         return "band"
@@ -580,12 +574,6 @@ func bit_tag(text):
     return "shr"
 end
 
--- Class id of the binary operator token at `pos` (kind-5 op or `and`/`or`
--- ident), for the require-parens mix check. Returns:
---   0  not a binary operator (ends the expression: ) , : . end EOF etc.)
---   1..4  a bitwise/shift class (see bit_class)
---   5  a classless binary op (+ - cmp and or) -- mixing one of these with a
---      committed bitwise chain (without parens) is a reject.
 func bin_op_class(tokens, pos):
     if pos >= count(tokens):
         return 0
@@ -616,14 +604,14 @@ func bin_op_class(tokens, pos):
     return 0
 end
 
-func parse_add(tokens, pos, pool):
-    let r = parse_mul(tokens, pos, pool)
-    return parse_add_loop(tokens, r.1, pool, r.0)
+func parse_checked_add(cx, pos, pool):
+    let r = parse_checked_mul(cx, pos, pool)
+    return parse_checked_add_loop(cx, r.1, pool, r.0)
 end
 
-func parse_add_loop(tokens, pos, pool, lidx):
-    while pos < count(tokens):
-        let t = get(tokens, pos)
+func parse_checked_add_loop(cx, pos, pool, lidx):
+    while pos < count(cx.tokens):
+        let t = get(cx.tokens, pos)
         if t.0 != 5:
             return (lidx, pos)
         end
@@ -631,24 +619,21 @@ func parse_add_loop(tokens, pos, pool, lidx):
         if tag == "":
             return (lidx, pos)
         end
-        let r = parse_mul(tokens, pos + 1, pool)
+        let r = parse_checked_mul(cx, pos + 1, pool)
         lidx = make_binop(pool, tag, lidx, r.0, t.2)
         pos = r.1
     end
     return (lidx, pos)
 end
 
--- Multiplicative tier (`*` `/` `%`): one precedence level tighter than additive
--- `+ -`, looser than the prefix-unary level (parse_not). Left-associative.
--- Mirrors parse_add, calling parse_not for its operands.
-func parse_mul(tokens, pos, pool):
-    let r = parse_not(tokens, pos, pool)
-    return parse_mul_loop(tokens, r.1, pool, r.0)
+func parse_checked_mul(cx, pos, pool):
+    let r = parse_checked_not(cx, pos, pool)
+    return parse_checked_mul_loop(cx, r.1, pool, r.0)
 end
 
-func parse_mul_loop(tokens, pos, pool, lidx):
-    while pos < count(tokens):
-        let t = get(tokens, pos)
+func parse_checked_mul_loop(cx, pos, pool, lidx):
+    while pos < count(cx.tokens):
+        let t = get(cx.tokens, pos)
         if t.0 != 5:
             return (lidx, pos)
         end
@@ -656,16 +641,13 @@ func parse_mul_loop(tokens, pos, pool, lidx):
         if tag == "":
             return (lidx, pos)
         end
-        let r = parse_not(tokens, pos + 1, pool)
+        let r = parse_checked_not(cx, pos + 1, pool)
         lidx = make_binop(pool, tag, lidx, r.0, t.2)
         pos = r.1
     end
     return (lidx, pos)
 end
 
--- The kind of node that a sign in front of a value makes, or "" for no sign: `not`
--- takes a bool, `~` (one's complement) and `-` an int. All three stand at one level,
--- so -t.0 is -(t.0), and -a * b is (-a) * b.
 func prefix_tag(tokens, pos):
     if tok_is_ident_text(tokens, pos, "not"):
         return "not"
@@ -679,32 +661,44 @@ func prefix_tag(tokens, pos):
     return ""
 end
 
-func parse_not(tokens, pos, pool):
-    let tag = prefix_tag(tokens, pos)
-    if tag == "":
-        return parse_dot(tokens, pos, pool)
+func parse_checked_not(cx, pos, pool):
+    let tag = prefix_tag(cx.tokens, pos)
+    if tag != "":
+        let op_ln = get(cx.tokens, pos).2
+        let r = parse_checked_not(cx, pos + 1, pool)
+        return (add_node(pool, tag, atoms0(), kids1(r.0), op_ln), r.1, false)
     end
-    let r = parse_not(tokens, pos + 1, pool)
-    return (add_node(pool, tag, atoms0(), kids1(r.0), get(tokens, pos).2), r.1)
+    return parse_checked_dot(cx, pos, pool)
 end
 
-func parse_dot(tokens, pos, pool):
-    let r = parse_atom(tokens, pos, pool)
+func parse_checked_dot(cx, pos, pool):
+    let r = parse_checked_atom(cx, pos, pool)
     let lidx = r.0
     pos = r.1
-    while tok_is_punct_text(tokens, pos, "."):
-        let dot_tok = get(tokens, pos)
-        let idx_tok = get(tokens, pos + 1)
-        let new_idx = add_node(pool, "dot", atoms1(dot_part(idx_tok.1)), kids1(lidx), dot_tok.2)
+    while tok_is_punct_text(cx.tokens, pos, "."):
+        let dot_tok = get(cx.tokens, pos)
+        let fpos = pos + 1
+        if fpos >= count(cx.tokens) or (get(cx.tokens, fpos).0 != 1 and not (err_has_records(cx) and err_is_valid_name_token(cx.tokens, fpos))):
+            if fpos == r.1 + 1 and get(cx.tokens, r.1 - 1).0 == 1:
+                return (0, err_refuse(cx, 2206, fpos), false)
+            end
+            return (0, err_refuse(cx, 206, fpos), false)
+        end
+        let idx_tok = get(cx.tokens, fpos)
+        lidx = add_node(pool, "dot", atoms1(dot_part(idx_tok.1)), kids1(lidx), dot_tok.2)
         pos = pos + 2
-        lidx = new_idx
     end
-    return (lidx, pos)
+    if tok_is_punct_text(cx.tokens, pos, "[") and say_goes_on(cx.tokens, pos):
+        if pos > r.1:
+            return (0, err_refuse(cx, 1229, pos), false)
+        end
+        return (0, err_refuse(cx, 229, pos), false)
+    end
+    return (lidx, pos, r.2 and pos == r.1)
 end
 
 -- What stands behind a dot, as the tree has it: a field's name, or a place in a tuple
--- without the zeros in front. So t.00 is t.0 to whoever holds two of them against each
--- other (nc_same_path), as it is to whoever reads the number.
+-- without the zeros in front.
 func dot_part(text):
     let from = 0
     while from + 1 < count(text) and get(text, from) == '0':
@@ -713,149 +707,167 @@ func dot_part(text):
     return slice(text, from, count(text))
 end
 
-func parse_atom(tokens, pos, pool):
-    let t = get(tokens, pos)
+func parse_checked_atom(cx, pos, pool):
+    if pos >= count(cx.tokens):
+        return (0, err_refuse(cx, 204, pos), false)
+    end
+    let t = get(cx.tokens, pos)
     let k = t.0
     let s = t.1
     let ln = t.2
     if k == 1:
-        return (add_node(pool, "int", atoms1(s), kids0(), ln), pos + 1)
+        return (add_node(pool, "int", atoms1(canonical_int_atom(s)), kids0(), ln), pos + 1, false)
     end
     if k == 6:
-        return (add_node(pool, "decimal", atoms1(s), kids0(), ln), pos + 1)
+        return (add_node(pool, "decimal", atoms1(strip_underscores(s)), kids0(), ln), pos + 1, false)
     end
     if k == 3:
-        return (add_node(pool, "char", atoms1(int_to_str(decode_char(s))), kids0(), ln), pos + 1)
+        return (add_node(pool, "char", atoms1(int_to_str(decode_char(s))), kids0(), ln), pos + 1, false)
     end
     if k == 2:
-        return (add_node(pool, "str", text_atoms(decode_string(s)), kids0(), ln), pos + 1)
+        return (add_node(pool, "str", atoms1(decode_string(s)), kids0(), ln), pos + 1, false)
     end
     if k == 0:
         if s == "true":
-            return (add_node(pool, "bool", atoms1("true"), kids0(), ln), pos + 1)
+            return (add_node(pool, "bool", atoms1("true"), kids0(), ln), pos + 1, false)
         end
         if s == "false":
-            return (add_node(pool, "bool", atoms1("false"), kids0(), ln), pos + 1)
+            return (add_node(pool, "bool", atoms1("false"), kids0(), ln), pos + 1, false)
         end
-        if tok_is_punct_text(tokens, pos + 1, "("):
-            return parse_call(tokens, pos, pool)
+        if err_is_reserved_word(s):
+            return (0, err_refuse(cx, 204, pos), false)
         end
-        if tok_is_punct_text(tokens, pos + 1, ".") and tok_is_punct_text(tokens, pos + 3, "("):
-            return parse_part_call(tokens, pos, pool)
+        if tok_is_punct_text(cx.tokens, pos + 1, "("):
+            return parse_checked_call(cx, pos, pool)
         end
-        return (add_node(pool, "name", atoms1(s), kids0(), ln), pos + 1)
+        if tok_is_punct_text(cx.tokens, pos + 3, "(") and err_is_part_name(cx, pos):
+            return parse_checked_part_call(cx, pos, pool)
+        end
+        return (add_node(pool, "name", atoms1(s), kids0(), ln), pos + 1, false)
     end
     if s == "[":
-        return parse_brackets(tokens, pos + 1, pool, ln)
+        return parse_checked_brackets(cx, pos + 1, pool, ln)
     end
-    -- LPAREN: grouping or tuple
-    return parse_group_or_tuple(tokens, pos + 1, pool, ln)
+    if s == "(":
+        return parse_checked_group_or_tuple(cx, pos + 1, pool, ln)
+    end
+    return (0, err_refuse(cx, 204, pos), false)
 end
 
 -- [e, e, ...] is ("array", [], [e, e, ...]), and [k: v, ...] a call of .written with the
 -- array [(k, v), ...] (core.herb).
-func parse_brackets(tokens, pos, pool, line):
-    let items = new_array(int)
-    pos = parse_args_loop(tokens, pos, pool, items)
-    if not tok_is_punct_text(tokens, pos, ":"):
-        return (add_node(pool, "array", atoms0(), items, line), pos + 1)
+func parse_checked_brackets(cx, pos, pool, line):
+    if tok_is_punct_text(cx.tokens, pos, "]"):
+        return (0, err_refuse(cx, 224, pos), false)
     end
-    let key = (get(items, 0), pos)
-    let pairs = new_array(int)
-    while tok_is_punct_text(tokens, key.1, ":"):
-        let value = parse_expr(tokens, key.1 + 1, pool)
-        do add(pairs, add_node(pool, "tuple", atoms0(), kids2(key.0, value.0), get(tokens, key.1).2))
-        key = value
-        if tok_is_punct_text(tokens, value.1, ","):
-            key = (0, value.1 + 1)
-            if not tok_is_punct_text(tokens, key.1, "]"):
-                key = parse_expr(tokens, key.1, pool)
+    if tok_is_punct_text(cx.tokens, pos, ":"):
+        return (0, err_refuse(cx, 1224, pos), false)
+    end
+    let first = parse_checked_expr(cx, pos, pool)
+    if not tok_is_punct_text(cx.tokens, first.1, ":"):
+        let items = kids1(first.0)
+        let p = first.1
+        while tok_is_punct_text(cx.tokens, p, ","):
+            if tok_is_punct_text(cx.tokens, p + 1, "]"):
+                p = p + 1
+                break
             end
+            let elem = parse_checked_expr(cx, p + 1, pool)
+            if tok_is_punct_text(cx.tokens, elem.1, ":"):
+                return (0, err_refuse(cx, 1226, elem.1), false)
+            end
+            do add(items, elem.0)
+            p = elem.1
         end
+        p = err_want(cx, 225, p, "]")
+        return (add_node(pool, "array", atoms0(), items, line), p, false)
     end
+    let pairs = new_array(int)
+    let colon_place = get(cx.tokens, first.1).2
+    let val = parse_checked_expr(cx, first.1 + 1, pool)
+    do add(pairs, add_node(pool, "tuple", atoms0(), kids2(first.0, val.0), colon_place))
+    let p = val.1
+    while tok_is_punct_text(cx.tokens, p, ","):
+        if tok_is_punct_text(cx.tokens, p + 1, "]"):
+            p = p + 1
+            break
+        end
+        let key = parse_checked_expr(cx, p + 1, pool)
+        let cpos = err_want(cx, 226, key.1, ":")
+        let cplace = get(cx.tokens, cpos - 1).2
+        let v = parse_checked_expr(cx, cpos, pool)
+        do add(pairs, add_node(pool, "tuple", atoms0(), kids2(key.0, v.0), cplace))
+        p = v.1
+    end
+    p = err_want(cx, 225, p, "]")
     let all = add_node(pool, "array", atoms0(), pairs, line)
-    return (add_node(pool, "call", atoms1(".written"), kids1(all), line), key.1 + 1)
+    return (add_node(pool, "call", atoms1(".written"), kids1(all), line), p, false)
 end
 
-func parse_call(tokens, pos, pool):
-    let name_tok = get(tokens, pos)
+func parse_checked_call(cx, at, pool):
+    let name_tok = get(cx.tokens, at)
     let name = name_tok.1
     let ln = name_tok.2
-    pos = pos + 2
+    let pos = at + 2
     if name == "new_array":
-        let r = parse_type(tokens, pos, pool)
-        pos = r.1 + 1
-        return (add_node(pool, "call", atoms1(name), kids1(r.0), ln), pos)
+        if tok_is_punct_text(cx.tokens, pos, ")"):
+            return (0, err_refuse(cx, 208, at), true)
+        end
+        let r = parse_checked_type(cx, pos, pool)
+        pos = err_want(cx, 208, r.1, ")")
+        return (add_node(pool, "call", atoms1(name), kids1(r.0), ln), pos, true)
     end
     if name == "new_map":
-        return parse_new_map(tokens, pos, pool, ln)
+        if tok_is_punct_text(cx.tokens, pos, ")"):
+            return (0, err_refuse(cx, 1208, at), true)
+        end
+        let key = parse_checked_type(cx, pos, pool)
+        let keys_node = add_node(pool, "call", atoms1("new_array"), kids1(key.0), ln)
+        let after_comma = err_want(cx, 227, key.1, ",")
+        let value = parse_checked_type(cx, after_comma, pool)
+        let values_node = add_node(pool, "call", atoms1("new_array"), kids1(value.0), ln)
+        pos = err_want(cx, 1227, value.1, ")")
+        return (add_node(pool, "call", atoms1("new_map"), kids2(keys_node, values_node), ln), pos, true)
     end
     let kids = new_array(int)
-    if tok_is_punct_text(tokens, pos, ")"):
-        return (add_node(pool, "call", atoms1(name), kids, ln), pos + 1)
+    if not tok_is_punct_text(cx.tokens, pos, ")"):
+        let first = parse_checked_expr(cx, pos, pool)
+        do add(kids, first.0)
+        pos = first.1
+        while tok_is_punct_text(cx.tokens, pos, ","):
+            let arg = parse_checked_expr(cx, pos + 1, pool)
+            do add(kids, arg.0)
+            pos = arg.1
+        end
     end
-    pos = parse_args_loop(tokens, pos, pool, kids)
-    pos = pos + 1
-    return (add_node(pool, "call", atoms1(name), kids, ln), pos)
+    pos = err_want(cx, 207, pos, ")")
+    return (add_node(pool, "call", atoms1(name), kids, ln), pos, true)
 end
 
 -- PART.NAME(...), the one thing with a bracket behind a dot: a call of a function or a
 -- record of another file, named as it is written here (names_call).
-func parse_part_call(tokens, pos, pool):
-    let r = parse_call(tokens, pos + 2, pool)
+func parse_checked_part_call(cx, pos, pool):
+    let r = parse_checked_call(cx, pos + 2, pool)
     let atoms = get(pool, r.0).1
-    do set(atoms, 0, concat(get(tokens, pos).1, ".", get(atoms, 0)))
+    do set(atoms, 0, concat(get(cx.tokens, pos).1, ".", get(atoms, 0)))
     return r
 end
 
--- new_map(KEY, VALUE) is a call of new_map with two arrays, new_array(KEY) and
--- new_array(VALUE).
-func parse_new_map(tokens, pos, pool, line):
-    let key = parse_type(tokens, pos, pool)
-    let keys = add_node(pool, "call", atoms1("new_array"), kids1(key.0), line)
-    let value = parse_type(tokens, key.1 + 1, pool)
-    let values = add_node(pool, "call", atoms1("new_array"), kids1(value.0), line)
-    return (add_node(pool, "call", atoms1("new_map"), kids2(keys, values), line), value.1 + 1)
-end
-
-func parse_args_loop(tokens, pos, pool, kids):
-    while true:
-        let r = parse_expr(tokens, pos, pool)
-        do add(kids, r.0)
-        if not tok_is_punct_text(tokens, r.1, ","):
-            return r.1
+func parse_checked_group_or_tuple(cx, pos, pool, line):
+    let r = parse_checked_expr(cx, pos, pool)
+    if tok_is_punct_text(cx.tokens, r.1, ","):
+        let kids = kids1(r.0)
+        pos = r.1
+        while tok_is_punct_text(cx.tokens, pos, ","):
+            let elem = parse_checked_expr(cx, pos + 1, pool)
+            do add(kids, elem.0)
+            pos = elem.1
         end
-        pos = r.1 + 1
-        if tok_is_punct_text(tokens, pos, "]"):
-            return pos
-        end
+        pos = err_want(cx, 207, pos, ")")
+        return (add_node(pool, "tuple", atoms0(), kids, line), pos, false)
     end
-end
-
-func parse_group_or_tuple(tokens, pos, pool, line):
-    let r = parse_expr(tokens, pos, pool)
-    let first_idx = r.0
-    pos = r.1
-    if tok_is_punct_text(tokens, pos, ","):
-        let kids = new_array(int)
-        do add(kids, first_idx)
-        pos = parse_tuple_tail(tokens, pos + 1, pool, kids)
-        pos = pos + 1
-        return (add_node(pool, "tuple", atoms0(), kids, line), pos)
-    end
-    pos = pos + 1
-    return (first_idx, pos)
-end
-
-func parse_tuple_tail(tokens, pos, pool, kids):
-    while true:
-        let r = parse_expr(tokens, pos, pool)
-        do add(kids, r.0)
-        if not tok_is_punct_text(tokens, r.1, ","):
-            return r.1
-        end
-        pos = r.1 + 1
-    end
+    pos = err_want(cx, 207, r.1, ")")
+    return (r.0, pos, r.2)
 end
 
 -- ====================================================================
@@ -882,73 +894,94 @@ func is_body_terminator(tokens, pos):
     return false
 end
 
-func parse_body(tokens, pos, pool):
+func parse_checked_body(cx, pos, pool, empty, at):
+    pos = err_want(cx, 215, pos, ":")
+    if is_body_terminator(cx.tokens, pos):
+        return (0, err_refuse(cx, empty, at))
+    end
     let stmt_kids = new_array(int)
-    while not (is_body_terminator(tokens, pos)):
-        let r = parse_stmt(tokens, pos, pool)
+    while not is_body_terminator(cx.tokens, pos):
+        let r = parse_checked_stmt(cx, pos, pool)
         do add(stmt_kids, r.0)
         pos = r.1
     end
     let line = 0
-    if pos < count(tokens):
-        let t = get(tokens, pos)
-        line = t.2
+    if pos < count(cx.tokens):
+        line = get(cx.tokens, pos).2
     end
     return (add_node(pool, "body", atoms0(), stmt_kids, line), pos)
 end
 
-func parse_stmt(tokens, pos, pool):
-    let t = get(tokens, pos)
-    -- t is IDENTIFIER per grammar
+func parse_checked_stmt(cx, pos, pool):
+    let t = get(cx.tokens, pos)
+    if t.0 != 0:
+        return (0, err_refuse(cx, 205, pos))
+    end
     let text = t.1
     let ln = t.2
     if text == "let":
-        return parse_let(tokens, pos + 1, pool, ln)
+        return parse_checked_let(cx, pos + 1, pool, ln)
     end
     if text == "return":
-        return parse_return(tokens, pos + 1, pool, ln)
+        return parse_checked_return(cx, pos + 1, pool, ln)
     end
     if text == "do":
-        return parse_do(tokens, pos + 1, pool, ln)
+        return parse_checked_do(cx, pos, pool, ln)
     end
     if text == "if":
-        return parse_if(tokens, pos + 1, pool, ln)
+        return parse_checked_if(cx, pos, pool, ln)
     end
     if text == "while":
-        return parse_while(tokens, pos + 1, pool, ln)
+        return parse_checked_while(cx, pos, pool, ln)
     end
     if text == "for":
-        return parse_for(tokens, pos + 1, pool, ln)
+        return parse_checked_for(cx, pos, pool, ln)
     end
     if text == "break" or text == "continue":
+        if cx.loops == 0:
+            return (0, err_refuse(cx, 218, pos))
+        end
         return (add_node(pool, text, atoms0(), kids0(), ln), pos + 1)
     end
-    return parse_assign(tokens, pos, pool, ln)
+    if err_is_reserved_word(text):
+        return (0, err_refuse(cx, 205, pos))
+    end
+    return parse_checked_assign(cx, pos, pool, ln)
 end
 
--- let NAME = EXPR is ("let", [NAME], [expr]); let NAME, NAME = EXPR, which takes
--- a tuple apart, is the same with every name.
-func parse_let(tokens, pos, pool, line):
-    let names = atoms1(get(tokens, pos).1)
-    while tok_is_punct_text(tokens, pos + 1, ","):
+func parse_checked_let(cx, pos, pool, line):
+    let names = new_array(string)
+    while err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ","):
+        do add(names, get(cx.tokens, pos).1)
         pos = pos + 2
-        do add(names, get(tokens, pos).1)
     end
-    let r = parse_expr(tokens, pos + 2, pool)
+    if not err_is_valid_name_token(cx.tokens, pos):
+        return (0, err_refuse(cx, 212, pos))
+    end
+    do add(names, get(cx.tokens, pos).1)
+    if not tok_is_op_text(cx.tokens, pos + 1, "="):
+        return (0, err_refuse(cx, 1212, pos + 1))
+    end
+    let r = parse_checked_expr(cx, pos + 2, pool)
     return (add_node(pool, "let", names, kids1(r.0), line), r.1)
 end
 
--- A bare return, known by the end, elif or else after it, gives back ("nothing").
-func parse_return(tokens, pos, pool, line):
-    if is_body_terminator(tokens, pos):
+func parse_checked_return(cx, pos, pool, line):
+    if is_body_terminator(cx.tokens, pos):
         return (add_node(pool, "return", atoms0(), kids1(add_node(pool, "nothing", atoms0(), kids0(), line)), line), pos)
     end
-    let r = parse_expr(tokens, pos, pool)
+    let r = parse_checked_expr(cx, pos, pool)
     return (add_node(pool, "return", atoms0(), kids1(r.0), line), r.1)
 end
 
-func parse_do(tokens, pos, pool, line):
-    let r = parse_expr(tokens, pos, pool)
+func parse_checked_do(cx, at, pool, line):
+    let r = parse_checked_expr(cx, at + 1, pool)
+    if not r.2:
+        if tok_is_punct_text(cx.tokens, r.1, "("):
+            return (0, err_refuse(cx, 205, r.1))
+        end
+        return (0, err_refuse(cx, 205, at))
+    end
     return (add_node(pool, "do", atoms0(), kids1(r.0), line), r.1)
 end
 
@@ -963,71 +996,125 @@ end
 
 -- NAME.PART.FIELD = EXPR is ("field-assign", [NAME, FIELD], [expr, record]), the
 -- record being what stands before the last dot, as an expression, and its place that dot.
-func parse_assign(tokens, pos, pool, line):
-    let atoms = atoms1(get(tokens, pos).1)
-    let last = field_path_end(tokens, pos)
+func parse_checked_assign(cx, pos, pool, line):
+    let last = pos
+    if err_has_records(cx):
+        last = field_path_end(cx.tokens, pos)
+    end
+    if not (err_is_valid_name_token(cx.tokens, last) and tok_is_op_text(cx.tokens, last + 1, "=")):
+        if tok_is_punct_text(cx.tokens, last + 1, "[") and say_goes_on(cx.tokens, last + 1):
+            if last > pos:
+                return (0, err_refuse(cx, 1229, last + 1))
+            end
+            return (0, err_refuse(cx, 229, last + 1))
+        end
+        if last > pos and not say_goes_on(cx.tokens, pos) and (last > pos + 2 or tok_is_op_text(cx.tokens, last + 1, "==") or tok_is_punct_text(cx.tokens, last + 1, ":")):
+            return (0, err_refuse(cx, 6212, last + 1))
+        end
+        return (0, err_refuse(cx, 212, pos))
+    end
+    let atoms = atoms1(get(cx.tokens, pos).1)
     if last == pos:
-        let r = parse_expr(tokens, pos + 2, pool)
+        let r = parse_checked_expr(cx, pos + 2, pool)
         return (add_node(pool, "assign", atoms, kids1(r.0), line), r.1)
     end
     let record = add_node(pool, "name", atoms, kids0(), line)
     while pos + 2 < last:
-        record = add_node(pool, "dot", atoms1(dot_part(get(tokens, pos + 2).1)), kids1(record), get(tokens, pos + 1).2)
+        record = add_node(pool, "dot", atoms1(dot_part(get(cx.tokens, pos + 2).1)), kids1(record), get(cx.tokens, pos + 1).2)
         pos = pos + 2
     end
-    let value = parse_expr(tokens, last + 2, pool)
+    let value = parse_checked_expr(cx, last + 2, pool)
     let names = atoms1(get(atoms, 0))
-    do add(names, get(tokens, last).1)
-    return (add_node(pool, "field-assign", names, kids2(value.0, record), get(tokens, last - 1).2), value.1)
+    do add(names, get(cx.tokens, last).1)
+    return (add_node(pool, "field-assign", names, kids2(value.0, record), get(cx.tokens, last - 1).2), value.1)
 end
 
-func parse_if(tokens, pos, pool, line):
+func parse_checked_if(cx, at, pool, line):
     let if_kids = new_array(int)
-    pos = parse_clause_into(tokens, pos, pool, if_kids)
-    pos = parse_elifs(tokens, pos, pool, if_kids)
-    if tok_is_ident_text(tokens, pos, "else"):
-        let r = parse_else_clause(tokens, pos + 1, pool)
-        do add(if_kids, r.0)
-        pos = r.1
+    let cr = parse_checked_expr(cx, at + 1, pool)
+    let br = parse_checked_body(cx, cr.1, pool, 210, at)
+    do add(if_kids, add_node(pool, "clause", atoms0(), kids2(cr.0, br.0), line))
+    let pos = br.1
+    while tok_is_ident_text(cx.tokens, pos, "elif"):
+        let elif_at = pos
+        let ecr = parse_checked_expr(cx, elif_at + 1, pool)
+        let ebr = parse_checked_body(cx, ecr.1, pool, 210, elif_at)
+        do add(if_kids, add_node(pool, "clause", atoms0(), kids2(ecr.0, ebr.0), get(cx.tokens, elif_at).2))
+        pos = ebr.1
     end
-    -- consume "end"
-    pos = pos + 1
+    if tok_is_ident_text(cx.tokens, pos, "else"):
+        let else_at = pos
+        let elbr = parse_checked_body(cx, else_at + 1, pool, 210, else_at)
+        do add(if_kids, add_node(pool, "else", atoms0(), kids1(elbr.0), get(cx.tokens, else_at).2))
+        pos = elbr.1
+        if tok_is_ident_text(cx.tokens, pos, "elif") or tok_is_ident_text(cx.tokens, pos, "else"):
+            return (0, err_refuse(cx, 2203, pos))
+        end
+    end
+    pos = err_want_end(cx, pos)
     return (add_node(pool, "if", atoms0(), if_kids, line), pos)
 end
 
--- while EXPR ':' body 'end': kids are the condition and the body. The
--- structural pass has already required the colon, a statement and the end.
-func parse_while(tokens, pos, pool, line):
-    let cr = parse_expr(tokens, pos, pool)
-    let br = parse_body(tokens, cr.1 + 1, pool)
-    -- consume "end"
-    return (add_node(pool, "while", atoms0(), kids2(cr.0, br.0), line), br.1 + 1)
+func parse_checked_while(cx, at, pool, line):
+    let cr = parse_checked_expr(cx, at + 1, pool)
+    cx.loops = cx.loops + 1
+    let br = parse_checked_body(cx, cr.1, pool, 214, at)
+    cx.loops = cx.loops - 1
+    let pos = err_want_end(cx, br.1)
+    return (add_node(pool, "while", atoms0(), kids2(cr.0, br.0), line), pos)
 end
 
--- for NAME in ITEMS ':' body 'end' is ("for", [NAME], [items, body]);
--- for PLACE, NAME in ITEMS ':' body 'end' is the same with [PLACE, NAME]; and
--- for NAME in START until STOP ':' body 'end' is ("for-range", [NAME], [start,
--- stop, body]). `in` and `until` are words here only, and ordinary names
--- everywhere else: an expression never goes on with a name, so an `until` after
--- one belongs to the header.
-func parse_for(tokens, pos, pool, line):
-    let names = atoms1(get(tokens, pos).1)
-    if tok_is_punct_text(tokens, pos + 1, ","):
+func parse_checked_for(cx, at, pool, line):
+    let pos = at + 1
+    let has_place = err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ",")
+    let names = new_array(string)
+    if has_place:
+        do add(names, get(cx.tokens, pos).1)
         pos = pos + 2
-        do add(names, get(tokens, pos).1)
     end
-    let r = parse_expr(tokens, pos + 2, pool)
+    if has_place and err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ",") and err_is_valid_name_token(cx.tokens, pos + 2):
+        return (0, err_refuse(cx, 2216, pos + 2))
+    end
+    if not (err_is_valid_name_token(cx.tokens, pos) and tok_is_ident_text(cx.tokens, pos + 1, "in")):
+        if err_for_reserved_name(cx.tokens, pos) or tok_is_punct_text(cx.tokens, pos, "("):
+            return (0, err_refuse(cx, 1216, pos))
+        end
+        return (0, err_refuse(cx, 216, at))
+    end
+    do add(names, get(cx.tokens, pos).1)
+    let start = pos + 2
+    let r = parse_checked_expr(cx, start, pool)
     let kids = kids1(r.0)
     let tag = "for"
-    if tok_is_ident_text(tokens, r.1, "until"):
-        tag = "for-range"
-        r = parse_expr(tokens, r.1 + 1, pool)
-        do add(kids, r.0)
+    pos = r.1
+    if err_for_to(cx.tokens, pos) and not has_place:
+        return (0, err_refuse(cx, 217, pos))
     end
-    let br = parse_body(tokens, r.1 + 1, pool)
+    if tok_is_ident_text(cx.tokens, pos, "until") and not has_place:
+        tag = "for-range"
+        let until_at = pos
+        let sr = parse_checked_expr(cx, until_at + 1, pool)
+        do add(kids, sr.0)
+        pos = sr.1
+        if say_goes_on(cx.tokens, pos) and (tok_is_ident_text(cx.tokens, pos, "by") or tok_is_ident_text(cx.tokens, pos, "step")):
+            return (0, err_refuse(cx, 3216, pos))
+        end
+        do err_for_counts_down(cx, start, until_at, pos)
+    elif not has_place and say_goes_on(cx.tokens, pos) and tok_is_ident_text(cx.tokens, pos, "untill"):
+        return (0, err_refuse(cx, 4216, pos))
+    end
+    if tok_is_punct_text(cx.tokens, pos, "("):
+        return (0, err_refuse(cx, 205, pos))
+    end
+    if not tok_is_punct_text(cx.tokens, pos, ":") and say_goes_on(cx.tokens, pos):
+        return (0, err_refuse(cx, 216, at))
+    end
+    cx.loops = cx.loops + 1
+    let br = parse_checked_body(cx, pos, pool, 214, at)
+    cx.loops = cx.loops - 1
     do add(kids, br.0)
-    -- consume "end"
-    return (add_node(pool, tag, names, kids, line), br.1 + 1)
+    pos = err_want_end(cx, br.1)
+    return (add_node(pool, tag, names, kids, line), pos)
 end
 
 -- The three loop statements. A loop's body is its last kid; the kids before it
@@ -1036,96 +1123,236 @@ func is_loop_tag(tag):
     return tag == "while" or tag == "for" or tag == "for-range"
 end
 
-func parse_elifs(tokens, pos, pool, if_kids):
-    while tok_is_ident_text(tokens, pos, "elif"):
-        pos = parse_clause_into(tokens, pos + 1, pool, if_kids)
-    end
-    return pos
-end
-
--- pos is just after 'if' or 'elif', whose place the arm takes.
-func parse_clause_into(tokens, pos, pool, if_kids):
-    let cr = parse_expr(tokens, pos, pool)
-    let br = parse_body(tokens, cr.1 + 1, pool)
-    let cidx = add_node(pool, "clause", atoms0(), kids2(cr.0, br.0), get(tokens, pos - 1).2)
-    do add(if_kids, cidx)
-    return br.1
-end
-
-func parse_else_clause(tokens, pos, pool):
-    -- pos is just after 'else'; consume ':'
-    let line = get(tokens, pos - 1).2
-    pos = pos + 1
-    let br = parse_body(tokens, pos, pool)
-    return (add_node(pool, "else", atoms0(), kids1(br.0), line), br.1)
-end
-
 -- ====================================================================
 -- FUNCTIONS / PROGRAM
 -- ====================================================================
 
--- The program node's kids are its functions; its atoms are the pool indices of
--- its record declarations, in decimal (none in a program without records). A constant,
--- ("constant", [NAME], [expr]), and a use line stand in the pool alone.
-func parse_funcs(tokens, pos, pool, kids, recs):
+func parse_checked_file(cx, pool, kids, recs):
+    let tokens = cx.tokens
+    let pos = 0
+    while tok_is_ident_text(tokens, pos, "use"):
+        pos = parse_checked_use(cx, pos, pool)
+    end
     while pos < count(tokens):
-        if err_is_record_head(tokens, pos):
-            let rr = parse_recorddef(tokens, pos, pool)
+        if tok_is_ident_text(tokens, pos, "private"):
+            let next = pos + 1
+            if tok_is_ident_text(tokens, next, "use"):
+                do err_refuse(cx, 4222, pos)
+            elif err_is_ref_record_head(tokens, next):
+                do err_refuse(cx, 213, next)
+            elif err_is_record_head(tokens, next):
+                let rr = parse_checked_record(cx, next, pool)
+                do set(cx.priv_nodes, rr.0, true)
+                do add(recs, int_to_str(rr.0))
+                pos = rr.1
+            elif tok_is_ident_text(tokens, next, "func"):
+                let r = parse_checked_func(cx, next, pool)
+                do set(cx.priv_nodes, r.0, true)
+                do add(kids, r.0)
+                pos = r.1
+            elif tok_is_ident_text(tokens, next, "constant"):
+                pos = parse_checked_constant(cx, next, pool)
+                do set(cx.priv_nodes, count(pool) - 1, true)
+            elif tok_is_ident_text(tokens, next, "record"):
+                do err_refuse(cx, 201, next)
+            else:
+                do err_refuse(cx, 201, pos)
+            end
+        elif err_is_ref_record_head(tokens, pos):
+            do err_refuse(cx, 213, pos)
+        elif err_is_record_head(tokens, pos):
+            let rr = parse_checked_record(cx, pos, pool)
             do add(recs, int_to_str(rr.0))
             pos = rr.1
-        elif tok_is_ident_text(tokens, pos, "constant"):
-            let value = parse_expr(tokens, pos + 3, pool)
-            do add_node(pool, "constant", atoms1(get(tokens, pos + 1).1), kids1(value.0), get(tokens, pos).2)
-            pos = value.1
-        elif tok_is_ident_text(tokens, pos, "use"):
-            pos = parse_use(tokens, pos, pool)
-        else:
-            let r = parse_funcdef(tokens, pos, pool)
+        elif tok_is_ident_text(tokens, pos, "func"):
+            let r = parse_checked_func(cx, pos, pool)
             do add(kids, r.0)
             pos = r.1
+        elif tok_is_ident_text(tokens, pos, "constant"):
+            pos = parse_checked_constant(cx, pos, pool)
+        elif tok_is_ident_text(tokens, pos, "use"):
+            do err_refuse(cx, 3222, pos)
+        else:
+            do err_refuse(cx, 201, pos)
         end
     end
+end
+
+func use_atom_pack(spec, alias):
+    if alias == file_leaf(spec):
+        return spec
+    end
+    return concat(spec, "\x01", alias)
+end
+
+func use_atom_unpack(atom):
+    let sep = say_upto(atom, 0, '\x01')
+    if sep < count(atom):
+        return (slice(atom, 0, sep), slice(atom, sep + 1, count(atom)))
+    end
+    return (atom, file_leaf(atom))
+end
+
+func parse_checked_use_path(cx, pos):
+    if not err_is_valid_name_token(cx.tokens, pos):
+        return ("", "", err_refuse(cx, 222, pos), -1)
+    end
+    let spec = get(cx.tokens, pos).1
+    let leaf = spec
+    let slash_pos = -1
+    pos = pos + 1
+    while say_goes_on(cx.tokens, pos) and tok_is_op_text(cx.tokens, pos, "/"):
+        if say_joint(cx.tokens, pos) != 2:
+            return ("", "", err_refuse(cx, 1222, pos), -1)
+        end
+        if slash_pos == -1:
+            slash_pos = pos
+        end
+        if not err_is_valid_name_token(cx.tokens, pos + 1):
+            return ("", "", err_refuse(cx, 222, pos + 1), -1)
+        end
+        if say_joint(cx.tokens, pos + 1) != 2:
+            return ("", "", err_refuse(cx, 1222, pos), -1)
+        end
+        leaf = get(cx.tokens, pos + 1).1
+        spec = concat(spec, "/", leaf)
+        pos = pos + 2
+    end
+    return (spec, leaf, pos, slash_pos)
+end
+
+func parse_checked_use(cx, pos, pool):
+    let line = get(cx.tokens, pos).2
+    let packed = new_array(string)
+    let specs = new_array(string)
+    let aliases = new_array(string)
+    let plain_names = new_array(string)
+    let first_slash = -1
+    let first_as = -1
+    pos = pos + 1
+    let more = true
+    while more:
+        let mp = parse_checked_use_path(cx, pos)
+        let spec = mp.0
+        let alias = mp.1
+        pos = mp.2
+        if mp.3 != -1 and first_slash == -1:
+            first_slash = mp.3
+        end
+        do add(plain_names, spec)
+        if tok_is_ident_text(cx.tokens, pos, "as"):
+            if first_as == -1:
+                first_as = pos
+            end
+            if not err_is_valid_name_token(cx.tokens, pos + 1):
+                return err_refuse(cx, 222, pos + 1)
+            end
+            alias = get(cx.tokens, pos + 1).1
+            pos = pos + 2
+        end
+        do add(specs, spec)
+        do add(aliases, alias)
+        do add(packed, use_atom_pack(spec, alias))
+        more = tok_is_punct_text(cx.tokens, pos, ",")
+        if more:
+            pos = pos + 1
+        end
+    end
+    if tok_is_ident_text(cx.tokens, pos, "from"):
+        if first_as != -1:
+            return err_refuse(cx, 1222, first_as)
+        end
+        if first_slash != -1:
+            return err_refuse(cx, 2222, first_slash)
+        end
+        let mp = parse_checked_use_path(cx, pos + 1)
+        let spec = mp.0
+        let alias = mp.1
+        pos = mp.2
+        if tok_is_ident_text(cx.tokens, pos, "as"):
+            if not err_is_valid_name_token(cx.tokens, pos + 1):
+                return err_refuse(cx, 222, pos + 1)
+            end
+            alias = get(cx.tokens, pos + 1).1
+            pos = pos + 2
+        end
+        let from = atoms1(use_atom_pack(spec, alias))
+        for name in plain_names:
+            do set(cx.taken, name, alias)
+            do add(from, name)
+        end
+        do set(cx.parts, alias, true)
+        do set(cx.part_specs, alias, spec)
+        if say_goes_on(cx.tokens, pos):
+            return err_refuse(cx, 1222, pos)
+        end
+        do add_node(pool, "use-from", from, kids0(), line)
+        return pos
+    end
+    for idx, alias in aliases:
+        do set(cx.parts, alias, true)
+        do set(cx.part_specs, alias, get(specs, idx))
+    end
+    if say_goes_on(cx.tokens, pos):
+        return err_refuse(cx, 1222, pos)
+    end
+    do add_node(pool, "use", packed, kids0(), line)
     return pos
 end
 
--- use PART, PART -> ("use", [PART...]); use NAME, NAME from PART -> ("use-from", [PART,
--- NAME...]).
-func parse_use(tokens, pos, pool):
-    let line = get(tokens, pos).2
-    let names = atoms1(get(tokens, pos + 1).1)
-    pos = pos + 2
-    while tok_is_punct_text(tokens, pos, ","):
-        do add(names, get(tokens, pos + 1).1)
-        pos = pos + 2
+func parse_checked_record(cx, at, pool):
+    let line = get(cx.tokens, at).2
+    let name = get(cx.tokens, at + 1).1
+    if name == "record":
+        return (0, err_refuse(cx, 213, at + 1))
     end
-    if not tok_is_ident_text(tokens, pos, "from"):
-        do add_node(pool, "use", names, kids0(), line)
-        return pos
-    end
-    let from = atoms1(get(tokens, pos + 1).1)
-    for name in names: do add(from, name) end
-    do add_node(pool, "use-from", from, kids0(), line)
-    return pos + 2
-end
-
--- record NAME: FIELD: TYPE ... end -> ("record", [NAME, FIELD...], [type...]).
-func parse_record_fields(tokens, pos, pool, atoms, kids):
-    while not (tok_is_ident_text(tokens, pos, "end")):
-        do add(atoms, get(tokens, pos).1)
-        let r = parse_type(tokens, pos + 2, pool)
-        do add(kids, r.0)
-        pos = r.1
-    end
-    return pos + 1
-end
-
-func parse_recorddef(tokens, pos, pool):
-    let line = get(tokens, pos).2
-    let atoms = new_array(string)
-    do add(atoms, get(tokens, pos + 1).1)
+    let atoms = atoms1(name)
     let kids = new_array(int)
-    pos = parse_record_fields(tokens, pos + 3, pool, atoms, kids)
-    return (add_node(pool, "record", atoms, kids, line), pos)
+    let pos = at + 3
+    let n_fields = 0
+    while not tok_is_ident_text(cx.tokens, pos, "end"):
+        if pos >= count(cx.tokens):
+            return (0, err_refuse(cx, 203, pos))
+        end
+        if not err_is_valid_name_token(cx.tokens, pos):
+            return (0, err_refuse(cx, 213, pos))
+        end
+        do add(atoms, get(cx.tokens, pos).1)
+        let ftype = parse_checked_type(cx, err_want(cx, 2213, pos + 1, ":"), pool)
+        do add(kids, ftype.0)
+        pos = ftype.1
+        n_fields = n_fields + 1
+    end
+    if tok_is_punct_text(cx.tokens, pos + 1, ":") and say_goes_on(cx.tokens, pos + 1):
+        return (0, err_refuse(cx, 213, pos))
+    end
+    if n_fields < 2:
+        return (0, err_refuse(cx, 213, at))
+    end
+    return (add_node(pool, "record", atoms, kids, line), pos + 1)
+end
+
+func parse_checked_constant(cx, at, pool):
+    let line = get(cx.tokens, at).2
+    if not err_is_valid_name_token(cx.tokens, at + 1):
+        return err_refuse(cx, 221, at + 1)
+    end
+    let name = get(cx.tokens, at + 1).1
+    if not tok_is_op_text(cx.tokens, at + 2, "="):
+        return err_refuse(cx, 1221, at + 2)
+    end
+    let value = parse_checked_expr(cx, at + 3, pool)
+    let pos = value.1
+    let ate_priv_unit = pos > 0 and not say_goes_on(cx.tokens, pos - 1) and err_is_priv_unit_head(cx.tokens, pos - 1)
+    let next_is_unit = not ate_priv_unit and (say_starts_bare_unit(cx.tokens, pos) or err_is_priv_unit_head(cx.tokens, pos))
+    if say_goes_on(cx.tokens, pos) and not next_is_unit:
+        if ate_priv_unit or say_starts_unit(cx.tokens, pos - 1):
+            return err_refuse(cx, 204, pos - 1)
+        end
+        return err_refuse(cx, 2221, pos)
+    end
+    do add_node(pool, "constant", atoms1(name), kids1(value.0), line)
+    return pos
 end
 
 -- Constructors parse as calls. In a program that declares records, every call
@@ -1204,36 +1431,42 @@ func retag_do_calls(nodes):
     return retag_do_calls_loop(nodes, 0)
 end
 
-func parse_funcdef(tokens, pos, pool):
-    -- tokens[pos+0]: "func"; pos+1: name; pos+2: "("
-    let line = get(tokens, pos).2
-    let name_tok = get(tokens, pos + 1)
-    let name = name_tok.1
-    pos = pos + 3
-    let pr = parse_param_list(tokens, pos, pool)
-    pos = pr.1 + 2
-    let br = parse_body(tokens, pos, pool)
-    pos = br.1 + 1
-    let kids = kids2(pr.0, br.0)
-    return (add_node(pool, "func", atoms1(name), kids, line), pos)
-end
-
-func parse_param_list(tokens, pos, pool):
-    let atoms = new_array(string)
-    let line = get(tokens, pos).2
-    if tok_is_punct_text(tokens, pos, ")"):
-        return (add_node(pool, "params", atoms, kids0(), line), pos)
+func parse_checked_func(cx, at, pool):
+    let line = get(cx.tokens, at).2
+    if not err_is_valid_name_token(cx.tokens, at + 1):
+        return (0, err_refuse(cx, 202, at + 1))
     end
-    while true:
-        let t = get(tokens, pos)
-        do add(atoms, t.1)
-        if not tok_is_punct_text(tokens, pos + 1, ","):
-            pos = pos + 1
-            break
+    let name = get(cx.tokens, at + 1).1
+    let pos = err_want(cx, 2202, at + 2, "(")
+    let param_line = line
+    if pos < count(cx.tokens):
+        param_line = get(cx.tokens, pos).2
+    end
+    let param_atoms = new_array(string)
+    if not tok_is_punct_text(cx.tokens, pos, ")"):
+        let params = new_map(string, bool)
+        while true:
+            if not err_is_valid_name_token(cx.tokens, pos):
+                return (0, err_refuse(cx, 202, pos))
+            end
+            let pname = get(cx.tokens, pos).1
+            if has(params, pname):
+                return (0, err_refuse(cx, 311, pos))
+            end
+            do set(params, pname, true)
+            do add(param_atoms, pname)
+            if not tok_is_punct_text(cx.tokens, pos + 1, ","):
+                pos = pos + 1
+                break
+            end
+            pos = pos + 2
         end
-        pos = pos + 2
     end
-    return (add_node(pool, "params", atoms, kids0(), line), pos)
+    let params_idx = add_node(pool, "params", param_atoms, kids0(), param_line)
+    pos = err_want(cx, 3202, pos, ")")
+    let br = parse_checked_body(cx, pos, pool, 209, at)
+    pos = err_want_end(cx, br.1)
+    return (add_node(pool, "func", atoms1(name), kids2(params_idx, br.0), line), pos)
 end
 
 -- ====================================================================
@@ -1308,6 +1541,14 @@ func ser_dump(buf, pool, idx):
     if tag == "dot":
         buf = emit_kids_dump(buf, pool, kids)
         buf = emit_atoms(buf, atoms)
+    elif tag == "str":
+        let s = get(atoms, 0)
+        do append(buf, ' ')
+        do extend(buf, count(s))
+        for i in 0 until count(s):
+            do append(buf, ' ')
+            do extend(buf, get(s, i) + 0)
+        end
     elif tag == "program":
         buf = emit_other_dumps(buf, pool)
         buf = emit_record_dumps(buf, pool, atoms)
@@ -1350,8 +1591,7 @@ end
 
 func nc_emit_ast_dump_program(source):
     let nodes = pool_new()
-    let files = files_read(source)
-    let program = files_parse(files, nodes)
+    let files, program = files_read_and_parse(source, nodes)
     do nc_check_tree(nc_type_pool_new(source, files, program), nodes)
     let buf = new_buffer()
     buf = ser_dump(buf, retag_record_calls(nodes, record_decl_names(nodes, program)), program)
@@ -1372,7 +1612,8 @@ func times10(n):
     return n + n + n + n + n + n + n + n + n + n
 end
 
--- A constant's value may have a minus sign (const_work_out); no number of a source has one.
+-- A constant's value may have a minus sign (const_work_out); source literals may also use
+-- 0x/0X hex, 0b/0B binary, and '_' digit separators.
 func parse_decimal(s):
     let below = get(s, 0) == '-'
     let first = 0
@@ -1380,13 +1621,53 @@ func parse_decimal(s):
         first = 1
     end
     let acc = 0
+    if first + 1 < count(s) and get(s, first) == '0':
+        let p = get(s, first + 1)
+        if p == 'x' or p == 'X':
+            for i in first + 2 until count(s):
+                let c = get(s, i)
+                if c != '_':
+                    acc = (acc << 4) | hex_digit_value(c)
+                end
+            end
+            if below:
+                return -acc
+            end
+            return acc
+        end
+        if p == 'b' or p == 'B':
+            for i in first + 2 until count(s):
+                let c = get(s, i)
+                if c != '_':
+                    acc = (acc << 1) | (c - '0')
+                end
+            end
+            if below:
+                return -acc
+            end
+            return acc
+        end
+    end
     for i in first until count(s):
-        acc = times10(acc) + get(s, i) - '0'
+        let c = get(s, i)
+        if c != '_':
+            acc = times10(acc) + c - '0'
+        end
     end
     if below:
         return -acc
     end
     return acc
+end
+
+func canonical_int_atom(s):
+    if count(s) >= 2 and get(s, 0) == '0':
+        let p = get(s, 1)
+        if p == 'x' or p == 'X' or p == 'b' or p == 'B':
+            return int_to_str(parse_decimal(s))
+        end
+    end
+    return strip_underscores(s)
 end
 
 constant op_push_int = 0
@@ -1937,15 +2218,7 @@ func env_in_loop(env, break_label, continue_label):
 end
 
 func string_from_atoms(atoms):
-    let n = parse_decimal(get(atoms, 0))
-    if n + 1 != count(atoms):
-        return fault("bad string node")
-    end
-    let buf = new_buffer()
-    for i in 1 until count(atoms):
-        do append(buf, parse_decimal(get(atoms, i)))
-    end
-    return freeze(buf)
+    return get(atoms, 0)
 end
 
 -- The order here is the order in the image. Once lowering is done the
@@ -2398,7 +2671,13 @@ func emit_user_call(node_idx, argc, line, ir, type_pool, caller, copies):
     end
     let target = get(caller.calls, i).1
     if count(get(copies, target).params) > argc:
-        ir = emit_instr_line(ir, op_push_int, run_line(type_pool, place_line(line)), 0, line)
+        let rline = 0
+        let tag = 0
+        if not (type_pool.core_map != 0 and caller.fn >= type_pool.core_funcs):
+            rline = place_line(line)
+            tag = 2
+        end
+        ir = emit_instr_line(ir, op_push_int, rline, tag, line)
         argc = argc + 1
     end
     ir = emit_instr_line(ir, op_call, target, argc, line)
@@ -3025,8 +3304,9 @@ end
 -- the first text is their names, for what it says when it stops.
 func lower_program_poly(nodes, prog_idx, type_pool, poly):
     let strings = Strings(new_array(string), new_map(string, int))
-    if names_has_files(type_pool):
-        do intern_string(strings, names_carried(type_pool, nodes, poly))
+    let has_orig = count(type_pool.names.origin_paths) > 1
+    if has_orig:
+        do add(strings.texts, "")
     end
     let funcs = new_array((string, int, int, int, array((int, int, int)), array(int), array(int)))
     let entry_pc = 0
@@ -3035,6 +3315,13 @@ func lower_program_poly(nodes, prog_idx, type_pool, poly):
         let fn = lower_func_poly(get(prog.2, copy.fn), i, entry_pc, strings, nodes, prog_idx, type_pool, poly)
         do add(funcs, fn)
         entry_pc = entry_pc + count(fn.4)
+    end
+    if has_orig:
+        let carried = names_carried(type_pool, nodes, poly, funcs)
+        do set(strings.texts, 0, carried)
+        let files = type_pool.names.files
+        let has_part = count(files) > 1 or (count(files) == 1 and count(get(files, 0).path) > 0)
+        type_pool.names.has_runtime_files = has_part or count(carried) > 0
     end
     return (funcs, strings.texts, 0)
 end
@@ -3050,9 +3337,18 @@ record Check:
     source: string
     tokens: array((int, string, int))
     records: map(string, bool)           -- the records' names, those of every file
-    parts: map(string, bool)             -- the files that this one's use lines name
-    taken: map(string, string)           -- each name brought in and the file it came from
+    parts: map(string, bool)             -- the local aliases that this file's use lines bind
+    part_specs: map(string, string)      -- each bound local alias -> module path spec
+    taken: map(string, string)           -- each name brought in and the alias it came from
+    priv_nodes: map(int, bool)           -- top-level declaration AST nodes marked private
     loops: int                           -- how many loops are open
+    core: bool                           -- true when parsing core_text / synthetic core helpers
+    files: array(File)                   -- all files of the source (empty for synthetic core)
+    file_idx: int                        -- index of this file in files
+    lib_mode: int                        -- 0 = unspecified, 1 = --library= (none), 2 = --library=DIR
+    lib_folder: string                   -- canonical library folder when lib_mode == 2
+    path_aliases: map(string, string)    -- canonical alt path -> canonical primary path
+    real_libs: map(string, string)       -- canonical primary library symlink path -> physical stdlib leaf
 end
 
 -- The refusal of token at, count(tokens) for the end of the source.
@@ -3106,18 +3402,94 @@ func place_after(place, n):
     return place_of(place_line(place), place_column(place) + n)
 end
 
--- Just past the number that starts at i. last is the largest last digit of one as
--- long as the largest there is (lex_last_digit).
-func lex_number_end(source, i, place, last):
-    let value = 0
-    while i < count(source) and is_digit(get(source, i)):
-        let d = get(source, i) - '0'
-        -- With last 8, value may have gone one past the largest and be below zero.
-        if value < 0 or value > 922337203685477580 or (value == 922337203685477580 and d > last):
-            return refuse(source, 103, place, atoms0())
+func lex_hex_end(source, i, n, place):
+    let k = i + 2
+    if k >= n or not is_hex_digit(get(source, k)):
+        return refuse(source, 118, place, atoms0())
+    end
+    let acc = 0
+    while k < n:
+        let ch = get(source, k)
+        if is_hex_digit(ch):
+            if ((acc >> 60) & 15) != 0:
+                return refuse(source, 103, place, atoms0())
+            end
+            acc = (acc << 4) | hex_digit_value(ch)
+            k = k + 1
+        elif ch == '_':
+            if k + 1 >= n or not is_hex_digit(get(source, k + 1)):
+                return refuse(source, 118, place, atoms0())
+            end
+            k = k + 1
+        elif is_ident_cont(ch):
+            return refuse(source, 118, place, atoms0())
+        else:
+            break
         end
-        value = times10(value) + d
-        i = i + 1
+    end
+    return k
+end
+
+func lex_bin_end(source, i, n, place):
+    let k = i + 2
+    if k >= n or not is_bin_digit(get(source, k)):
+        return refuse(source, 118, place, atoms0())
+    end
+    let acc = 0
+    while k < n:
+        let ch = get(source, k)
+        if is_bin_digit(ch):
+            if ((acc >> 63) & 1) != 0:
+                return refuse(source, 103, place, atoms0())
+            end
+            acc = (acc << 1) | (ch - '0')
+            k = k + 1
+        elif ch == '_':
+            if k + 1 >= n or not is_bin_digit(get(source, k + 1)):
+                return refuse(source, 118, place, atoms0())
+            end
+            k = k + 1
+        elif is_ident_cont(ch):
+            return refuse(source, 118, place, atoms0())
+        else:
+            break
+        end
+    end
+    return k
+end
+
+-- Just past the number that starts at i. last is the largest last digit of one as
+-- long as the largest there is (lex_last_digit). After '.', only plain decimal digits
+-- are accepted (tuple position).
+func lex_number_end(source, i, n, place, last, allow_sep):
+    if allow_sep and i + 1 < n and get(source, i) == '0':
+        let p = get(source, i + 1)
+        if p == 'x' or p == 'X':
+            return lex_hex_end(source, i, n, place)
+        end
+        if p == 'b' or p == 'B':
+            return lex_bin_end(source, i, n, place)
+        end
+    end
+    let value = 0
+    while i < n:
+        let ch = get(source, i)
+        if is_digit(ch):
+            let d = ch - '0'
+            -- With last 8, value may have gone one past the largest and be below zero.
+            if value < 0 or value > 922337203685477580 or (value == 922337203685477580 and d > last):
+                return refuse(source, 103, place, atoms0())
+            end
+            value = times10(value) + d
+            i = i + 1
+        elif allow_sep and ch == '_':
+            if i + 1 >= n or not is_digit(get(source, i + 1)):
+                return refuse(source, 118, place, atoms0())
+            end
+            i = i + 1
+        else:
+            break
+        end
     end
     return i
 end
@@ -3145,7 +3517,7 @@ func lex_escape_end(source, i, quote, place):
     if quote == '\'':
         code = 1104
     end
-    return refuse(source, code, place, atoms1(slice(source, i + 1, i + 1 + say_step(source, i + 1, count(source)))))
+    return refuse(source, code, place, atoms1(name_escape_part(slice(source, i + 1, i + 1 + say_step(source, i + 1, count(source))))))
 end
 
 -- Just past the quote that closes the string opened at from.
@@ -3314,15 +3686,16 @@ func lex_file(source, i, n, line):
                 end
             end
             let kind = 5
+            let after_dot = count(out) > 0 and tok_is_punct_text(out, count(out) - 1, ".")
             if is_ident_start(c):
                 kind = 0
                 j = end_of_ident(source, j, n)
-            elif is_digit(c) and lex_has_point(source, i, out):
+            elif is_digit(c) and lex_has_point(source, i, n, out):
                 kind = 6
-                j = lex_decimal_end(source, i, place)
+                j = lex_decimal_end(source, i, n, place)
             elif is_digit(c):
                 kind = 1
-                j = lex_number_end(source, i, place, lex_last_digit(out))
+                j = lex_number_end(source, i, n, place, lex_last_digit(out), not after_dot)
             elif c == '"':
                 kind = 2
                 j = lex_string_end(source, i, place)
@@ -3378,50 +3751,9 @@ func err_is_valid_name_token(tokens, pos):
     return t.0 == 0 and not err_is_reserved_word(t.1)
 end
 
-func err_parse_type(cx, pos):
-    if pos >= count(cx.tokens):
-        return err_refuse(cx, 211, pos)
-    end
-    let t = get(cx.tokens, pos)
-    if t.0 == 0:
-        if t.1 == "int" or t.1 == "decimal" or t.1 == "bool" or t.1 == "string" or t.1 == "buffer":
-            return pos + 1
-        end
-        -- A record that some file calls map has no bracket behind it in a type.
-        if t.1 == "map" and tok_is_punct_text(cx.tokens, pos + 1, "("):
-            return err_parse_map_types(cx, pos + 2, 2227)
-        end
-        if err_is_part_name(cx, pos):
-            return pos + 3
-        end
-        if has(cx.records, t.1) or has(cx.taken, t.1):
-            return pos + 1
-        end
-        if t.1 == "array":
-            do err_want(cx, 1211, pos + 1, "(")
-            pos = err_parse_type(cx, pos + 2)
-            return err_want(cx, 1211, pos, ")")
-        end
-        return err_refuse(cx, 211, pos)
-    end
-    if tok_is_punct_text(cx.tokens, pos, "("):
-        return err_parse_type_tuple_tail(cx, err_parse_type(cx, pos + 1), pos)
-    end
-    return err_refuse(cx, 211, pos)
-end
-
 -- Whether PART.NAME stands at pos, PART being a file that this one uses.
 func err_is_part_name(cx, pos):
     return tok_is_punct_text(cx.tokens, pos + 1, ".") and err_is_valid_name_token(cx.tokens, pos + 2) and has(cx.parts, get(cx.tokens, pos).1)
-end
-
--- KEY , VALUE ) of a map's type and of new_map, and the number for one that lacks a type.
-func err_parse_map_types(cx, pos, code):
-    if tok_is_punct_text(cx.tokens, pos, ")"):
-        return err_refuse(cx, code, pos)
-    end
-    pos = err_parse_type(cx, err_want(cx, code, err_parse_type(cx, pos), ","))
-    return err_want(cx, 1227, pos, ")")
 end
 
 -- Token pos must be this punctuation: the place after it.
@@ -3432,276 +3764,11 @@ func err_want(cx, code, pos, text):
     return pos + 1
 end
 
-func err_parse_type_tuple_tail(cx, pos, tuple_at):
-    let n_items = 1
-    while tok_is_punct_text(cx.tokens, pos, ","):
-        pos = err_parse_type(cx, pos + 1)
-        n_items = n_items + 1
-    end
-    pos = err_want(cx, 1211, pos, ")")
-    if n_items < 2:
-        return err_refuse(cx, 211, tuple_at)
-    end
-    return pos
-end
-
--- This checked pass recognizes structure, not expression meaning. Share the
--- AST parser's operator vocabulary; leave precedence and class-mixing ERR 442
--- to that parser. A flat operand/operator chain avoids a second precedence
--- ladder drifting behind the language. Groups/calls still recurse structurally.
--- Each gives back the place after it and whether the whole of it is a call, for do.
-func err_parse_expr(cx, pos):
-    let r = err_parse_not(cx, pos)
-    if bin_op_class(cx.tokens, r.0) == 0:
-        return r
-    end
-    pos = r.0
-    while bin_op_class(cx.tokens, pos) != 0:
-        pos = err_parse_not(cx, pos + 1).0
-    end
-    return (pos, false)
-end
-
-func err_parse_not(cx, pos):
-    if prefix_tag(cx.tokens, pos) != "":
-        return (err_parse_not(cx, pos + 1).0, false)
-    end
-    let r = err_parse_atom(cx, pos)
-    pos = r.0
-    while tok_is_punct_text(cx.tokens, pos, "."):
-        pos = pos + 1
-        if pos >= count(cx.tokens) or (get(cx.tokens, pos).0 != 1 and not (err_has_records(cx) and err_is_valid_name_token(cx.tokens, pos))):
-            -- 5. lacks its digit.
-            if pos == r.0 + 1 and get(cx.tokens, r.0 - 1).0 == 1: return err_refuse(cx, 2206, pos) end
-            return err_refuse(cx, 206, pos)
-        end
-        pos = pos + 1
-    end
-    if tok_is_punct_text(cx.tokens, pos, "[") and say_goes_on(cx.tokens, pos):
-        -- Another language's a[i]: nothing starts with a [ behind a value. Of a longer one than
-        -- a name the words show no part: p.list[0] is no item of list.
-        if pos > r.0: return err_refuse(cx, 1229, pos) end
-        return err_refuse(cx, 229, pos)
-    end
-    return (pos, r.1 and pos == r.0)
-end
-
-func err_parse_atom(cx, pos):
-    if pos >= count(cx.tokens):
-        return err_refuse(cx, 204, pos)
-    end
-    let t = get(cx.tokens, pos)
-    if t.0 == 0 and not (t.1 == "true" or t.1 == "false"):
-        if err_is_reserved_word(t.1):
-            return err_refuse(cx, 204, pos)
-        end
-        if tok_is_punct_text(cx.tokens, pos + 1, "("):
-            return err_parse_call(cx, pos, t.1)
-        end
-        if tok_is_punct_text(cx.tokens, pos + 3, "(") and err_is_part_name(cx, pos):
-            return err_parse_call(cx, pos + 2, get(cx.tokens, pos + 2).1)
-        end
-    end
-    if t.0 < 4 or t.0 == 6:
-        return (pos + 1, false)
-    end
-    if t.1 == "(":
-        return err_parse_group_or_tuple(cx, pos + 1)
-    end
-    if t.1 == "[":
-        return err_parse_brackets(cx, pos + 1)
-    end
-    return err_refuse(cx, 204, pos)
-end
-
--- [e, e, ...] or [k: v, k: v, ...], from behind the [; at least one item.
-func err_parse_brackets(cx, pos):
-    if tok_is_punct_text(cx.tokens, pos, "]"):
-        return err_refuse(cx, 224, pos)
-    end
-    if tok_is_punct_text(cx.tokens, pos, ":"):
-        return err_refuse(cx, 1224, pos)
-    end
-    let first = err_parse_expr(cx, pos).0
-    let is_map = tok_is_punct_text(cx.tokens, first, ":")
-    if is_map:
-        first = err_parse_expr(cx, first + 1).0
-    end
-    while tok_is_punct_text(cx.tokens, first, ","):
-        -- One ',' may stand behind the last item, so that each has a line like the others.
-        if tok_is_punct_text(cx.tokens, first + 1, "]"):
-            return (first + 2, false)
-        end
-        first = err_parse_expr(cx, first + 1).0
-        if is_map:
-            first = err_parse_expr(cx, err_want(cx, 226, first, ":")).0
-        elif tok_is_punct_text(cx.tokens, first, ":"):
-            return err_refuse(cx, 1226, first)
-        end
-    end
-    return (err_want(cx, 225, first, "]"), false)
-end
-
-func err_parse_call(cx, at, name):
-    let pos = at + 2
-    if name == "new_array":
-        if tok_is_punct_text(cx.tokens, pos, ")"):
-            return err_refuse(cx, 208, at)
-        end
-        return (err_want(cx, 208, err_parse_type(cx, pos), ")"), true)
-    end
-    if name == "new_map":
-        if tok_is_punct_text(cx.tokens, pos, ")"):
-            return err_refuse(cx, 1208, at)
-        end
-        return (err_parse_map_types(cx, pos, 227), true)
-    end
-    if not tok_is_punct_text(cx.tokens, pos, ")"):
-        pos = err_parse_args_loop(cx, pos)
-    end
-    return (err_want(cx, 207, pos, ")"), true)
-end
-
-func err_parse_args_loop(cx, pos):
-    pos = err_parse_expr(cx, pos).0
-    while tok_is_punct_text(cx.tokens, pos, ","):
-        pos = err_parse_expr(cx, pos + 1).0
-    end
-    return pos
-end
-
-func err_parse_group_or_tuple(cx, pos):
-    let r = err_parse_expr(cx, pos)
-    if tok_is_punct_text(cx.tokens, r.0, ","):
-        return (err_want(cx, 207, err_parse_args_loop(cx, r.0 + 1), ")"), false)
-    end
-    return (err_want(cx, 207, r.0, ")"), r.1)
-end
-
--- The ':' at pos, a body of at least one statement (empty is the number for one
--- that has none, at its opener) and the place it stops at: an end, elif or else.
-func err_parse_body(cx, pos, empty, at):
-    pos = err_want(cx, 215, pos, ":")
-    if is_body_terminator(cx.tokens, pos):
-        return err_refuse(cx, empty, at)
-    end
-    while not (is_body_terminator(cx.tokens, pos)):
-        pos = err_parse_stmt(cx, pos)
-    end
-    return pos
-end
-
 func err_want_end(cx, pos):
     if not tok_is_ident_text(cx.tokens, pos, "end"):
         return err_refuse(cx, 203, pos)
     end
     return pos + 1
-end
-
-func err_parse_stmt(cx, pos):
-    let t = get(cx.tokens, pos)
-    if t.0 != 0:
-        return err_refuse(cx, 205, pos)
-    end
-    let text = t.1
-    if text == "let":
-        return err_parse_let(cx, pos + 1)
-    end
-    if text == "return":
-        if is_body_terminator(cx.tokens, pos + 1):
-            return pos + 1
-        end
-        return err_parse_expr(cx, pos + 1).0
-    end
-    if text == "do":
-        return err_parse_do(cx, pos)
-    end
-    if text == "if":
-        return err_parse_if(cx, pos)
-    end
-    if text == "while":
-        return err_parse_loop_body(cx, err_parse_expr(cx, pos + 1).0, pos)
-    end
-    if text == "for":
-        return err_parse_for(cx, pos)
-    end
-    if text == "break" or text == "continue":
-        if cx.loops == 0:
-            return err_refuse(cx, 218, pos)
-        end
-        return pos + 1
-    end
-    if err_is_reserved_word(text):
-        return err_refuse(cx, 205, pos)
-    end
-    return err_parse_assign(cx, pos)
-end
-
-func err_parse_let(cx, pos):
-    while err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ","):
-        pos = pos + 2
-    end
-    if not err_is_valid_name_token(cx.tokens, pos):
-        return err_refuse(cx, 212, pos)
-    end
-    if not tok_is_op_text(cx.tokens, pos + 1, "="):
-        return err_refuse(cx, 1212, pos + 1)
-    end
-    return err_parse_expr(cx, pos + 2).0
-end
-
--- NAME = e, or NAME.PART.FIELD = e in a program with records.
-func err_parse_assign(cx, pos):
-    let last = pos
-    if err_has_records(cx):
-        last = field_path_end(cx.tokens, pos)
-    end
-    if err_is_valid_name_token(cx.tokens, last) and tok_is_op_text(cx.tokens, last + 1, "="):
-        return err_parse_expr(cx, last + 2).0
-    end
-    if tok_is_punct_text(cx.tokens, last + 1, "[") and say_goes_on(cx.tokens, last + 1):
-        if last > pos: return err_refuse(cx, 1229, last + 1) end
-        return err_refuse(cx, 229, last + 1)
-    end
-    if last > pos and not say_goes_on(cx.tokens, pos) and (last > pos + 2 or tok_is_op_text(cx.tokens, last + 1, "==") or tok_is_punct_text(cx.tokens, last + 1, ":")):
-        return err_refuse(cx, 6212, last + 1)
-    end
-    return err_refuse(cx, 212, pos)
-end
-
-func err_parse_do(cx, at):
-    let r = err_parse_expr(cx, at + 1)
-    -- new_array counts as a call too. Whether a callee is permitted in a do
-    -- statement belongs to native semantic checking, not this structural pass.
-    if not r.1:
-        if tok_is_punct_text(cx.tokens, r.0, "("):
-            return err_refuse(cx, 205, r.0)
-        end
-        return err_refuse(cx, 205, at)
-    end
-    return r.0
-end
-
-func err_parse_if(cx, at):
-    let pos = err_parse_body(cx, err_parse_expr(cx, at + 1).0, 210, at)
-    while tok_is_ident_text(cx.tokens, pos, "elif"):
-        pos = err_parse_body(cx, err_parse_expr(cx, pos + 1).0, 210, pos)
-    end
-    if tok_is_ident_text(cx.tokens, pos, "else"):
-        pos = err_parse_body(cx, pos + 1, 210, pos)
-        if tok_is_ident_text(cx.tokens, pos, "elif") or tok_is_ident_text(cx.tokens, pos, "else"):
-            return err_refuse(cx, 2203, pos)
-        end
-    end
-    return err_want_end(cx, pos)
-end
-
--- The ':' at pos, the body and the end of the loop whose word is token at.
-func err_parse_loop_body(cx, pos, at):
-    cx.loops = cx.loops + 1
-    pos = err_parse_body(cx, pos, 214, at)
-    cx.loops = cx.loops - 1
-    return err_want_end(cx, pos)
 end
 
 -- Whether a reserved word stands where one of a for's names belongs.
@@ -3739,79 +3806,6 @@ func err_for_counts_down(cx, start, at, stop_end):
     do refuse(cx.source, 219, get(cx.tokens, at).2, say_three(get(cx.tokens, start - 2).1, passes, concat(a.1)))
 end
 
--- for NAME in ITEMS ':', for PLACE, NAME in ITEMS ':' or for NAME in START
--- until STOP ':', then the body and end. A header in any other form is 216, but
--- for one that lacks a value (204) or only its ':' at the end of the line (215).
-func err_parse_for(cx, at):
-    let pos = at + 1
-    let has_place = err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ",")
-    if has_place:
-        pos = pos + 2
-    end
-    if has_place and err_is_valid_name_token(cx.tokens, pos) and tok_is_punct_text(cx.tokens, pos + 1, ",") and err_is_valid_name_token(cx.tokens, pos + 2):
-        return err_refuse(cx, 2216, pos + 2)
-    end
-    if not (err_is_valid_name_token(cx.tokens, pos) and tok_is_ident_text(cx.tokens, pos + 1, "in")):
-        if err_for_reserved_name(cx.tokens, pos) or tok_is_punct_text(cx.tokens, pos, "("):
-            return err_refuse(cx, 1216, pos)
-        end
-        return err_refuse(cx, 216, at)
-    end
-    let start = pos + 2
-    pos = err_parse_expr(cx, start).0
-    if err_for_to(cx.tokens, pos) and not has_place:
-        return err_refuse(cx, 217, pos)
-    end
-    if tok_is_ident_text(cx.tokens, pos, "until") and not has_place:
-        let until_at = pos
-        pos = err_parse_expr(cx, until_at + 1).0
-        if say_goes_on(cx.tokens, pos) and (tok_is_ident_text(cx.tokens, pos, "by") or tok_is_ident_text(cx.tokens, pos, "step")):
-            return err_refuse(cx, 3216, pos)
-        end
-        do err_for_counts_down(cx, start, until_at, pos)
-    elif not has_place and say_goes_on(cx.tokens, pos) and tok_is_ident_text(cx.tokens, pos, "untill"):
-        return err_refuse(cx, 4216, pos)
-    end
-    if tok_is_punct_text(cx.tokens, pos, "("):
-        return err_refuse(cx, 205, pos)
-    end
-    if not tok_is_punct_text(cx.tokens, pos, ":") and say_goes_on(cx.tokens, pos):
-        return err_refuse(cx, 216, at)
-    end
-    return err_parse_loop_body(cx, pos, at)
-end
-
--- The parameters from pos on, up to the ')'.
-func err_parse_params(cx, pos):
-    let params = new_map(string, bool)
-    while true:
-        if not err_is_valid_name_token(cx.tokens, pos):
-            return err_refuse(cx, 202, pos)
-        end
-        let name = get(cx.tokens, pos).1
-        if has(params, name):
-            return err_refuse(cx, 311, pos)
-        end
-        do set(params, name, true)
-        if not tok_is_punct_text(cx.tokens, pos + 1, ","):
-            return pos + 1
-        end
-        pos = pos + 2
-    end
-end
-
-func err_parse_func(cx, at):
-    if not err_is_valid_name_token(cx.tokens, at + 1):
-        return err_refuse(cx, 202, at + 1)
-    end
-    let pos = err_want(cx, 2202, at + 2, "(")
-    if not tok_is_punct_text(cx.tokens, pos, ")"):
-        pos = err_parse_params(cx, pos)
-    end
-    pos = err_want(cx, 3202, pos, ")")
-    return err_want_end(cx, err_parse_body(cx, pos, 209, at))
-end
-
 func err_is_record_head(tokens, pos):
     if not tok_is_ident_text(tokens, pos, "record"):
         return false
@@ -3827,121 +3821,363 @@ func err_is_ref_record_head(tokens, pos):
     return tok_is_ident_text(tokens, pos, "ref") and err_is_record_head(tokens, pos + 1)
 end
 
--- Adds the names of the records, read before the parse: a program that declares one
--- may use its name as a type and may use field syntax (e.FIELD, x.FIELD = e), and so
--- may a file that uses another; in any other these are structural errors (206, 211, 212). Every `record NAME :`
--- counts, however many blocks are open above it: in a right program these three
--- stand together only at the top level, and when a block above a record has no
--- end, the mistake is that block's and not the lines' that use the record.
-func err_record_names(tokens, names):
-    for pos in 0 until count(tokens):
-        if err_is_record_head(tokens, pos):
-            do set(names, get(tokens, pos + 1).1, true)
+func err_is_priv_unit_head(tokens, pos):
+    if not (tok_is_ident_text(tokens, pos, "private") and say_starts_bare_unit(tokens, pos + 1) and say_goes_on(tokens, pos + 1)):
+        return false
+    end
+    if tok_is_ident_text(tokens, pos + 1, "ref"):
+        return say_goes_on(tokens, pos + 2)
+    end
+    return true
+end
+
+func err_is_top_priv_mod(tokens, pos):
+    if not (tok_is_ident_text(tokens, pos, "private") and say_starts_bare_unit(tokens, pos + 1)):
+        return false
+    end
+    if not say_goes_on(tokens, pos) or (pos > 0 and tok_is_ident_text(tokens, pos - 1, "end")):
+        if tok_is_ident_text(tokens, pos + 1, "ref") and say_goes_on(tokens, pos + 1):
+            return say_goes_on(tokens, pos + 2)
+        end
+        return true
+    end
+    return err_is_priv_unit_head(tokens, pos)
+end
+
+func err_is_next_top_unit(tokens, pos):
+    return say_starts_bare_unit(tokens, pos) or err_is_priv_unit_head(tokens, pos)
+end
+
+func err_is_line_unit_head(tokens, pos):
+    return say_starts_bare_unit(tokens, pos) or (not say_goes_on(tokens, pos) and err_is_priv_unit_head(tokens, pos))
+end
+
+func err_is_stmt_word(s):
+    if s == "func" or s == "let" or s == "return" or s == "do":
+        return true
+    end
+    if s == "if" or s == "elif" or s == "else" or s == "end":
+        return true
+    end
+    return s == "while" or s == "for" or s == "break" or s == "continue"
+end
+
+func err_is_balanced_stop(tokens, pos):
+    if pos > 0 and tok_is_punct_text(tokens, pos - 1, ".") and say_goes_on(tokens, pos) and not err_is_line_unit_head(tokens, pos):
+        return false
+    end
+    let t = get(tokens, pos)
+    if t.0 == 0 and err_is_stmt_word(t.1):
+        return true
+    end
+    return err_is_line_unit_head(tokens, pos)
+end
+
+func err_skip_balanced(tokens, pos):
+    let n = count(tokens)
+    if pos >= n:
+        return pos
+    end
+    let depth = 1
+    pos = pos + 1
+    while pos < n and depth > 0:
+        if err_is_balanced_stop(tokens, pos):
+            return pos
+        end
+        if tok_is_punct_text(tokens, pos, "(") or tok_is_punct_text(tokens, pos, "["):
+            depth = depth + 1
+        elif tok_is_punct_text(tokens, pos, ")") or tok_is_punct_text(tokens, pos, "]"):
+            depth = depth - 1
+        end
+        pos = pos + 1
+    end
+    return pos
+end
+
+func err_skip_type_expr(tokens, pos):
+    let n = count(tokens)
+    if pos >= n:
+        return pos
+    end
+    if tok_is_punct_text(tokens, pos, "("):
+        return err_skip_balanced(tokens, pos)
+    end
+    if get(tokens, pos).0 == 0:
+        if tok_is_punct_text(tokens, pos + 1, ".") and pos + 2 < n and get(tokens, pos + 2).0 == 0:
+            return pos + 3
+        end
+        if tok_is_punct_text(tokens, pos + 1, "("):
+            return err_skip_balanced(tokens, pos + 1)
+        end
+        return pos + 1
+    end
+    return pos
+end
+
+func err_skip_expr(tokens, pos):
+    let n = count(tokens)
+    let want_val = true
+    while pos < n:
+        if want_val:
+            if err_is_line_unit_head(tokens, pos):
+                break
+            elif prefix_tag(tokens, pos) != "":
+                pos = pos + 1
+            elif tok_is_punct_text(tokens, pos, "(") or tok_is_punct_text(tokens, pos, "["):
+                pos = err_skip_balanced(tokens, pos)
+                want_val = false
+            else:
+                let t = get(tokens, pos)
+                let k = t.0
+                if k == 1 or k == 2 or k == 3 or k == 6:
+                    pos = pos + 1
+                    want_val = false
+                elif k == 0:
+                    if t.1 == "true" or t.1 == "false" or not err_is_reserved_word(t.1):
+                        pos = pos + 1
+                        want_val = false
+                    else:
+                        break
+                    end
+                else:
+                    break
+                end
+            end
+        else:
+            if tok_is_punct_text(tokens, pos, "("):
+                pos = err_skip_balanced(tokens, pos)
+            elif tok_is_punct_text(tokens, pos, "[") and say_goes_on(tokens, pos):
+                pos = err_skip_balanced(tokens, pos)
+            elif tok_is_punct_text(tokens, pos, "."):
+                if pos + 1 < n and not err_is_line_unit_head(tokens, pos + 1) and (get(tokens, pos + 1).0 == 0 or get(tokens, pos + 1).0 == 1):
+                    pos = pos + 2
+                else:
+                    pos = pos + 1
+                    break
+                end
+            elif bin_op_class(tokens, pos) != 0:
+                pos = pos + 1
+                want_val = true
+            else:
+                break
+            end
         end
     end
+    return pos
+end
+
+func err_skip_use_path(tokens, pos):
+    if not err_is_valid_name_token(tokens, pos):
+        return pos
+    end
+    pos = pos + 1
+    while say_goes_on(tokens, pos) and tok_is_op_text(tokens, pos, "/") and err_is_valid_name_token(tokens, pos + 1):
+        pos = pos + 2
+    end
+    return pos
+end
+
+func err_skip_use(tokens, pos):
+    pos = pos + 1
+    let more = true
+    while more and err_is_valid_name_token(tokens, pos) and not err_is_line_unit_head(tokens, pos):
+        pos = err_skip_use_path(tokens, pos)
+        if tok_is_ident_text(tokens, pos, "as") and err_is_valid_name_token(tokens, pos + 1):
+            pos = pos + 2
+        end
+        more = tok_is_punct_text(tokens, pos, ",")
+        if more:
+            pos = pos + 1
+        end
+    end
+    if tok_is_ident_text(tokens, pos, "from") and err_is_valid_name_token(tokens, pos + 1) and not err_is_line_unit_head(tokens, pos + 1):
+        pos = err_skip_use_path(tokens, pos + 1)
+        if tok_is_ident_text(tokens, pos, "as") and err_is_valid_name_token(tokens, pos + 1):
+            pos = pos + 2
+        end
+    end
+    return pos
+end
+
+func err_skip_record_body(tokens, pos):
+    let n = count(tokens)
+    while pos < n:
+        if tok_is_ident_text(tokens, pos, "end"):
+            return pos + 1
+        end
+        if err_is_next_top_unit(tokens, pos):
+            return pos
+        end
+        if err_is_valid_name_token(tokens, pos) and tok_is_punct_text(tokens, pos + 1, ":"):
+            pos = err_skip_type_expr(tokens, pos + 2)
+        else:
+            pos = pos + 1
+        end
+    end
+    return pos
+end
+
+func err_skip_func_body(tokens, pos):
+    let n = count(tokens)
+    pos = pos + 1
+    if err_is_valid_name_token(tokens, pos):
+        pos = pos + 1
+    end
+    if tok_is_punct_text(tokens, pos, "("):
+        pos = err_skip_balanced(tokens, pos)
+    end
+    if tok_is_punct_text(tokens, pos, ":"):
+        pos = pos + 1
+    end
+    let depth = 1
+    while pos < n and depth > 0:
+        if err_is_next_top_unit(tokens, pos):
+            break
+        end
+        if tok_is_ident_text(tokens, pos, "end"):
+            depth = depth - 1
+            pos = pos + 1
+        elif tok_is_ident_text(tokens, pos, "if") or tok_is_ident_text(tokens, pos, "while"):
+            depth = depth + 1
+            pos = err_skip_expr(tokens, pos + 1)
+            if tok_is_punct_text(tokens, pos, ":"):
+                pos = pos + 1
+            end
+        elif tok_is_ident_text(tokens, pos, "elif"):
+            pos = err_skip_expr(tokens, pos + 1)
+            if tok_is_punct_text(tokens, pos, ":"):
+                pos = pos + 1
+            end
+        elif tok_is_ident_text(tokens, pos, "else"):
+            pos = pos + 1
+            if tok_is_punct_text(tokens, pos, ":"):
+                pos = pos + 1
+            end
+        elif tok_is_ident_text(tokens, pos, "for"):
+            depth = depth + 1
+            pos = pos + 1
+            if err_is_valid_name_token(tokens, pos) and tok_is_punct_text(tokens, pos + 1, ","):
+                pos = pos + 2
+            end
+            if err_is_valid_name_token(tokens, pos):
+                pos = pos + 1
+            end
+            if tok_is_ident_text(tokens, pos, "in"):
+                pos = err_skip_expr(tokens, pos + 1)
+            end
+            if tok_is_ident_text(tokens, pos, "until"):
+                pos = err_skip_expr(tokens, pos + 1)
+            end
+            if tok_is_punct_text(tokens, pos, ":"):
+                pos = pos + 1
+            end
+        elif tok_is_ident_text(tokens, pos, "let"):
+            pos = pos + 1
+            while err_is_valid_name_token(tokens, pos) and tok_is_punct_text(tokens, pos + 1, ","):
+                pos = pos + 2
+            end
+            if err_is_valid_name_token(tokens, pos):
+                pos = pos + 1
+            end
+            if tok_is_op_text(tokens, pos, "="):
+                pos = err_skip_expr(tokens, pos + 1)
+            end
+        elif tok_is_ident_text(tokens, pos, "return"):
+            pos = pos + 1
+            if not is_body_terminator(tokens, pos) and not err_is_line_unit_head(tokens, pos):
+                pos = err_skip_expr(tokens, pos)
+            end
+        elif tok_is_ident_text(tokens, pos, "do"):
+            pos = err_skip_expr(tokens, pos + 1)
+        elif tok_is_ident_text(tokens, pos, "break") or tok_is_ident_text(tokens, pos, "continue"):
+            pos = pos + 1
+        elif err_is_valid_name_token(tokens, pos):
+            let last = field_path_end(tokens, pos)
+            if tok_is_op_text(tokens, last + 1, "="):
+                pos = err_skip_expr(tokens, last + 2)
+            else:
+                pos = err_skip_expr(tokens, pos)
+            end
+        else:
+            pos = pos + 1
+        end
+    end
+    return pos
+end
+
+func err_scan_top_level(tokens, rec_names, include_priv, priv_mods, track_mods, stop_at):
+    let pos = 0
+    while pos < stop_at and tok_is_ident_text(tokens, pos, "use"):
+        pos = err_skip_use(tokens, pos)
+    end
+    while pos < stop_at:
+        let is_priv = false
+        if err_is_top_priv_mod(tokens, pos):
+            if track_mods:
+                do set(priv_mods, pos, true)
+            end
+            is_priv = true
+            pos = pos + 1
+            if track_mods and pos >= stop_at:
+                return
+            end
+        end
+        if err_is_ref_record_head(tokens, pos):
+            if not track_mods and (include_priv or not is_priv):
+                do set(rec_names, get(tokens, pos + 2).1, true)
+            end
+            pos = err_skip_record_body(tokens, pos + 4)
+        elif err_is_record_head(tokens, pos):
+            if not track_mods and (include_priv or not is_priv):
+                do set(rec_names, get(tokens, pos + 1).1, true)
+            end
+            pos = err_skip_record_body(tokens, pos + 3)
+        elif tok_is_ident_text(tokens, pos, "constant") and err_is_valid_name_token(tokens, pos + 1) and tok_is_op_text(tokens, pos + 2, "="):
+            pos = err_skip_expr(tokens, pos + 3)
+        elif tok_is_ident_text(tokens, pos, "func"):
+            pos = err_skip_func_body(tokens, pos)
+        elif tok_is_ident_text(tokens, pos, "private") and tok_is_ident_text(tokens, pos + 1, "use") and (not say_goes_on(tokens, pos) or say_goes_on(tokens, pos + 1)):
+            pos = err_skip_use(tokens, pos + 1)
+        elif tok_is_ident_text(tokens, pos, "use"):
+            pos = err_skip_use(tokens, pos)
+        else:
+            pos = pos + 1
+        end
+    end
+end
+
+func err_is_private_modifier(tokens, priv_pos):
+    if priv_pos < 0 or not err_is_top_priv_mod(tokens, priv_pos):
+        return false
+    end
+    let priv_mods = new_map(int, bool)
+    do err_scan_top_level(tokens, new_map(string, bool), false, priv_mods, true, priv_pos + 1)
+    return has(priv_mods, priv_pos)
+end
+
+-- Adds the names of public records (or all records when include_priv is true), read before
+-- the parse: a program that declares a public record may use its name as a type and may use
+-- field syntax (e.FIELD, x.FIELD = e); a private record only enables that inside its own file.
+-- When include_priv is true, every `record NAME :` counts however many blocks or brackets are
+-- open above it, so an unclosed bracket or block is blamed instead of earlier uses of NAME.
+func err_record_names_vis(tokens, names, include_priv):
+    if include_priv:
+        for pos in 0 until count(tokens):
+            if err_is_record_head(tokens, pos):
+                do set(names, get(tokens, pos + 1).1, true)
+            end
+        end
+        return
+    end
+    do err_scan_top_level(tokens, names, false, new_map(int, bool), false, count(tokens))
+end
+
+func err_record_names(tokens, names):
+    do err_record_names_vis(tokens, names, true)
 end
 
 func err_has_records(cx):
     return count(cx.records) + count(cx.parts) > 0
-end
-
--- record NAME: FIELD: TYPE ... end, with at least two fields (ERR 213).
-func err_parse_record(cx, at):
-    let name = get(cx.tokens, at + 1).1
-    if name == "record":
-        return err_refuse(cx, 213, at + 1)
-    end
-    let pos = at + 3
-    let n_fields = 0
-    while not (tok_is_ident_text(cx.tokens, pos, "end")):
-        if pos >= count(cx.tokens):
-            return err_refuse(cx, 203, pos)
-        end
-        if not err_is_valid_name_token(cx.tokens, pos):
-            return err_refuse(cx, 213, pos)
-        end
-        pos = err_parse_type(cx, err_want(cx, 2213, pos + 1, ":"))
-        n_fields = n_fields + 1
-    end
-    -- A ':' behind the end, on its line, makes it a field's name.
-    if tok_is_punct_text(cx.tokens, pos + 1, ":") and say_goes_on(cx.tokens, pos + 1):
-        return err_refuse(cx, 213, pos)
-    end
-    if n_fields < 2:
-        return err_refuse(cx, 213, at)
-    end
-    return pos + 1
-end
-
--- use PART, PART or use NAME, NAME from PART, a line of its own.
-func err_parse_use(cx, pos):
-    let names = new_array(string)
-    let more = true
-    while more:
-        if not err_is_valid_name_token(cx.tokens, pos + 1):
-            return err_refuse(cx, 222, pos + 1)
-        end
-        do add(names, get(cx.tokens, pos + 1).1)
-        pos = pos + 2
-        more = tok_is_punct_text(cx.tokens, pos, ",")
-    end
-    if tok_is_ident_text(cx.tokens, pos, "from"):
-        if not err_is_valid_name_token(cx.tokens, pos + 1):
-            return err_refuse(cx, 222, pos + 1)
-        end
-        for name in names: do set(cx.taken, name, get(cx.tokens, pos + 1).1) end
-        names = atoms1(get(cx.tokens, pos + 1).1)
-        pos = pos + 2
-    end
-    for name in names: do set(cx.parts, name, true) end
-    if say_goes_on(cx.tokens, pos):
-        return err_refuse(cx, 1222, pos)
-    end
-    return pos
-end
-
--- constant NAME = VALUE. What a value may be is asked later (const_known). Where the value
--- is left out, the word constant or record of the next line was read as it, a name.
-func err_parse_constant(cx, at):
-    if not err_is_valid_name_token(cx.tokens, at + 1):
-        return err_refuse(cx, 221, at + 1)
-    end
-    if not tok_is_op_text(cx.tokens, at + 2, "="):
-        return err_refuse(cx, 1221, at + 2)
-    end
-    let pos = err_parse_expr(cx, at + 3).0
-    if say_goes_on(cx.tokens, pos) and not say_starts_unit(cx.tokens, pos):
-        if say_starts_unit(cx.tokens, pos - 1):
-            return err_refuse(cx, 204, pos - 1)
-        end
-        return err_refuse(cx, 2221, pos)
-    end
-    return pos
-end
-
--- Refuses a file that is not built as a program is. records are the names of the records of
--- every file.
-func err_parse_program(source, tokens, records):
-    let cx = Check(source, tokens, records, new_map(string, bool), new_map(string, string), 0)
-    let pos = 0
-    while tok_is_ident_text(tokens, pos, "use"):
-        pos = err_parse_use(cx, pos)
-    end
-    while pos < count(tokens):
-        if err_is_ref_record_head(tokens, pos):
-            do err_refuse(cx, 213, pos)
-        elif err_is_record_head(tokens, pos):
-            pos = err_parse_record(cx, pos)
-        elif tok_is_ident_text(tokens, pos, "func"):
-            pos = err_parse_func(cx, pos)
-        elif tok_is_ident_text(tokens, pos, "constant"):
-            pos = err_parse_constant(cx, pos)
-        elif tok_is_ident_text(tokens, pos, "use"):
-            do err_refuse(cx, 3222, pos)
-        else:
-            do err_refuse(cx, 201, pos)
-        end
-    end
 end
 
 func err_is_builtin_name(name):

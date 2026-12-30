@@ -6,8 +6,9 @@
 --
 -- It reads FILE and every file that the use lines lead to, each once, and gives them
 -- to the compiler as one source, each behind a line "-- part: PATH", FILE last: the
--- compiler opens no file itself. `use deck` in a file is deck.herb in the folder of that
--- file, or in the library. One that is in both is refused, and so are two of one name.
+-- compiler opens no file itself. `use deck` or `use sub/deck [as alias]` in a file is
+-- deck.herb (or sub/deck.herb) in the folder of that file, or in the library. One that
+-- is in both is refused; same-basename files in distinct directories are kept distinct.
 --
 -- The compiler is the file compiler in the folder where this command is, and the library
 -- the folder lib there, or else the folder that HERBERT_LIB names. (A link to this
@@ -33,12 +34,16 @@ constant uses = concat(
     "                           for another name write to NAME behind that\n",
     "herbert check show.herb    only looks for mistakes\n")
 
--- The files of the program so far. names and marks hold each from the moment it is met,
--- so that two files may use each other; texts holds them as the compiler gets them.
+-- The files of the program so far. seen_keys maps each physical (file_mark, dir_mark)
+-- to its primary path (gathered once); aliases holds deduplicated (alt_path, primary_path)
+-- pairs for distinct directory/file symlink spellings of the same (file_mark, dir_mark);
+-- texts holds parts in compiler order.
 record Work:
-    names: array(string)
-    marks: array((int, int))             -- which file it is to Linux: its disk, its number
-    paths: array(string)
+    seen_keys: array((int, int, int, int))
+    seen_paths: array(string)
+    alias_froms: array(string)
+    aliases: array((string, string))
+    real_libs: array((string, string))
     texts: array(string)
     home: string                         -- the folder of this command, with a / behind it
     library: string                      -- the library's folder, so too; "" for none
@@ -249,30 +254,76 @@ func is_name(word):
     return count(word) > 0 and is_name_byte(get(word, 0)) and not text.is_digit(get(word, 0)) and not has(taken, word)
 end
 
--- The files that the use lines at the top of s name, each with its line: `use NAME, NAME`
--- and `use NAME, NAME from NAME`. A line that is written in any other way, or goes on behind
--- that, names none, and this stops there: the compiler says what is wrong with it.
+-- Reads a module path: NAME ('/' NAME)* with no spaces around '/'.
+-- Returns (ok, spec, last_end, had_slash, next_word_pair).
+func read_mod_path(s, at):
+    let word = next_word(s, at)
+    let first = slice(s, word.0, word.1)
+    if not is_name(first): return (false, "", 0, false, word) end
+    let spec = first
+    let last = word.1
+    let had_slash = false
+    word = next_word(s, last)
+    while slice(s, word.0, word.1) == "/" and word.0 == last:
+        had_slash = true
+        let seg = next_word(s, word.1)
+        if seg.0 != word.1: return (false, "", 0, true, seg) end
+        let seg_text = slice(s, seg.0, seg.1)
+        if not is_name(seg_text): return (false, "", 0, true, seg) end
+        spec = concat(spec, "/", seg_text)
+        last = seg.1
+        word = next_word(s, last)
+    end
+    return (true, spec, last, had_slash, word)
+end
+
+-- The files that the use lines at the top of s name, each with its line:
+--   `use PATH [as ALIAS], PATH [as ALIAS]`
+--   `use NAME, NAME from PATH [as ALIAS]`
+-- where PATH is `NAME` or `FOLDER/NAME`. A line that is written in any other way,
+-- or goes on behind that, names none, and this stops there: the compiler says what
+-- is wrong with it.
 func used_by(s):
     let found = new_map(string, int)
     let word = next_word(s, 0)
     while slice(s, word.0, word.1) == "use":
         let names = new_map(string, int)
         let last = 0
+        let had_mod_only = false
         let more = true
         while more:
-            word = next_word(s, word.1)
-            if not is_name(slice(s, word.0, word.1)): return found end
-            last = word.1
-            do set(names, slice(s, word.0, last), count(text.split_lines(slice(s, 0, last))))
-            word = next_word(s, last)
+            let mp = read_mod_path(s, word.1)
+            if not mp.0: return found end
+            let spec = mp.1
+            last = mp.2
+            if mp.3: had_mod_only = true end
+            let line = count(text.split_lines(slice(s, 0, last)))
+            word = mp.4
+            if slice(s, word.0, word.1) == "as":
+                had_mod_only = true
+                let al = next_word(s, word.1)
+                if not is_name(slice(s, al.0, al.1)): return found end
+                last = al.1
+                word = next_word(s, last)
+            end
+            if not has(names, spec): do set(names, spec, line) end
             more = slice(s, word.0, word.1) == ","
         end
         if slice(s, word.0, word.1) == "from":
-            word = next_word(s, word.1)
-            if not is_name(slice(s, word.0, word.1)): return found end
-            last = word.1
-            names = [slice(s, word.0, last): count(text.split_lines(slice(s, 0, last)))]
-            word = next_word(s, last)
+            if had_mod_only: return found end
+            let mp = read_mod_path(s, word.1)
+            if not mp.0: return found end
+            let spec = mp.1
+            last = mp.2
+            let line = count(text.split_lines(slice(s, 0, last)))
+            word = mp.4
+            if slice(s, word.0, word.1) == "as":
+                let al = next_word(s, word.1)
+                if not is_name(slice(s, al.0, al.1)): return found end
+                last = al.1
+                word = next_word(s, last)
+            end
+            names = [spec: line]
         end
         if word.0 < count(s) and not has(slice(s, last, word.0), "\n"): return found end
         for name, line in names:
@@ -282,25 +333,130 @@ func used_by(s):
     return found
 end
 
+-- Normalized path identity collapsing redundant '.' and '//' while keeping symlink segment names.
+func canon_path(path):
+    let is_abs = text.begins(path, "/")
+    let kept = new_array(string)
+    for seg in text.split(path, "/"):
+        if seg != "" and seg != ".": do add(kept, seg) end
+    end
+    let joined = join(kept, "/")
+    if is_abs: return concat("/", joined) end
+    return joined
+end
+
+-- Which folder path stands in: its disk and its number there.
+func dir_mark_of(path):
+    let found, facts = asked(4, folder_of(path))
+    if found != 0: return (0, 0) end
+    return mark_of(facts)
+end
+
+-- Looks up the primary path already gathered for (file_mark, dir_mark), or "".
+func primary_for_key(w, key):
+    for i, k in w.seen_keys:
+        if k == key: return get(w.seen_paths, i) end
+    end
+    return ""
+end
+
+-- Records alt_path -> primary_path when alt_path names a distinct normalized path to an
+-- already-gathered (file_mark, dir_mark) module (e.g. directory symlink or symlink cycle).
+func note_alias(w, alt_path, primary_path):
+    if has(alt_path, "\n"): do quit("a path with a line break in it cannot be given to the compiler") end
+    let alt_c = canon_path(alt_path)
+    if alt_c == canon_path(primary_path): return end
+    if not has(w.alias_froms, alt_c):
+        do add(w.alias_froms, alt_c)
+        do add(w.aliases, (alt_path, primary_path))
+    end
+end
+
+-- Follows symlink hops on path itself (up to 40 hops), returning the resolved target path
+-- or "" if path is not a symlink.
+func resolve_symlink_target(path):
+    let cur = path
+    let changed = false
+    for _ in 0 until 40:
+        let room = linux.bytes(4096)
+        let n = linux_syscall6(89, buffer_address(linux.cstring(cur)), buffer_address(room), 4096, 0, 0, 0)
+        if n <= 0 or n >= 4096:
+            break
+        end
+        let link = text.of(room, 0, n)
+        if text.begins(link, "/"):
+            cur = link
+        else:
+            cur = concat(folder_part(cur), link)
+        end
+        changed = true
+    end
+    if not changed: return "" end
+    return cur
+end
+
 -- Takes in the file at path, whose text is s, and before it the files that it uses.
-func gather(w, path, name, mark, s):
+-- Each physical (file_mark, dir_mark) is gathered once at its primary path; other
+-- symlinked spellings of the same (file_mark, dir_mark) are passed to the compiler as
+-- --alias-from/--alias-to pairs so circular directory symlinks halt with zero duplicate parts.
+func gather(w, path, mark, s):
     if has(path, "\n"): do quit("a path with a line break in it cannot be given to the compiler") end
-    do add(w.names, name)
-    do add(w.marks, mark)
-    do add(w.paths, path)
+    let dm = dir_mark_of(path)
+    let key = (mark.0, mark.1, dm.0, dm.1)
+    let prev = primary_for_key(w, key)
+    if prev != "":
+        do note_alias(w, path, prev)
+        return
+    end
+    do add(w.seen_keys, key)
+    do add(w.seen_paths, path)
+    -- If this gathered file is a top-level symlink inside the library folder pointing to another
+    -- file in the same library folder (e.g. lib/copy.herb -> text.herb), record the canonical
+    -- target as an alias even when the target itself was never separately imported.
+    if count(w.library) > 0:
+        let lib_dm = dir_mark_of(concat(w.library, "x"))
+        if dm == lib_dm and lib_dm != (0, 0):
+            let real_t = resolve_symlink_target(path)
+            if real_t != "" and not has(real_t, "\n"):
+                if text.ends(real_t, ".herb") and dir_mark_of(real_t) == lib_dm:
+                    let parts = text.split(real_t, "/")
+                    let leaf = get(parts, count(parts) - 1)
+                    do note_alias(w, concat(w.library, leaf), path)
+                    do add(w.real_libs, (path, leaf))
+                else:
+                    do add(w.real_libs, (path, "none"))
+                end
+            elif text.ends(path, ".herb"):
+                let lf = leaf(path)
+                let lib_p = concat(w.library, lf)
+                if canon_path(lib_p) != canon_path(path):
+                    do note_alias(w, lib_p, path)
+                    do add(w.real_libs, (path, lf))
+                end
+            end
+        elif lib_dm != (0, 0):
+            let real_t = resolve_symlink_target(path)
+            if real_t != "" and not has(real_t, "\n") and text.ends(real_t, ".herb") and dir_mark_of(real_t) == lib_dm:
+                let parts = text.split(real_t, "/")
+                let leaf = get(parts, count(parts) - 1)
+                do add(w.real_libs, (path, leaf))
+            end
+        end
+    end
     for i, line in text.split_lines(s):
         if text.begins(line, "-- part: "): do quit(concat(path, " line ", i + 1, ": a line that starts '-- part: ' would start another file; put a blank in front of it")) end
     end
-    for used, line in used_by(s): do gather_used(w, path, line, used) end
+    for used, line in used_by(s): do gather_used(w, path, mark, line, used) end
     let last = "\n"
     if text.ends(s, "\n"): last = "" end
     do add(w.texts, concat("-- part: ", path, "\n", s, last))
 end
 
--- The file that the one at user calls name in this line of it. It is read when it is met for
--- the first time; which file it is, and whether the library has one of that name too, is
--- asked every time.
-func gather_used(w, user, line, name):
+-- The file that the one at user calls name in this line of it. It is read when its physical
+-- (file_mark, dir_mark) is met for the first time; distinct symlinked spellings record an
+-- alias pair; which file it is, and whether the library has one of that name too, is asked
+-- every time.
+func gather_used(w, user, user_mark, line, name):
     let path = concat(folder_part(user), name, ".herb")
     let shared = concat(w.library, name, ".herb")
     let says = concat(user, " line ", line, " uses ", name, ", and ")
@@ -310,17 +466,26 @@ func gather_used(w, user, line, name):
     if mine.0 != "" and mine.0 != nothing: do quit(concat(says, path, " cannot be read: ", mine.0)) end
     if theirs.0 != "" and theirs.0 != nothing: do quit(concat(says, shared, " cannot be read: ", theirs.0)) end
     if mine.0 == nothing and theirs.0 == nothing: do quit(concat(says, "there is no such file: not ", path, ", and not ", in_library(w, name))) end
-    if mine.0 == "" and theirs.0 == "" and mine.1 != theirs.1: do quit(concat(says, "there are two: ", path, " and the library's ", shared, "; give yours another name")) end
-    if mine.0 == nothing:
+    if mine.0 == "" and theirs.0 == "" and mine.1 != theirs.1:
+        if mine.1 == user_mark:
+            path = shared
+            mine = theirs
+        else:
+            do quit(concat(says, "there are two: ", path, " and the library's ", shared, "; give yours another name"))
+        end
+    elif mine.0 == nothing:
         path = shared
         mine = theirs
     end
-    if not has(w.names, name):
+    let dm = dir_mark_of(path)
+    let key = (mine.1.0, mine.1.1, dm.0, dm.1)
+    let prev = primary_for_key(w, key)
+    if prev != "":
+        do note_alias(w, path, prev)
+    else:
         let found = look(path)
         if found.0 != "": do quit(concat(says, path, " cannot be read: ", found.0)) end
-        do gather(w, path, name, found.2, found.1)
-    elif get(w.marks, find(w.names, name)) != mine.1:
-        do quit(concat("two files of this program are called ", name, ": ", get(w.paths, find(w.names, name)), " and ", path, "; give yours another name"))
+        do gather(w, path, found.2, found.1)
     end
 end
 
@@ -378,11 +543,26 @@ func compile(w, own, target):
     end
     if failed != 0: do give_up(own, concat("cannot write in ", own.1, ": ", files.reason(failed))) end
     let c = child.new()
-    let argc = 1
-    if target == "uefi": argc = 2 end
+    let argc = 2 + count(w.aliases) * 2 + count(w.real_libs) * 2
+    if target == "uefi": argc = argc + 1 end
     let argv = child.new_arguments(argc)
     do child.put_argument(argv, 0, linux.cstring("compiler"))
-    if target == "uefi": do child.put_argument(argv, 1, linux.cstring("--target=uefi")) end
+    do child.put_argument(argv, 1, linux.cstring(concat("--library=", w.library)))
+    let ai = 2
+    if target == "uefi":
+        do child.put_argument(argv, ai, linux.cstring("--target=uefi"))
+        ai = ai + 1
+    end
+    for al in w.aliases:
+        do child.put_argument(argv, ai, linux.cstring(concat("--alias-from=", al.0)))
+        do child.put_argument(argv, ai + 1, linux.cstring(concat("--alias-to=", al.1)))
+        ai = ai + 2
+    end
+    for rl in w.real_libs:
+        do child.put_argument(argv, ai, linux.cstring(concat("--real-lib-from=", rl.0)))
+        do child.put_argument(argv, ai + 1, linux.cstring(concat("--real-lib-name=", rl.1)))
+        ai = ai + 2
+    end
     let ran = child.run(c, linux.cstring(own.1), linux.cstring(concat(w.home, "compiler")), argv, linux.cstring("source"), linux.cstring("marker"), linux.cstring("errors"), 0)
     if ran.0 == 2: do give_up(own, concat("cannot start the compiler, ", w.home, "compiler")) end
     if ran.0 > 2: do give_up(own, concat("Linux gives no process for the compiler, or no files for it in ", own.1, "; is the disk full, or is too much open?")) end
@@ -550,8 +730,8 @@ func main():
 
     let environment = told("/proc/self/environ")
     let at = home()
-    let w = Work(new_array(string), new_array((int, int)), new_array(string), new_array(string), at, library_of(at, environment))
-    do gather(w, file, name, root.2, root.1)
+    let w = Work(new_array((int, int, int, int)), new_array(string), new_array(string), new_array((string, string)), new_array((string, string)), new_array(string), at, library_of(at, environment))
+    do gather(w, file, root.2, root.1)
 
     -- build works beside its output, so that its last step is one renaming; the other two
     -- where the computer keeps what is short-lived.

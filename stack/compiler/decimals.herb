@@ -23,10 +23,22 @@
 
 -- Whether the digits that start at i go on with a point and a digit. After a '.' they are
 -- a place in a tuple: t.0.1 is a part of a part.
-func lex_has_point(source, i, tokens):
+func lex_has_point(source, i, n, tokens):
     if count(tokens) > 0 and tok_is_punct_text(tokens, count(tokens) - 1, "."): return false end
-    while i < count(source) and is_digit(get(source, i)): i = i + 1 end
-    return i + 1 < count(source) and get(source, i) == '.' and is_digit(get(source, i + 1))
+    if i + 1 < n and get(source, i) == '0':
+        let p = get(source, i + 1)
+        if p == 'x' or p == 'X' or p == 'b' or p == 'B': return false end
+    end
+    while i < n:
+        if is_digit(get(source, i)):
+            i = i + 1
+        elif get(source, i) == '_' and i + 1 < n and is_digit(get(source, i + 1)):
+            i = i + 2
+        else:
+            break
+        end
+    end
+    return i + 1 < n and get(source, i) == '.' and (is_digit(get(source, i + 1)) or get(source, i + 1) == '_')
 end
 
 -- For each token, whether it touches the one before it with no blank or comment between
@@ -79,13 +91,33 @@ func lex_commas(source, from, tokens):
     end
 end
 
+func lex_is_hex_or_bin(text):
+    if count(text) < 2 or get(text, 0) != '0': return false end
+    let p = get(text, 1)
+    return p == 'x' or p == 'X' or p == 'b' or p == 'B'
+end
+
+func lex_digits_before_point(text):
+    let n = 0
+    for c in text:
+        if c == '.':
+            return n
+        elif is_digit(c):
+            n = n + 1
+        end
+    end
+    return n
+end
+
 -- Whether token i is a ',' that touches three digits behind it, no more and no fewer in
--- front of a point, and stands behind a number.
+-- front of a point, and stands behind a decimal number (not 0x/0b).
 func lex_thousands(tokens, touching, i):
     if i == 0 or i + 1 >= count(tokens) or not tok_is_punct_text(tokens, i, ",") or not get(touching, i + 1) or (i > 1 and tok_is_punct_text(tokens, i - 2, ".")): return false end
-    let front = get(tokens, i - 1).0
+    let front_tok = get(tokens, i - 1)
+    let front = front_tok.0
     let behind = get(tokens, i + 1)
-    return (front == 1 or front == 6) and (behind.0 == 1 or behind.0 == 6) and say_upto(behind.1, 0, '.') == 3
+    if lex_is_hex_or_bin(front_tok.1) or lex_is_hex_or_bin(behind.1): return false end
+    return (front == 1 or front == 6) and (behind.0 == 1 or behind.0 == 6) and lex_digits_before_point(behind.1) == 3
 end
 
 -- Refuses the number that the ',' at token i stands in, and shows it with its commas and
@@ -108,11 +140,36 @@ func lex_no_commas(source, tokens, touching, i):
 end
 
 -- Just past the decimal that starts at i, one that can be held.
-func lex_decimal_end(source, i, place):
+func lex_decimal_end(source, i, n, place):
     let stop = i
-    while stop < count(source) and is_digit(get(source, stop)): stop = stop + 1 end
+    while stop < n:
+        if is_digit(get(source, stop)):
+            stop = stop + 1
+        elif get(source, stop) == '_':
+            if stop + 1 >= n or not is_digit(get(source, stop + 1)):
+                do refuse(source, 118, place, atoms0())
+            end
+            stop = stop + 2
+        else:
+            break
+        end
+    end
     stop = stop + 1
-    while stop < count(source) and is_digit(get(source, stop)): stop = stop + 1 end
+    if stop >= n or not is_digit(get(source, stop)):
+        do refuse(source, 118, place, atoms0())
+    end
+    while stop < n:
+        if is_digit(get(source, stop)):
+            stop = stop + 1
+        elif get(source, stop) == '_':
+            if stop + 1 >= n or not is_digit(get(source, stop + 1)):
+                do refuse(source, 118, place, atoms0())
+            end
+            stop = stop + 2
+        else:
+            break
+        end
+    end
     let parts = decimal_parts(slice(source, i, stop))
     if parts.2 > 16 or parts.1 < -128 or parts.1 > 127: do refuse(source, 112, place, atoms0()) end
     return stop
@@ -122,6 +179,7 @@ end
 -- digits). Zeros in front do not count, nor do those at the end of its places; and in
 -- front of the point no more of them do than 16 digits have room for.
 func decimal_parts(text):
+    text = strip_underscores(text)
     let point = 0
     while get(text, point) != '.': point = point + 1 end
     let stop = count(text)
@@ -405,9 +463,8 @@ func nc_emit_decimal(buf, instr, line, block):
         do append_str(buf, "\x58")
         return nc_emit_decimal_pieces(buf, instr.1, block)
     end
-    -- mov r10d, line; pop rax; call; push rax. 13 bytes.
-    do append_str(buf, "\x41\xba")
-    buf = nc_append_le32(buf, line)
+    -- mov r10, line; pop rax; call; push rax.
+    do nc_emit_mov_line(buf, 10, line)
     do append_str(buf, "\x58")
     let turn = "of"
     if instr.1 == 1: turn = "round" end
@@ -423,8 +480,7 @@ end
 -- answer, which is below 0, 0 or above it, as an int is (test rax, rax; setcc dl; movzx rax,
 -- dl), 10 more.
 func nc_emit_decimal_sum(buf, op, sides, line, block):
-    do append_str(buf, "\x41\xba")
-    buf = nc_append_le32(buf, line)
+    do nc_emit_mov_line(buf, 10, line)
     do append_str(buf, "\x59\x58")
     if sides == 1: buf = nc_emit_call_abs(buf, block + nc_decimal_at("left")) end
     if sides == 2: buf = nc_emit_call_abs(buf, block + nc_decimal_at("right")) end
@@ -444,8 +500,7 @@ func nc_emit_decimal_sum(buf, op, sides, line, block):
     else:
         buf = nc_emit_call_abs(buf, block + nc_decimal_at("div"))
         if op < 0:
-            do append_str(buf, "\x41\xba")
-            buf = nc_append_le32(buf, -op)
+            do nc_emit_mov_line(buf, 10, -op)
         end
         if is_floor_div(op): buf = nc_emit_call_abs(buf, block + nc_decimal_at("floor")) end
     end

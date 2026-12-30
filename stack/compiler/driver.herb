@@ -1,12 +1,18 @@
 
 -- Parses compiler CLI arguments from /proc/self/cmdline:
--- default (or --target=linux) -> 0, --target=uefi -> 1.
--- Unknown arguments exit 1 with a diagnostic on stderr.
-func nc_driver_target():
+-- default (or --target=linux) -> target 0, --target=uefi -> target 1;
+-- optional --library=DIR -> lib_mode 1 (when DIR is empty) or 2 (with DIR);
+-- optional --alias-from=ALT / --alias-to=PRI pairs for deduplicated symlinked parts.
+-- Unknown flag arguments exit 1 with a diagnostic on stderr.
+func nc_driver_args():
+    let alias_from = new_array(string)
+    let alias_to = new_array(string)
+    let real_from = new_array(string)
+    let real_name = new_array(string)
     let path = new_buffer()
     do extend(path, "/proc/self/cmdline\0")
     let fd = linux_syscall6(2, buffer_address(path), 524288, 0, 0, 0, 0)
-    if fd < 0: return 0 end
+    if fd < 0: return (0, 0, "", alias_from, alias_to, real_from, real_name) end
     let buf = new_buffer()
     let chunk = new_buffer()
     do buffer_fill(chunk, 4096, 0)
@@ -23,6 +29,8 @@ func nc_driver_target():
     let raw = freeze(buf)
     let n = count(raw)
     let target = 0
+    let lib_mode = 0
+    let lib_dir = ""
     let arg_idx = 0
     let from = 0
     for i in 0 until n:
@@ -33,7 +41,22 @@ func nc_driver_target():
                     target = 1
                 elif arg == "--target=linux":
                     target = 0
-                else:
+                elif nc_marker_match(arg, "--library="):
+                    lib_dir = slice(arg, 10, count(arg))
+                    if count(lib_dir) == 0:
+                        lib_mode = 1
+                    else:
+                        lib_mode = 2
+                    end
+                elif nc_marker_match(arg, "--alias-from="):
+                    do add(alias_from, slice(arg, 13, count(arg)))
+                elif nc_marker_match(arg, "--alias-to="):
+                    do add(alias_to, slice(arg, 11, count(arg)))
+                elif nc_marker_match(arg, "--real-lib-from="):
+                    do add(real_from, slice(arg, 16, count(arg)))
+                elif nc_marker_match(arg, "--real-lib-name="):
+                    do add(real_name, slice(arg, 16, count(arg)))
+                elif count(arg) > 0 and get(arg, 0) == '-':
                     do stderr_write(concat("compiler: unknown argument '", arg, "'\n"))
                     do process_exit(1)
                 end
@@ -42,16 +65,20 @@ func nc_driver_target():
             from = i + 1
         end
     end
-    return target
+    return (target, lib_mode, lib_dir, alias_from, alias_to, real_from, real_name)
+end
+
+func nc_driver_target():
+    return nc_driver_args().0
 end
 
 func main():
-    let target = nc_driver_target()
+    let args = nc_driver_args()
     let incoming = stdin_read()
     if incoming.0 != 0:
         do stderr_write(concat("compiler: stdin read failed (errno ", incoming.0, ")\n"))
         do process_exit(1)
     end
     let source = incoming.1
-    do nc_drive_target(source, target)
+    do nc_drive_options_full(source, args.0, args.1, args.2, args.3, args.4, args.5, args.6)
 end

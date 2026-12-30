@@ -74,7 +74,8 @@ record Pool:
     erased: array(int)               -- by entry: the type as the later stages know it (nc_type_erase)
     widths: array(int)               -- by entry (nc_type_width)
     refs: array(int)                 -- by entry: how many of its words refer to the heap (nc_type_refs)
-    index: array(int)                -- what a type is found by (nc_type_intern)
+    buckets: array(int)              -- hash buckets by sum & (count(buckets) - 1) (nc_type_intern)
+    next_link: array(int)            -- parallel to parts: next type ID in bucket chain, 0 for end, -1 for open
     can: array(int)                  -- by entry: what a value may be used for (nc_type_can)
     kinds: map(int, int)             -- first type of each kind
     records: map(string, int)        -- places among the program's record declarations
@@ -87,16 +88,20 @@ record Pool:
     core_map: int                    -- and the node of its map; 0 while it is not open
     has_funcs: bool                  -- whether any function value has been typed
     target: int                      -- 0 = Linux ELF64, 1 = freestanding UEFI PE32+
+    lib_mode: int                    -- 0 = unspecified, 1 = --library= (none), 2 = --library=DIR
+    lib_folder: string               -- canonical library folder prefix when lib_mode == 2
+    path_aliases: map(string, string) -- canonical alt path -> canonical primary path
+    real_libs: map(string, string)   -- canonical primary library symlink path -> physical stdlib leaf
 end
 
 -- Each type that has parts is entered once, so two types are the same exactly
 -- when their numbers are.
 func nc_type_pool_new(source, files, program):
-    let index = new_array(int)
-    while count(index) < nc_type_index_size:
-        do add(index, 0)
+    let buckets = new_array(int)
+    while count(buckets) < nc_type_index_size:
+        do add(buckets, 0)
     end
-    return Pool(new_array((int, array(int))), new_array(int), new_array(int), new_array(int), index, new_array(int), new_map(int, int), new_map(string, int), new_map(string, (int, int, int, int)), source, names_new(files), program, 0, 0, 0, false, 0)
+    return Pool(new_array((int, array(int))), new_array(int), new_array(int), new_array(int), buckets, new_array(int), new_array(int), new_map(int, int), new_map(string, int), new_map(string, (int, int, int, int)), source, names_new(files), program, 0, 0, 0, false, 0, 0, "", new_map(string, string), new_map(string, string))
 end
 
 constant nc_type_index_size = 4096
@@ -303,36 +308,61 @@ func nc_type_struct_matches(pool, kind, parts, from, n, t):
     return nc_type_kind(pool, t) == kind
 end
 
--- The type of this kind with these n parts, parts from from on, entered if it is
--- new. The index holds a place for each sum: the last type entered with it, or 0.
--- After those it holds, type by type, the one that was entered with the same sum before.
-func nc_type_intern(pool, kind, parts, from, n):
+func nc_type_hash(kind, parts, from, n):
     let sum = kind
     for i in 0 until n:
         sum = sum * 31 + get(parts, from + i)
     end
-    let place = sum % nc_type_index_size
-    let t = get(pool.index, place)
+    return sum
+end
+
+func nc_type_rehash(pool):
+    let cap = count(pool.buckets) * 2
+    let buckets = new_array(int)
+    while count(buckets) < cap:
+        do add(buckets, 0)
+    end
+    pool.buckets = buckets
+    for idx, entry in pool.parts:
+        if get(pool.next_link, idx) >= 0:
+            let slot = (nc_type_hash(entry.0, entry.1, 0, count(entry.1)) & (cap - 1))
+            do set(pool.next_link, idx, get(buckets, slot))
+            do set(buckets, slot, idx + nc_type_struct_base)
+        end
+    end
+end
+
+-- The type of this kind with these n parts, parts from from on, entered if it is
+-- new. buckets holds a place for each sum: the last type entered with it, or 0.
+-- next_link holds, type by type, the one that was entered in the same bucket before.
+func nc_type_intern(pool, kind, parts, from, n):
+    let sum = nc_type_hash(kind, parts, from, n)
+    let place = (sum & (count(pool.buckets) - 1))
+    let t = get(pool.buckets, place)
     while t != 0:
         if nc_type_struct_matches(pool, kind, parts, from, n, t):
             return t
         end
-        t = get(pool.index, nc_type_index_size + t - nc_type_struct_base)
+        t = get(pool.next_link, t - nc_type_struct_base)
+    end
+    if (count(pool.parts) + 1) * 4 > count(pool.buckets) * 3:
+        do nc_type_rehash(pool)
+        place = (sum & (count(pool.buckets) - 1))
     end
     let its = new_array(int)
     for i in 0 until n:
         do add(its, get(parts, from + i))
     end
     t = nc_add_type(pool, kind, its)
-    do add(pool.index, get(pool.index, place))
-    do set(pool.index, place, t)
+    do add(pool.next_link, get(pool.buckets, place))
+    do set(pool.buckets, place, t)
     return t
 end
 
 -- A type that is entered before its parts are known, and found by its number alone: a
 -- record, which may hold an array of its own kind, and what a record is to the later stages.
 func nc_type_open(pool, kind):
-    do add(pool.index, 0)
+    do add(pool.next_link, -1)
     return nc_add_type(pool, kind, new_array(int))
 end
 
@@ -962,7 +992,7 @@ func nc_sig_get_ret(sig, fn_idx):
     return get(sig.1, fn_idx)
 end
 
-constant nc_poly_max_instances = 4096
+constant nc_poly_max_instances = 65536
 
 -- Functions keep their places in the program. The core adds its own behind
 -- them, once their names have been changed to start with a dot.
@@ -999,7 +1029,7 @@ func nc_table_check(pool, nodes, prog_idx):
         end
     end
     if main_count != 1:
-        do refuse_word(pool, 3429, 0, get(pool.names.files, count(pool.names.files) - 1).path)
+        do refuse_word(pool, 3429, 0, name_escape_part(get(pool.names.files, count(pool.names.files) - 1).path))
     end
     if main_params != 0:
         do refuse_word(pool, 2429, main_line, "")
@@ -1314,6 +1344,7 @@ record Infer:
     asks: int                            -- the first call met that gives nothing and stands as a value, or -1 (nc_infer_value)
     asks_to: int                         -- the copy that call resolved to, even when no path reached it
     last_to: int                         -- the last copy called that gave nothing back
+    visit_depth: int                     -- how many nc_infer_visit frames are currently on the stack
 end
 
 -- The value that is kid k of node up must be of type want, or unknown.
@@ -1896,7 +1927,7 @@ func nc_infer_call_to(cx, idx, fn, n):
     end
     if callee.byte:
         cx.byte = idx
-    elif callee.returns == nc_type_unknown or callee.returns == nc_type_int_id:
+    elif callee.returns == nc_type_unknown or callee.returns == nc_type_int_id or callee.returns <= nc_type_some:
         let last = count(callee.waiting)
         if last == 0 or get(callee.waiting, last - 1) != cx.at:
             do add(callee.waiting, cx.at)
@@ -2523,7 +2554,7 @@ end
 -- are visited before its body is typed, or the body would be judged without what they give.
 -- Gives back whether there were any: then the header is typed again.
 func nc_infer_header_calls(cx, ended):
-    if cx.blocks > nc_infer_blocks_limit or cx.first >= count(cx.copies): return false end
+    if cx.blocks > nc_infer_blocks_limit or cx.visit_depth > nc_infer_visit_limit or cx.first >= count(cx.copies): return false end
     let at = cx.at
     let dead = cx.dead
     let from = cx.first
@@ -2545,12 +2576,22 @@ func nc_infer_body(cx, env, body_idx, block):
     let stmts = get(cx.nodes, body_idx).2
     cx.ended = false
     cx.blocks = cx.blocks + block
-    let visits = block == 0 or cx.blocks <= nc_infer_blocks_limit
+    let visits = (block == 0 and cx.visit_depth <= nc_infer_visit_limit) or (block != 0 and cx.blocks <= nc_infer_blocks_limit)
     for stmt in stmts:
         if visits:
             env = nc_infer_own_stmt(cx, env, stmt)
         else:
+            let prev_first = cx.first
+            let none = prev_first >= count(cx.copies)
+            cx.first = count(cx.copies)
             env = nc_infer_stmt(cx, env, stmt)
+            if cx.first < count(cx.copies):
+                let cur_copy = get(cx.copies, cx.at)
+                cur_copy.due = true
+            end
+            if not none and prev_first < cx.first:
+                cx.first = prev_first
+            end
         end
         if stmt_ends_return(stmt, cx.nodes):
             break
@@ -2565,10 +2606,15 @@ end
 -- limit allows for.
 constant nc_infer_blocks_limit = 100
 
+constant nc_infer_visit_limit = 1024
+
 -- Types one copy, from its first statement, with what is known by now.
 func nc_infer_visit(cx, at):
     let copy = get(cx.copies, at)
     let fn = nc_infer_fn_node(cx, copy.fn)
+    let saved_first = cx.first
+    cx.visit_depth = cx.visit_depth + 1
+    cx.first = count(cx.copies)
     cx.at = at
     cx.dead = false
     copy.fresh = false
@@ -2585,6 +2631,8 @@ func nc_infer_visit(cx, at):
     do nc_infer_body(cx, env, get(fn.2, 1), 0)
     do nc_infer_gives(cx, get(fn.2, 1), nc_type_nothing_id)
     copy.typed = true
+    cx.first = saved_first
+    cx.visit_depth = cx.visit_depth - 1
 end
 
 func nc_infer_new(pool, nodes, prog_idx):
@@ -2592,7 +2640,7 @@ func nc_infer_new(pool, nodes, prog_idx):
     while count(callees) < count(nodes):
         do add(callees, 0)
     end
-    return Infer(pool, nodes, prog_idx, callees, new_array(Copy), new_array(int), -1, 0, false, false, nc_exits_new(), nc_exits_new(), nc_exits_new(), new_array(int), 0, new_array(int), -1, 0, new_array((int, int, int)), new_array(int), 0, -1, 0, 0)
+    return Infer(pool, nodes, prog_idx, callees, new_array(Copy), new_array(int), -1, 0, false, false, nc_exits_new(), nc_exits_new(), nc_exits_new(), new_array(int), 0, new_array(int), -1, 0, new_array((int, int, int)), new_array(int), 0, -1, 0, 0, 0)
 end
 
 -- Visits the copies that are due, from the last met back, until none is: at first
@@ -2842,7 +2890,18 @@ end
 -- own kind (447): an array or a map of it they may.
 func nc_records_check(pool, nodes, recs):
     let gone = new_array(int)
-    for rec in recs: do add(gone, 0) end
+    let first_seen = new_map(string, int)
+    let second_dup = new_map(string, int)
+    for rec in recs:
+        do add(gone, 0)
+        let d = get(nodes, parse_decimal(rec))
+        let rname = get(d.1, 0)
+        if not has(first_seen, rname):
+            do set(first_seen, rname, d.3)
+        elif not has(second_dup, rname):
+            do set(second_dup, rname, d.3)
+        end
+    end
     for i, rec in recs:
         let decl_idx = parse_decimal(rec)
         let decl = get(nodes, decl_idx)
@@ -2853,11 +2912,8 @@ func nc_records_check(pool, nodes, recs):
         if err_is_builtin_name(name_plain(name)):
             return refuse_word(pool, 2447, decl.3, name_plain(name))
         end
-        for k in i + 1 until count(recs):
-            let other = get(nodes, parse_decimal(get(recs, k)))
-            if get(other.1, 0) == name:
-                do nc_made_twice(pool, 3447, name, other.3, decl.3)
-            end
+        if has(second_dup, name):
+            do nc_made_twice(pool, 3447, name, get(second_dup, name), decl.3)
         end
         let seen = new_map(string, bool)
         for k in 1 until count(decl.1):

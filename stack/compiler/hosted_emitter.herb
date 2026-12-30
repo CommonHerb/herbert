@@ -130,20 +130,43 @@ func nc_roundup_page(v):
     return ((v + 4095) & -4096)
 end
 
--- The heap trap, 12 bytes (every site's skip-over branch assumes 12): mov r14d,
--- the line; jmp rel32 to where the program ends for want of memory
--- (nc_emit_heap_full + 6); int3.
-func nc_emit_heap_trap(buf, heap):
-    buf = nc_emit_heap_trap_line(buf, heap)
-    buf = nc_emit_jmp_abs(buf, heap.full + 6)
-    do append(buf, 204)
-    return buf
+-- Load non-negative 64-bit run_line into register r (e.g. 10 = r10, 14 = r14) without
+-- touching EFLAGS: 6-byte mov r32, imm32 when < 2^32, 10-byte movabs r64, imm64 otherwise.
+func nc_emit_mov_line(buf, r, line):
+    if line >= 0 and line < 4294967296:
+        do put_op(buf, 0, 184 + (r & 7), 0, r)
+        do put_le32(buf, line)
+        return
+    end
+    do put_op(buf, 72, 184 + (r & 7), 0, r)
+    do put_le32(buf, line)
+    do put_le32(buf, line >> 32)
 end
 
--- mov r14d, the line of the instruction being emitted: 6 bytes, and the flags stay.
+-- Emit 2-byte short conditional jump opcode jcc (e.g. 118 = jbe, 115 = jae, 121 = jns)
+-- and return the byte index of its rel8 displacement for nc_patch_short_jmp.
+func nc_emit_short_jcc(buf, jcc):
+    do append(buf, jcc)
+    let at = buffer_length(buf)
+    do append(buf, 0)
+    return at
+end
+
+func nc_patch_short_jmp(buf, at):
+    do buffer_set(buf, at, buffer_length(buf) - at - 1)
+end
+
+-- The heap trap: load the line into r14; jmp rel32 to where the program ends for want
+-- of memory (nc_emit_heap_full + 6).
+func nc_emit_heap_trap(buf, heap):
+    buf = nc_emit_heap_trap_line(buf, heap)
+    return nc_emit_jmp_abs(buf, heap.full + 6)
+end
+
+-- Load the line of the instruction being emitted into r14; the flags stay.
 func nc_emit_heap_trap_line(buf, heap):
-    do append_str(buf, "\x41\xbe")
-    return nc_append_le32(buf, heap.line)
+    do nc_emit_mov_line(buf, 14, heap.line)
+    return buf
 end
 
 -- A way out into the fault block, 12 bytes, which the branches over it count on: a jump, and 7
@@ -198,7 +221,8 @@ record HeapMaps:
     asks: array(int)
     places: array((int, int, int))
     nodes: array((int, int, int))
-    index: array(int)
+    buckets: array(int)
+    next_link: array(int)
     line: int
     frame: int
     pushed: int
@@ -208,9 +232,9 @@ record HeapMaps:
 end
 
 func nc_heap_maps_new(pool):
-    let index = new_array(int)
-    while count(index) < 4096: do add(index, 0) end
-    return HeapMaps(pool, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, new_array(bool), new_array(int), new_array((int, int, int)), [(0, 0, 0)], index, 0, 0, 0, new_array(int), 0, 4194304)
+    let buckets = new_array(int)
+    while count(buckets) < 4096: do add(buckets, 0) end
+    return HeapMaps(pool, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, new_array(bool), new_array(int), new_array((int, int, int)), [(0, 0, 0)], buckets, [0], 0, 0, 0, new_array(int), 0, 4194304)
 end
 
 -- Which functions take heap or call one that may: the calls are followed back from those
@@ -247,20 +271,41 @@ func nc_heap_may(funcs, metas):
     return may
 end
 
+func nc_heap_slot(cap, below, t, next):
+    return (((below * 31 + t) * 31 + next) & (cap - 1))
+end
+
+func nc_heap_rehash(heap):
+    let cap = count(heap.buckets) * 2
+    let buckets = new_array(int)
+    while count(buckets) < cap: do add(buckets, 0) end
+    heap.buckets = buckets
+    for k in 1 until count(heap.nodes):
+        let node = get(heap.nodes, k)
+        let slot = nc_heap_slot(cap, node.0, node.1, node.2)
+        do set(heap.next_link, k, get(buckets, slot))
+        do set(buckets, slot, k)
+    end
+end
+
 -- The node (words below the frame, type, next node), entered once.
 func nc_heap_node(heap, below, t, next):
-    let sum = ((below * 31 + t) * 31 + next) % 4096
-    let k = get(heap.index, sum)
+    let slot = nc_heap_slot(count(heap.buckets), below, t, next)
+    let k = get(heap.buckets, slot)
     while k != 0:
         if get(heap.nodes, k) == (below, t, next):
             return k
         end
-        k = get(heap.index, 4095 + k)
+        k = get(heap.next_link, k)
+    end
+    if count(heap.nodes) * 4 > count(heap.buckets) * 3:
+        do nc_heap_rehash(heap)
+        slot = nc_heap_slot(count(heap.buckets), below, t, next)
     end
     k = count(heap.nodes)
     do add(heap.nodes, (below, t, next))
-    do add(heap.index, get(heap.index, sum))
-    do set(heap.index, sum, k)
+    do add(heap.next_link, get(heap.buckets, slot))
+    do set(heap.buckets, slot, k)
     return k
 end
 
@@ -331,9 +376,7 @@ end
 func nc_heap_table(pool, heap):
     let words = [count(heap.places)]
     for place in heap.places: do add(words, ((place.0 << 32) | nc_heap_node_at(heap, place.1))) end
-    for i, place in heap.places:
-        if i % 2 == 0: do add(words, place.2) else: do set(words, count(words) - 1, (get(words, count(words) - 1) | (place.2 << 32))) end
-    end
+    for place in heap.places: do add(words, place.2) end
     let first = count(words)
     for i in 1 until count(heap.nodes):
         do add(words, 0)
@@ -355,7 +398,7 @@ func nc_heap_node_at(heap, i):
     if i == 0:
         return 0
     end
-    return count(heap.places) + floor((count(heap.places) + 1) / 2) + 2 * i - 1
+    return 2 * count(heap.places) + 2 * i - 1
 end
 
 -- Before a function's code: none of its roots has a node yet.
@@ -406,11 +449,9 @@ func nc_emit_jg_abs(buf, target):
     return buf
 end
 
--- To the words of a fault from one of the large instructions: r10 = the line, and a jump. 12
--- bytes, which the branches over it count on.
+-- To the words of a fault from one of the large instructions: r10 = the line, and a jump.
 func nc_emit_fault_route(buf, line, target):
-    do append_str(buf, "\x49\xc7\xc2")
-    buf = nc_append_le32(buf, line)
+    do nc_emit_mov_line(buf, 10, line)
     return nc_emit_jmp_abs(buf, target)
 end
 
@@ -460,11 +501,18 @@ func nc_emit_place_helper(out, write, dec):
     let buf = out.hand.buf
     let head = get(out.texts, out.faults)
     do nc_emit_fault_span(out, head, 9, write)
-    do append_str(buf, "\x4c\x89\xf1\x48\xc1\xe9\x15")
+    do append_str(buf, "\x4c\x89\xf1\x48\xc1\xe9\x15\x48\x85\xc9\x74")
+    let jz_no_file = buffer_length(buf)
+    do append(buf, 0)
     if out.is_uefi: do nc_uefi_lea_rip(buf, 6, get(out.texts, 0)) else: do put_number(buf, 6, get(out.texts, 0)) end
     do append_str(buf, "\x31\xd2\x80\x3c\x16\x0a\x74\x05\x48\xff\xc2\xeb\xf5\x48\xff\xc9\x74\x09\x48\x8d\x74\x16\x01\x31\xd2\xeb\xe7")
     buf = nc_emit_call_abs(buf, write)
     do nc_emit_fault_span(out, head + 8, 6, write)
+    do append_str(buf, "\x4c\x89\xf0\x25\xff\xff\x1f\x00")
+    buf = nc_emit_call_abs(buf, dec)
+    do append(buf, 195)
+    do buffer_set(buf, jz_no_file, buffer_length(buf) - jz_no_file - 1)
+    do nc_emit_fault_span(out, head + 9, 5, write)
     do append_str(buf, "\x4c\x89\xf0\x25\xff\xff\x1f\x00")
     buf = nc_emit_call_abs(buf, dec)
     do append(buf, 195)
@@ -804,19 +852,19 @@ func nc_emit_stack_handler(out, write, dec):
     out.func_table_ref = buffer_length(buf)
     do put_le32(buf, 0)
     do append_str(buf, "\x49\x89\xe7\x48\x81\xec\x00\x02\x00\x00\x48\x8b\x9a\xa0\x00\x00\x00\x48\x8b\x6a\x78\x48\x8b\xba")
-    do append_str(buf, "\xa8\x00\x00\x00\x48\x89\xf8\x45\x31\xe4\x31\xc9\x4c\x29\xc0\x89\xc2\x48\x39\xd0\x75\x29\x41\x3b")
-    do append_str(buf, "\x01\x72\x24\x4d\x89\xca\x41\x39\x42\x10\x77\x06\x49\x83\xc2\x10\xeb\xf4\x41\x8b\x52\x04\x85\xd2")
-    do append_str(buf, "\x74\x0d\x4e\x89\x14\xe4\x41\xff\xc4\x41\x83\xfc\x40\x73\x61\x85\xc9\x75\x29\xb9\x01\x00\x00\x00")
-    do append_str(buf, "\x4c\x39\xc7\x72\x1f\x48\x8d\x47\x04\x4c\x39\xc8\x77\x16\x81\x3f\x55\x48\x89\xe5\x75\x0e\x48\x8d")
-    do append_str(buf, "\x43\x08\x4c\x39\xf8\x77\x05\x48\x8b\x03\xeb\xa0\x81\xf9\x00\x00\x01\x00\x73\x2c\x48\x85\xed\x74")
-    do append_str(buf, "\x27\x48\x39\xdd\x72\x22\x48\x8d\x45\x10\x4c\x39\xf8\x77\x19\x48\x8b\x45\x08\x48\x8b\x55\x00\x48")
-    do append_str(buf, "\x39\xea\x77\x02\x31\xd2\x48\x89\xd5\xff\xc1\xe9\x6c\xff\xff\xff\x45\x8b\x71\x04\x45\x85\xe4\x0f")
-    do append_str(buf, "\x84\x89\x00\x00\x00\x48\x8b\x04\x24\x44\x8b\x70\x04\x31\xed\x31\xc9\x44\x39\xe1\x73\x2b\x4c\x8b")
-    do append_str(buf, "\x14\xcc\x49\x8b\x42\x08\x31\xf6\x31\xd2\x44\x39\xe2\x73\x10\x4c\x8b\x1c\xd4\x49\x39\x43\x08\x75")
-    do append_str(buf, "\x02\xff\xc6\xff\xc2\xeb\xeb\x39\xee\x76\x02\x89\xf5\xff\xc1\xeb\xd0\x83\xfd\x02\x72\x48\x49\x83")
-    do append_str(buf, "\xcd\xff\x31\xc9\x44\x39\xe1\x73\x3d\x4c\x8b\x14\xcc\x49\x8b\x42\x08\x31\xf6\x31\xd2\x44\x39\xe2")
-    do append_str(buf, "\x73\x10\x4c\x8b\x1c\xd4\x49\x39\x43\x08\x75\x02\xff\xc6\xff\xc2\xeb\xeb\x83\xfe\x02\x72\x13\xc1")
-    do append_str(buf, "\xe6\x02\x39\xee\x72\x0c\x4c\x39\xe8\x73\x07\x49\x89\xc5\x45\x8b\x72\x04\xff\xc1\xeb\xbe")
+    do append_str(buf, "\xa8\x00\x00\x00\x48\x89\xf8\x45\x31\xe4\x31\xc9\x4c\x29\xc0\x89\xc2\x48\x39\xd0\x75\x2a\x49\x3b")
+    do append_str(buf, "\x01\x72\x25\x4d\x89\xca\x49\x39\x42\x18\x77\x06\x49\x83\xc2\x18\xeb\xf4\x49\x8b\x52\x08\x48\x85")
+    do append_str(buf, "\xd2\x74\x0d\x4e\x89\x14\xe4\x41\xff\xc4\x41\x83\xfc\x40\x73\x61\x85\xc9\x75\x29\xb9\x01\x00\x00")
+    do append_str(buf, "\x00\x4c\x39\xc7\x72\x1f\x48\x8d\x47\x04\x4c\x39\xc8\x77\x16\x81\x3f\x55\x48\x89\xe5\x75\x0e\x48")
+    do append_str(buf, "\x8d\x43\x08\x4c\x39\xf8\x77\x05\x48\x8b\x03\xeb\x9f\x81\xf9\x00\x00\x01\x00\x73\x2c\x48\x85\xed")
+    do append_str(buf, "\x74\x27\x48\x39\xdd\x72\x22\x48\x8d\x45\x10\x4c\x39\xf8\x77\x19\x48\x8b\x45\x08\x48\x8b\x55\x00")
+    do append_str(buf, "\x48\x39\xea\x77\x02\x31\xd2\x48\x89\xd5\xff\xc1\xe9\x6b\xff\xff\xff\x4d\x8b\x71\x08\x45\x85\xe4")
+    do append_str(buf, "\x0f\x84\x82\x00\x00\x00\x48\x8b\x04\x24\x4c\x8b\x70\x08\x31\xed\x31\xc9\x44\x39\xe1\x73\x2b\x4c")
+    do append_str(buf, "\x8b\x14\xcc\x49\x8b\x42\x10\x31\xf6\x31\xd2\x44\x39\xe2\x73\x10\x4c\x8b\x1c\xd4\x49\x39\x43\x10")
+    do append_str(buf, "\x75\x02\xff\xc6\xff\xc2\xeb\xeb\x39\xee\x76\x02\x89\xf5\xff\xc1\xeb\xd0\x83\xfd\x02\x72\x41\x49")
+    do append_str(buf, "\x83\xcd\xff\x31\xc9\x44\x39\xe1\x73\x36\x4c\x8b\x14\xcc\x49\x8b\x42\x10\x31\xf6\x31\xd2\x44\x39")
+    do append_str(buf, "\xe2\x73\x10\x4c\x8b\x1c\xd4\x49\x39\x43\x10\x75\x02\xff\xc6\xff\xc2\xeb\xeb\x83\xfe\x02\x72\x0c")
+    do append_str(buf, "\x4c\x39\xe8\x73\x07\x49\x89\xc5\x4d\x8b\x72\x08\xff\xc1\xeb\xc5")
     do nc_emit_fault_place(out, write, dec)
     do nc_emit_fault_text(out, 17, write)
     buf = nc_emit_jmp_abs(buf, out.exit)
@@ -832,29 +880,35 @@ func nc_func_table(starts, lines, code_end):
     for i in 0 until count(starts):
         let pair = (0, 0)
         if i < count(lines): pair = get(lines, i) end
-        out = nc_append_le32(out, get(starts, i))
-        out = nc_append_le32(out, pair.0)
+        out = nc_append_le64(out, get(starts, i))
+        out = nc_append_le64(out, pair.0)
         out = nc_append_le64(out, pair.1)
     end
-    out = nc_append_le32(out, code_end)
-    out = nc_append_le32(out, 0)
+    out = nc_append_le64(out, code_end)
     out = nc_append_le64(out, 0)
-    out = nc_append_le32(out, 4294967295)
-    out = nc_append_le32(out, 0)
+    out = nc_append_le64(out, 0)
+    out = nc_append_le64(out, 4294967295)
+    out = nc_append_le64(out, 0)
     out = nc_append_le64(out, 0)
     return freeze(out)
 end
 
 func nc_func_lines(pool, nodes, prog_idx, copies, funcs):
     let decls = get(nodes, prog_idx).2
-    let ranks = new_array(int)
+    let live_rank = new_array(int)
+    for d in decls:
+        do add(live_rank, 0)
+    end
+    for i, copy in copies:
+        if i < count(funcs) and get(get(funcs, i).0, 0) != '.' and copy.fn < count(live_rank):
+            do set(live_rank, copy.fn, 1)
+        end
+    end
     let rank = 0
-    for file in pool.names.files:
-        if file.number != 0:
+    for fn_id, used in live_rank:
+        if used != 0:
             rank = rank + 1
-            do add(ranks, rank)
-        else:
-            do add(ranks, 0)
+            do set(live_rank, fn_id, rank)
         end
     end
     let out = new_array((int, int))
@@ -862,13 +916,10 @@ func nc_func_lines(pool, nodes, prog_idx, copies, funcs):
         let rline = 0
         let sline = 0
         if i < count(copies) and get(get(funcs, i).0, 0) != '.':
-            let raw = place_line(get(nodes, get(decls, get(copies, i).fn)).3)
+            let fn_id = get(copies, i).fn
+            let raw = place_line(get(nodes, get(decls, fn_id)).3)
             rline = run_line(pool, raw)
-            if line_file(raw) == 0:
-                sline = raw
-            else:
-                sline = (get(ranks, line_file(raw) - 1) << 32) | line_number(raw)
-            end
+            sline = get(live_rank, fn_id)
         end
         do add(out, (rline, sline))
     end
@@ -988,14 +1039,25 @@ end
 
 func nc_emit_buffer_copy(buf, line, words):
     do append_str(buf, "\x5a\x5e\x41\x5b\x59\x41\x58")
-    do append_str(buf, "\x4d\x8b\x08\x4c\x39\xc9\x76\x0c")
+    do append_str(buf, "\x4d\x8b\x08\x4c\x39\xc9")
+    let j1 = nc_emit_short_jcc(buf, 118)
     buf = nc_emit_fault_route(buf, line, words)
-    do append_str(buf, "\x4c\x89\xc8\x48\x29\xc8\x48\x39\xc2\x76\x0f\x4c\x89\xc9")
+    do nc_patch_short_jmp(buf, j1)
+    do append_str(buf, "\x4c\x89\xc8\x48\x29\xc8\x48\x39\xc2")
+    let j2 = nc_emit_short_jcc(buf, 118)
+    do append_str(buf, "\x4c\x89\xc9")
     buf = nc_emit_fault_route(buf, line, words)
-    do append_str(buf, "\x4d\x8b\x0b\x4c\x39\xce\x76\x0f\x48\x89\xf1")
+    do nc_patch_short_jmp(buf, j2)
+    do append_str(buf, "\x4d\x8b\x0b\x4c\x39\xce")
+    let j3 = nc_emit_short_jcc(buf, 118)
+    do append_str(buf, "\x48\x89\xf1")
     buf = nc_emit_fault_route(buf, line, words)
-    do append_str(buf, "\x4c\x89\xc8\x48\x29\xf0\x48\x39\xc2\x76\x0f\x4c\x89\xc9")
+    do nc_patch_short_jmp(buf, j3)
+    do append_str(buf, "\x4c\x89\xc8\x48\x29\xf0\x48\x39\xc2")
+    let j4 = nc_emit_short_jcc(buf, 118)
+    do append_str(buf, "\x4c\x89\xc9")
     buf = nc_emit_fault_route(buf, line, words)
+    do nc_patch_short_jmp(buf, j4)
     do append_str(buf, "\x49\x8b\x78\x10\x48\x01\xcf\x49\x8b\x43\x10\x48\x01\xc6\x48\x89")
     do append_str(buf, "\xd1")
     do append_str(buf, "\x48\x89\xf8\x48\x29\xf0\x48\x39\xd0\x72\x04")
@@ -1008,13 +1070,20 @@ func nc_emit_buffer_copy(buf, line, words):
 end
 
 func nc_emit_buffer_fill(buf, line, append_off, get_off, heap):
-    do append_str(buf, "\x59\x48\x81\xf9\xff\x00\x00\x00\x76\x0c")
+    do append_str(buf, "\x59\x48\x81\xf9\xff\x00\x00\x00")
+    let j1 = nc_emit_short_jcc(buf, 118)
     buf = nc_emit_fault_route(buf, line, append_off)
+    do nc_patch_short_jmp(buf, j1)
     do append_str(buf, "\x5a\x4c\x8b\x04\x24\x49\x89\xc9")
-    do append_str(buf, "\x48\x85\xd2\x79\x12\x48\x89\xd1\x4d\x8b\x08")
+    do append_str(buf, "\x48\x85\xd2")
+    let j2 = nc_emit_short_jcc(buf, 121)
+    do append_str(buf, "\x48\x89\xd1\x4d\x8b\x08")
     buf = nc_emit_fault_route(buf, line, get_off)
-    do append_str(buf, "\x4d\x8b\x10\x4c\x89\xd0\x48\x01\xd0\x73\x0c")
+    do nc_patch_short_jmp(buf, j2)
+    do append_str(buf, "\x4d\x8b\x10\x4c\x89\xd0\x48\x01\xd0")
+    let j3 = nc_emit_short_jcc(buf, 115)
     buf = nc_emit_heap_trap(buf, heap)
+    do nc_patch_short_jmp(buf, j3)
     do append_str(buf, "\x4d\x8b\x58\x08\x49\x39\xc3\x73\x40")
     do append_str(buf, "\x49\xd1\xe3\x72\x05\x49\x39\xc3\x73\x03\x49\x89\xc3")
     do append_str(buf, "\x4c\x89\xdf")
@@ -1084,8 +1153,10 @@ func nc_emit_extend(buf, k, mask, heap):
 end
 
 func nc_emit_shorten(buf, line, words):
-    do append_str(buf, "\x59\x41\x58\x4d\x8b\x08\x4c\x39\xc9\x76\x0c")
+    do append_str(buf, "\x59\x41\x58\x4d\x8b\x08\x4c\x39\xc9")
+    let j1 = nc_emit_short_jcc(buf, 118)
     buf = nc_emit_fault_route(buf, line, words)
+    do nc_patch_short_jmp(buf, j1)
     do append_str(buf, "\x49\x89\x08\x51")
     return buf
 end
@@ -2970,9 +3041,11 @@ func nc_emit_uefi_panic_note(out):
     end
     let buf = hand.buf
     do hand_deal(hand, [0, 1], 2)
-    -- rax = kind (1=fault, 2=stop), rcx = encoded place; extract low 21-bit line.
+    -- rax = kind (1=fault, 2=stop), rcx = run_line (packed 21-bit line only when out.place != 0).
     do nc_uefi_store_data(out, 0, nc_uefi_off_panic_kind)
-    do append_str(buf, "\x81\xe1\xff\xff\x1f\x00")
+    if out.place != 0:
+        do append_str(buf, "\x81\xe1\xff\xff\x1f\x00")
+    end
     do nc_uefi_store_data(out, 1, nc_uefi_off_panic_line)
     do append_str(buf, "\xb8\x01\x00\x00\x00")
     do nc_uefi_store_data(out, 0, nc_uefi_off_panic_noted)
@@ -3066,8 +3139,7 @@ func nc_emit_whole(out, meta, i, op, a, b, line):
         if out.is_uefi:
             do append_str(buf, "\x5f\x48\x85\xff\x75\x04")
             buf = nc_emit_uefi_halt(buf)
-            do append_str(buf, "\x41\xbe")
-            buf = nc_append_le32(buf, line)
+            do nc_emit_mov_line(buf, 14, line)
             buf = nc_emit_jmp_abs(buf, out.uefi_panic_exit)
         else:
             buf = nc_emit_process_exit(buf)

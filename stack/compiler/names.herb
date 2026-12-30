@@ -18,11 +18,17 @@
 -- One file of the source.
 record File:
     path: string                         -- as its part line says it; "" for a source that is one text
-    name: string                         -- what other files call it
+    canon: string                        -- normalized path without ".herb" (e.g. "sub/deck")
+    name: string                         -- leaf name without ".herb" (e.g. "deck")
+    source: string                       -- the whole source string this file was lexed from
     from: int                            -- where its bytes start in source
     tokens: array((int, string, int))
-    uses: array(int)                     -- the files that its use lines name
+    uses: array((string, int))           -- (local_alias, target_file_idx) bound by use lines
     taken: array((string, int))          -- a name that a use line gives it, and the thing
+    taken_names: array(string)           -- all symbol names requested by use-from lines in this file
+    priv_nodes: map(int, bool)           -- top-level declaration AST nodes marked private
+    line_map: array((int, int, int))     -- (phys_line_next, origin_id, logical_line_start)
+    default_origin_id: int               -- origin_id for lines before any '-- line:' pragma
     first: int                           -- its nodes: the first of them,
     stop: int                            -- and the one behind the last
     number: int                          -- its place among the files that the program names when it stops, or 0
@@ -34,10 +40,15 @@ end
 record Names:
     files: array(File)
     things: array((int, string, string, int, int, string))
+    priv: array(bool)                    -- by thing: true when declared private
     heads: array(int)                    -- by names_slot: the last thing entered there, counted from 1, or 0
     before: array(int)                   -- by thing: the one entered there before it
     values: array((string, int, string)) -- by thing, for a constant: its value, or "" (const_node)
     looked: array(int)                   -- by thing, while a constant is worked out: the next node to look at, or -1
+    origin_paths: array(string)          -- 0 is ""; 1..K are distinct display paths from -- part: / -- line:
+    origin_ids: map(string, int)         -- display path -> origin_id (1..K)
+    origin_rt_num: array(int)            -- by origin_id: 1-based index in prog.1[0], or 0
+    has_runtime_files: bool              -- whether compiled runtime carries named file origins
 end
 
 -- --------------------------------------------------------------------
@@ -118,28 +129,125 @@ func file_called(path):
     return leaf
 end
 
+-- Normalized path without ".herb", stripping leading "./" and redundant slashes.
+func file_canon(path):
+    if count(path) == 0:
+        return ""
+    end
+    let p = path
+    while nc_marker_match(p, "./"):
+        p = slice(p, 2, count(p))
+        while count(p) > 0 and get(p, 0) == '/':
+            p = slice(p, 1, count(p))
+        end
+    end
+    let leaf = file_leaf(p)
+    if count(leaf) > 5 and slice(leaf, count(leaf) - 5, count(leaf)) == ".herb":
+        p = slice(p, 0, count(p) - 5)
+    end
+    let out = new_buffer()
+    let i = 0
+    while i < count(p):
+        let c = get(p, i)
+        if c == '/' and i + 1 < count(p) and get(p, i + 1) == '/':
+            i = i + 1
+        elif c == '/' and i + 2 < count(p) and get(p, i + 1) == '.' and get(p, i + 2) == '/':
+            i = i + 2
+        else:
+            do append(out, c)
+            i = i + 1
+        end
+    end
+    return freeze(out)
+end
+
+func file_ends_with(text, suffix):
+    let n = count(text)
+    let m = count(suffix)
+    return n >= m and slice(text, n - m, n) == suffix
+end
+
+-- Parses a column-1 '-- line: [PATH] N' pragma in source[from..stop).
+-- Returns (valid, has_path, path, logical_line). Non-numeric comments return valid=false.
+func parse_line_pragma(source, from, stop):
+    if stop > from and get(source, stop - 1) == '\r':
+        stop = stop - 1
+    end
+    if stop - from <= 9 or slice(source, from, from + 9) != "-- line: ":
+        return (false, false, "", 0)
+    end
+    let rest_start = from + 9
+    let last_sp = -1
+    for k in rest_start until stop:
+        if get(source, k) == ' ':
+            last_sp = k
+        end
+    end
+    let num_start = rest_start
+    let has_path = false
+    let path = ""
+    if last_sp != -1:
+        if last_sp == rest_start:
+            return (false, false, "", 0)
+        end
+        num_start = last_sp + 1
+        has_path = true
+        path = slice(source, rest_start, last_sp)
+    end
+    if num_start >= stop:
+        return (false, false, "", 0)
+    end
+    let ln = 0
+    let overflow = false
+    let has_nonzero = false
+    for k in num_start until stop:
+        let ch = get(source, k)
+        if not is_digit(ch):
+            return (false, false, "", 0)
+        end
+        let d = ch - '0'
+        if d > 0:
+            has_nonzero = true
+        end
+        if not overflow:
+            if ln > 922337203685477580 or (ln == 922337203685477580 and d > 7):
+                overflow = true
+            else:
+                ln = times10(ln) + d
+            end
+        end
+    end
+    if not has_nonzero:
+        return (false, false, "", 0)
+    end
+    if overflow:
+        return (true, has_path, path, -1)
+    end
+    return (true, has_path, path, ln)
+end
+
 -- The running program says a line as its file's number among those that it names times 2^21
--- plus the line's own, in 31 bits (run_line): so many files, and so many lines in one.
-constant file_limit = 1023
+-- plus the line's own, in 35 bits (run_line): so many files, and so many lines in one.
+constant file_limit = 16383
 
 constant file_line_limit = 2097151
 
-func file_new(path, from, tokens):
-    return File(path, file_called(path), from, tokens, new_array(int), new_array((string, int)), 0, 0, 0)
+func file_new(path, source, from, tokens):
+    return File(path, file_canon(path), file_called(path), source, from, tokens, new_array((string, int)), new_array((string, int)), new_array(string), new_map(int, bool), new_array((int, int, int)), 0, 0, 0, 0)
 end
 
 -- The files of the source with their tokens.
 func files_lexed(source):
     let files = new_array(File)
     if not file_starts(source, 0):
-        do add(files, file_new("", 0, lex_source(source)))
+        do add(files, file_new("", source, 0, lex_source(source)))
     end
     let at = 0
     while file_starts(source, at):
         let from = file_line_behind(source, at)
         let next = file_next(source, from)
         let line = ((count(files) + 1) << 32) | 1
-        do add(files, file_new(file_path(source, at), from, new_array((int, string, int))))
+        do add(files, file_new(file_path(source, at), source, from, new_array((int, string, int))))
         do file_name_check(source, files, next == count(source))
         let file = get(files, count(files) - 1)
         file.tokens = lex_file(source, from, next, line)
@@ -148,20 +256,15 @@ func files_lexed(source):
     return files
 end
 
--- The same, each checked: what is no token first, in all of them, and then what is not built
--- as a program is. Each is taken by itself, so a missing end is refused in the file that
--- lacks it.
+-- The same, with commas inside numbers checked across every file before parsing.
 func files_read(source):
     let files = files_lexed(source)
     for file in files: do lex_commas(source, file.from, file.tokens) end
-    let records = new_map(string, bool)
-    for file in files: do err_record_names(file.tokens, records) end
-    for file in files: do err_parse_program(source, file.tokens, records) end
     return files
 end
 
--- The last of files so far: a part is called by its file's name, so that is a name as any
--- other, and no two files have the same.
+-- Checks that the newly added file has a valid part leaf name and does not duplicate an
+-- identical canonical path already in the source. Distinct folders may share a leaf name.
 func file_name_check(source, files, is_last):
     let n = count(files) - 1
     let file = get(files, n)
@@ -169,11 +272,11 @@ func file_name_check(source, files, is_last):
         do refuse(source, 4483, 0, atoms1(int_to_str(n)))
     end
     if count(file.path) == 0 or not (is_last or file_can_be_part(file.name)):
-        do refuse(source, 2483, 0, say_three(file.path, file.name, ""))
+        do refuse(source, 2483, 0, say_three(name_escape_part(file.path), name_escape_part(file.name), ""))
     end
     for i in 0 until n:
-        if get(files, i).name == file.name:
-            do refuse(source, 3483, 0, say_three(file.name, get(files, i).path, file.path))
+        if get(files, i).canon == file.canon:
+            do refuse(source, 3483, 0, say_three(name_escape_part(file.canon), name_escape_part(get(files, i).path), name_escape_part(file.path)))
         end
     end
 end
@@ -182,28 +285,107 @@ func file_can_be_part(name):
     return count(name) > 0 and is_ident_start(get(name, 0)) and end_of_ident(name, 0, count(name)) == count(name) and not err_is_reserved_word(name)
 end
 
--- The tree of all the files, in one pool: the place of the program's node.
-func files_parse(files, nodes):
+-- Single-pass checked AST construction across all files, reclaiming token RAM once parsed.
+func files_parse_full(files, nodes, lib_mode, lib_folder, path_aliases, real_libs):
+    let pub_records = new_map(string, bool)
+    for file in files: do err_record_names_vis(file.tokens, pub_records, false) end
     let kids = new_array(int)
     let recs = new_array(string)
-    for file in files:
+    for file_idx, file in files:
         file.first = count(nodes)
-        do parse_funcs(file.tokens, 0, nodes, kids, recs)
+        let own_records = new_map(string, bool)
+        for k in keys(pub_records): do set(own_records, k, true) end
+        do err_record_names_vis(file.tokens, own_records, true)
+        let cx = Check(file.source, file.tokens, own_records, new_map(string, bool), new_map(string, string), new_map(string, string), new_map(int, bool), 0, false, files, file_idx, lib_mode, lib_folder, path_aliases, real_libs)
+        do parse_checked_file(cx, nodes, kids, recs)
+        file.priv_nodes = cx.priv_nodes
         file.stop = count(nodes)
     end
+    for file in files:
+        file.tokens = new_array((int, string, int))
+    end
     return add_node(nodes, "program", recs, kids, 0)
+end
+
+func files_parse_opts(files, nodes, lib_mode, lib_folder, path_aliases):
+    return files_parse_full(files, nodes, lib_mode, lib_folder, path_aliases, new_map(string, string))
+end
+
+func files_parse(files, nodes):
+    return files_parse_opts(files, nodes, 0, "", new_map(string, string))
+end
+
+func files_read_and_parse_full(source, nodes, lib_mode, lib_folder, path_aliases, real_libs):
+    let files = files_read(source)
+    return (files, files_parse_full(files, nodes, lib_mode, lib_folder, path_aliases, real_libs))
+end
+
+func files_read_and_parse_opts(source, nodes, lib_mode, lib_folder, path_aliases):
+    return files_read_and_parse_full(source, nodes, lib_mode, lib_folder, path_aliases, new_map(string, string))
+end
+
+func files_read_and_parse(source, nodes):
+    return files_read_and_parse_opts(source, nodes, 0, "", new_map(string, string))
 end
 
 -- --------------------------------------------------------------------
 -- What the files make
 -- --------------------------------------------------------------------
 
+func names_intern_origin(names, path):
+    if count(path) == 0:
+        return 0
+    end
+    if has(names.origin_ids, path):
+        return get(names.origin_ids, path)
+    end
+    let id = count(names.origin_paths)
+    do add(names.origin_paths, path)
+    do add(names.origin_rt_num, 0)
+    do set(names.origin_ids, path, id)
+    return id
+end
+
+func names_scan_line_pragmas(names, file, stop_at):
+    let cur = names_intern_origin(names, file.path)
+    file.default_origin_id = cur
+    let src = file.source
+    let at = file.from
+    let phys = 1
+    while at < stop_at:
+        let eol = end_of_line(src, at, stop_at)
+        if get(src, at) == '-':
+            let pr = parse_line_pragma(src, at, eol)
+            if pr.0:
+                if pr.1:
+                    cur = names_intern_origin(names, pr.2)
+                end
+                do add(file.line_map, (phys + 1, cur, pr.3))
+            end
+        end
+        at = eol + 1
+        phys = phys + 1
+    end
+end
+
 func names_new(files):
     let heads = new_array(int)
     while count(heads) < 4096:
         do add(heads, 0)
     end
-    return Names(files, new_array((int, string, string, int, int, string)), heads, new_array(int), new_array((string, int, string)), new_array(int))
+    let origin_paths = atoms1("")
+    let origin_ids = new_map(string, int)
+    let origin_rt_num = kids1(0)
+    let names = Names(files, new_array((int, string, string, int, int, string)), new_array(bool), heads, new_array(int), new_array((string, int, string)), new_array(int), origin_paths, origin_ids, origin_rt_num, false)
+    for idx, file in files:
+        let stop_at = count(file.source)
+        if idx + 1 < count(files) or file_starts(file.source, 0):
+            stop_at = file_next(file.source, file.from)
+        end
+        do names_scan_line_pragmas(names, file, stop_at)
+    end
+    names.has_runtime_files = count(names.origin_paths) > 1
+    return names
 end
 
 func names_slot(names, file, name):
@@ -225,12 +407,97 @@ func names_find(names, file, name):
     return -1
 end
 
+-- Whether file's leaf name is shared by another non-last part file in this build.
+func names_part_leaf_shared(names, file_idx):
+    let leaf = get(names.files, file_idx).name
+    let stop = count(names.files) - 1
+    for k in 0 until stop:
+        if k != file_idx and get(names.files, k).name == leaf:
+            return true
+        end
+    end
+    return false
+end
+
+func names_part_label(names, file_idx):
+    if names_part_leaf_shared(names, file_idx):
+        return get(names.files, file_idx).canon
+    end
+    return get(names.files, file_idx).name
+end
+
+func name_escape_part(s):
+    let needs = false
+    for c in s:
+        if c == '\x01' or c == '\x02' or c == '\x03':
+            needs = true
+        end
+    end
+    if not needs:
+        return s
+    end
+    let out = new_buffer()
+    for c in s:
+        if c == '\x01':
+            do extend(out, "\x031")
+        elif c == '\x02':
+            do extend(out, "\x032")
+        elif c == '\x03':
+            do extend(out, "\x033")
+        else:
+            do append(out, c)
+        end
+    end
+    return freeze(out)
+end
+
+func name_unescape_part(s):
+    if say_upto(s, 0, '\x03') == count(s):
+        return s
+    end
+    let out = new_buffer()
+    let i = 0
+    while i < count(s):
+        let c = get(s, i)
+        if c == '\x03' and i + 1 < count(s):
+            let nxt = get(s, i + 1)
+            if nxt == '1':
+                do append(out, '\x01')
+            elif nxt == '2':
+                do append(out, '\x02')
+            elif nxt == '3':
+                do append(out, '\x03')
+            else:
+                do append(out, c)
+                do append(out, nxt)
+            end
+            i = i + 2
+        else:
+            do append(out, c)
+            i = i + 1
+        end
+    end
+    return freeze(out)
+end
+
+func name_needs_mark2(s):
+    return count(s) == 0 or not is_ident_start(get(s, 0)) or end_of_ident(s, 0, count(s)) != count(s)
+end
+
 -- A name that this file makes, as the tree has it. The last file is the program's own.
 func name_in_file(names, file, name):
     if file == count(names.files) - 1:
         return name
     end
-    return concat(get(names.files, file).name, "\x01", name)
+    let label = get(names.files, file).name
+    if names_part_leaf_shared(names, file):
+        label = get(names.files, file).canon
+    end
+    let esc = name_escape_part(label)
+    if name_needs_mark2(esc):
+        return concat("\x02", esc, "\x01", name)
+    end
+    return concat(esc, "\x01", name)
 end
 
 -- The name of the record that decl makes, for a refusal: with its file in front, the
@@ -241,7 +508,8 @@ func name_with_file(names, decl):
     if line_file(place_line(decl.3)) != count(names.files):
         return name
     end
-    return concat("\x02", get(names.files, count(names.files) - 1).name, "\x01", name)
+    let esc = name_escape_part(names_part_label(names, count(names.files) - 1))
+    return concat("\x02", esc, "\x01", name)
 end
 
 -- A name of the tree as its own file has it.
@@ -249,13 +517,30 @@ func name_plain(name):
     return slice(name, name_part_end(name), count(name))
 end
 
--- Just past the byte 1 in a name of the tree, 0 when it has none.
+-- Just past the last byte 1 in a name of the tree, 0 when it has none.
 func name_part_end(name):
-    let at = say_upto(name, 0, '\x01')
-    if at == count(name):
-        return 0
+    let i = count(name)
+    while i > 0:
+        i = i - 1
+        if get(name, i) == '\x01':
+            return i + 1
+        end
     end
-    return at + 1
+    return 0
+end
+
+func names_rehash(names):
+    let cap = count(names.heads) * 2
+    let heads = new_array(int)
+    while count(heads) < cap:
+        do add(heads, 0)
+    end
+    names.heads = heads
+    for i, thing in names.things:
+        let slot = names_slot(names, thing.0, thing.1)
+        do set(names.before, i, get(heads, slot))
+        do set(heads, slot, i + 1)
+    end
 end
 
 func names_collect(names, nodes, p):
@@ -264,9 +549,13 @@ func names_collect(names, nodes, p):
     for i in file.first until file.stop:
         let node = get(nodes, i)
         if node.0 == "func" or node.0 == "record" or node.0 == "constant":
+            if (count(names.things) + 1) * 4 > count(names.heads) * 3:
+                do names_rehash(names)
+            end
             let name = get(node.1, 0)
             let slot = names_slot(names, p, name)
             do add(names.things, (p, name, node.0, i, first, name_in_file(names, p, name)))
+            do add(names.priv, get(file.priv_nodes, i, false))
             do add(names.before, get(names.heads, slot))
             do set(names.heads, slot, count(names.things))
             do add(names.values, ("", 0, ""))
@@ -278,14 +567,34 @@ func names_collect(names, nodes, p):
     end
 end
 
--- The file that this one calls name in a use line, or -1.
+-- The file that this one calls name (local alias) in a use line, or -1.
 func names_used(names, p, name):
-    for q in get(names.files, p).uses:
-        if get(names.files, q).name == name:
-            return q
+    for pair in get(names.files, p).uses:
+        if pair.0 == name:
+            return pair.1
         end
     end
     return -1
+end
+
+func names_has_target(names, p, q):
+    for pair in get(names.files, p).uses:
+        if pair.1 == q:
+            return true
+        end
+    end
+    return false
+end
+
+func names_alias_of(names, p, q):
+    if p >= 0:
+        for pair in get(names.files, p).uses:
+            if pair.1 == q:
+                return pair.0
+            end
+        end
+    end
+    return names_part_label(names, q)
 end
 
 -- What a plain name is in this file: what it makes, or what a use line gives it; or -1.
@@ -306,34 +615,398 @@ func names_is_constant(names, thing):
     return thing != -1 and get(names.things, thing).2 == "constant"
 end
 
+func say_use_place(pool, use_place, item_idx, is_from, want_alias):
+    if place_column(use_place) == 65535:
+        return use_place
+    end
+    let tokens = say_tokens(pool, use_place)
+    let tpos = 0
+    while tpos < count(tokens) and not (get(tokens, tpos).2 >= use_place and tok_is_ident_text(tokens, tpos, "use")):
+        tpos = tpos + 1
+    end
+    if tpos >= count(tokens):
+        return use_place
+    end
+    tpos = tpos + 1
+    if is_from:
+        if tpos < count(tokens):
+            tpos = tpos + 1
+        end
+        while tok_is_punct_text(tokens, tpos, ",") and tpos + 1 < count(tokens):
+            tpos = tpos + 2
+        end
+        if tok_is_ident_text(tokens, tpos, "from") and tpos + 1 < count(tokens):
+            tpos = tpos + 1
+        end
+    else:
+        let commas = 0
+        while tpos < count(tokens) and commas < item_idx:
+            if tok_is_punct_text(tokens, tpos, ","):
+                commas = commas + 1
+            end
+            tpos = tpos + 1
+        end
+    end
+    if tpos >= count(tokens):
+        return use_place
+    end
+    if not want_alias:
+        return get(tokens, tpos).2
+    end
+    let alias_pos = tpos
+    tpos = tpos + 1
+    while tok_is_op_text(tokens, tpos, "/") and tpos + 1 < count(tokens):
+        alias_pos = tpos + 1
+        tpos = tpos + 2
+    end
+    if tok_is_ident_text(tokens, tpos, "as") and tpos + 1 < count(tokens):
+        alias_pos = tpos + 1
+    end
+    return get(tokens, alias_pos).2
+end
+
 -- The names in this file's use lines are files of this source.
 func names_use(pool, nodes, p):
     let file = get(pool.names.files, p)
     for i in file.first until file.stop:
         let node = get(nodes, i)
         if node.0 == "use":
-            for name in node.1: do names_use_file(pool, p, node.3, name) end
+            for item_idx, atom in node.1:
+                let spec, alias = use_atom_unpack(atom)
+                do names_use_file(pool, p, node.3, item_idx, false, spec, alias)
+            end
         elif node.0 == "use-from":
-            do names_use_file(pool, p, node.3, get(node.1, 0))
+            let spec, alias = use_atom_unpack(get(node.1, 0))
+            do names_use_file(pool, p, node.3, 0, true, spec, alias)
+            for k in 1 until count(node.1):
+                do add(file.taken_names, get(node.1, k))
+            end
         end
     end
 end
 
-func names_use_file(pool, p, place, name):
-    let files = pool.names.files
-    for q, file in files:
-        if file.name == name and q != p:
-            if names_used(pool.names, p, name) == -1:
-                do add(get(files, p).uses, q)
-            end
+func names_is_lib_canon(canon):
+    return nc_marker_match(canon, "lib/") or find(canon, "/lib/") >= 0
+end
+
+func names_is_outside_cwd(folder):
+    return (count(folder) > 0 and get(folder, 0) == '/') or nc_marker_match(folder, "../")
+end
+
+func names_is_child_subfolder(fq_folder, p_folder, has_outside_cwd):
+    if count(p_folder) > 0:
+        return fq_folder != p_folder and nc_marker_match(fq_folder, p_folder)
+    end
+    if has_outside_cwd:
+        return count(fq_folder) > 0 and not names_is_outside_cwd(fq_folder)
+    end
+    return false
+end
+
+func names_follow_alias_map(aliases, c):
+    let cur = c
+    let steps = 0
+    while has(aliases, cur) and steps < 16:
+        cur = get(aliases, cur)
+        steps = steps + 1
+    end
+    return cur
+end
+
+func names_follow_alias(pool, c):
+    return names_follow_alias_map(pool.path_aliases, c)
+end
+
+func names_add_unique(arr, v):
+    for x in arr:
+        if x == v:
             return
         end
     end
+    do add(arr, v)
+end
+
+func names_refuse_5483(pool, place, spec, q0, q1):
+    let files = pool.names.files
+    return refuse(pool.source, 5483, place, say_three(name_escape_part(spec), name_escape_part(get(files, q0).path), name_escape_part(get(files, q1).path)))
+end
+
+func names_try_resolve_spec(files, p, lib_mode, lib_folder, path_aliases, real_libs, spec):
+    if p < 0 or p >= count(files):
+        return (-1, 483, -1, -1)
+    end
+    let fp = get(files, p)
+    let has_slash = say_upto(spec, 0, '/') < count(spec)
+    if has_slash:
+        let rel = names_follow_alias_map(path_aliases, concat(say_folder(fp.canon), spec))
+        if rel == fp.canon:
+            return (-1, 1483, -1, -1)
+        end
+        for q, fq in files:
+            if q != p and fq.canon == rel:
+                return (q, 0, -1, -1)
+            end
+        end
+        let want_lib = ""
+        if lib_mode == 2:
+            want_lib = names_follow_alias_map(path_aliases, concat(lib_folder, spec))
+            if want_lib == fp.canon:
+                return (-1, 1483, -1, -1)
+            end
+        end
+        let cands = new_array(int)
+        let suf = concat("/", spec)
+        let self_hit = false
+        for q, fq in files:
+            if q != p and (fq.canon == spec or file_ends_with(fq.canon, suf)):
+                do names_add_unique(cands, q)
+            end
+        end
+        for alt_c in keys(path_aliases):
+            if alt_c == spec or file_ends_with(alt_c, suf):
+                let pri_c = names_follow_alias_map(path_aliases, alt_c)
+                if pri_c == fp.canon:
+                    self_hit = true
+                end
+                for q, fq in files:
+                    if q != p and fq.canon == pri_c:
+                        do names_add_unique(cands, q)
+                    end
+                end
+            end
+        end
+        if count(cands) == 1:
+            return (get(cands, 0), 0, -1, -1)
+        end
+        if count(cands) > 1:
+            if lib_mode == 1:
+                return (-1, 5483, get(cands, 0), get(cands, 1))
+            end
+            if lib_mode == 2:
+                let kept = new_array(int)
+                for q in cands:
+                    let c_canon = get(files, q).canon
+                    let false_lib = count(lib_folder) > 0 and nc_marker_match(c_canon, lib_folder) and c_canon != want_lib
+                    if not false_lib:
+                        do add(kept, q)
+                    end
+                end
+                if count(kept) == 1:
+                    return (get(kept, 0), 0, -1, -1)
+                end
+                let exact_lib = new_array(int)
+                for q in kept:
+                    if get(files, q).canon == want_lib:
+                        do add(exact_lib, q)
+                    end
+                end
+                if count(exact_lib) == 1:
+                    return (get(exact_lib, 0), 0, -1, -1)
+                end
+                if count(kept) > 1:
+                    return (-1, 5483, get(kept, 0), get(kept, 1))
+                end
+                return (-1, 5483, get(cands, 0), get(cands, 1))
+            end
+            let p_folder = say_folder(fp.canon)
+            let has_ext = false
+            for q in cands:
+                if names_is_outside_cwd(say_folder(get(files, q).canon)):
+                    has_ext = true
+                end
+            end
+            for alt_c in keys(path_aliases):
+                if (alt_c == spec or file_ends_with(alt_c, suf)) and names_is_outside_cwd(say_folder(alt_c)):
+                    has_ext = true
+                end
+            end
+            let libs = new_array(int)
+            for q in cands:
+                let c_canon = get(files, q).canon
+                let c_folder = say_folder(c_canon)
+                if (c_canon == spec or file_ends_with(c_canon, suf)) and not names_is_child_subfolder(c_folder, p_folder, has_ext) and (names_is_lib_canon(c_canon) or names_is_outside_cwd(c_folder)):
+                    do names_add_unique(libs, q)
+                end
+                for alt_c in keys(path_aliases):
+                    if (alt_c == spec or file_ends_with(alt_c, suf)) and names_follow_alias_map(path_aliases, alt_c) == c_canon:
+                        let af = say_folder(alt_c)
+                        if not names_is_child_subfolder(af, p_folder, has_ext) and (names_is_lib_canon(alt_c) or names_is_outside_cwd(af)):
+                            do names_add_unique(libs, q)
+                        end
+                    end
+                end
+            end
+            if count(libs) == 1:
+                return (get(libs, 0), 0, -1, -1)
+            end
+            return (-1, 5483, get(cands, 0), get(cands, 1))
+        end
+        let code = 483
+        if self_hit or rel == fp.canon or fp.canon == spec or file_ends_with(fp.canon, suf):
+            code = 1483
+        end
+        return (-1, code, -1, -1)
+    end
+    let p_folder = say_folder(fp.canon)
+    let raw_bare = concat(p_folder, spec)
+    let rel_bare = names_follow_alias_map(path_aliases, raw_bare)
+    if raw_bare != fp.canon and rel_bare == fp.canon:
+        return (-1, 1483, -1, -1)
+    end
+    let lib_bare = ""
+    if lib_mode == 2:
+        lib_bare = names_follow_alias_map(path_aliases, concat(lib_folder, spec))
+    end
+    let same_dir = new_array(int)
+    let all_cands = new_array(int)
+    let has_outside = false
+    let self_bare = false
+    for q, fq in files:
+        if q != p and (fq.name == spec or fq.canon == rel_bare):
+            do names_add_unique(all_cands, q)
+            let fq_folder = say_folder(fq.canon)
+            if (fq.name == spec and fq_folder == p_folder) or fq.canon == rel_bare:
+                do names_add_unique(same_dir, q)
+            end
+            if names_is_outside_cwd(fq_folder):
+                has_outside = true
+            end
+        end
+    end
+    for alt_c in keys(path_aliases):
+        if file_leaf(alt_c) == spec:
+            let pri_c = names_follow_alias_map(path_aliases, alt_c)
+            let alt_folder = say_folder(alt_c)
+            if names_is_outside_cwd(alt_folder):
+                has_outside = true
+            end
+            if pri_c == fp.canon:
+                self_bare = true
+            end
+            for q, fq in files:
+                if q != p and fq.canon == pri_c:
+                    do names_add_unique(all_cands, q)
+                    if alt_folder == p_folder:
+                        do names_add_unique(same_dir, q)
+                    end
+                end
+            end
+        end
+    end
+    if count(same_dir) == 1:
+        return (get(same_dir, 0), 0, -1, -1)
+    end
+    if lib_mode == 2 and lib_bare == fp.canon:
+        return (-1, 1483, -1, -1)
+    end
+    if count(all_cands) == 1 and fp.name != spec and not self_bare:
+        return (get(all_cands, 0), 0, -1, -1)
+    end
+    if lib_mode == 1:
+        if self_bare or fp.name == spec:
+            return (-1, 1483, -1, -1)
+        end
+        if count(all_cands) > 1:
+            return (-1, 5483, get(all_cands, 0), get(all_cands, 1))
+        end
+    elif lib_mode == 2:
+        let lib_cands = new_array(int)
+        for q in all_cands:
+            let fq = get(files, q)
+            if (fq.name == spec and say_folder(fq.canon) == lib_folder) or fq.canon == lib_bare:
+                do names_add_unique(lib_cands, q)
+            end
+        end
+        if count(lib_cands) == 1:
+            return (get(lib_cands, 0), 0, -1, -1)
+        end
+        if self_bare or fp.name == spec:
+            return (-1, 1483, -1, -1)
+        end
+        if count(all_cands) > 1:
+            return (-1, 5483, get(all_cands, 0), get(all_cands, 1))
+        end
+    else:
+        let real_lib_cands = new_array(int)
+        let ext_lib_cands = new_array(int)
+        let heur_lib_cands = new_array(int)
+        for q in all_cands:
+            let fq = get(files, q)
+            let fq_folder = say_folder(fq.canon)
+            if fq.name == spec and not names_is_child_subfolder(fq_folder, p_folder, has_outside):
+                if names_is_lib_canon(fq.canon):
+                    do names_add_unique(real_lib_cands, q)
+                end
+                if names_is_outside_cwd(fq_folder):
+                    do names_add_unique(ext_lib_cands, q)
+                end
+                if count(say_file_stdlib_unit_name(files, q, lib_mode, lib_folder, path_aliases, real_libs)) > 0:
+                    do names_add_unique(heur_lib_cands, q)
+                end
+            end
+            for alt_c in keys(path_aliases):
+                if file_leaf(alt_c) == spec and names_follow_alias_map(path_aliases, alt_c) == fq.canon:
+                    let af = say_folder(alt_c)
+                    if not names_is_child_subfolder(af, p_folder, has_outside):
+                        if names_is_lib_canon(alt_c):
+                            do names_add_unique(real_lib_cands, q)
+                        end
+                        if names_is_outside_cwd(af):
+                            do names_add_unique(ext_lib_cands, q)
+                        end
+                    end
+                end
+            end
+        end
+        if count(real_lib_cands) == 1:
+            return (get(real_lib_cands, 0), 0, -1, -1)
+        end
+        if count(real_lib_cands) == 0 and count(ext_lib_cands) == 1:
+            return (get(ext_lib_cands, 0), 0, -1, -1)
+        end
+        if count(real_lib_cands) == 0 and count(ext_lib_cands) == 0 and count(heur_lib_cands) == 1:
+            return (get(heur_lib_cands, 0), 0, -1, -1)
+        end
+        if count(all_cands) == 1 and not self_bare and not names_is_child_subfolder(say_folder(get(files, get(all_cands, 0)).canon), p_folder, true):
+            return (get(all_cands, 0), 0, -1, -1)
+        end
+        if self_bare or fp.name == spec:
+            return (-1, 1483, -1, -1)
+        end
+        if count(all_cands) > 1:
+            return (-1, 5483, get(all_cands, 0), get(all_cands, 1))
+        end
+    end
     let code = 483
-    if get(files, p).name == name:
+    if self_bare or fp.name == spec:
         code = 1483
     end
-    do refuse_word(pool, code, say_name_place(pool, place, name), name)
+    return (-1, code, -1, -1)
+end
+
+func names_resolve_spec(pool, p, use_place, item_idx, is_from, spec):
+    let res = names_try_resolve_spec(pool.names.files, p, pool.lib_mode, pool.lib_folder, pool.path_aliases, pool.real_libs, spec)
+    if res.0 >= 0:
+        return res.0
+    end
+    let place = say_use_place(pool, use_place, item_idx, is_from, false)
+    if res.1 == 5483:
+        return names_refuse_5483(pool, place, spec, res.2, res.3)
+    end
+    return refuse_word(pool, res.1, place, spec)
+end
+
+func names_use_file(pool, p, use_place, item_idx, is_from, spec, alias):
+    let files = pool.names.files
+    let q = names_resolve_spec(pool, p, use_place, item_idx, is_from, spec)
+    let existing = names_used(pool.names, p, alias)
+    if existing == q:
+        return
+    end
+    if existing != -1:
+        do refuse(pool.source, 7481, say_use_place(pool, use_place, item_idx, is_from, true), say_three(alias, name_escape_part(get(files, existing).path), name_escape_part(get(files, q).canon)))
+    end
+    do add(get(files, p).uses, (alias, q))
 end
 
 -- What the lines `use NAME from PART` give this file.
@@ -343,14 +1016,17 @@ func names_take(pool, nodes, p):
     for i in file.first until file.stop:
         let node = get(nodes, i)
         if node.0 == "use-from":
+            let spec, part = use_atom_unpack(get(node.1, 0))
+            let q = names_used(names, p, part)
             for k in 1 until count(node.1):
                 let name = get(node.1, k)
-                let part = get(node.1, 0)
-                let thing = names_find(names, names_used(names, p, part), name)
+                let thing = names_find(names, q, name)
                 if thing == -1:
-                    if name == part: do refuse(pool.source, 7484, say_name_place(pool, node.3, name), atoms1(name)) end
+                    if name == part or name == get(names.files, q).name: do refuse(pool.source, 7484, say_name_place(pool, node.3, name), atoms1(name)) end
                     if names_is_answer(name): do refuse(pool.source, 15484, say_name_place(pool, node.3, name), atoms1(name)) end
-                    do names_reach(pool, names_used(names, p, part), name, say_name_place(pool, node.3, name))
+                    do names_reach_qual(pool, p, part, q, name, say_name_place(pool, node.3, name))
+                elif get(names.priv, thing):
+                    do refuse(pool.source, 485, say_name_place(pool, node.3, name), say_three(name_escape_part(names_part_label(names, q)), name, ""))
                 elif names_thing(names, p, name) != -1 or names_used(names, p, name) != -1:
                     do refuse(pool.source, 3481, say_name_place(pool, node.3, name), say_three(name, part, ""))
                 end
@@ -360,28 +1036,123 @@ func names_take(pool, nodes, p):
     end
 end
 
+func names_stdlib_alias_ctx(pool, p, queried_lib, qual, place):
+    let m = new_map(string, string)
+    let occ = new_map(string, bool)
+    let avoid = new_map(string, bool)
+    let fn_locals = new_map(string, bool)
+    do set(occ, qual, true)
+    do set(avoid, qual, true)
+    if p >= 0 and p < count(pool.names.files):
+        let file = get(pool.names.files, p)
+        for pair in file.uses:
+            do set(occ, pair.0, true)
+            do set(avoid, pair.0, true)
+            let tlib = say_library_unit_name(pool, pair.1)
+            if count(tlib) > 0:
+                if not has(m, tlib) or pair.0 == tlib:
+                    do set(m, tlib, pair.0)
+                end
+            end
+        end
+        for tk in file.taken:
+            do set(occ, tk.0, true)
+            do set(avoid, tk.0, true)
+        end
+        for tn in file.taken_names:
+            do set(occ, tn, true)
+            do set(avoid, tn, true)
+        end
+        for thing in pool.names.things:
+            if thing.0 == p and not (thing.1 == "main" and thing.2 == "func"):
+                do set(occ, thing.1, true)
+                do set(avoid, thing.1, true)
+            end
+        end
+    end
+    if place != 0:
+        let tokens = say_tokens(pool, place)
+        do say_mark_enclosing_fn_locals(tokens, place, fn_locals)
+        for lk in keys(fn_locals):
+            do set(occ, lk, true)
+            do set(avoid, lk, true)
+        end
+        for ti, tok in tokens:
+            if tok.0 == 0:
+                do set(avoid, tok.1, true)
+                if tok.1 == "use" and not say_is_dot_member(tokens, ti):
+                    let j = ti + 1
+                    let more_items = true
+                    while more_items and err_is_valid_name_token(tokens, j):
+                        j = j + 1
+                        more_items = tok_is_punct_text(tokens, j, ",")
+                        if more_items:
+                            j = j + 1
+                        end
+                    end
+                    if j > ti + 1 and tok_is_ident_text(tokens, j, "from"):
+                        for k in ti + 1 until j:
+                            if err_is_valid_name_token(tokens, k):
+                                do set(occ, get(tokens, k).1, true)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    do set(m, queried_lib, qual)
+    return (m, occ, avoid, fn_locals)
+end
+
 -- PART.NAME at a place: the thing. Only what that file makes itself counts, and not what
 -- its own use lines give it.
-func names_reach(pool, q, name, place):
+func names_reach_qual(pool, p, qual, q, name, place):
     let names = pool.names
     let found = names_find(names, q, name)
     if found != -1:
+        if get(names.priv, found):
+            return refuse(pool.source, 485, place, say_three(name_escape_part(names_part_label(names, q)), name, ""))
+        end
         return found
     end
+    let lib_name = say_library_unit_name(pool, q)
+    let lib = count(lib_name) > 0
     let part = get(names.files, q).name
-    let lib = say_is_library_unit(pool, q) or say_library_has(part)
-    let near = say_renamed(part, name)
-    if lib and say_is_step(part, near): near = "" end
-    if names_find(names, q, concat("new_", name)) != -1 and not (lib and say_is_step(part, concat("new_", name))): near = concat("new_", name) end
+    if lib:
+        part = lib_name
+    end
+    let near = ""
+    if lib:
+        near = say_renamed(part, name)
+        if say_is_step(part, near): near = "" end
+        if count(near) > 0:
+            let r_thing = names_find(names, q, near)
+            if r_thing == -1 or get(names.priv, r_thing): near = "" end
+        end
+    end
+    let maker_name = concat("new_", name)
+    let maker_thing = names_find(names, q, maker_name)
+    if maker_thing != -1 and not get(names.priv, maker_thing) and not (lib and say_is_step(part, maker_name)): near = maker_name end
     if count(near) == 0 or names_find(names, q, near) == -1:
-        let all = names_list(names, q, "")
+        let all = names_list(pool, q, "")
         near = say_near(name, all, 0, count(all), '|')
         -- net.get is no slip for the record net.Net.
-        if count(near) > 0 and say_library_has(part) and get(name, 0) >= 'a' and get(near, 0) < 'a': near = "" end
+        if count(near) > 0 and lib and get(name, 0) >= 'a' and get(near, 0) < 'a': near = "" end
     end
-    let code = 484
-    if say_library_has(part) and (count(near) == 0 or say_has_part_row(part, name)): code = 1484 end
-    return refuse(pool.source, code, place, say_three(part, name, near))
+    if lib and (count(near) == 0 or say_has_part_row(part, name)):
+        let actx = names_stdlib_alias_ctx(pool, p, part, qual, place)
+        return say_refuse_1484_map(pool.source, place, qual, part, name, near, actx.0, actx.1, actx.2, actx.3)
+    end
+    let label = names_part_label(names, q)
+    if lib:
+        label = qual
+    end
+    return refuse(pool.source, 484, place, say_three(name_escape_part(label), name, near))
+end
+
+func names_reach(pool, q, name, place):
+    return names_reach_qual(pool, -1, get(pool.names.files, q).name, q, name, place)
 end
 
 -- Whether name is a word of the language that only gives an answer, find or count, and does
@@ -391,12 +1162,17 @@ func names_is_answer(name):
 end
 
 -- The names of the things of this tag that the file makes, "" for any, | between them, but
--- for its main and the steps of a library's file: what a hint may name.
-func names_list(names, q, tag):
+-- for its main, private items, and the steps of a library's file: what a hint may name.
+func names_list(pool, q, tag):
+    let names = pool.names
     let list = new_array(string)
-    let page = say_page(get(names.files, q).name)
-    for thing in names.things:
-        if thing.0 == q and thing.1 != "main" and (count(tag) == 0 or thing.2 == tag) and not say_has_step(page, thing.1):
+    let page = ""
+    let lib_name = say_library_unit_name(pool, q)
+    if count(lib_name) > 0:
+        page = say_page(lib_name)
+    end
+    for idx, thing in names.things:
+        if thing.0 == q and not get(names.priv, idx) and thing.1 != "main" and (count(tag) == 0 or thing.2 == tag) and not say_has_step(page, thing.1):
             do add(list, thing.1)
         end
     end
@@ -422,15 +1198,18 @@ end
 -- The nearest to a plain name among own, those that stand alone in this file, and the things of
 -- this tag of the files that it uses, which are given as PART.NAME; "" for none. Of two that
 -- are as near the first is taken, and own come first.
-func names_near(names, p, name, own, tag):
+func names_near(pool, p, name, own, tag):
+    let names = pool.names
     let all = say_names(own, 0, "|")
-    for q in get(names.files, p).uses: all = concat(all, "|", names_list(names, q, tag)) end
+    for pair in get(names.files, p).uses: all = concat(all, "|", names_list(pool, pair.1, tag)) end
     let near = say_near(name, all, 0, count(all), '|')
     if has(own, near): return near end
-    for q in get(names.files, p).uses:
+    for pair in get(names.files, p).uses:
+        let q = pair.1
+        let q_lib = say_library_unit_name(pool, q)
         let thing = names_find(names, q, near)
-        if thing != -1 and get(names.things, thing).2 == tag and not say_is_step(get(names.files, q).name, near):
-            return concat(get(names.files, q).name, ".", near)
+        if thing != -1 and not get(names.priv, thing) and get(names.things, thing).2 == tag and not (count(q_lib) > 0 and say_is_step(q_lib, near)):
+            return concat(pair.0, ".", near)
         end
     end
     return ""
@@ -439,15 +1218,17 @@ end
 -- The files that this one uses, as it calls them.
 func names_of_used(names, p):
     let out = new_array(string)
-    for q in get(names.files, p).uses: do add(out, get(names.files, q).name) end
+    for pair in get(names.files, p).uses: do add(out, pair.0) end
     return out
 end
 
 -- Refuses a plain name that a file in use has for a constant: it stands behind its file's.
 func names_beside(pool, p, name, place):
-    for q in get(pool.names.files, p).uses:
-        if names_is_constant(pool.names, names_find(pool.names, q, name)):
-            do refuse(pool.source, 8484, place, say_three(name, get(pool.names.files, q).name, ""))
+    for pair in get(pool.names.files, p).uses:
+        let q = pair.1
+        let thing = names_find(pool.names, q, name)
+        if names_is_constant(pool.names, thing) and not get(pool.names.priv, thing):
+            do refuse(pool.source, 8484, place, say_three(name, pair.0, ""))
         end
     end
 end
@@ -483,6 +1264,9 @@ func names_alone(pool, nodes):
     for i, thing in names.things:
         let place = get(nodes, thing.3).3
         let is_constant = thing.2 == "constant"
+        if thing.1 == "main" and thing.2 == "func" and get(names.priv, i):
+            do refuse_word(pool, 4429, say_name_place(pool, place, "main"), "main")
+        end
         if is_constant and err_is_builtin_name(thing.1):
             do refuse_word(pool, 4481, say_name_place(pool, place, thing.1), thing.1)
         end
@@ -644,10 +1428,12 @@ func names_dot(pool, nodes, p, hiders, i):
     do names_not_hidden(pool, hiders, part, node.3)
     let what = get(node.1, 0)
     let used = names_used(names, p, part)
-    if names_find(names, used, what) == -1 and names_is_answer(what) and (part == "text" or not say_library_has(part)) and count(say_renamed(part, what)) == 0:
+    let u_name = say_library_unit_name(pool, used)
+    let u_lib = count(u_name) > 0
+    if names_find(names, used, what) == -1 and names_is_answer(what) and (not u_lib or (u_name == "text" and count(say_renamed(u_name, what)) == 0)):
         do refuse(pool.source, 13484, node.3, say_three(what, part, ""))
     end
-    let thing = names_reach(pool, used, what, node.3)
+    let thing = names_reach_qual(pool, p, part, used, what, node.3)
     if names_is_constant(names, thing):
         do const_put(names, nodes, i, thing)
         return
@@ -687,10 +1473,13 @@ func names_call(pool, nodes, p, hiders, locals, i):
         do names_not_hidden(pool, hiders, part, node.3)
         name = slice(name, dot + 1, count(name))
         -- find is a word of the language, whatever file it is asked of; but json.get is no get(...).
-        if names_find(names, names_used(names, p, part), name) == -1 and names_is_answer(name) and (part == "text" or not say_library_has(part)) and count(say_renamed(part, name)) == 0:
+        let used = names_used(names, p, part)
+        let u_name = say_library_unit_name(pool, used)
+        let u_lib = count(u_name) > 0
+        if names_find(names, used, name) == -1 and names_is_answer(name) and (not u_lib or (u_name == "text" and count(say_renamed(u_name, name)) == 0)):
             do refuse(pool.source, 13484, node.3, say_three(name, part, ""))
         end
-        thing = names_reach(pool, names_used(names, p, part), name, node.3)
+        thing = names_reach_qual(pool, p, part, used, name, node.3)
     else:
         thing = names_thing(names, p, name)
     end
@@ -736,7 +1525,7 @@ func names_constant(pool, nodes, p, hiders, i):
         return -1
     end
     do names_not_hidden(pool, hiders, part, node.3)
-    let thing = names_reach(pool, names_used(names, p, part), get(node.1, 0), node.3)
+    let thing = names_reach_qual(pool, p, part, names_used(names, p, part), get(node.1, 0), node.3)
     if not names_is_constant(names, thing):
         do refuse_word(pool, 482, node.3, "call")
     end
@@ -756,7 +1545,7 @@ func names_type(pool, nodes, p, i):
     if dot < count(name):
         let part = slice(name, 0, dot)
         name = slice(name, dot + 1, count(name))
-        thing = names_reach(pool, names_used(names, p, part), name, node.3)
+        thing = names_reach_qual(pool, p, part, names_used(names, p, part), name, node.3)
     else:
         thing = names_thing(names, p, name)
     end
@@ -787,18 +1576,21 @@ func names_elsewhere(pool, name, tag, place):
     let far = new_array(string)
     let homes = new_array(string)
     let mine = ""
-    if tag == "func": homes = say_homes(names, own, name) end
+    if tag == "func": homes = say_homes(pool, own, name) end
     for q, file in names.files:
         let thing = names_find(names, q, name)
-        let lib_fn = tag == "func" and say_is_library_unit(pool, q)
-        if thing != -1 and get(names.things, thing).2 == tag and name != "main" and q != own and not (lib_fn and say_is_step(file.name, name)):
-            let whole = concat(file.name, ".", name)
+        let q_lib = say_library_unit_name(pool, q)
+        let lib_fn = tag == "func" and count(q_lib) > 0
+        if thing != -1 and not get(names.priv, thing) and get(names.things, thing).2 == tag and not (name == "main" and tag == "func") and q != own and not (lib_fn and say_is_step(q_lib, name)):
+            let alias = name_escape_part(names_alias_of(names, own, q))
+            let whole = concat(alias, ".", name)
             if not file_can_be_part(file.name):
-                mine = file.name
-            elif own >= 0 and names_used(names, own, file.name) == q:
+                mine = name_escape_part(file.name)
+            elif own >= 0 and names_has_target(names, own, q):
                 do add(near, whole)
-            elif not (lib_fn and say_is_listed(file.name, name)):
-                do add(far, whole)
+            elif not (lib_fn and say_is_listed(q_lib, name)):
+                let import_name = name_escape_part(names_part_label(names, q))
+                do add(far, concat(import_name, ".", name))
             end
         end
     end
@@ -933,7 +1725,7 @@ func const_work_out(pool, nodes, thing):
     do set(names.values, thing, value)
     let atoms = atoms1(const_digits(value, false))
     if value.0 == "string":
-        atoms = text_atoms(value.2)
+        atoms = atoms1(value.2)
     elif value.0 == "bool":
         atoms = atoms1("false")
         if value.1 == 1:
@@ -1034,7 +1826,7 @@ func const_known(pool, nodes, p, first, values, i):
     let own = names_constants(pool.names, p)
     do add(own, "true")
     do add(own, "false")
-    return refuse(pool.source, 3482, node.3, say_three(name, names_near(pool.names, p, name, own, "constant"), ""))
+    return refuse(pool.source, 3482, node.3, say_three(name, names_near(pool, p, name, own, "constant"), ""))
 end
 
 -- Refuses a dot that stands for no constant: a number with a point, NAME.WHAT of a file
@@ -1275,49 +2067,218 @@ end
 -- What a running program says of a line
 -- --------------------------------------------------------------------
 
--- Whether the source is made of files, so that a program that stops names one.
+func names_has_line_maps(names):
+    for file in names.files:
+        if count(file.line_map) > 0:
+            return true
+        end
+    end
+    return false
+end
+
+-- Maps raw_line to (origin_id, logical_line) using file.line_map binary search.
+func logical_line_of(names, raw_line):
+    let f = line_file(raw_line)
+    let pl = line_number(raw_line)
+    let k = 0
+    if f > 0:
+        k = f - 1
+    end
+    let file = get(names.files, k)
+    let map = file.line_map
+    if count(map) == 0:
+        return (file.default_origin_id, pl)
+    end
+    let lo = 0
+    let hi = count(map) - 1
+    let best = -1
+    while lo <= hi:
+        let mid = (lo + hi) >> 1
+        if get(map, mid).0 <= pl:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+        end
+    end
+    if best == -1:
+        return (file.default_origin_id, pl)
+    end
+    let entry = get(map, best)
+    let delta = pl - entry.0
+    if entry.2 < 1 or entry.2 > 9223372036854775807 - delta:
+        return (entry.1, -1)
+    end
+    return (entry.1, entry.2 + delta)
+end
+
+-- Whether the compiled program carries named file origins (via -- part: or live -- line: PATH N),
+-- so that a program that stops prints its file name.
 func names_has_files(pool):
-    return count(get(pool.names.files, 0).path) > 0
+    return pool.names.has_runtime_files
+end
+
+func names_note_origin(names, out, raw_line, n):
+    if raw_line == 0:
+        return n
+    end
+    let orig = logical_line_of(names, raw_line).0
+    if orig > 0 and get(names.origin_rt_num, orig) == 0:
+        n = n + 1
+        do set(names.origin_rt_num, orig, n)
+        do extend(out, file_leaf(get(names.origin_paths, orig)), "\n")
+    end
+    return n
+end
+
+func names_reachable_pcs(code):
+    let vis = new_array(bool)
+    for ins in code:
+        do add(vis, false)
+    end
+    if count(code) == 0:
+        return vis
+    end
+    let q = [0]
+    do set(vis, 0, true)
+    let head = 0
+    while head < count(q):
+        let pc = get(q, head)
+        head = head + 1
+        let ins = get(code, pc)
+        let op = ins.0
+        if (op == 16 or op == 17 or op == 18 or op == 19) and ins.1 >= 0 and ins.1 < count(code):
+            if not get(vis, ins.1):
+                do set(vis, ins.1, true)
+                do add(q, ins.1)
+            end
+        end
+        if op != 16 and op != 21 and op != 54 and pc + 1 < count(code):
+            if not get(vis, pc + 1):
+                do set(vis, pc + 1, true)
+                do add(q, pc + 1)
+            end
+        end
+    end
+    return vis
 end
 
 -- Numbers the files that the program can stop in, those with a function that is compiled, in
 -- the order it calls them, and gives back their names, each with a newline after it. So
 -- a part that a program does not need leaves nothing in it, not even its name.
-func names_carried(pool, nodes, copies):
+func names_carried(pool, nodes, copies, funcs):
+    let names = pool.names
+    let has_maps = names_has_line_maps(names)
+    let decls = get(nodes, pool.program).2
     let out = new_buffer()
     let n = 0
-    for copy in copies:
-        let k = line_file(place_line(get(nodes, get(get(nodes, pool.program).2, copy.fn)).3))
-        if k != 0 and get(pool.names.files, k - 1).number == 0:
-            let file = get(pool.names.files, k - 1)
-            n = n + 1
-            file.number = n
-            do extend(out, file_leaf(file.path), "\n")
+    for i, copy in copies:
+        if not (pool.core_map != 0 and copy.fn >= pool.core_funcs):
+            let func_idx = get(decls, copy.fn)
+            let fn_node = get(nodes, func_idx)
+            n = names_note_origin(names, out, place_line(fn_node.3), n)
+            if has_maps and i < count(funcs):
+                let fn = get(funcs, i)
+                let code = fn.4
+                let lines = fn.6
+                let vis = names_reachable_pcs(code)
+                for k, ins in code:
+                    if get(vis, k):
+                        if k < count(lines):
+                            n = names_note_origin(names, out, get(lines, k), n)
+                        end
+                        if ins.0 == op_push_int and ins.2 == 2:
+                            n = names_note_origin(names, out, ins.1, n)
+                        end
+                        if ins.0 == op_decimal_sum and ins.1 < 0:
+                            n = names_note_origin(names, out, -ins.1, n)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for file in names.files:
+        if file.default_origin_id > 0:
+            file.number = get(names.origin_rt_num, file.default_origin_id)
         end
     end
     return freeze(out)
 end
 
--- A line as the running program has it, in 31 bits: in a program made of files its file's
--- number times 2^21 and its own (nc_emit_place_helper and core_stop_in_file take it apart).
+-- A line as the running program has it, in 35 bits: in a program with named files its file's
+-- runtime number times 2^21 and its logical line (nc_emit_place_helper and core_stop_in_file
+-- take it apart).
 func run_line(pool, line):
-    if line_file(line) == 0:
-        return line
+    if line == 0:
+        return 0
     end
-    if line_number(line) > file_line_limit:
+    let orig, log_line = logical_line_of(pool.names, line)
+    if not names_has_files(pool):
+        if log_line < 1:
+            do refuse_word(pool, 5405, place_of(line, 0), "9223372036854775807")
+        end
+        return log_line
+    end
+    if log_line < 1 or log_line > file_line_limit:
         do refuse_word(pool, 3405, place_of(line, 0), int_to_str(file_line_limit))
     end
-    return (get(pool.names.files, line_file(line) - 1).number << 21) | line_number(line)
+    return (get(pool.names.origin_rt_num, orig) << 21) | log_line
 end
 
 -- The line that run_line made line of, or 0.
 func run_line_back(pool, line):
+    let names = pool.names
     if not names_has_files(pool):
+        let f0 = get(names.files, 0)
+        if count(f0.line_map) == 0:
+            return line
+        end
+        if line < get(f0.line_map, 0).0:
+            return line
+        end
+        for idx, entry in f0.line_map:
+            if entry.2 >= 1 and entry.2 <= line and line - entry.2 <= 9223372036854775807 - entry.0:
+                let phys = entry.0 + (line - entry.2)
+                if idx + 1 == count(f0.line_map) or phys < get(f0.line_map, idx + 1).0:
+                    return phys
+                end
+            end
+        end
         return line
     end
-    for q, file in pool.names.files:
-        if file.number != 0 and file.number == (line >> 21):
-            return ((q + 1) << 32) | (line & file_line_limit)
+    let rt_num = line >> 21
+    let target_log = line & file_line_limit
+    if not names_has_line_maps(names):
+        for q, file in names.files:
+            if file.number != 0 and file.number == rt_num:
+                return ((q + 1) << 32) | target_log
+            end
+        end
+        return 0
+    end
+    let target_orig = 0
+    for orig, num in names.origin_rt_num:
+        if num != 0 and num == rt_num:
+            target_orig = orig
+        end
+    end
+    for q, file in names.files:
+        for idx, entry in file.line_map:
+            if entry.1 == target_orig and entry.2 >= 1 and entry.2 <= target_log and target_log - entry.2 <= 9223372036854775807 - entry.0:
+                let phys = entry.0 + (target_log - entry.2)
+                if idx + 1 == count(file.line_map) or phys < get(file.line_map, idx + 1).0:
+                    if count(names.files) == 1 and count(file.path) == 0:
+                        return phys
+                    end
+                    return ((q + 1) << 32) | phys
+                end
+            end
+        end
+        if file.default_origin_id == target_orig and target_orig > 0:
+            if count(file.line_map) == 0 or target_log < get(file.line_map, 0).0:
+                return ((q + 1) << 32) | target_log
+            end
         end
     end
     return 0
@@ -1325,10 +2286,25 @@ end
 
 func run_lines(pool, funcs):
     for fn in funcs:
-        for i, line in fn.6: do set(fn.6, i, run_line(pool, line)) end
-        for i, instr in fn.4:
-            -- A floor(a / b) of decimals has two lines, and carries that of the floor.
-            if instr.0 == op_decimal_sum and instr.1 < 0: do set(fn.4, i, (instr.0, -run_line(pool, -instr.1), instr.2)) end
+        if count(fn.0) == 0 or get(fn.0, 0) != '.':
+            let code = fn.4
+            let vis = names_reachable_pcs(code)
+            for i, instr in code:
+                if get(vis, i):
+                    if i < count(fn.6):
+                        do set(fn.6, i, run_line(pool, get(fn.6, i)))
+                    end
+                    if instr.0 == op_push_int and instr.2 == 2:
+                        do set(code, i, (instr.0, run_line(pool, instr.1), 0))
+                    end
+                    -- A floor(a / b) of decimals has two lines, and carries that of the floor.
+                    if instr.0 == op_decimal_sum and instr.1 < 0:
+                        do set(code, i, (instr.0, -run_line(pool, -instr.1), instr.2))
+                    end
+                elif i < count(fn.6):
+                    do set(fn.6, i, 0)
+                end
+            end
         end
     end
 end

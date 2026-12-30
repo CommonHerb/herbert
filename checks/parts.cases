@@ -1570,4 +1570,933 @@ stdout until ----
 (3, -300, 5, 7, 99, (-300, -3))
 ----
 end
-cases 81
+case private: private func, record and constant work inside their own file, and local let private stays free
+source until ----
+-- part: vault.herb
+private constant base_key = 0x20
+
+private record Box:
+    a: int
+    b: int
+end
+
+private func combine(box):
+    return box.a + box.b
+end
+
+func compute(x):
+    let b = Box(x, base_key)
+    return combine(b)
+end
+-- part: main.herb
+use vault
+func main():
+    let private = 10
+    do print(vault.compute(private))
+end
+----
+stdout until ----
+42
+----
+end
+case private: calling a private func from another file is refused with ERR 485
+source until ----
+-- part: vault.herb
+private func secret(x):
+    return x + 1
+end
+func open(x):
+    return secret(x)
+end
+-- part: main.herb
+use vault
+func main():
+    return vault.secret(3)
+end
+----
+refused until ----
+main.herb line 3: 'secret' is private to 'vault' and cannot be used from here (ERR 485)
+----
+end
+case private: using a private record or constant from another file is refused with ERR 485
+source until ----
+-- part: vault.herb
+private constant hidden = 7
+-- part: main.herb
+use hidden from vault
+func main():
+    return hidden
+end
+----
+refused until ----
+main.herb line 1: 'hidden' is private to 'vault' and cannot be used from here (ERR 485)
+----
+end
+case private: cross-file typo hints never leak a private declaration
+source until ----
+-- part: vault.herb
+private func secret_step(x):
+    return x + 1
+end
+func public_api(x):
+    return secret_step(x)
+end
+-- part: main.herb
+use vault
+func main():
+    return vault.secret_stex(1)
+end
+----
+refused until ----
+main.herb line 3: the file 'vault' has no 'secret_stex' (ERR 484)
+----
+end
+case private: private func main is refused with ERR 429 and private use with ERR 222
+source until ----
+private func main():
+    do print(1)
+end
+----
+refused until ----
+line 1: 'main' starts the program and cannot be private (ERR 429)
+----
+end
+case private: private use is refused with ERR 222
+source until ----
+private use text
+func main():
+    do print(1)
+end
+----
+refused until ----
+line 1: 'use' cannot be private (ERR 222)
+----
+end
+case modules: same-leaf files in distinct folders compile and run via path-qualified use and aliases
+source until ----
+-- part: left/deck.herb
+constant tag = "L"
+record Card:
+    suit: string
+    rank: int
+end
+func make(r):
+    return Card(tag, r)
+end
+-- part: right/deck.herb
+constant tag = "R"
+record Card:
+    suit: string
+    rank: int
+end
+func make(r):
+    return Card(tag, r)
+end
+-- part: sub/helper.herb
+constant bonus = 5
+func boost(n):
+    return n + bonus
+end
+-- part: main.herb
+use left/deck as ld, right/deck as rd
+use bonus from sub/helper as sh
+func main():
+    let c1 = ld.make(10)
+    let c2 = rd.make(20)
+    do print((c1.suit, c1.rank, c2.suit, c2.rank, sh.boost(bonus)))
+end
+----
+stdout until ----
+("L", 10, "R", 20, 10)
+----
+end
+case modules: ambiguous unqualified use across two folders is refused with ERR 483
+source until ----
+-- part: a/deck.herb
+func val(): return 1 end
+-- part: b/deck.herb
+func val(): return 2 end
+-- part: main.herb
+use deck
+func main():
+    return deck.val()
+end
+----
+refused until ----
+main.herb line 1: 'deck' matches more than one file (a/deck.herb and b/deck.herb); write 'use folder/deck as NAME' to say which (ERR 483)
+----
+end
+case modules: binding two distinct files to the same local alias is refused with ERR 481
+source until ----
+-- part: a/deck.herb
+func val(): return 1 end
+-- part: b/deck.herb
+func val(): return 2 end
+-- part: main.herb
+use a/deck, b/deck
+func main():
+    return deck.val()
+end
+----
+refused until ----
+main.herb line 1: 'deck' already names another file in this file (a/deck.herb); give one an alias with 'use b/deck as OTHER' (ERR 481)
+----
+end
+case line pragma: compile-time refusal banner reports logical path with spaces and line while excerpt shows physical line
+libs ../stack/native_compile_fragment
+source until ----
+use place_of, say_three, say_find, say_block from native_compile_fragment
+func main():
+    let src = "-- line: nothing special\n-- line: my dir/step one.walk 42\nfunc main():\n    let x = \"hi\" + 1\nend\n"
+    let texts = say_three("a string", "+", "a number")
+    do add(texts, "")
+    do add(texts, "; concat(a, b) joins texts")
+    let out = new_buffer()
+    do say_block(out, src, 430, place_of(4, 13), say_find(430, texts, 0), texts)
+    do write(freeze(out))
+end
+----
+stdout until ----
+my dir/step one.walk line 43: this is a string, and '+' takes a number here; concat(a, b) joins texts (ERR 430)
+        let x = "hi" + 1
+                ^^^^
+----
+end
+case line pragma: runtime line pragma without path remaps line number in single-file source
+source until ----
+-- line: nothing special
+-- line: 500
+func main():
+    let xs = [1]
+    do print(get(xs, 3))
+end
+----
+stdout 0
+
+stderr until ----
+herbert: line 502: get: position 3 out of range (count 1)
+----
+status 1
+end
+case line pragma: runtime get fault in single-file source reports logical filename leaf and line
+source until ----
+-- line: dir/my step.walk 70
+func main():
+    let xs = [10, 20]
+    do print(get(xs, 9))
+end
+----
+stdout 0
+
+stderr until ----
+herbert: my step.walk line 72: get: position 9 out of range (count 2)
+----
+status 1
+end
+case line pragma: runtime stack overflow reports logical filename leaf and function line
+source until ----
+-- line: deep/recur.walk 15
+func dive(n):
+    if n == 0: return 0 end
+    return 1 + dive(n - 1)
+end
+-- line: deep/recur.walk 90
+func main():
+    do print(dive(500000))
+end
+----
+stdout 0
+
+stderr until ----
+herbert: recur.walk line 15: the stack is full: too many calls inside calls
+----
+status 1
+end
+case line pragma: unmapped function above a line pragma reports plain line on core_stop_in_file fault
+source until ----
+func unmapped_remove(xs):
+    return remove(xs, 5)
+end
+-- line: sub/demo.walk 10
+func main():
+    let xs = [42]
+    do print(unmapped_remove(xs))
+end
+----
+stdout 0
+
+stderr until ----
+herbert: line 2: remove: position 5 out of range (count 1)
+----
+status 1
+end
+case modules: normalized sibling folder, library vs subfolder disambiguation, and decimal module alias in types
+source until ----
+-- part: shop/./deck.herb
+func val(): return 1 end
+-- part: shop/lib/deck.herb
+record Item:
+    n: int
+    v: int
+end
+func val(): return 2 end
+-- part: lib/text.herb
+func val(): return 10 end
+-- part: shop/fake/text.herb
+func val(): return 12 end
+-- part: shop/main.herb
+use deck, lib/deck as decimal, fake/text as alt, text
+func main():
+    let items = new_array(decimal.Item)
+    do add(items, decimal.Item(5, 4))
+    do print((deck.val(), decimal.val(), text.val(), alt.val(), get(items, 0).n))
+end
+----
+stdout until ----
+(1, 2, 10, 12, 5)
+----
+end
+case line pragma: pathless line pragma above 2^21 reports full line number and unused part pragma never shifts stack blame
+source until ----
+-- line: 40000000
+func main():
+    return get("hello", 10)
+end
+----
+stdout 0
+
+stderr until ----
+herbert: line 40000001: get: position 10 out of range (count 5)
+----
+status 1
+end
+case line pragma: unused part with line pragma does not alter stack-overflow blame order
+source until ----
+-- part: unused.herb
+-- line: beta.walk 77
+func unused_func(): return 3 end
+-- part: main.herb
+use unused
+-- line: alpha.walk 12
+func alpha(n):
+    if n == 0: return 1 end
+    return 1 + beta(n - 1)
+end
+-- line: beta.walk 18
+func beta(n):
+    if n == 0: return 2 end
+    return 1 + alpha(n - 1)
+end
+-- line: entry.walk 26
+func main(): return alpha(500000) end
+----
+stdout 0
+
+stderr until ----
+herbert: alpha.walk line 12: the stack is full: too many calls inside calls
+----
+status 1
+end
+case line pragma: unused part with line pragma preserves source-order stack-overflow blame across unmapped parts
+source until ----
+-- part: unused.herb
+-- line: unused.walk 77
+func other(): return 0 end
+-- part: a.herb
+use b
+func alpha(n):
+    if n == 0: return 1 end
+    return 1 + b.beta(n - 1)
+end
+-- part: b.herb
+use a
+func beta(n):
+    if n == 0: return 2 end
+    return 1 + a.alpha(n - 1)
+end
+-- part: main.herb
+use unused, b
+func main(): return b.beta(500000) end
+----
+stdout 0
+
+stderr until ----
+herbert: a.herb line 2: the stack is full: too many calls inside calls
+----
+status 1
+end
+case line pragma: 16-digit pathless line pragma above 10^15 reports exact 64-bit line number
+source until ----
+-- line: 1234567890123456
+func main(): return get("a", 2) end
+----
+stdout 0
+
+stderr until ----
+herbert: line 1234567890123456: get: position 2 out of range (count 1)
+----
+status 1
+end
+case modules: local lib subfolder does not override external HERBERT_LIB path for bare use
+source until ----
+-- part: /opt/herbert_shared/text.herb
+func val(): return 10 end
+-- part: fallback/app/lib/text.herb
+func val(): return 12 end
+-- part: fallback/app/main.herb
+use lib/text as alt, text
+func main(): return (text.val(), alt.val()) end
+----
+stdout until ----
+(10, 12)
+----
+end
+case line pragma: trailing comment-only and dead-function named pragmas preserve 64-bit pathless line numbers
+source until ----
+-- line: 1234567890123456
+func main(): return remove([1], 3) end
+-- line: dormant.walk 1
+func dead(): return 1 end
+-- line: unused.walk 1
+----
+stdout 0
+
+stderr until ----
+herbert: line 1234567890123456: remove: position 3 out of range (count 1)
+----
+status 1
+end
+case line pragma: returned helper sharing later function origin preserves source-order stack-overflow blame
+source until ----
+-- part: stackorder/mixed.herb
+-- line: beta.walk 1
+func seed(): return 500000 end
+-- line: alpha.walk 12
+func alpha(n):
+    if n == 0: return 1 end
+    return 1 + beta(n - 1)
+end
+-- line: beta.walk 18
+func beta(n):
+    if n == 0: return 2 end
+    return 1 + alpha(n - 1)
+end
+func main(): return alpha(seed()) end
+----
+stdout 0
+
+stderr until ----
+herbert: alpha.walk line 12: the stack is full: too many calls inside calls
+----
+status 1
+end
+case line pragma: decreasing pragma line numbers in same origin preserve source-order stack-overflow blame
+source until ----
+-- part: stackorder/reverse.herb
+-- line: repeat.walk 35
+func alpha(n):
+    if n == 0: return 1 end
+    return 1 + beta(n - 1)
+end
+-- line: repeat.walk 12
+func beta(n):
+    if n == 0: return 2 end
+    return 1 + alpha(n - 1)
+end
+func main(): return alpha(500000) end
+----
+stdout 0
+
+stderr until ----
+herbert: repeat.walk line 35: the stack is full: too many calls inside calls
+----
+status 1
+end
+case line pragma: signed 64-bit line overflow banner formats unsigned 9223372036854775808 without negative wraparound
+libs ../stack/native_compile_fragment
+source until ----
+use say, place_of from native_compile_fragment
+func main():
+    let src = "-- part: probes/skipmax.herb\n-- line: 9223372036854775807\n\nfunc main(): return 1 / 0 end\n"
+    let out = new_buffer()
+    do say(out, src, 3405, place_of((1 << 32) | 3, 0), ["2097151"])
+    do print(freeze(out))
+end
+----
+stdout until ----
+probes/skipmax.herb line 9223372036854775808: this line stands behind line 2097151 of its file, the last that a program made of files can name; make two files of it (ERR 405)
+    func main(): return 1 / 0 end
+    ^^^^
+
+----
+end
+case line pragma: pragma before end or unreachable statements after return does not count as compiled file origin
+source until ----
+-- line: 1234567890123456
+func main():
+    return remove([1], 3)
+-- line: gone.walk 1
+    return 0
+end
+----
+stdout 0
+
+stderr until ----
+herbert: line 1234567890123457: remove: position 3 out of range (count 1)
+----
+status 1
+end
+case line pragma: asymmetric 1-to-6 burst recursion still blames earliest repeating function in source
+source until ----
+-- part: stackorder/burst.herb
+-- line: alpha.walk 12
+func alpha(n):
+    if n == 0: return 1 end
+    return 1 + beta(n, 0)
+end
+-- line: beta.walk 18
+func beta(n, m):
+    if m < 6: return 1 + beta(n, m + 1) end
+    return 1 + alpha(n - 1)
+end
+func main(): return alpha(500000) end
+----
+stdout 0
+
+stderr until ----
+herbert: alpha.walk line 12: the stack is full: too many calls inside calls
+----
+status 1
+end
+case modules: local subfolder sharing library leaf name suggests public near-name instead of canned stdlib hint
+source until ----
+-- part: local/text.herb
+private func trim(s): return s end
+func strips(s): return s end
+-- part: main.herb
+use local/text
+func main(): return text.strip("abc") end
+----
+refused until ----
+main.herb line 2: the file 'text' has no 'strip'; did you mean 'strips'? (ERR 484)
+    func main(): return text.strip("abc") end
+                             ^^^^^
+----
+end
+case modules: local subfolder sharing library leaf name omits private helper and stdlib README advice
+source until ----
+-- part: local/text.herb
+private func trim(s): return s end
+func strips(s): return s end
+-- part: main.herb
+use local/text
+func main(): return text.trimz("abc") end
+----
+refused until ----
+main.herb line 2: the file 'text' has no 'trimz' (ERR 484)
+    func main(): return text.trimz("abc") end
+                             ^^^^^
+----
+end
+case line pragma: if-else whose arms both return before pragma on end omits dead origin
+source until ----
+func main(): return pick(1) end
+-- line: 1234567890123456
+func pick(x):
+    if x > 0:
+        return remove([1], 3)
+    else:
+        return 2
+    end
+-- line: gone.walk 1
+end
+----
+stdout 0
+
+stderr until ----
+herbert: line 1234567890123458: remove: position 3 out of range (count 1)
+----
+status 1
+end
+case modules: non-library module aliased as stdlib name refuses reserved member with ERR 206
+source until ----
+-- part: alias/fake.herb
+private func whole(s): return 1 end
+func v(): return 0 end
+-- part: alias/reserved.herb
+use fake as text
+func main(): return text.int("5") end
+----
+refused until ----
+alias/reserved.herb line 2: 'int' is a word of the language and cannot be a field's name (ERR 206)
+    func main(): return text.int("5") end
+                             ^^^
+----
+end
+case modules: aliased stdlib module beside local namesake rewrites stdlib hint to local alias
+source until ----
+-- part: lib/text.herb
+func trim(s): return "test" end
+-- part: alias/local/text.herb
+private func trim(s): return s end
+func strips(s): return s end
+-- part: alias/pair.herb
+use text as txt, local/text as text
+func main(): return txt.strip(" test ") end
+----
+refused until ----
+alias/pair.herb line 2: the file 'txt' has no 'strip': txt.trim(s) does that (ERR 484)
+    func main(): return txt.strip(" test ") end
+                            ^^^^^
+----
+end
+case modules: entry file sharing leaf name with library module in distinct folder imports library module cleanly
+source until ----
+-- part: lib/audio.herb
+func rate(): return 48000 end
+-- part: checks/audio.herb
+use audio
+func main(): return audio.rate() end
+----
+stdout until ----
+48000
+----
+end
+case modules: bare self-import refuses with ERR 483 instead of binding child decoy subfolder
+source until ----
+-- part: self/unit.herb
+use unit as other
+func value(): return 12 end
+func show(): return other.value() end
+-- part: self/decoy/unit.herb
+func value(): return 88 end
+-- part: self/main.herb
+use unit, decoy/unit as d
+func main(): return (unit.show(), d.value()) end
+----
+refused until ----
+self/unit.herb line 1: this file is 'unit' itself, so take the name out here; inside it, what it makes is called without 'unit.' (ERR 483)
+    use unit as other
+        ^^^^
+----
+end
+case modules: cross-library stdlib hint rewrites both queried and recommended module aliases
+source until ----
+-- part: lib/folder.herb
+func current(): return "." end
+-- part: lib/files.herb
+func names(p): return [p] end
+func make_folder(p): return 0 end
+-- part: folder_alias.herb
+use folder as files, files as fs
+func main(): do print(files.names(".")) end
+----
+refused until ----
+folder_alias.herb line 2: the file 'files' has no 'names': fs.names(path) gives the names in a folder, and fs.make_folder(path) makes one (ERR 484)
+    func main(): do print(files.names(".")) end
+                                ^^^^^
+----
+end
+case modules: control byte 1 in shared-leaf folder path preserves ERR 421 main check
+source until ----
+-- part: pathlabel/xy/u/liba.herb
+func main(): return 42 end
+-- part: pathlabel/xy/v/liba.herb
+func main(): return 42 end
+-- part: pathlabel/xy/call.herb
+use u/liba as A, v/liba as B
+func main(): do print(A.main(), B.main()) end
+----
+refused until ----
+pathlabel/x?y/call.herb line 2: a program starts at main once, and no function may call it; put what should run again in a function of its own (ERR 421)
+    func main(): do print(A.main(), B.main()) end
+                            ^^^^
+----
+end
+case modules: control byte 1 in shared-leaf folder path prints plain record name without path leak
+source until ----
+-- part: pathlabel/xy/a/deck.herb
+record Card: n: int m: int end
+-- part: pathlabel/xy/b/deck.herb
+record Card: n: int m: int end
+-- part: pathlabel/xy/main.herb
+use a/deck as A, b/deck as B
+func main(): do print(A.Card(1, 2), B.Card(3, 4)) end
+----
+stdout until ----
+Card(n: 1, m: 2)Card(n: 3, m: 4)
+----
+end
+case modules: cross-library stdlib hint skips top-level declaration names when picking fresh alias
+source until ----
+-- part: lib/folder.herb
+func current(): return "." end
+-- part: hint/original.herb
+use folder as files
+func fs(): return 1 end
+func main(): do print(files.names(".")) end
+----
+refused until ----
+hint/original.herb line 3: the file 'files' has no 'names': fs2.names(path) gives the names in a folder, and fs2.make_folder(path) makes one (with use files as fs2) (ERR 484)
+    func main(): do print(files.names(".")) end
+                                ^^^^^
+----
+end
+case modules: control bytes 2 and 1 in shared-leaf owner path render as question marks in ERR 485
+source until ----
+-- part: example/xwrongy/a/deck.herb
+private func inside(): return 1 end
+-- part: example/xwrongy/b/deck.herb
+func outside(): return 2 end
+-- part: example/xwrongy/call.herb
+use a/deck as A, b/deck as B
+func main(): do print(A.inside()) end
+----
+refused until ----
+example/x?wrong?y/call.herb line 2: 'inside' is private to 'example/x?wrong?y/a/deck' and cannot be used from here (ERR 485)
+    func main(): do print(A.inside()) end
+                            ^^^^^^
+----
+end
+case modules: control bytes 2 and 1 in ambiguous part paths render as question marks in ERR 483
+source until ----
+-- part: example/xwrongy/a/deck.herb
+func pub(): return 1 end
+-- part: example/xwrongy/b/deck.herb
+func pub(): return 2 end
+-- part: example/xwrongy/call.herb
+use deck
+func main(): do print(deck.pub()) end
+----
+refused until ----
+example/x?wrong?y/call.herb line 1: 'deck' matches more than one file (example/x?wrong?y/a/deck.herb and example/x?wrong?y/b/deck.herb); write 'use folder/deck as NAME' to say which (ERR 483)
+    use deck
+        ^^^^
+----
+end
+case modules: cross-library stdlib hint switches to fresh alias when enclosing function has local with target module name
+source until ----
+-- part: lib/folder.herb
+func current(): return "." end
+-- part: hint/local.herb
+use folder
+func main():
+    let files = "."
+    do print(folder.names(files))
+end
+----
+refused until ----
+hint/local.herb line 4: the file 'folder' has no 'names': fs.names(path) gives the names in a folder, and fs.make_folder(path) makes one (with use files as fs) (ERR 484)
+        do print(folder.names(files))
+                        ^^^^^
+----
+end
+case modules: cross-library stdlib hint does not treat dotted method spelling as local variable shadowing target module
+source until ----
+-- part: lib/folder.herb
+func current(): return "." end
+-- part: hint/dot_files.herb
+use folder
+func main(): do print(folder.files(".")) end
+----
+refused until ----
+hint/dot_files.herb line 2: the file 'folder' has no 'files': files.names(path) gives the names in a folder, and files.make_folder(path) makes one (ERR 484)
+    func main(): do print(folder.files(".")) end
+                                 ^^^^^
+----
+end
+case modules: cross-library stdlib hint detects enclosing-function local when func follows constant on same line
+source until ----
+-- part: lib/folder.herb
+func current(): return "." end
+-- part: hint/late.herb
+use folder
+constant x = 2 func main(): let files = "." do print(folder.names(files)) end
+----
+refused until ----
+hint/late.herb line 2: the file 'folder' has no 'names': fs.names(path) gives the names in a folder, and fs.make_folder(path) makes one (with use files as fs) (ERR 484)
+    constant x = 2 func main(): let files = "." do print(folder.names(files)) end
+                                                                ^^^^^
+----
+end
+case modules: cross-library stdlib hint picks fresh alias when already-imported target alias is shadowed by local
+source until ----
+-- part: lib/folder.herb
+func current(): return "." end
+-- part: lib/files.herb
+func names(p): return [p] end
+func make_folder(p): return 0 end
+-- part: hint/existing.herb
+use folder, files as fs
+func main():
+    let fs = "."
+    do print(folder.names(fs))
+end
+----
+refused until ----
+hint/existing.herb line 4: the file 'folder' has no 'names': fs2.names(path) gives the names in a folder, and fs2.make_folder(path) makes one (with use files as fs2) (ERR 484)
+        do print(folder.names(fs))
+                        ^^^^^
+----
+end
+case modules: cross-library stdlib hint detects selective import name when from stands on next line
+source until ----
+-- part: lib/folder.herb
+func current(): return "." end
+-- part: hint/extra.herb
+func files(): return 1 end
+-- part: hint/multi.herb
+use names from folder
+use files
+from extra
+func main(): do print(names(".")) end
+----
+refused until ----
+hint/multi.herb line 1: the file 'folder' has no 'names': fs.names(path) gives the names in a folder, and fs.make_folder(path) makes one (with use files as fs) (ERR 484)
+    use names from folder
+        ^^^^^
+----
+end
+case modules: path-qualified stdlib import preserves reserved-word 1484 advice under local alias
+source until ----
+-- part: lib/text.herb
+func trim(s): return s end
+-- part: app/slash.herb
+use lib/text as txt
+func main(): return txt.int("5") end
+----
+refused until ----
+app/slash.herb line 2: the file 'txt' has no 'int': txt.whole(s) reads a whole number, and txt.is_whole(s) asks first whether s is one (ERR 484)
+    func main(): return txt.int("5") end
+                            ^^^
+----
+end
+case modules: cross-library stdlib hint detects second loop variable when first loop variable is named in
+source until ----
+-- part: lib/folder.herb
+func current(): return "." end
+-- part: loopname/loop.herb
+use folder
+func main():
+    for in, files in ["."]:
+        do print(folder.names(files))
+    end
+end
+----
+refused until ----
+loopname/loop.herb line 4: the file 'folder' has no 'names': fs.names(path) gives the names in a folder, and fs.make_folder(path) makes one (with use files as fs) (ERR 484)
+            do print(folder.names(files))
+                            ^^^^^
+----
+end
+case modules: path-qualified stdlib import preserves reserved-word 1484 advice beside child decoy suffix
+source until ----
+-- part: lib/nested/text.herb
+func whole(s): return 5 end
+-- part: app/other/nested/text.herb
+func val(): return 7 end
+-- part: app/decoy.herb
+use nested/text as txt, other/nested/text as own
+func main(): return txt.int("5") + own.val() end
+----
+refused until ----
+app/decoy.herb line 2: the file 'txt' has no 'int': txt.whole(s) reads a whole number, and txt.is_whole(s) asks first whether s is one (ERR 484)
+    func main(): return txt.int("5") + own.val() end
+                            ^^^
+----
+end
+case modules: public record after top-level constant value named private stays public
+source until ----
+-- part: a.herb
+constant private = 7
+constant c = private
+record Pub:
+    x: int
+    y: int
+end
+-- part: main.herb
+use a
+func main():
+    let arr = new_array(Pub)
+    do print(count(arr))
+end
+----
+refused until ----
+main.herb line 3: 'Pub' is made in a file that this one uses: write a.Pub (ERR 484)
+        let arr = new_array(Pub)
+                            ^^^
+----
+end
+case modules: private record after constant value named private stays private
+source until ----
+-- part: dep.herb
+constant private = 2 constant x = private
+private record Hidden:
+    a: int
+    b: int
+end
+record Wrap:
+    h: Hidden
+    y: int
+end
+func make(n): return Wrap(Hidden(n, 0), 1) end
+-- part: main.herb
+use dep
+func main():
+    let a = new_array(Hidden)
+    do print(count(a))
+end
+----
+refused until ----
+main.herb line 3: 'Hidden' is not a type; the types are int, decimal, bool, string, buffer, array(TYPE), map(TYPE, TYPE), (TYPE, TYPE) and the records (ERR 211)
+        let a = new_array(Hidden)
+                          ^^^^^^
+----
+end
+case modules: private record after constant value named in or as stays private
+source until ----
+-- part: dep.herb
+constant in = 2 constant x = in
+private record Hidden:
+    a: int
+    b: int
+end
+func ok(): return x end
+-- part: main.herb
+use dep
+func main():
+    let a = new_array(Hidden)
+    do print(count(a))
+end
+----
+refused until ----
+main.herb line 3: 'Hidden' is not a type; the types are int, decimal, bool, string, buffer, array(TYPE), map(TYPE, TYPE), (TYPE, TYPE) and the records (ERR 211)
+        let a = new_array(Hidden)
+                          ^^^^^^
+----
+end
+case modules: private record after use alias named private stays private
+source until ----
+-- part: source.herb
+func val(): return 0 end
+-- part: dep.herb
+use source as private
+private record Hidden:
+    a: int
+    b: int
+end
+func ok(): return private.val() end
+-- part: main.herb
+use dep
+func main():
+    let a = new_array(Hidden)
+    do print(count(a))
+end
+----
+refused until ----
+main.herb line 3: 'Hidden' is not a type; the types are int, decimal, bool, string, buffer, array(TYPE), map(TYPE, TYPE), (TYPE, TYPE) and the records (ERR 211)
+        let a = new_array(Hidden)
+                          ^^^^^^
+----
+end
+cases 132
